@@ -1,0 +1,1170 @@
+-- Machine soundness proofs: `InterpreterExact`, `runActions_steps`, and multi-core `refl` checks (ADR-0001-007).
+
+from AArch64.Base.Address use Contents-write, Loc, Loc-Value, Loc-place
+from AArch64.Base.Bits use Bits, ext as Bits_ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Base.Lts use Reachable, Steps, cons, nil
+from AArch64.Base.Table use const, get, set
+from AArch64.Config.CpuModel use
+    CpuModel-baseline, exception, instruction as epInstruction, interrupt
+from AArch64.Config.Profile use Profile-allows, Profile-permissive
+from AArch64.Isa use Isa, aarch64Isa
+from AArch64.Machine.Interp use
+    Action, actAnswer, actFinish, actInterrupt, actPrefetch, actPromise, actRaise, actStart,
+    actStop, actWake, next, runActions
+from AArch64.Machine.Memory use
+    Agent-discrete, Memory, Memory-clearExcl, ThreadView, WriteMode, XclItem, cohMax, evBarrier,
+    evBranch, evCacheOp, evFetch, evLoad, evRmw, evStore, evStoreExcl, exclusive, fulfill,
+    fulfillAt, immediate, isAcquire, isRelease, noPromisesUntil, processor, read_from, serveBarrier,
+    serveBranch, serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched,
+    serveFetchStale, serveLoad, serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail,
+    serveStoreExclOk, stepBarrier, stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched,
+    stepFetchStale, stepLoad, stepPrefetch as memPrefetch, stepPromise as memPromise,
+    stepRmwReadOnly, stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk
+from AArch64.Machine.Prog use Prog, done, exit, step
+from AArch64.Machine.Request use
+    Exit, MemOrder, Req, Resp, any, barrier, branch, cacheOp, choice, clearExcl, fetch, load,
+    platform, raise as Exit_raise, rmw, stop as Exit_stop, store, storeExcl, stuck as Exit_stuck,
+    translate
+from AArch64.Machine.Step use
+    AArch64Machine, Answer, CertAction, Certify, Config, Idx, Idx-discrete, Idx-eqb, Label,
+    Machine-init, Machine-initState, Machine-initState_isInit, Processor, ReqAction, Status, Step,
+    StepEvent, actAny, actBarrier, actBranch, actCacheOp, actChoice, actClearExcl, actFetchFresh,
+    actFetchPrefetched, actFetchStale, actLoad, actPlatform, actRmwReadOnly, actRmwUpdate, actStore,
+    actStoreExclFail, actStoreExclOk, actTranslate, advanceStoppedRegs, ansAny, ansBarrier,
+    ansBranch, ansCacheOp, ansChoice, ansClearExcl, ansFetch, ansLoad, ansPlatform, ansRmwReadOnly,
+    ansRmwUpdate, ansStore, ansStoreExcl, ansTranslate, answer, certAnswer, certDone, certStart,
+    certifyCheck, evChoice, evDone, evInternal, evMem, evRaise, evStart, evStop, evWake, finish,
+    flatTranslate, interruptReady, interruptStopped, machine, prefetch, promEmpty, promise, raise,
+    ready, runCert, running, setProc, start, stepAnswer, stop, stopped, wake
+from AArch64.Proofs.Basics use by_option
+from AArch64.Proofs.Unfold.Mem use mem
+from AArch64.State.Exception use Irq
+from AArch64.State.RegFile use GprMap-get, GprMap-set, View, x0, x1, x2, x3, zeroView
+from AArch64.State.Regs use Regs, UserRegs, zeroUserRegs
+from AArch64.State.SystemRegs use el0SystemRegs
+from Prim.Native.Nat use max, ℕ
+from native.Bool use leb as nat_leb, ltb as nat_ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Helper lemmas for `Answer ↔ stepAnswer` and `Certify ↔ certifyCheck`
+-- ---------------------------------------------------------------------------
+
+ofNat_val : {w : ℕ} (v : Bits w) → ofNat w v.val ≡ v
+unfolding ofNat toNat
+ofNat_val v = Bits_ext (mod-eq_of_lt (toNat_lt v))
+
+some_eq {ℓ} : {A : Type ℓ} {x y : A} → some x ≡ some y → x ≡ y
+some_eq h = cc h
+
+cond_none_some {ℓ} :
+    {A : Type ℓ} (b : Bool) (x y : A) → cond b (some x) none ≡ some y → (b ≡ true) × (x ≡ y)
+cond_none_some true _ _ h = (refl, cc h)
+cond_none_some false _ _ h = absurd (cc h)
+
+cond2_some {ℓ} :
+    {A : Type ℓ} (b₁ b₂ : Bool) (x y : A) → cond b₁ (cond b₂ (some x) none) none ≡ some y → x ≡ y
+cond2_some false _ _ _ h = absurd (cc h)
+cond2_some true false _ _ h = absurd (cc h)
+cond2_some true true _ _ h = cc h
+
+cond_opt_some {ℓ} :
+    {A : Type ℓ} (b : Bool) (x : Option A) (y : A) → cond b x none ≡ some y → x ≡ some y
+cond_opt_some true _ _ h = h
+cond_opt_some false _ _ h = absurd (cc h)
+
+elim_opt_fst :
+    {A B C : Type 0} (o : Option (List View)) (x x' : A) (y y' : B) (f : List View → C) (z' : C)
+    → ◌≡◌ {A = Option (A × B × C)}
+        (elim o [ none ↦ none | some p ↦ some (x, y, f p) ])
+        (some (x', y', z'))
+    → x' ≡ x
+elim_opt_fst none _ _ _ _ _ _ h = absurd (cc h)
+elim_opt_fst (some _) _ _ _ _ _ _ h = sym (ap (λ p. p.0) (some_eq h))
+
+stepRmwUpdate_oldVal :
+    {n : ℕ} (m m' : Memory (Idx n)) (i : Idx n) (loc : Loc) (ord : MemOrder) (av dv cv : View)
+    (newVal oldVal : Loc-Value loc) (tread pv : View) (mode : WriteMode)
+    → stepRmwUpdate ⦃d = Idx-discrete⦄ m (processor i) loc ord av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → oldVal ≡ (read_from m.initial m.log
+        (get m.local (processor i)).fwdb
+        (get m.local (processor i)).coh
+        ord loc tread).0
+unfolding stepRmwUpdate
+stepRmwUpdate_oldVal m m' i loc ord av dv cv newVal oldVal tread pv immediate h =
+    sym (ap (λ x. x.0) (cond2_some _ _ _ _ h))
+stepRmwUpdate_oldVal m m' i loc ord av dv cv newVal oldVal tread pv (fulfillAt twrite) h =
+    let tv = get m.local (processor i) in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let vpostRead = max vpreRead rd.1 in
+    let vrdMid = max tv.vrd vpostRead in
+    let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+    let vpreWrite = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst (
+            max tv.visb (
+              max vacqMid
+                (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+    let writeOk =
+      exclusive ⦃d = Idx-discrete⦄ (processor i) loc tread twrite m.log
+      && nat_ltb vpreWrite twrite
+      && nat_ltb (cohMax rd.2 loc) twrite in
+    let h1 = cond_opt_some readOk _ _ h in
+    let h2 = cond_opt_some writeOk _ _ h1 in
+    elim_opt_fst
+      (fulfill ⦃d = Idx-discrete⦄ (processor i) (Loc-place loc newVal) twrite tv.prom m.log) rd.0
+      oldVal vpostRead pv _ m' h2
+
+-- ---------------------------------------------------------------------------
+-- Bidirectional equivalence `Answer ↔ stepAnswer` across all 13 `Req` constructors
+-- ---------------------------------------------------------------------------
+
+Answer_to_stepAnswer :
+    {n : ℕ} {cfg : Config n} {i : Idx n} {req : Req} {m m' : Memory (Idx n)} {ans : Resp req}
+    {ev : StepEvent}
+    → Answer cfg i req m ans m' ev
+    → (act : ReqAction) × (stepAnswer cfg i req m act ≡ some (ans, m', ev))
+unfolding stepAnswer
+Answer_to_stepAnswer (ansAny v) = (actAny v.val, rw (ofNat_val v) refl)
+Answer_to_stepAnswer (ansChoice b h) = (actChoice b, rw h refl)
+Answer_to_stepAnswer ansTranslate = (actTranslate, refl)
+Answer_to_stepAnswer (ansFetch (serveFetchFresh h)) = (actFetchFresh, rw h refl)
+Answer_to_stepAnswer (ansFetch (serveFetchPrefetched idx h)) = (actFetchPrefetched idx, rw h refl)
+Answer_to_stepAnswer (ansFetch (serveFetchStale h)) = (actFetchStale, rw h refl)
+Answer_to_stepAnswer (ansLoad (serveLoad tread h)) = (actLoad tread, rw h refl)
+Answer_to_stepAnswer (ansStore (serveStore mode h)) = (actStore mode, rw h refl)
+Answer_to_stepAnswer (ansStoreExcl (serveStoreExclOk mode h)) = (actStoreExclOk mode, rw h refl)
+Answer_to_stepAnswer (ansStoreExcl (serveStoreExclFail h)) = (actStoreExclFail, rw h refl)
+Answer_to_stepAnswer (ansClearExcl serveClearExcl) = (actClearExcl, refl)
+Answer_to_stepAnswer (ansRmwReadOnly hUpd (serveRmwReadOnly tread hStep)) =
+    (actRmwReadOnly tread, rw (hStep, hUpd) refl)
+Answer_to_stepAnswer {i = i} {m = m}
+      (ansRmwUpdate {loc = loc} {ord = ord} {av = av} {dv = dv} {cv = cv} {newVal = newVal} hUpd
+        (serveRmwUpdate tread mode hStep)) =
+    let hOld = stepRmwUpdate_oldVal m _ i loc ord av dv cv newVal _ tread _ mode hStep in
+    (actRmwUpdate tread mode, rw (sym hOld, hUpd, hStep) refl)
+Answer_to_stepAnswer (ansBarrier (serveBarrier h)) = (actBarrier, rw h refl)
+Answer_to_stepAnswer (ansBranch (serveBranch h)) = (actBranch, rw h refl)
+Answer_to_stepAnswer (ansCacheOp (serveCacheOp h)) = (actCacheOp, rw h refl)
+Answer_to_stepAnswer (ansPlatform v) = (actPlatform v, refl)
+
+stepAnswer_to_Answer :
+    {n : ℕ} (cfg : Config n) (i : Idx n) (req : Req) (m m' : Memory (Idx n)) (ans : Resp req)
+    (ev : StepEvent) (act : ReqAction)
+    → stepAnswer cfg i req m act ≡ some (ans, m', ev)
+    → Answer cfg i req m ans m' ev
+unfolding stepAnswer
+stepAnswer_to_Answer cfg i (any w) m m' ans ev act h =
+    elim act
+        as (λ a.
+          stepAnswer cfg i (any w) m a ≡ some (ans, m', ev) → Answer cfg i (any w) m ans m' ev) [
+            | actAny v ↦ λ h'.
+                subst (λ p. Answer cfg i (any w) m p.0 p.1 p.2) (some_eq h') (ansAny (ofNat w v))
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer cfg i (choice c) m m' ans ev act h =
+    elim act
+        as (λ a.
+          stepAnswer cfg i (choice c) m a ≡ some (ans, m', ev)
+          → Answer cfg i (choice c) m ans m' ev) [
+            | actChoice b ↦ λ h'.
+                let pr =
+                  cond_none_some (Profile-allows cfg.profile c b) (b, m, evChoice c b) (ans, m', ev)
+                    h' in
+                subst (λ p. Answer cfg i (choice c) m p.0 p.1 p.2) pr.1 (ansChoice b pr.0)
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer cfg i (translate va sz acc) m m' ans ev act h =
+    elim act
+        as (λ a.
+          stepAnswer cfg i (translate va sz acc) m a ≡ some (ans, m', ev)
+          → Answer cfg i (translate va sz acc) m ans m' ev) [
+            | actTranslate ↦ λ h'.
+                subst (λ p. Answer cfg i (translate va sz acc) m p.0 p.1 p.2) (some_eq h')
+                  ansTranslate
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer {n} cfg i (fetch loc) m m' ans ev act h =
+    let rhs : Option (Option (Loc-Value loc) × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a. stepAnswer cfg i (fetch loc) m a ≡ rhs → Answer cfg i (fetch loc) m ans m' ev) [
+          | actFetchFresh ↦ λ h'.
+              by_option
+                {P = λ o.
+                  elim o [
+                    | none ↦ none
+                    | some val ↦ some (some val, m, evMem (evFetch loc (some val)))
+                  ]
+                    ≡ rhs
+                  → Answer cfg i (fetch loc) m ans m' ev}
+                (stepFetchFresh ⦃d = Idx-discrete⦄ cfg.profile m (processor i) loc)
+                (λ _ h1. absurd (cc h1))
+                (λ val eqF h1.
+                  subst (λ p. Answer cfg i (fetch loc) m p.0 p.1 p.2) (some_eq h1)
+                    (ansFetch (serveFetchFresh eqF)))
+                h'
+          | actFetchPrefetched idx ↦ λ h'.
+              by_option
+                {P = λ o.
+                  elim o [
+                    | none ↦ none
+                    | some val ↦ some (some val, m, evMem (evFetch loc (some val)))
+                  ]
+                    ≡ rhs
+                  → Answer cfg i (fetch loc) m ans m' ev}
+                (stepFetchPrefetched m (processor i) loc idx) (λ _ h1. absurd (cc h1))
+                (λ val eqP h1.
+                  subst (λ p. Answer cfg i (fetch loc) m p.0 p.1 p.2) (some_eq h1)
+                    (ansFetch (serveFetchPrefetched idx eqP)))
+                h'
+          | actFetchStale ↦ λ h'.
+              let pr =
+                cond_none_some (stepFetchStale ⦃d = Idx-discrete⦄ cfg.profile m (processor i) loc)
+                  (none, m, evMem (evFetch loc none)) (ans, m', ev) h' in
+              subst (λ p. Answer cfg i (fetch loc) m p.0 p.1 p.2) pr.1
+                (ansFetch (serveFetchStale pr.0))
+          | _ ↦ λ h'. absurd (cc h')
+        ]
+      h
+stepAnswer_to_Answer {n} cfg i (load loc ord excl av cv) m m' ans ev act h =
+    let rhs : Option ((Loc-Value loc × View) × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a.
+          stepAnswer cfg i (load loc ord excl av cv) m a ≡ rhs
+          → Answer cfg i (load loc ord excl av cv) m ans m' ev) [
+            | actLoad tread ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [
+                      | none ↦ none
+                      | some res ↦
+                          some
+                            ((res.0, res.1), res.2, evMem (evLoad loc ord excl av cv res.0 res.1))
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (load loc ord excl av cv) m ans m' ev}
+                  (stepLoad ⦃d = Idx-discrete⦄ m (processor i) loc ord excl av cv tread)
+                  (λ _ h1. absurd (cc h1))
+                  (λ res eqL h1.
+                    subst (λ p. Answer cfg i (load loc ord excl av cv) m p.0 p.1 p.2) (some_eq h1)
+                      (ansLoad (serveLoad tread eqL)))
+                  h'
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer {n} cfg i (store bs ord av dv cv) m m' ans ev act h =
+    let rhs : Option (Unit {0} × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a.
+          stepAnswer cfg i (store bs ord av dv cv) m a ≡ rhs
+          → Answer cfg i (store bs ord av dv cv) m ans m' ev) [
+            | actStore mode ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [
+                      | none ↦ none
+                      | some m1 ↦ some (tt, m1, evMem (evStore bs ord av dv cv))
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (store bs ord av dv cv) m ans m' ev}
+                  (stepStore ⦃d = Idx-discrete⦄ m (processor i) bs ord av dv cv mode)
+                  (λ _ h1. absurd (cc h1))
+                  (λ m1 eqS h1.
+                    subst (λ p. Answer cfg i (store bs ord av dv cv) m p.0 p.1 p.2) (some_eq h1)
+                      (ansStore (serveStore mode eqS)))
+                  h'
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer {n} cfg i (storeExcl bs ord av dv cv) m m' ans ev act h =
+    let rhs : Option ((Bool × View) × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a.
+          stepAnswer cfg i (storeExcl bs ord av dv cv) m a ≡ rhs
+          → Answer cfg i (storeExcl bs ord av dv cv) m ans m' ev) [
+            | actStoreExclOk mode ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [
+                      | none ↦ none
+                      | some res ↦
+                          some
+                            ((true, res.0), res.1, evMem (evStoreExcl bs ord av dv cv true res.0))
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (storeExcl bs ord av dv cv) m ans m' ev}
+                  (stepStoreExclOk ⦃d = Idx-discrete⦄ cfg.profile m (processor i) bs ord av dv cv
+                    mode)
+                  (λ _ h1. absurd (cc h1))
+                  (λ res eqOk h1.
+                    subst (λ p. Answer cfg i (storeExcl bs ord av dv cv) m p.0 p.1 p.2) (some_eq h1)
+                      (ansStoreExcl (serveStoreExclOk mode eqOk)))
+                  h'
+            | actStoreExclFail ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [
+                      | none ↦ none
+                      | some res ↦
+                          some
+                            ((false, res.0), res.1, evMem (evStoreExcl bs ord av dv cv false res.0))
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (storeExcl bs ord av dv cv) m ans m' ev}
+                  (stepStoreExclFail ⦃d = Idx-discrete⦄ cfg.profile m (processor i) bs av cv)
+                  (λ _ h1. absurd (cc h1))
+                  (λ res eqF h1.
+                    subst (λ p. Answer cfg i (storeExcl bs ord av dv cv) m p.0 p.1 p.2) (some_eq h1)
+                      (ansStoreExcl (serveStoreExclFail eqF)))
+                  h'
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer cfg i clearExcl m m' ans ev act h =
+    elim act
+        as (λ a.
+          stepAnswer cfg i clearExcl m a ≡ some (ans, m', ev)
+          → Answer cfg i clearExcl m ans m' ev) [
+            | actClearExcl ↦ λ h'.
+                subst (λ p. Answer cfg i clearExcl m p.0 p.1 p.2) (some_eq h')
+                  (ansClearExcl serveClearExcl)
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer {n} cfg i (rmw loc ord av dv cv upd) m m' ans ev act h =
+    let rhs : Option ((Loc-Value loc × View) × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a.
+          stepAnswer cfg i (rmw loc ord av dv cv upd) m a ≡ rhs
+          → Answer cfg i (rmw loc ord av dv cv upd) m ans m' ev) [
+            | actRmwReadOnly tread ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [
+                      | none ↦ none
+                      | some res ↦ elim (upd res.0) [
+                        | none ↦
+                            some ((res.0, res.1), res.2,
+                              evMem (evRmw loc ord av dv cv res.0 none res.1))
+                        | some _ ↦ none
+                      ]
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (rmw loc ord av dv cv upd) m ans m' ev}
+                  (stepRmwReadOnly ⦃d = Idx-discrete⦄ m (processor i) loc ord av cv tread)
+                  (λ _ h1. absurd (cc h1))
+                  (λ res eqR h1.
+                    by_option
+                      {P = λ u.
+                        elim u [
+                          | none ↦ some ((res.0, res.1), res.2,
+                              evMem (evRmw loc ord av dv cv res.0 none res.1))
+                          | some _ ↦ none
+                        ]
+                          ≡ rhs
+                        → Answer cfg i (rmw loc ord av dv cv upd) m ans m' ev}
+                      (upd res.0)
+                      (λ eqU h2.
+                        subst (λ p. Answer cfg i (rmw loc ord av dv cv upd) m p.0 p.1 p.2)
+                          (some_eq h2) (ansRmwReadOnly eqU (serveRmwReadOnly tread eqR)))
+                      (λ _ _ h2. absurd (cc h2)) h1)
+                  h'
+            | actRmwUpdate tread mode ↦ λ h'.
+                let tv = get m.local (processor i) in
+                let ov = (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0 in
+                by_option
+                  {P = λ u.
+                    elim u [
+                      | none ↦ none
+                      | some newVal ↦
+                          elim (stepRmwUpdate ⦃d = Idx-discrete⦄ m (processor i) loc ord av dv cv
+                            newVal tread mode) [
+                              | none ↦ none
+                              | some res ↦ some ((res.0, res.1), res.2,
+                                  evMem (evRmw loc ord av dv cv res.0 (some newVal) res.1))
+                            ]
+                    ]
+                      ≡ rhs
+                    → Answer cfg i (rmw loc ord av dv cv upd) m ans m' ev}
+                  (upd ov) (λ _ h1. absurd (cc h1))
+                  (λ newVal eqU h1.
+                    by_option
+                      {P = λ o.
+                        elim o [
+                          | none ↦ none
+                          | some res ↦ some ((res.0, res.1), res.2,
+                              evMem (evRmw loc ord av dv cv res.0 (some newVal) res.1))
+                        ]
+                          ≡ rhs
+                        → Answer cfg i (rmw loc ord av dv cv upd) m ans m' ev}
+                      (stepRmwUpdate ⦃d = Idx-discrete⦄ m (processor i) loc ord av dv cv newVal
+                        tread mode)
+                      (λ _ h2. absurd (cc h2))
+                      (λ res eqS h2.
+                        let hOld =
+                          stepRmwUpdate_oldVal m res.2 i loc ord av dv cv newVal res.0 tread res.1
+                            mode eqS in
+                        let eqUpd : upd res.0 ≡ some newVal = ap upd hOld ∙ eqU in
+                        subst (λ p. Answer cfg i (rmw loc ord av dv cv upd) m p.0 p.1 p.2)
+                          (some_eq h2) (ansRmwUpdate eqUpd (serveRmwUpdate tread mode eqS)))
+                      h1)
+                  h'
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer {n} cfg i (barrier b) m m' ans ev act h =
+    let rhs : Option (Unit {0} × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a. stepAnswer cfg i (barrier b) m a ≡ rhs → Answer cfg i (barrier b) m ans m' ev) [
+          | actBarrier ↦ λ h'.
+              by_option
+                {P = λ o.
+                  elim o [ none ↦ none | some m1 ↦ some (tt, m1, evMem (evBarrier b)) ] ≡ rhs
+                  → Answer cfg i (barrier b) m ans m' ev}
+                (stepBarrier ⦃d = Idx-discrete⦄ m (processor i) b) (λ _ h1. absurd (cc h1))
+                (λ m1 eqB h1.
+                  subst (λ p. Answer cfg i (barrier b) m p.0 p.1 p.2) (some_eq h1)
+                    (ansBarrier (serveBarrier eqB)))
+                h'
+          | _ ↦ λ h'. absurd (cc h')
+        ]
+      h
+stepAnswer_to_Answer {n} cfg i (branch cv) m m' ans ev act h =
+    let rhs : Option (Unit {0} × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a. stepAnswer cfg i (branch cv) m a ≡ rhs → Answer cfg i (branch cv) m ans m' ev) [
+          | actBranch ↦ λ h'.
+              by_option
+                {P = λ o.
+                  elim o [ none ↦ none | some m1 ↦ some (tt, m1, evMem (evBranch cv)) ] ≡ rhs
+                  → Answer cfg i (branch cv) m ans m' ev}
+                (stepBranch ⦃d = Idx-discrete⦄ m (processor i) cv) (λ _ h1. absurd (cc h1))
+                (λ m1 eqB h1.
+                  subst (λ p. Answer cfg i (branch cv) m p.0 p.1 p.2) (some_eq h1)
+                    (ansBranch (serveBranch eqB)))
+                h'
+          | _ ↦ λ h'. absurd (cc h')
+        ]
+      h
+stepAnswer_to_Answer {n} cfg i (cacheOp op av) m m' ans ev act h =
+    let rhs : Option (Unit {0} × Memory (Idx n) × StepEvent) = some (ans, m', ev) in
+    elim act
+        as (λ a.
+          stepAnswer cfg i (cacheOp op av) m a ≡ rhs → Answer cfg i (cacheOp op av) m ans m' ev) [
+            | actCacheOp ↦ λ h'.
+                by_option
+                  {P = λ o.
+                    elim o [ none ↦ none | some m1 ↦ some (tt, m1, evMem (evCacheOp op av)) ] ≡ rhs
+                    → Answer cfg i (cacheOp op av) m ans m' ev}
+                  (stepCacheOp ⦃d = Idx-discrete⦄ m (processor i) op av) (λ _ h1. absurd (cc h1))
+                  (λ m1 eqC h1.
+                    subst (λ p. Answer cfg i (cacheOp op av) m p.0 p.1 p.2) (some_eq h1)
+                      (ansCacheOp (serveCacheOp eqC)))
+                  h'
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+stepAnswer_to_Answer cfg i (platform pr) m m' ans ev act h =
+    elim act
+        as (λ a.
+          stepAnswer cfg i (platform pr) m a ≡ some (ans, m', ev)
+          → Answer cfg i (platform pr) m ans m' ev) [
+            | actPlatform v ↦ λ h'.
+                subst (λ p. Answer cfg i (platform pr) m p.0 p.1 p.2) (some_eq h') (ansPlatform v)
+            | _ ↦ λ h'. absurd (cc h')
+          ]
+      h
+
+pub Answer_iff_stepAnswer :
+    {n : ℕ} (cfg : Config n) (i : Idx n) (req : Req) (m m' : Memory (Idx n)) (ans : Resp req)
+    (ev : StepEvent)
+    → Answer cfg i req m ans m' ev
+      ↔ ((act : ReqAction) × (stepAnswer cfg i req m act ≡ some (ans, m', ev)))
+Answer_iff_stepAnswer cfg i req m m' ans ev =
+    (Answer_to_stepAnswer, λ p. stepAnswer_to_Answer cfg i req m m' ans ev p.0 p.1)
+
+-- ---------------------------------------------------------------------------
+-- Decidability bridge `certifyCheck ≡ true ↔ Certify`
+-- ---------------------------------------------------------------------------
+
+promEmpty_to_nil : {n : ℕ} (m : Memory (Idx n)) (i : Idx n)
+    → promEmpty m i ≡ true
+    → (get m.local (processor i)).prom ≡ []
+unfolding promEmpty
+promEmpty_to_nil m i h = go (get m.local (processor i)).prom refl h
+  where
+    go : (ps : List View)
+        → (get m.local (processor i)).prom ≡ ps
+        → elim ps [ [] ↦ true | _ ∷ _ ↦ false ] ≡ true
+        → (get m.local (processor i)).prom ≡ []
+    go [] eq _ = eq
+    go (_ ∷ _) _ h' = absurd (cc h')
+
+pub certifyCheck_to_Certify :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (i : Idx n) (p : Processor) (m : Memory (Idx n))
+    (cert : List CertAction)
+    → certifyCheck isa cfg i p m cert ≡ true
+    → Certify isa cfg i p m cert
+unfolding certifyCheck
+certifyCheck_to_Certify isa cfg i p m cert h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ false | some pm ↦ promEmpty pm.1 i ] ≡ true → Certify isa cfg i p m cert}
+      (runCert isa cfg i p m cert) (λ _ h1. absurd (cc h1))
+      (λ pm eqR h1. (pm.0, pm.1, eqR, promEmpty_to_nil pm.1 i h1)) h
+
+pub Certify_to_certifyCheck :
+    {n : ℕ} {isa : Isa} {cfg : Config n} {i : Idx n} {p : Processor} {m : Memory (Idx n)}
+    {cert : List CertAction}
+    → Certify isa cfg i p m cert
+    → certifyCheck isa cfg i p m cert ≡ true
+unfolding certifyCheck promEmpty
+Certify_to_certifyCheck (_, _, hRun, hProm) = rw (hRun, hProm) refl
+
+pub certifyCheck_iff :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (i : Idx n) (p : Processor) (m : Memory (Idx n))
+    (cert : List CertAction)
+    → (certifyCheck isa cfg i p m cert ≡ true) ↔ Certify isa cfg i p m cert
+certifyCheck_iff isa cfg i p m cert =
+    (certifyCheck_to_Certify isa cfg i p m cert, Certify_to_certifyCheck)
+
+-- ---------------------------------------------------------------------------
+-- Headline Theorem: `InterpreterExact` (zero axioms, constructive Type 0)
+-- ---------------------------------------------------------------------------
+
+InterpreterExact_fwd :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s : AArch64Machine n) (l : Label n) (t : AArch64Machine n)
+    → Step isa cfg s l t
+    → (a : Action n) × (next isa cfg s a ≡ some (l, t))
+unfolding next
+InterpreterExact_fwd _ _ _ _ _ (start i hStat) = (actStart i, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (finish i hStat) = (actFinish i, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (answer i hStat hAns) =
+    let pr = Answer_to_stepAnswer hAns in (actAnswer i pr.0, rw (hStat, pr.1) refl)
+InterpreterExact_fwd _ _ _ _ _ (raise i hStat) = (actRaise i, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (stop i hStat) = (actStop i, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (wake i hStat) = (actWake i, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (interruptReady i ir hStat) = (actInterrupt i ir, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (interruptStopped i ir hStat) = (actInterrupt i ir, rw hStat refl)
+InterpreterExact_fwd _ _ _ _ _ (promise i bs cert hCert) =
+    (actPromise i bs cert, rw (Certify_to_certifyCheck hCert) refl)
+InterpreterExact_fwd _ _ _ _ _ (prefetch i loc tread hPf) = (actPrefetch i loc tread, rw hPf refl)
+
+InterpreterExact_bwd :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s : AArch64Machine n) (l : Label n) (t : AArch64Machine n)
+    (a : Action n)
+    → next isa cfg s a ≡ some (l, t)
+    → Step isa cfg s l t
+unfolding next
+InterpreterExact_bwd {n} isa cfg s l t (actStart i) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ some ((i, evStart epInstruction),
+              setProc s i (record {
+                status = running (isa (cfg.cpu i) (get s.procs i).regs epInstruction);
+                regs = (get s.procs i).regs;
+              }))
+          | running _ ↦ none
+          | stopped _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (start i eq)
+    go (running _) _ h' = absurd (cc h')
+    go (stopped _) _ h' = absurd (cc h')
+InterpreterExact_bwd {n} isa cfg s l t (actFinish i) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    goProg : (prog : Prog Regs)
+        → (get s.procs i).status ≡ running prog
+        → elim prog [
+          | done r' ↦ some ((i, evDone), setProc s i (record { status = ready; regs = r' }))
+          | exit _ ↦ none
+          | step _ _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goProg (done r') eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (finish i eq)
+    goProg (exit _) _ h' = absurd (cc h')
+    goProg (step _ _) _ h' = absurd (cc h')
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ none
+          | stopped _ ↦ none
+          | running prog ↦ elim prog [
+            | done r' ↦ some ((i, evDone), setProc s i (record { status = ready; regs = r' }))
+            | exit _ ↦ none
+            | step _ _ ↦ none
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready _ h' = absurd (cc h')
+    go (stopped _) _ h' = absurd (cc h')
+    go (running prog) eq h' = goProg prog eq h'
+InterpreterExact_bwd {n} isa cfg s l t (actAnswer i act) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    goProg : (prog : Prog Regs)
+        → (get s.procs i).status ≡ running prog
+        → elim prog [
+          | done _ ↦ none
+          | exit _ ↦ none
+          | step req k ↦ elim (stepAnswer cfg i req s.memory act) [
+            | none ↦ none
+            | some res ↦ some ((i, res.2),
+                record (setProc s i
+                  (record { status = running (k res.0); regs = (get s.procs i).regs })) {
+                    memory = res.1;
+                  })
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goProg (done _) _ h' = absurd (cc h')
+    goProg (exit _) _ h' = absurd (cc h')
+    goProg (step req k) eq h' =
+        by_option
+          {P = λ o.
+            elim o [
+              | none ↦ none
+              | some res ↦ some ((i, res.2),
+                  record (setProc s i
+                    (record { status = running (k res.0); regs = (get s.procs i).regs })) {
+                      memory = res.1;
+                    })
+            ]
+              ≡ rhs
+            → Step isa cfg s l t}
+          (stepAnswer cfg i req s.memory act) (λ _ h1. absurd (cc h1))
+          (λ res eqA h1.
+            let hAns = stepAnswer_to_Answer cfg i req s.memory res.1 res.0 res.2 act eqA in
+            subst (λ p. Step isa cfg s p.0 p.1) (some_eq h1) (answer i eq hAns))
+          h'
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ none
+          | stopped _ ↦ none
+          | running prog ↦ elim prog [
+            | done _ ↦ none
+            | exit _ ↦ none
+            | step req k ↦ elim (stepAnswer cfg i req s.memory act) [
+              | none ↦ none
+              | some res ↦ some ((i, res.2),
+                  record (setProc s i
+                    (record { status = running (k res.0); regs = (get s.procs i).regs })) {
+                      memory = res.1;
+                    })
+            ]
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready _ h' = absurd (cc h')
+    go (stopped _) _ h' = absurd (cc h')
+    go (running prog) eq h' = goProg prog eq h'
+InterpreterExact_bwd {n} isa cfg s l t (actRaise i) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    goExit : (e : Exit)
+        → (get s.procs i).status ≡ running (exit e)
+        → elim e [
+          | Exit_raise exc ↦ some ((i, evRaise exc),
+              record (setProc s i (record {
+                status = running (isa (cfg.cpu i) (get s.procs i).regs (exception exc));
+                regs = (get s.procs i).regs;
+              })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+          | Exit_stop _ ↦ none
+          | Exit_stuck _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goExit (Exit_raise exc) eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (raise i eq)
+    goExit (Exit_stop _) _ h' = absurd (cc h')
+    goExit (Exit_stuck _) _ h' = absurd (cc h')
+
+    goProg : (prog : Prog Regs)
+        → (get s.procs i).status ≡ running prog
+        → elim prog [
+          | done _ ↦ none
+          | step _ _ ↦ none
+          | exit e ↦ elim e [
+            | Exit_raise exc ↦ some ((i, evRaise exc),
+                record (setProc s i (record {
+                  status = running (isa (cfg.cpu i) (get s.procs i).regs (exception exc));
+                  regs = (get s.procs i).regs;
+                })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+            | Exit_stop _ ↦ none
+            | Exit_stuck _ ↦ none
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goProg (done _) _ h' = absurd (cc h')
+    goProg (step _ _) _ h' = absurd (cc h')
+    goProg (exit e) eq h' = goExit e eq h'
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ none
+          | stopped _ ↦ none
+          | running prog ↦ elim prog [
+            | done _ ↦ none
+            | step _ _ ↦ none
+            | exit e ↦ elim e [
+              | Exit_raise exc ↦ some ((i, evRaise exc),
+                  record (setProc s i (record {
+                    status = running (isa (cfg.cpu i) (get s.procs i).regs (exception exc));
+                    regs = (get s.procs i).regs;
+                  })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+              | Exit_stop _ ↦ none
+              | Exit_stuck _ ↦ none
+            ]
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready _ h' = absurd (cc h')
+    go (stopped _) _ h' = absurd (cc h')
+    go (running prog) eq h' = goProg prog eq h'
+InterpreterExact_bwd {n} isa cfg s l t (actStop i) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    goExit : (e : Exit)
+        → (get s.procs i).status ≡ running (exit e)
+        → elim e [
+          | Exit_stop st ↦ some ((i, evStop st),
+              setProc s i (record { status = stopped st; regs = (get s.procs i).regs }))
+          | Exit_raise _ ↦ none
+          | Exit_stuck _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goExit (Exit_stop st) eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (stop i eq)
+    goExit (Exit_raise _) _ h' = absurd (cc h')
+    goExit (Exit_stuck _) _ h' = absurd (cc h')
+
+    goProg : (prog : Prog Regs)
+        → (get s.procs i).status ≡ running prog
+        → elim prog [
+          | done _ ↦ none
+          | step _ _ ↦ none
+          | exit e ↦ elim e [
+            | Exit_stop st ↦ some ((i, evStop st),
+                setProc s i (record { status = stopped st; regs = (get s.procs i).regs }))
+            | Exit_raise _ ↦ none
+            | Exit_stuck _ ↦ none
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    goProg (done _) _ h' = absurd (cc h')
+    goProg (step _ _) _ h' = absurd (cc h')
+    goProg (exit e) eq h' = goExit e eq h'
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ none
+          | stopped _ ↦ none
+          | running prog ↦ elim prog [
+            | done _ ↦ none
+            | step _ _ ↦ none
+            | exit e ↦ elim e [
+              | Exit_stop st ↦ some ((i, evStop st),
+                  setProc s i (record { status = stopped st; regs = (get s.procs i).regs }))
+              | Exit_raise _ ↦ none
+              | Exit_stuck _ ↦ none
+            ]
+          ]
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready _ h' = absurd (cc h')
+    go (stopped _) _ h' = absurd (cc h')
+    go (running prog) eq h' = goProg prog eq h'
+InterpreterExact_bwd {n} isa cfg s l t (actWake i) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ none
+          | running _ ↦ none
+          | stopped _ ↦ some ((i, evWake),
+              setProc s i
+                (record { status = ready; regs = advanceStoppedRegs (get s.procs i).regs }))
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready _ h' = absurd (cc h')
+    go (running _) _ h' = absurd (cc h')
+    go (stopped _) eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (wake i eq)
+InterpreterExact_bwd {n} isa cfg s l t (actInterrupt i ir) h = go (get s.procs i).status refl h
+  where
+    rhs : Option (Label n × AArch64Machine n)
+    rhs = some (l, t)
+
+    go : (st : Status)
+        → (get s.procs i).status ≡ st
+        → elim st [
+          | ready ↦ some ((i, evStart (interrupt ir)),
+              record (setProc s i (record {
+                status = running (isa (cfg.cpu i) (get s.procs i).regs (interrupt ir));
+                regs = (get s.procs i).regs;
+              })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+          | stopped _ ↦ some ((i, evStart (interrupt ir)),
+              record (setProc s i (record {
+                status = running (isa (cfg.cpu i) (get s.procs i).regs (interrupt ir));
+                regs = (get s.procs i).regs;
+              })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+          | running _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa cfg s l t
+    go ready eq h' = subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (interruptReady i ir eq)
+    go (stopped _) eq h' =
+        subst (λ p. Step isa cfg s p.0 p.1) (some_eq h') (interruptStopped i ir eq)
+    go (running _) _ h' = absurd (cc h')
+InterpreterExact_bwd isa cfg s l t (actPromise i bs cert) h =
+    let m1 = memPromise ⦃d = Idx-discrete⦄ s.memory (processor i) bs in
+    let pr =
+      cond_none_some (certifyCheck isa cfg i (get s.procs i) m1 cert)
+        ((i, evInternal), record s { memory = m1 }) (l, t) h in
+    let hCert = certifyCheck_to_Certify isa cfg i (get s.procs i) m1 cert pr.0 in
+    subst (λ p. Step isa cfg s p.0 p.1) pr.1 (promise i bs cert hCert)
+InterpreterExact_bwd {n} isa cfg s l t (actPrefetch i loc tread) h =
+    let rhs : Option (Label n × AArch64Machine n) = some (l, t) in
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some m' ↦ some ((i, evInternal), record s { memory = m' }) ] ≡ rhs
+        → Step isa cfg s l t}
+      (memPrefetch ⦃d = Idx-discrete⦄ cfg.profile s.memory (processor i) loc tread)
+      (λ _ h1. absurd (cc h1))
+      (λ m' eqPf h1. subst (λ p. Step isa cfg s p.0 p.1) (some_eq h1) (prefetch i loc tread eqPf)) h
+
+pub InterpreterExact :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s : AArch64Machine n) (l : Label n) (t : AArch64Machine n)
+    → (machine isa cfg).step s l t ↔ ((a : Action n) × (next isa cfg s a ≡ some (l, t)))
+unfolding machine
+InterpreterExact isa cfg s l t =
+    (InterpreterExact_fwd isa cfg s l t, λ p. InterpreterExact_bwd isa cfg s l t p.0 p.1)
+
+-- ---------------------------------------------------------------------------
+-- Multi-step lifting from `Interp.runActions` to `Lts.Steps` and `Lts.Reachable`
+-- ---------------------------------------------------------------------------
+
+pub runActions_steps :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s : AArch64Machine n) (acts : List (Action n))
+    (ls : List (Label n)) (t : AArch64Machine n)
+    → runActions isa cfg s acts ≡ some (ls, t)
+    → Steps (machine isa cfg) s ls t
+unfolding runActions
+runActions_steps isa cfg s [] ls t h =
+    subst (λ p. Steps (machine isa cfg) s p.0 p.1) (some_eq h) nil
+runActions_steps {n} isa cfg s (a ∷ rest) ls t h =
+    let rhs : Option (List (Label n) × AArch64Machine n) = some (ls, t) in
+    by_option
+      {P = λ o.
+        elim o [
+          | none ↦ none
+          | some stepRes ↦ elim (runActions isa cfg stepRes.1 rest) [
+            | none ↦ none
+            | some tailRes ↦ some (stepRes.0 ∷ tailRes.0, tailRes.1)
+          ]
+        ]
+          ≡ rhs
+        → Steps (machine isa cfg) s ls t}
+      (next isa cfg s a) (λ _ h1. absurd (cc h1))
+      (λ stepRes eqN h1.
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some tailRes ↦ some (stepRes.0 ∷ tailRes.0, tailRes.1) ] ≡ rhs
+            → Steps (machine isa cfg) s ls t}
+          (runActions isa cfg stepRes.1 rest) (λ _ h2. absurd (cc h2))
+          (λ tailRes eqR h2.
+            let hStep = (InterpreterExact isa cfg s stepRes.0 stepRes.1).1 (a, eqN) in
+            let hRest = runActions_steps isa cfg stepRes.1 rest tailRes.0 tailRes.1 eqR in
+            subst (λ p. Steps (machine isa cfg) s p.0 p.1) (some_eq h2) (cons hStep hRest))
+          h1)
+      h
+
+pub runActions_reachable :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s₀ : AArch64Machine n) (acts : List (Action n))
+    (ls : List (Label n)) (t : AArch64Machine n)
+    → Machine-init s₀
+    → runActions isa cfg s₀ acts ≡ some (ls, t)
+    → Reachable (machine isa cfg) t
+unfolding machine
+runActions_reachable isa cfg s₀ acts ls t hInit hRun =
+    (s₀, ls, hInit, runActions_steps isa cfg s₀ acts ls t hRun)
+
+pub runActions_some_steps :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s : AArch64Machine n) (acts : List (Action n))
+    (P : AArch64Machine n → Type 0)
+    → elim (runActions isa cfg s acts) [ none ↦ ⊥ | some res ↦ P res.1 ]
+    → (ls : List (Label n)) × (t : AArch64Machine n) × Steps (machine isa cfg) s ls t × P t
+runActions_some_steps {n} isa cfg s acts P h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ ⊥ | some res ↦ P res.1 ]
+        → (ls : List (Label n)) × (t : AArch64Machine n) × Steps (machine isa cfg) s ls t × P t}
+      (runActions isa cfg s acts) (λ _ bot. absurd bot)
+      (λ res eq hp. (res.0, res.1, runActions_steps isa cfg s acts res.0 res.1 eq, hp)) h
+
+pub runActions_some_reachable :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (s₀ : AArch64Machine n) (acts : List (Action n))
+    (P : AArch64Machine n → Type 0)
+    → Machine-init s₀
+    → elim (runActions isa cfg s₀ acts) [ none ↦ ⊥ | some res ↦ P res.1 ]
+    → (t : AArch64Machine n) × Reachable (machine isa cfg) t × P t
+unfolding machine
+runActions_some_reachable isa cfg s₀ acts P hInit h =
+    let r = runActions_some_steps isa cfg s₀ acts P h in (r.1, (s₀, r.0, hInit, r.2), r.3)
+
+-- ---------------------------------------------------------------------------
+-- Concrete multi-core `refl` sanity checks lifted via `InterpreterExact`
+-- ---------------------------------------------------------------------------
+
+-- 1) Two-core A64 certified Promise fulfillment (LB: `LDR X1,[X0]; STR X3,[X2]` || `LDR X1,[X2]; STR X3,[X0]`),
+--    verified by `refl` over `Unfold.Mem` and lifted to `Lts.Reachable (machine aarch64Isa cfg)` via `InterpreterExact`.
+pub machine_certified_promise_check :
+    let cfg : Config 2 = record {
+      cpu = λ _. CpuModel-baseline;
+      profile = Profile-permissive;
+      translate = flatTranslate;
+    } in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let c1 : Idx 2 = record { val = 1; isLt = tt } in
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    -- Core 0 @ 4096: `LDR X1, [X0]` (0xF9400001), `STR X3, [X2]` (0xF9000043)
+    -- Core 1 @ 4112: `LDR X1, [X2]` (0xF9400041), `STR X3, [X0]` (0xF9000003)
+    let initMem =
+      Contents-write
+        (Contents-write
+          (Contents-write
+            (Contents-write
+              (const (0 # 8))
+              (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+            (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)))
+          (Loc-place [ 4112, 4113, 4114, 4115 ] (4181721153 # 32)))
+        (Loc-place [ 4116, 4117, 4118, 4119 ] (4177526787 # 32)) in
+    let baseRegs = record zeroUserRegs {
+      gpr =
+          GprMap-set
+            (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64))
+            x3
+            (1 # 64);
+    } in
+    let uFn : Idx 2 → UserRegs = λ i.
+      cond
+        (Idx-eqb i c0)
+        (record baseRegs { pc = 4096 # 64 })
+        (record baseRegs { pc = 4112 # 64 }) in
+    let s₀ = Machine-initState initMem uFn λ _. el0SystemRegs in
+    let promY = Loc-place locY (1 # 64) in
+    -- Core 0 certification trace: execute `LDR X1, [X0]` (t=0) then `STR X3, [X2]` (fulfillAt 1).
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let badPromY = Loc-place locY (99 # 64) in
+    ((t : AArch64Machine 2) × Reachable (machine aarch64Isa cfg) t
+      × (GprMap-get (get t.procs c0).regs.user.gpr x1 ≡ 1 # 64)
+      × (GprMap-get (get t.procs c1).regs.user.gpr x1 ≡ 1 # 64)
+      × ((get t.memory.local (processor c0)).prom ≡ [])
+      × ((get t.memory.local (processor c1)).prom ≡ []))
+    -- Unfulfillable promise and empty certification trace are both rejected by `Interp.next`.
+    × (next aarch64Isa cfg s₀ (actPromise c0 badPromY cert0) ≡ none)
+    × (next aarch64Isa cfg s₀ (actPromise c0 promY []) ≡ none)
+unfolding mem
+machine_certified_promise_check =
+    let cfg : Config 2 = record {
+      cpu = λ _. CpuModel-baseline;
+      profile = Profile-permissive;
+      translate = flatTranslate;
+    } in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let c1 : Idx 2 = record { val = 1; isLt = tt } in
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let initMem =
+      Contents-write
+        (Contents-write
+          (Contents-write
+            (Contents-write (const (0 # 8))
+              (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+            (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)))
+          (Loc-place [ 4112, 4113, 4114, 4115 ] (4181721153 # 32)))
+        (Loc-place [ 4116, 4117, 4118, 4119 ] (4177526787 # 32)) in
+    let baseRegs = record zeroUserRegs {
+      gpr =
+          GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64)) x3
+            (1 # 64);
+    } in
+    let uFn : Idx 2 → UserRegs = λ i.
+      cond (Idx-eqb i c0) (record baseRegs { pc = 4096 # 64 })
+        (record baseRegs { pc = 4112 # 64 }) in
+    let s₀ = Machine-initState initMem uFn λ _. el0SystemRegs in
+    let promY = Loc-place locY (1 # 64) in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let trace : List (Action 2) = [
+      -- 1) Core 0 certifies and promises `y = 1` at t = 1.
+      actPromise c0 promY cert0,
+      -- 2) Core 1 reads `y = 1` at t = 1 (`LDR X1, [X2]`).
+      actStart c1,
+      actAnswer c1 actTranslate,
+      actAnswer c1 actFetchFresh,
+      actAnswer c1 actTranslate,
+      actAnswer c1 (actLoad 1),
+      actFinish c1,
+      -- 3) Core 1 stores `x = 1` immediately at t = 2 (`STR X3, [X0]`).
+      actStart c1,
+      actAnswer c1 actTranslate,
+      actAnswer c1 actFetchFresh,
+      actAnswer c1 actTranslate,
+      actAnswer c1 (actStore immediate),
+      actFinish c1,
+      -- 4) Core 0 reads `x = 1` at t = 2 (`LDR X1, [X0]`).
+      actStart c0,
+      actAnswer c0 actTranslate,
+      actAnswer c0 actFetchFresh,
+      actAnswer c0 actTranslate,
+      actAnswer c0 (actLoad 2),
+      actFinish c0,
+      -- 5) Core 0 fulfills its promise `y = 1` at t = 1 (`STR X3, [X2]`).
+      actStart c0,
+      actAnswer c0 actTranslate,
+      actAnswer c0 actFetchFresh,
+      actAnswer c0 actTranslate,
+      actAnswer c0 (actStore (fulfillAt 1)),
+      actFinish c0,
+    ] in
+    let lifted =
+      runActions_some_reachable aarch64Isa cfg s₀ trace
+        (λ t.
+          (GprMap-get (get t.procs c0).regs.user.gpr x1 ≡ 1 # 64)
+          × (GprMap-get (get t.procs c1).regs.user.gpr x1 ≡ 1 # 64)
+          × ((get t.memory.local (processor c0)).prom ≡ [])
+          × ((get t.memory.local (processor c1)).prom ≡ []))
+        (Machine-initState_isInit initMem uFn λ _. el0SystemRegs) (refl, refl, refl, refl) in
+    ((lifted.0, lifted.1, lifted.2.0, lifted.2.1, lifted.2.2, lifted.2.3), refl, refl)
+
+-- 2) Exception (`SVC #0` / `Exit.raise`) and interrupt (`actInterrupt`) both clear `xclb`,
+--    and `WFE` (`Exit.stop wfe`) + `actWake` resumes cleanly at `pc + 4`, lifted via `InterpreterExact`.
+pub machine_exception_interrupt_stop_check :
+    let cfg : Config 2 = record {
+      cpu = λ _. CpuModel-baseline;
+      profile = Profile-permissive;
+      translate = flatTranslate;
+    } in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let c1 : Idx 2 = record { val = 1; isLt = tt } in
+    -- Core 0 @ 4096: `SVC #0` (0xD4000001 = 3556769793)
+    -- Core 1 @ 4112: `WFE`    (0xD503205F = 3573751903)
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (3556769793 # 32)))
+        (Loc-place [ 4112, 4113, 4114, 4115 ] (3573751903 # 32)) in
+    let uFn : Idx 2 → UserRegs = λ i.
+      cond
+        (Idx-eqb i c0)
+        (record zeroUserRegs { pc = 4096 # 64 })
+        (record zeroUserRegs { pc = 4112 # 64 }) in
+    let sBase = Machine-initState initMem uFn λ _. el0SystemRegs in
+    -- Seed both cores with active exclusive reservations (`xclb = some ...`).
+    let xcl : Option XclItem = some (record { time = 0; loc = [ 8192 ]; view = 0 }) in
+    let tv0 : ThreadView = record (get sBase.memory.local (processor c0)) { xclb = xcl } in
+    let tv1 : ThreadView = record (get sBase.memory.local (processor c1)) { xclb = xcl } in
+    let mSeed = record sBase.memory {
+      local =
+          set ⦃d = Agent-discrete ⦃d = Idx-discrete⦄⦄
+            (set ⦃d = Agent-discrete ⦃d = Idx-discrete⦄⦄ sBase.memory.local (processor c0) tv0)
+            (processor c1)
+            tv1;
+    } in
+    let sSeed : AArch64Machine 2 = record sBase { memory = mSeed } in
+    -- Core 0 takes `SVC #0` -> `actRaise c0` clears c0's `xclb` while leaving c1's `xclb` intact;
+    -- Core 1 executes `WFE` -> `actStop c1` enters `stopped wfe`, then `actWake c1` resumes at 4116,
+    -- then `actInterrupt c1 Irq.irq` clears c1's `xclb`!
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps (machine aarch64Isa cfg) sSeed ls t
+    × ((get t.memory.local (processor c0)).xclb ≡ none)
+    × ((get t.memory.local (processor c1)).xclb ≡ none)
+    × ((get t.procs c1).regs.user.pc ≡ 4116 # 64)
+unfolding mem
+machine_exception_interrupt_stop_check =
+    let cfg : Config 2 = record {
+      cpu = λ _. CpuModel-baseline;
+      profile = Profile-permissive;
+      translate = flatTranslate;
+    } in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let c1 : Idx 2 = record { val = 1; isLt = tt } in
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (3556769793 # 32)))
+        (Loc-place [ 4112, 4113, 4114, 4115 ] (3573751903 # 32)) in
+    let uFn : Idx 2 → UserRegs = λ i.
+      cond (Idx-eqb i c0) (record zeroUserRegs { pc = 4096 # 64 })
+        (record zeroUserRegs { pc = 4112 # 64 }) in
+    let sBase = Machine-initState initMem uFn λ _. el0SystemRegs in
+    let xcl : Option XclItem = some (record { time = 0; loc = [ 8192 ]; view = 0 }) in
+    let tv0 : ThreadView = record (get sBase.memory.local (processor c0)) { xclb = xcl } in
+    let tv1 : ThreadView = record (get sBase.memory.local (processor c1)) { xclb = xcl } in
+    let mSeed = record sBase.memory {
+      local =
+          set ⦃d = Agent-discrete ⦃d = Idx-discrete⦄⦄
+            (set ⦃d = Agent-discrete ⦃d = Idx-discrete⦄⦄ sBase.memory.local (processor c0) tv0)
+            (processor c1) tv1;
+    } in
+    let sSeed : AArch64Machine 2 = record sBase { memory = mSeed } in
+    let trace : List (Action 2) = [ actStart c0, actAnswer c0 actTranslate,
+      actAnswer c0 actFetchFresh, actRaise c0, actStart c1, actAnswer c1 actTranslate,
+      actAnswer c1 actFetchFresh, actStop c1, actWake c1, actInterrupt c1 Irq.irq ] in
+    let lifted =
+      runActions_some_steps aarch64Isa cfg sSeed trace
+        (λ t.
+          ((get t.memory.local (processor c0)).xclb ≡ none)
+          × ((get t.memory.local (processor c1)).xclb ≡ none)
+          × ((get t.procs c1).regs.user.pc ≡ 4116 # 64))
+        (refl, refl, refl) in
+    (lifted.0, lifted.1, lifted.2, lifted.3.0, lifted.3.1, lifted.3.2)

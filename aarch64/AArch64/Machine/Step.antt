@@ -1,0 +1,508 @@
+-- Certified multi-core AArch64 operational machine LTS over `armMemory` (ADR-0001-006/007/011).
+
+from AArch64.Base.Address use Bytes, Contents, Loc, Loc-Value, contiguous
+from AArch64.Base.Bits use Below, Below_prop, Below_to_lt, Bits, erase, ofNat, ofNat64
+from AArch64.Base.Lts use Lts
+from AArch64.Base.Table use Table, get, ofFn, set
+from AArch64.Config.Choice use Choice
+from AArch64.Config.CpuModel use
+    CpuModel, EntryPoint, exception, instruction as epInstruction, interrupt
+from AArch64.Config.Profile use Profile, Profile-allows
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    MemEvent, Memory, Memory-clearExcl, Memory-init, Serve, WriteMode, evBarrier, evBranch,
+    evCacheOp, evClearExcl, evFetch, evLoad, evRmw, evStore, evStoreExcl, processor, read_from,
+    stepBarrier, stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale,
+    stepLoad, stepPrefetch as memPrefetch, stepPromise as memPromise, stepRmwReadOnly,
+    stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk
+from AArch64.Machine.Prog use Prog, done, exit, step
+from AArch64.Machine.Request use
+    Barrier, CacheOp, MemOrder, PlatformReq, Req, Resp, Stop, any, barrier, branch, cacheOp, choice,
+    clearExcl, fetch, load, platform, raise as Exit_raise, rmw, stop as Exit_stop, store, storeExcl,
+    translate
+from AArch64.State.Exception use Exception, Irq
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use Regs, UserRegs, initRegs, zeroViews
+from AArch64.State.SystemRegs use SystemRegs
+from AArch64.State.Translation use Access, Translation, normal, ok as trOk
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.HLevel use hedberg, is_prop→PathP
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Constructive bounded processor index `Idx n` with proof-erased upper bound
+-- ---------------------------------------------------------------------------
+
+pub record Idx (n : ℕ) : Type 0 where
+  pub val : ℕ
+  pub isLt : Below val n
+
+pub Idx-ext : {n : ℕ} {i j : Idx n} → i.val ≡ j.val → i ≡ j
+Idx-ext {n} {i} {j} p = λ k. record {
+  val = p k;
+  isLt = is_prop→PathP (λ l. Below (p l) n) (λ _. Below_prop) i.isLt j.isLt k;
+}
+
+pub Idx-lt : {n : ℕ} (i : Idx n) → i.val < n
+Idx-lt i = Below_to_lt i.isLt
+
+unfoldable pub Idx-ofLt : {n : ℕ} (k : ℕ) → k < n → Idx n
+Idx-ofLt k h = record { val = k; isLt = erase h }
+
+unfoldable pub Idx-eqb : {n : ℕ} → Idx n → Idx n → Bool
+Idx-eqb i j = nat_eqb i.val j.val
+
+unfoldable pub Idx-discrete : {n : ℕ} → Discrete (Idx n)
+Idx-discrete i j = elim (ℕ_discrete i.val j.val) [
+  | yes p ↦ yes (Idx-ext p)
+  | no ne ↦ no λ eq. ne (ap (λ x. x.val) eq)
+]
+
+pub Idx-set : {n : ℕ} → IsSet (Idx n)
+Idx-set = hedberg Idx-discrete
+
+-- ---------------------------------------------------------------------------
+-- Machine configuration, per-processor status, and multi-core state
+-- ---------------------------------------------------------------------------
+
+-- Address translation callback (flat EL0 map today; EL1/MMU walker seam later).
+abbrev pub TranslateFn : Type 0
+TranslateFn = Bits 64 → ℕ → Access → Translation
+
+-- Flat EL0 identity translation mapping `[va, va + n)` to normal physical bytes.
+unfoldable pub flatTranslate : TranslateFn
+flatTranslate va n _ = trOk (contiguous va.val n) normal
+
+-- Multi-core machine configuration (`profile` governs all Choice/Memory nondeterminism).
+pub record Config (n : ℕ) : Type 0 where
+  pub cpu : Idx n → CpuModel
+  pub profile : Profile
+  pub translate : TranslateFn
+
+-- Execution status of a single processor.
+pub data Status : Type 0 where
+  ready : Status
+  running : Prog Regs → Status
+  stopped : Stop → Status
+
+-- Per-processor state pairing execution status with architectural + view registers.
+pub record Processor : Type 0 where
+  pub status : Status
+  pub regs : Regs
+
+-- Multi-core AArch64 machine state over `n` processors and shared `UMPromising` memory.
+pub record AArch64Machine (n : ℕ) : Type 0 where
+  pub procs : Table (Idx n) Processor
+  pub memory : Memory (Idx n)
+
+unfoldable pub Processor-init : UserRegs → SystemRegs → Processor
+Processor-init u sys = record { status = ready; regs = initRegs u sys }
+
+unfoldable pub Machine-initState :
+    {n : ℕ} → Contents → (Idx n → UserRegs) → (Idx n → SystemRegs) → AArch64Machine n
+Machine-initState c u sys = record {
+  procs = ofFn λ i. Processor-init (u i) (sys i);
+  memory = Memory-init c;
+}
+
+abbrev pub Machine-init : {n : ℕ} → AArch64Machine n → Type 0
+Machine-init {n} s =
+    ((c : Contents) × (s.memory ≡ Memory-init c))
+    × ((i : Idx n) → ((get s.procs i).status ≡ ready) × ((get s.procs i).regs.views ≡ zeroViews))
+
+pub Machine-initState_isInit :
+    {n : ℕ} (c : Contents) (u : Idx n → UserRegs) (sys : Idx n → SystemRegs)
+    → Machine-init (Machine-initState c u sys)
+unfolding Machine-initState Processor-init initRegs get ofFn
+Machine-initState_isInit c _ _ = ((c, refl), λ _. (refl, refl))
+
+unfoldable pub setProc : {n : ℕ} → AArch64Machine n → Idx n → Processor → AArch64Machine n
+setProc s i p = record s { procs = set ⦃d = Idx-discrete⦄ s.procs i p }
+
+-- ---------------------------------------------------------------------------
+-- Observable machine step labels
+-- ---------------------------------------------------------------------------
+
+pub data StepEvent : Type 0 where
+  evStart : EntryPoint → StepEvent
+  evDone : StepEvent
+  evRaise : Exception → StepEvent
+  evStop : Stop → StepEvent
+  evWake : StepEvent
+  evMem : MemEvent → StepEvent
+  evInternal : StepEvent
+  evChoice : Choice → Bool → StepEvent
+  evAny : (w : ℕ) → Bits w → StepEvent
+  evTranslate : Bits 64 → ℕ → Access → Translation → StepEvent
+  evPlatform : PlatformReq → Bits 64 → StepEvent
+
+abbrev pub Label : ℕ → Type 0
+Label n = Idx n × StepEvent
+
+-- ---------------------------------------------------------------------------
+-- Request answering relation (`Answer`) and decidable step function (`stepAnswer`)
+-- ---------------------------------------------------------------------------
+
+pub data Answer {n : ℕ} (cfg : Config n) (i : Idx n)
+    : (r : Req) → Memory (Idx n) → Resp r → Memory (Idx n) → StepEvent → Type 0 where
+  ansAny : {w : ℕ} {m : Memory (Idx n)} (v : Bits w) → Answer cfg i (any w) m v m (evAny w v)
+  ansChoice : {c : Choice} {m : Memory (Idx n)} (b : Bool)
+      → Profile-allows cfg.profile c b ≡ true
+      → Answer cfg i (choice c) m b m (evChoice c b)
+  ansTranslate : {va : Bits 64} {sz : ℕ} {acc : Access} {m : Memory (Idx n)}
+      → Answer cfg i
+          (translate va sz acc)
+          m
+          (cfg.translate va sz acc)
+          m
+          (evTranslate va sz acc (cfg.translate va sz acc))
+  ansFetch : {loc : Loc} {m m' : Memory (Idx n)} {res : Option (Loc-Value loc)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evFetch loc res) m'
+      → Answer cfg i (fetch loc) m res m' (evMem (evFetch loc res))
+  ansLoad :
+      {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View} {val : Loc-Value loc} {pv : View}
+      {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evLoad loc ord excl av cv val pv) m'
+      → Answer cfg i
+          (load loc ord excl av cv)
+          m
+          (val, pv)
+          m'
+          (evMem (evLoad loc ord excl av cv val pv))
+  ansStore : {bs : Bytes} {ord : MemOrder} {av dv cv : View} {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evStore bs ord av dv cv) m'
+      → Answer cfg i (store bs ord av dv cv) m tt m' (evMem (evStore bs ord av dv cv))
+  ansStoreExcl :
+      {bs : Bytes} {ord : MemOrder} {av dv cv : View} {ok : Bool} {pv : View}
+      {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evStoreExcl bs ord av dv cv ok pv) m'
+      → Answer cfg i
+          (storeExcl bs ord av dv cv)
+          m
+          (ok, pv)
+          m'
+          (evMem (evStoreExcl bs ord av dv cv ok pv))
+  ansClearExcl : {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) evClearExcl m'
+      → Answer cfg i clearExcl m tt m' (evMem evClearExcl)
+  ansRmwReadOnly :
+      {loc : Loc} {ord : MemOrder} {av dv cv : View} {upd : Loc-Value loc → Option (Loc-Value loc)}
+      {oldVal : Loc-Value loc} {pv : View} {m m' : Memory (Idx n)}
+      → upd oldVal ≡ none
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m
+          (processor i)
+          (evRmw loc ord av dv cv oldVal none pv)
+          m'
+      → Answer cfg i
+          (rmw loc ord av dv cv upd)
+          m
+          (oldVal, pv)
+          m'
+          (evMem (evRmw loc ord av dv cv oldVal none pv))
+  ansRmwUpdate :
+      {loc : Loc} {ord : MemOrder} {av dv cv : View} {upd : Loc-Value loc → Option (Loc-Value loc)}
+      {oldVal newVal : Loc-Value loc} {pv : View} {m m' : Memory (Idx n)}
+      → upd oldVal ≡ some newVal
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m
+          (processor i)
+          (evRmw loc ord av dv cv oldVal (some newVal) pv)
+          m'
+      → Answer cfg i
+          (rmw loc ord av dv cv upd)
+          m
+          (oldVal, pv)
+          m'
+          (evMem (evRmw loc ord av dv cv oldVal (some newVal) pv))
+  ansBarrier : {b : Barrier} {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evBarrier b) m'
+      → Answer cfg i (barrier b) m tt m' (evMem (evBarrier b))
+  ansBranch : {cv : View} {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evBranch cv) m'
+      → Answer cfg i (branch cv) m tt m' (evMem (evBranch cv))
+  ansCacheOp : {op : CacheOp} {av : View} {m m' : Memory (Idx n)}
+      → Serve ⦃d = Idx-discrete⦄ cfg.profile m (processor i) (evCacheOp op av) m'
+      → Answer cfg i (cacheOp op av) m tt m' (evMem (evCacheOp op av))
+  ansPlatform : {pr : PlatformReq} {m : Memory (Idx n)} (v : Bits 64)
+      → Answer cfg i (platform pr) m v m (evPlatform pr v)
+
+-- Explicit finite witness selecting how a single `Req` is answered.
+pub data ReqAction : Type 0 where
+  actAny : ℕ → ReqAction
+  actChoice : Bool → ReqAction
+  actTranslate : ReqAction
+  actFetchFresh : ReqAction
+  actFetchPrefetched : ℕ → ReqAction
+  actFetchStale : ReqAction
+  actLoad : View → ReqAction
+  actStore : WriteMode → ReqAction
+  actStoreExclOk : WriteMode → ReqAction
+  actStoreExclFail : ReqAction
+  actClearExcl : ReqAction
+  actRmwReadOnly : View → ReqAction
+  actRmwUpdate : View → WriteMode → ReqAction
+  actBarrier : ReqAction
+  actBranch : ReqAction
+  actCacheOp : ReqAction
+  actPlatform : Bits 64 → ReqAction
+
+-- Executable single-request answerer, aligned 1-to-1 with `Answer`.
+unfoldable pub stepAnswer : {n : ℕ}
+    → Config n
+    → Idx n
+    → (r : Req) → Memory (Idx n)
+    → ReqAction
+    → Option (Resp r × Memory (Idx n) × StepEvent)
+stepAnswer _ _ (any w) m (actAny v) = let b = ofNat w v in some (b, m, evAny w b)
+stepAnswer cfg _ (choice c) m (actChoice b) =
+    cond (Profile-allows cfg.profile c b) (some (b, m, evChoice c b)) none
+stepAnswer cfg _ (translate va sz acc) m actTranslate =
+    let tr = cfg.translate va sz acc in some (tr, m, evTranslate va sz acc tr)
+stepAnswer cfg i (fetch loc) m actFetchFresh =
+    elim (stepFetchFresh ⦃d = Idx-discrete⦄ cfg.profile m (processor i) loc) [
+      | none ↦ none
+      | some val ↦ some (some val, m, evMem (evFetch loc (some val)))
+    ]
+stepAnswer _ i (fetch loc) m (actFetchPrefetched idx) =
+    elim (stepFetchPrefetched m (processor i) loc idx) [
+      | none ↦ none
+      | some val ↦ some (some val, m, evMem (evFetch loc (some val)))
+    ]
+stepAnswer cfg i (fetch loc) m actFetchStale =
+    cond (stepFetchStale ⦃d = Idx-discrete⦄ cfg.profile m (processor i) loc)
+      (some (none, m, evMem (evFetch loc none))) none
+stepAnswer _ i (load loc ord excl av cv) m (actLoad tread) =
+    elim (stepLoad ⦃d = Idx-discrete⦄ m (processor i) loc ord excl av cv tread) [
+      | none ↦ none
+      | some res ↦ some ((res.0, res.1), res.2, evMem (evLoad loc ord excl av cv res.0 res.1))
+    ]
+stepAnswer _ i (store bs ord av dv cv) m (actStore mode) =
+    elim (stepStore ⦃d = Idx-discrete⦄ m (processor i) bs ord av dv cv mode) [
+      | none ↦ none
+      | some m' ↦ some (tt, m', evMem (evStore bs ord av dv cv))
+    ]
+stepAnswer cfg i (storeExcl bs ord av dv cv) m (actStoreExclOk mode) =
+    elim (stepStoreExclOk ⦃d = Idx-discrete⦄ cfg.profile m (processor i) bs ord av dv cv mode) [
+      | none ↦ none
+      | some res ↦ some ((true, res.0), res.1, evMem (evStoreExcl bs ord av dv cv true res.0))
+    ]
+stepAnswer cfg i (storeExcl bs ord av dv cv) m actStoreExclFail =
+    elim (stepStoreExclFail ⦃d = Idx-discrete⦄ cfg.profile m (processor i) bs av cv) [
+      | none ↦ none
+      | some res ↦ some ((false, res.0), res.1, evMem (evStoreExcl bs ord av dv cv false res.0))
+    ]
+stepAnswer _ i clearExcl m actClearExcl =
+    some (tt, Memory-clearExcl ⦃d = Idx-discrete⦄ m (processor i), evMem evClearExcl)
+stepAnswer _ i (rmw loc ord av dv cv upd) m (actRmwReadOnly tread) =
+    elim (stepRmwReadOnly ⦃d = Idx-discrete⦄ m (processor i) loc ord av cv tread) [
+      | none ↦ none
+      | some res ↦ elim (upd res.0) [
+        | none ↦ some ((res.0, res.1), res.2, evMem (evRmw loc ord av dv cv res.0 none res.1))
+        | some _ ↦ none
+      ]
+    ]
+stepAnswer _ i (rmw loc ord av dv cv upd) m (actRmwUpdate tread mode) =
+    let tv = get m.local (processor i) in
+    let oldVal = (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0 in
+    elim (upd oldVal) [
+      | none ↦ none
+      | some newVal ↦
+          elim (stepRmwUpdate ⦃d = Idx-discrete⦄ m (processor i) loc ord av dv cv newVal tread
+            mode) [
+              | none ↦ none
+              | some res ↦
+                  some ((res.0, res.1), res.2,
+                    evMem (evRmw loc ord av dv cv res.0 (some newVal) res.1))
+            ]
+    ]
+stepAnswer _ i (barrier b) m actBarrier = elim (stepBarrier ⦃d = Idx-discrete⦄ m (processor i) b) [
+  | none ↦ none
+  | some m' ↦ some (tt, m', evMem (evBarrier b))
+]
+stepAnswer _ i (branch cv) m actBranch = elim (stepBranch ⦃d = Idx-discrete⦄ m (processor i) cv) [
+  | none ↦ none
+  | some m' ↦ some (tt, m', evMem (evBranch cv))
+]
+stepAnswer _ i (cacheOp op av) m actCacheOp =
+    elim (stepCacheOp ⦃d = Idx-discrete⦄ m (processor i) op av) [
+      | none ↦ none
+      | some m' ↦ some (tt, m', evMem (evCacheOp op av))
+    ]
+stepAnswer _ _ (platform pr) m (actPlatform v) = some (v, m, evPlatform pr v)
+stepAnswer _ _ _ _ _ = none
+
+-- ---------------------------------------------------------------------------
+-- Constructive thread-local Certification (`CertAction`, `runCert`, `Certify`)
+-- ---------------------------------------------------------------------------
+
+-- Thread-local user-mode certification action: only instruction start, instruction completion,
+-- and request answering (no foreign agents, no new Promises, no exceptions/interrupts).
+pub data CertAction : Type 0 where
+  certStart : CertAction
+  certDone : CertAction
+  certAnswer : ReqAction → CertAction
+
+unfoldable pub stepCert : {n : ℕ}
+    → Isa
+    → Config n
+    → Idx n
+    → Processor
+    → Memory (Idx n)
+    → CertAction
+    → Option (Processor × Memory (Idx n))
+stepCert isa cfg i p m certStart = elim p.status [
+  | ready ↦ some (record p { status = running (isa (cfg.cpu i) p.regs epInstruction) }, m)
+  | running _ ↦ none
+  | stopped _ ↦ none
+]
+stepCert _ _ _ p m certDone = elim p.status [
+  | ready ↦ none
+  | stopped _ ↦ none
+  | running prog ↦ elim prog [
+    | done r' ↦ some (record { status = ready; regs = r' }, m)
+    | exit _ ↦ none
+    | step _ _ ↦ none
+  ]
+]
+stepCert _ cfg i p m (certAnswer act) = elim p.status [
+  | ready ↦ none
+  | stopped _ ↦ none
+  | running prog ↦ elim prog [
+    | done _ ↦ none
+    | exit _ ↦ none
+    | step req k ↦ elim (stepAnswer cfg i req m act) [
+      | none ↦ none
+      | some res ↦ some (record p { status = running (k res.0) }, res.1)
+    ]
+  ]
+]
+
+unfoldable pub runCert : {n : ℕ}
+    → Isa
+    → Config n
+    → Idx n
+    → Processor
+    → Memory (Idx n)
+    → List CertAction
+    → Option (Processor × Memory (Idx n))
+runCert _ _ _ p m [] = some (p, m)
+runCert isa cfg i p m (a ∷ rest) = elim (stepCert isa cfg i p m a) [
+  | none ↦ none
+  | some pm ↦ runCert isa cfg i pm.0 pm.1 rest
+]
+
+unfoldable pub promEmpty : {n : ℕ} → Memory (Idx n) → Idx n → Bool
+promEmpty m i = elim (get m.local (processor i)).prom [ [] ↦ true | _ ∷ _ ↦ false ]
+
+-- Decidable certification check replaying `cert` thread-locally until `(local i).prom == []`.
+unfoldable pub certifyCheck :
+    {n : ℕ} → Isa → Config n → Idx n → Processor → Memory (Idx n) → List CertAction → Bool
+certifyCheck isa cfg i p m cert = elim (runCert isa cfg i p m cert) [
+  | none ↦ false
+  | some pm ↦ promEmpty pm.1 i
+]
+
+-- Constructive Certification witness in Type 0.
+abbrev pub Certify :
+    {n : ℕ} → Isa → Config n → Idx n → Processor → Memory (Idx n) → List CertAction → Type 0
+Certify {n} isa cfg i p m cert =
+    (p' : Processor) × (m' : Memory (Idx n)) × (runCert isa cfg i p m cert ≡ some (p', m'))
+    × ((get m'.local (processor i)).prom ≡ [])
+
+-- ---------------------------------------------------------------------------
+-- Certified multi-core machine step relation (`Step`) and `machine` LTS
+-- ---------------------------------------------------------------------------
+
+unfoldable pub advanceStoppedRegs : Regs → Regs
+advanceStoppedRegs r = record r {
+  user = record r.user { pc = ofNat64 (r.user.pc.val + 4) };
+  views = record r.views { pc = zeroView };
+}
+
+pub data Step {n : ℕ} (isa : Isa) (cfg : Config n)
+    : AArch64Machine n → Label n → AArch64Machine n → Type 0 where
+  -- Start executing a new instruction on a ready processor.
+  start : {s : AArch64Machine n} (i : Idx n)
+      → (get s.procs i).status ≡ ready
+      → Step isa cfg s
+          (i, evStart epInstruction)
+          (setProc s i (record {
+            status = running (isa (cfg.cpu i) (get s.procs i).regs epInstruction);
+            regs = (get s.procs i).regs;
+          }))
+  -- Complete an Instruction Tree normally (`Prog.done r'`).
+  finish : {s : AArch64Machine n} (i : Idx n) {r' : Regs}
+      → (get s.procs i).status ≡ running (done r')
+      → Step isa cfg s (i, evDone) (setProc s i (record { status = ready; regs = r' }))
+  -- Answer one Request (`Prog.step req k`) via `Answer`.
+  answer :
+      {s : AArch64Machine n} (i : Idx n) {req : Req} {k : Resp req → Prog Regs} {ans : Resp req}
+      {m' : Memory (Idx n)} {ev : StepEvent}
+      → (get s.procs i).status ≡ running (step req k)
+      → Answer cfg i req s.memory ans m' ev
+      → Step isa cfg s
+          (i, ev)
+          (record (setProc s i (record { status = running (k ans); regs = (get s.procs i).regs })) {
+            memory = m';
+          })
+  -- Exit via synchronous exception (`Exit.raise exc`): clears `xclb` and enters `exception exc`.
+  raise : {s : AArch64Machine n} (i : Idx n) {exc : Exception}
+      → (get s.procs i).status ≡ running (exit (Exit_raise exc))
+      → Step isa cfg s
+          (i, evRaise exc)
+          (record (setProc s i (record {
+            status = running (isa (cfg.cpu i) (get s.procs i).regs (exception exc));
+            regs = (get s.procs i).regs;
+          })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+  -- Exit via low-power wait (`Exit.stop st`).
+  stop : {s : AArch64Machine n} (i : Idx n) {st : Stop}
+      → (get s.procs i).status ≡ running (exit (Exit_stop st))
+      → Step isa cfg s
+          (i, evStop st)
+          (setProc s i (record { status = stopped st; regs = (get s.procs i).regs }))
+  -- Wake a stopped processor (`WFE`/`WFI`) and advance past the wait instruction.
+  wake : {s : AArch64Machine n} (i : Idx n) {st : Stop}
+      → (get s.procs i).status ≡ stopped st
+      → Step isa cfg s
+          (i, evWake)
+          (setProc s i (record { status = ready; regs = advanceStoppedRegs (get s.procs i).regs }))
+  -- Deliver an asynchronous interrupt to a ready processor: clears `xclb` and enters `interrupt ir`.
+  interruptReady : {s : AArch64Machine n} (i : Idx n) (ir : Irq)
+      → (get s.procs i).status ≡ ready
+      → Step isa cfg s
+          (i, evStart (interrupt ir))
+          (record (setProc s i (record {
+            status = running (isa (cfg.cpu i) (get s.procs i).regs (interrupt ir));
+            regs = (get s.procs i).regs;
+          })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+  -- Deliver an asynchronous interrupt to a stopped processor: clears `xclb` and enters `interrupt ir`.
+  interruptStopped : {s : AArch64Machine n} (i : Idx n) {st : Stop} (ir : Irq)
+      → (get s.procs i).status ≡ stopped st
+      → Step isa cfg s
+          (i, evStart (interrupt ir))
+          (record (setProc s i (record {
+            status = running (isa (cfg.cpu i) (get s.procs i).regs (interrupt ir));
+            regs = (get s.procs i).regs;
+          })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+  -- Asynchronous certified Promise step: appends write to log, records timestamp in `prom`,
+  -- and requires a constructive `Certify` witness reaching `(local i).prom ≡ []`.
+  promise : {s : AArch64Machine n} (i : Idx n) (bs : Bytes) (cert : List CertAction)
+      → Certify isa cfg i
+          (get s.procs i)
+          (memPromise ⦃d = Idx-discrete⦄ s.memory (processor i) bs)
+          cert
+      → Step isa cfg s
+          (i, evInternal)
+          (record s { memory = memPromise ⦃d = Idx-discrete⦄ s.memory (processor i) bs })
+  -- Asynchronous code prefetch internal memory step (`Choice.staleCode` / `Choice.staleOwnCode`).
+  prefetch : {s : AArch64Machine n} (i : Idx n) {m' : Memory (Idx n)} (loc : Loc) (tread : View)
+      → memPrefetch ⦃d = Idx-discrete⦄ cfg.profile s.memory (processor i) loc tread ≡ some m'
+      → Step isa cfg s (i, evInternal) (record s { memory = m' })
+
+-- Certified multi-core AArch64 machine LTS in constructive Type 0.
+unfoldable pub machine : {n : ℕ} → Isa → Config n → Lts (AArch64Machine n) (Label n)
+machine isa cfg = record { init = Machine-init; step = Step isa cfg }
