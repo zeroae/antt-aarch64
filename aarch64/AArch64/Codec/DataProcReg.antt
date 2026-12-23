@@ -1,0 +1,1883 @@
+-- Single-source 32-bit Codec for all 10 DataProcReg Encoding Classes including FEAT_CRC32
+-- (ADR-0001-005): `log_shift`, `addsub_shift`, `addsub_ext`, `addsub_carry`, `condcmp_reg`,
+-- `condcmp_imm`, `condsel`, `dp_1src`, `dp_2src` (+ `FEAT_CRC32`), and `dp_3src`.
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Base.Size use Width, w32, w64, widthToBool
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsAt_of_split, bitsCodec, bitsCodec_bijective, boolCodec,
+    boolCodec_bijective, constCodec, constCodec_bijective, extendTypeCodec,
+    extendTypeCodec_bijective, guard, guard_bijective, ignoreL, ignoreL_bijective, ignoreR,
+    ignoreR_bijective, iso, iso_bijective, pair, pair_bijective, pair_dec_some,
+    pair_ignoreL_const_tag, partialIso, partialIso_bijective, regSpCodec, regSpCodec_bijective,
+    regZrCodec, regZrCodec_bijective, shiftTypeCodec, shiftTypeCodec_bijective, splitHi, splitLo,
+    widthCodec, widthCodec_bijective
+from AArch64.Codec.DataProcImm use addSubOpCodec, addSubOpCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use crc32 as featCrc32
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.Syntax.Instr use
+    AddSubOp, DataProcReg, Dp1SrcOp, Dp2SrcOp, Dp3SrcOp, LogShiftOp, addSubCarry, addSubExt,
+    addSubExtS, addSubShift, condCmpImm, condCmpReg, condSel, crc32, dp1Src, dp2Src, dp3Src,
+    logSAnd, logSAnds, logSEor, logSOrr, logShift, opAsrv, opCls, opClz, opCsel, opCsinc, opCsinv,
+    opCsneg, opLslv, opLsrv, opMadd, opMsub, opRbit, opRev16, opRev32, opRev64, opRorv, opSdiv,
+    opSmaddl, opSmsubl, opSmulh, opUdiv, opUmaddl, opUmsubl, opUmulh
+from AArch64.Syntax.Operand use ExtendType, RegOrSp, RegOrZr, ShiftType, regSp, regZr, shRor
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Enum bit codecs for DataProcReg operation selectors
+-- =============================================================================
+
+-- `log_shift` opc[30:29]: 00 = AND/BIC, 01 = ORR/ORN, 10 = EOR/EON, 11 = ANDS/BICS.
+unfoldable pub logShiftOpOfBits2 : Bits 2 → LogShiftOp
+logShiftOpOfBits2 x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) logSAnd logSOrr)
+      (cond (nat_eqb x.val 2) logSEor logSAnds)
+
+unfoldable pub logShiftOpToBits2 : LogShiftOp → Bits 2
+logShiftOpToBits2 logSAnd = 0 # 2
+logShiftOpToBits2 logSOrr = 1 # 2
+logShiftOpToBits2 logSEor = 2 # 2
+logShiftOpToBits2 logSAnds = 3 # 2
+
+unfoldable pub logShiftOpCodec : BitCodec 2 LogShiftOp
+logShiftOpCodec = iso (bitsCodec 2) logShiftOpOfBits2 logShiftOpToBits2
+
+pub logShiftOpCodec_bijective : Bijective logShiftOpCodec
+unfolding logShiftOpCodec logShiftOpOfBits2 logShiftOpToBits2 ofNat toNat ◌#◌
+logShiftOpCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → logShiftOpToBits2 (logShiftOpOfBits2 x) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+    fromTo : (op : LogShiftOp) → logShiftOpOfBits2 (logShiftOpToBits2 op) ≡ op
+    fromTo logSAnd = refl
+    fromTo logSOrr = refl
+    fromTo logSEor = refl
+    fromTo logSAnds = refl
+
+-- `dp_1src` opcode[15:10]: 0=RBIT, 1=REV16, 2=REV32(or REV w32), 3=REV64, 4=CLZ, 5=CLS.
+unfoldable pub dp1SrcOpTo : Bits 6 → Option Dp1SrcOp
+dp1SrcOpTo x =
+    cond (nat_ltb x.val 3)
+      (cond (nat_eqb x.val 0) (some opRbit) (cond (nat_eqb x.val 1) (some opRev16) (some opRev32)))
+      (cond (nat_ltb x.val 6)
+        (cond (nat_eqb x.val 3) (some opRev64) (cond (nat_eqb x.val 4) (some opClz) (some opCls)))
+        none)
+
+unfoldable pub dp1SrcOpFrom : Dp1SrcOp → Option (Bits 6)
+dp1SrcOpFrom opRbit = some (0 # 6)
+dp1SrcOpFrom opRev16 = some (1 # 6)
+dp1SrcOpFrom opRev32 = some (2 # 6)
+dp1SrcOpFrom opRev64 = some (3 # 6)
+dp1SrcOpFrom opClz = some (4 # 6)
+dp1SrcOpFrom opCls = some (5 # 6)
+
+unfoldable pub dp1SrcOpCodec : BitCodec 6 Dp1SrcOp
+dp1SrcOpCodec = partialIso (bitsCodec 6) dp1SrcOpTo dp1SrcOpFrom
+
+pub dp1SrcOpCodec_bijective : Bijective dp1SrcOpCodec
+unfolding dp1SrcOpCodec dp1SrcOpTo dp1SrcOpFrom ofNat toNat ◌#◌
+dp1SrcOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 6) tf
+  where
+    tf : (x : Bits 6) (op : Dp1SrcOp) → (dp1SrcOpTo x ≡ some op) ↔ (dp1SrcOpFrom op ≡ some x)
+    tf x opRbit = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opRev16 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opRev32 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opRev64 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opClz = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opCls = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- `dp_2src` non-CRC32 opcode[15:10]: 2=UDIV, 3=SDIV, 8=LSLV, 9=LSRV, 10=ASRV, 11=RORV.
+unfoldable pub dp2SrcOpTo : Bits 6 → Option Dp2SrcOp
+dp2SrcOpTo x =
+    cond (nat_ltb x.val 8)
+      (cond (nat_eqb x.val 2) (some opUdiv) (cond (nat_eqb x.val 3) (some opSdiv) none))
+      (cond (nat_ltb x.val 12)
+        (cond (nat_ltb x.val 10) (cond (nat_eqb x.val 8) (some opLslv) (some opLsrv))
+          (cond (nat_eqb x.val 10) (some opAsrv) (some opRorv)))
+        none)
+
+unfoldable pub dp2SrcOpFrom : Dp2SrcOp → Option (Bits 6)
+dp2SrcOpFrom opUdiv = some (2 # 6)
+dp2SrcOpFrom opSdiv = some (3 # 6)
+dp2SrcOpFrom opLslv = some (8 # 6)
+dp2SrcOpFrom opLsrv = some (9 # 6)
+dp2SrcOpFrom opAsrv = some (10 # 6)
+dp2SrcOpFrom opRorv = some (11 # 6)
+
+unfoldable pub dp2SrcOpCodec : BitCodec 6 Dp2SrcOp
+dp2SrcOpCodec = partialIso (bitsCodec 6) dp2SrcOpTo dp2SrcOpFrom
+
+pub dp2SrcOpCodec_bijective : Bijective dp2SrcOpCodec
+unfolding dp2SrcOpCodec dp2SrcOpTo dp2SrcOpFrom ofNat toNat ◌#◌
+dp2SrcOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 6) tf
+  where
+    tf : (x : Bits 6) (op : Dp2SrcOp) → (dp2SrcOpTo x ≡ some op) ↔ (dp2SrcOpFrom op ≡ some x)
+    tf x opUdiv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opSdiv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opLslv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opLsrv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opAsrv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x opRorv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- =============================================================================
+-- Architectural validity predicates (ARMv8.2-A decode-body constraints)
+-- =============================================================================
+
+-- `log_shift`: `sf = w32` requires `imm6 < 32`.
+unfoldable pub logShiftValid : Width → Bits 6 → Bool
+logShiftValid w32 imm6 = nat_ltb imm6.val 32
+logShiftValid w64 _ = true
+
+-- `addsub_shift`: `shift ≠ shRor` and `sf = w32` requires `imm6 < 32`.
+unfoldable pub shiftNotRor : ShiftType → Bool
+shiftNotRor shRor = false
+shiftNotRor _ = true
+
+unfoldable pub addSubShiftValid : Width → ShiftType → Bits 6 → Bool
+addSubShiftValid w32 sh imm6 = shiftNotRor sh && nat_ltb imm6.val 32
+addSubShiftValid w64 sh _ = shiftNotRor sh
+
+-- `addsub_ext`: `imm3 ≤ 4`.
+unfoldable pub addSubExtValid : Bits 3 → Bool
+addSubExtValid imm3 = nat_ltb imm3.val 5
+
+-- `dp_1src`: `opRev64` requires `sf = w64`.
+unfoldable pub dp1SrcValid : Width → Dp1SrcOp → Bool
+dp1SrcValid w32 opRev64 = false
+dp1SrcValid _ _ = true
+
+-- `crc32`: `sf = w64 ↔ sz = 3` (`CRC32X`/`CRC32CX` use 64-bit `sf`; B/H/W use 32-bit `sf`).
+unfoldable pub crc32Valid : Width → Bits 2 → Bool
+crc32Valid sf sz = beq (widthToBool sf) (nat_eqb sz.val 3)
+
+-- `dp_3src`: widening and mul-high ops require `sf = w64`.
+unfoldable pub dp3SrcValid : Width → Dp3SrcOp → Bool
+dp3SrcValid _ opMadd = true
+dp3SrcValid _ opMsub = true
+dp3SrcValid sf _ = widthToBool sf
+
+-- =============================================================================
+-- Class 1: `log_shift` — sf[31] opc[30:29] 01010[28:24] shift[23:22] N[21] Rm[20:16] imm6[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev LogShiftRaw : Type 0
+LogShiftRaw =
+    (Width × LogShiftOp) × (ShiftType × (Bool × (RegOrZr × (Bits 6 × (RegOrZr × RegOrZr)))))
+
+unfoldable pub logShiftLayout : BitCodec 32 LogShiftRaw
+logShiftLayout = pair (pair widthCodec logShiftOpCodec) (
+    ignoreL (constCodec 5 (10 # 5)) (
+      pair shiftTypeCodec
+        (pair boolCodec (pair regZrCodec (pair (bitsCodec 6) (pair regZrCodec regZrCodec))))))
+
+unfoldable pub logShiftToUnchecked : LogShiftRaw → Option DataProcReg
+logShiftToUnchecked ((sf, op), (sh, (inv, (rm, (imm6, (rn, rd)))))) =
+    some (logShift sf op inv sh imm6 rm rn rd)
+
+unfoldable pub logShiftFromUnchecked : DataProcReg → Option LogShiftRaw
+logShiftFromUnchecked (logShift sf op inv sh imm6 rm rn rd) =
+    some ((sf, op), (sh, (inv, (rm, (imm6, (rn, rd))))))
+logShiftFromUnchecked _ = none
+
+unfoldable pub logShiftIsValid : DataProcReg → Bool
+logShiftIsValid (logShift sf _ _ _ imm6 _ _ _) = logShiftValid sf imm6
+logShiftIsValid _ = false
+
+unfoldable pub logShiftCodec : BitCodec 32 DataProcReg
+logShiftCodec =
+    guard logShiftIsValid (partialIso logShiftLayout logShiftToUnchecked logShiftFromUnchecked)
+
+pub logShiftLayout_bijective : Bijective logShiftLayout
+unfolding logShiftLayout
+logShiftLayout_bijective =
+    pair_bijective (pair_bijective widthCodec_bijective logShiftOpCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (10 # 5)) (
+        pair_bijective shiftTypeCodec_bijective (
+          pair_bijective boolCodec_bijective (
+            pair_bijective regZrCodec_bijective (
+              pair_bijective (bitsCodec_bijective 6)
+                (pair_bijective regZrCodec_bijective regZrCodec_bijective))))))
+
+pub logShiftCodec_bijective : Bijective logShiftCodec
+unfolding logShiftCodec logShiftToUnchecked logShiftFromUnchecked
+logShiftCodec_bijective = guard_bijective (partialIso_bijective logShiftLayout_bijective tf)
+  where
+    tf : (r : LogShiftRaw) (i : DataProcReg)
+        → (logShiftToUnchecked r ≡ some i) ↔ (logShiftFromUnchecked i ≡ some r)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 2: `addsub_shift` — sf[31] op[30] S[29] 01011[28:24] shift[23:22] 0[21] Rm[20:16] imm6[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev AddSubShiftRaw : Type 0
+AddSubShiftRaw =
+    (Width × (AddSubOp × Bool)) × (ShiftType × (RegOrZr × (Bits 6 × (RegOrZr × RegOrZr))))
+
+unfoldable pub addSubShiftLayout : BitCodec 32 AddSubShiftRaw
+addSubShiftLayout = pair (pair widthCodec (pair addSubOpCodec boolCodec)) (
+    ignoreL (constCodec 5 (11 # 5)) (
+      pair shiftTypeCodec (
+        ignoreL (constCodec 1 (0 # 1))
+          (pair regZrCodec (pair (bitsCodec 6) (pair regZrCodec regZrCodec))))))
+
+unfoldable pub addSubShiftToUnchecked : AddSubShiftRaw → Option DataProcReg
+addSubShiftToUnchecked ((sf, (op, s)), (sh, (rm, (imm6, (rn, rd))))) =
+    some (addSubShift sf op s sh imm6 rm rn rd)
+
+unfoldable pub addSubShiftFromUnchecked : DataProcReg → Option AddSubShiftRaw
+addSubShiftFromUnchecked (addSubShift sf op s sh imm6 rm rn rd) =
+    some ((sf, (op, s)), (sh, (rm, (imm6, (rn, rd)))))
+addSubShiftFromUnchecked _ = none
+
+unfoldable pub addSubShiftIsValid : DataProcReg → Bool
+addSubShiftIsValid (addSubShift sf _ _ sh imm6 _ _ _) = addSubShiftValid sf sh imm6
+addSubShiftIsValid _ = false
+
+unfoldable pub addSubShiftCodec : BitCodec 32 DataProcReg
+addSubShiftCodec =
+    guard addSubShiftIsValid
+      (partialIso addSubShiftLayout addSubShiftToUnchecked addSubShiftFromUnchecked)
+
+pub addSubShiftLayout_bijective : Bijective addSubShiftLayout
+unfolding addSubShiftLayout
+addSubShiftLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (pair_bijective addSubOpCodec_bijective boolCodec_bijective))
+      (ignoreL_bijective (constCodec_bijective 5 (11 # 5)) (
+        pair_bijective shiftTypeCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective regZrCodec_bijective (
+              pair_bijective (bitsCodec_bijective 6)
+                (pair_bijective regZrCodec_bijective regZrCodec_bijective))))))
+
+pub addSubShiftCodec_bijective : Bijective addSubShiftCodec
+unfolding addSubShiftCodec addSubShiftToUnchecked addSubShiftFromUnchecked
+addSubShiftCodec_bijective = guard_bijective (partialIso_bijective addSubShiftLayout_bijective tf)
+  where
+    tf : (r : AddSubShiftRaw) (i : DataProcReg)
+        → (addSubShiftToUnchecked r ≡ some i) ↔ (addSubShiftFromUnchecked i ≡ some r)
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 3: `addsub_ext` — sf[31] op[30] S[29] 01011001[28:21] Rm[20:16] option[15:13] imm3[12:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev AddSubExtRaw : Type 0
+AddSubExtRaw =
+    (Width × (AddSubOp × Bool)) × (RegOrZr × (ExtendType × (Bits 3 × (RegOrSp × Bits 5))))
+
+unfoldable pub addSubExtLayout : BitCodec 32 AddSubExtRaw
+addSubExtLayout = pair (pair widthCodec (pair addSubOpCodec boolCodec)) (
+    ignoreL (constCodec 8 (89 # 8))
+      (pair regZrCodec (pair extendTypeCodec (pair (bitsCodec 3) (pair regSpCodec (bitsCodec 5))))))
+
+unfoldable pub addSubExtToUnchecked : AddSubExtRaw → Option DataProcReg
+addSubExtToUnchecked ((sf, (op, false)), (rm, (extTy, (imm3, (rn, rd))))) =
+    some (addSubExt sf op extTy imm3 rm rn (regSp rd))
+addSubExtToUnchecked ((sf, (op, true)), (rm, (extTy, (imm3, (rn, rd))))) =
+    some (addSubExtS sf op extTy imm3 rm rn (regZr rd))
+
+unfoldable pub addSubExtFromUnchecked : DataProcReg → Option AddSubExtRaw
+addSubExtFromUnchecked (addSubExt sf op extTy imm3 rm rn rd) =
+    some ((sf, (op, false)), (rm, (extTy, (imm3, (rn, rd.code)))))
+addSubExtFromUnchecked (addSubExtS sf op extTy imm3 rm rn rd) =
+    some ((sf, (op, true)), (rm, (extTy, (imm3, (rn, rd.code)))))
+addSubExtFromUnchecked _ = none
+
+unfoldable pub addSubExtIsValid : DataProcReg → Bool
+addSubExtIsValid (addSubExt _ _ _ imm3 _ _ _) = addSubExtValid imm3
+addSubExtIsValid (addSubExtS _ _ _ imm3 _ _ _) = addSubExtValid imm3
+addSubExtIsValid _ = false
+
+unfoldable pub addSubExtCodec : BitCodec 32 DataProcReg
+addSubExtCodec =
+    guard addSubExtIsValid (partialIso addSubExtLayout addSubExtToUnchecked addSubExtFromUnchecked)
+
+pub addSubExtLayout_bijective : Bijective addSubExtLayout
+unfolding addSubExtLayout
+addSubExtLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (pair_bijective addSubOpCodec_bijective boolCodec_bijective))
+      (ignoreL_bijective (constCodec_bijective 8 (89 # 8)) (
+        pair_bijective regZrCodec_bijective (
+          pair_bijective extendTypeCodec_bijective (
+            pair_bijective (bitsCodec_bijective 3)
+              (pair_bijective regSpCodec_bijective (bitsCodec_bijective 5))))))
+
+pub addSubExtCodec_bijective : Bijective addSubExtCodec
+unfolding addSubExtCodec addSubExtToUnchecked addSubExtFromUnchecked regSp regZr
+addSubExtCodec_bijective = guard_bijective (partialIso_bijective addSubExtLayout_bijective tf)
+  where
+    tf : (r : AddSubExtRaw) (i : DataProcReg)
+        → (addSubExtToUnchecked r ≡ some i) ↔ (addSubExtFromUnchecked i ≡ some r)
+    tf ((_, (_, false)), _) (addSubExt _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, (_, true)), _) (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (addSubExtS _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, (_, false)), _) (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, false)), _) (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, (_, true)), _) (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 4: `addsub_carry` — sf[31] op[30] S[29] 11010000[28:21] Rm[20:16] 000000[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev AddSubCarryRaw : Type 0
+AddSubCarryRaw = (Width × (AddSubOp × Bool)) × (RegOrZr × (RegOrZr × RegOrZr))
+
+unfoldable pub addSubCarryLayout : BitCodec 32 AddSubCarryRaw
+addSubCarryLayout = pair (pair widthCodec (pair addSubOpCodec boolCodec)) (
+    ignoreL (constCodec 8 (208 # 8))
+      (pair regZrCodec (ignoreL (constCodec 6 (0 # 6)) (pair regZrCodec regZrCodec))))
+
+unfoldable pub addSubCarryTo : AddSubCarryRaw → Option DataProcReg
+addSubCarryTo ((sf, (op, s)), (rm, (rn, rd))) = some (addSubCarry sf op s rm rn rd)
+
+unfoldable pub addSubCarryFrom : DataProcReg → Option AddSubCarryRaw
+addSubCarryFrom (addSubCarry sf op s rm rn rd) = some ((sf, (op, s)), (rm, (rn, rd)))
+addSubCarryFrom _ = none
+
+unfoldable pub addSubCarryCodec : BitCodec 32 DataProcReg
+addSubCarryCodec = partialIso addSubCarryLayout addSubCarryTo addSubCarryFrom
+
+pub addSubCarryLayout_bijective : Bijective addSubCarryLayout
+unfolding addSubCarryLayout
+addSubCarryLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (pair_bijective addSubOpCodec_bijective boolCodec_bijective))
+      (ignoreL_bijective (constCodec_bijective 8 (208 # 8)) (
+        pair_bijective regZrCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 6 (0 # 6))
+            (pair_bijective regZrCodec_bijective regZrCodec_bijective))))
+
+pub addSubCarryCodec_bijective : Bijective addSubCarryCodec
+unfolding addSubCarryCodec addSubCarryTo addSubCarryFrom
+addSubCarryCodec_bijective = partialIso_bijective addSubCarryLayout_bijective tf
+  where
+    tf : (r : AddSubCarryRaw) (i : DataProcReg)
+        → (addSubCarryTo r ≡ some i) ↔ (addSubCarryFrom i ≡ some r)
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 5: `condcmp_reg` — sf[31] op[30] 1[29] 11010010[28:21] Rm[20:16] cond[15:12] 00[11:10] Rn[9:5] 0[4] nzcv[3:0]
+-- =============================================================================
+
+abbrev CondCmpRegRaw : Type 0
+CondCmpRegRaw = (Width × AddSubOp) × ((RegOrZr × Bits 4) × (RegOrZr × Bits 4))
+
+unfoldable pub condCmpRegLayout : BitCodec 32 CondCmpRegRaw
+condCmpRegLayout = pair (pair widthCodec (ignoreR addSubOpCodec (constCodec 1 (1 # 1)))) (
+    ignoreL (constCodec 8 (210 # 8)) (
+      pair (pair regZrCodec (bitsCodec 4)) (
+        ignoreL (constCodec 2 (0 # 2))
+          (pair regZrCodec (ignoreL (constCodec 1 (0 # 1)) (bitsCodec 4))))))
+
+unfoldable pub condCmpRegTo : CondCmpRegRaw → Option DataProcReg
+condCmpRegTo ((sf, op), ((rm, condCode), (rn, nzcv))) = some (condCmpReg sf op rm condCode rn nzcv)
+
+unfoldable pub condCmpRegFrom : DataProcReg → Option CondCmpRegRaw
+condCmpRegFrom (condCmpReg sf op rm condCode rn nzcv) =
+    some ((sf, op), ((rm, condCode), (rn, nzcv)))
+condCmpRegFrom _ = none
+
+unfoldable pub condCmpRegCodec : BitCodec 32 DataProcReg
+condCmpRegCodec = partialIso condCmpRegLayout condCmpRegTo condCmpRegFrom
+
+pub condCmpRegLayout_bijective : Bijective condCmpRegLayout
+unfolding condCmpRegLayout
+condCmpRegLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (ignoreR_bijective addSubOpCodec_bijective (constCodec_bijective 1 (1 # 1))))
+      (ignoreL_bijective (constCodec_bijective 8 (210 # 8)) (
+        pair_bijective (pair_bijective regZrCodec_bijective (bitsCodec_bijective 4)) (
+          ignoreL_bijective (constCodec_bijective 2 (0 # 2)) (
+            pair_bijective regZrCodec_bijective
+              (ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (bitsCodec_bijective 4))))))
+
+pub condCmpRegCodec_bijective : Bijective condCmpRegCodec
+unfolding condCmpRegCodec condCmpRegTo condCmpRegFrom
+condCmpRegCodec_bijective = partialIso_bijective condCmpRegLayout_bijective tf
+  where
+    tf : (r : CondCmpRegRaw) (i : DataProcReg)
+        → (condCmpRegTo r ≡ some i) ↔ (condCmpRegFrom i ≡ some r)
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 6: `condcmp_imm` — sf[31] op[30] 1[29] 11010010[28:21] imm5[20:16] cond[15:12] 10[11:10] Rn[9:5] 0[4] nzcv[3:0]
+-- =============================================================================
+
+abbrev CondCmpImmRaw : Type 0
+CondCmpImmRaw = (Width × AddSubOp) × ((Bits 5 × Bits 4) × (RegOrZr × Bits 4))
+
+unfoldable pub condCmpImmLayout : BitCodec 32 CondCmpImmRaw
+condCmpImmLayout = pair (pair widthCodec (ignoreR addSubOpCodec (constCodec 1 (1 # 1)))) (
+    ignoreL (constCodec 8 (210 # 8)) (
+      pair (pair (bitsCodec 5) (bitsCodec 4)) (
+        ignoreL (constCodec 2 (2 # 2))
+          (pair regZrCodec (ignoreL (constCodec 1 (0 # 1)) (bitsCodec 4))))))
+
+unfoldable pub condCmpImmTo : CondCmpImmRaw → Option DataProcReg
+condCmpImmTo ((sf, op), ((imm5, condCode), (rn, nzcv))) =
+    some (condCmpImm sf op imm5 condCode rn nzcv)
+
+unfoldable pub condCmpImmFrom : DataProcReg → Option CondCmpImmRaw
+condCmpImmFrom (condCmpImm sf op imm5 condCode rn nzcv) =
+    some ((sf, op), ((imm5, condCode), (rn, nzcv)))
+condCmpImmFrom _ = none
+
+unfoldable pub condCmpImmCodec : BitCodec 32 DataProcReg
+condCmpImmCodec = partialIso condCmpImmLayout condCmpImmTo condCmpImmFrom
+
+pub condCmpImmLayout_bijective : Bijective condCmpImmLayout
+unfolding condCmpImmLayout
+condCmpImmLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (ignoreR_bijective addSubOpCodec_bijective (constCodec_bijective 1 (1 # 1))))
+      (ignoreL_bijective (constCodec_bijective 8 (210 # 8)) (
+        pair_bijective (pair_bijective (bitsCodec_bijective 5) (bitsCodec_bijective 4)) (
+          ignoreL_bijective (constCodec_bijective 2 (2 # 2)) (
+            pair_bijective regZrCodec_bijective
+              (ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (bitsCodec_bijective 4))))))
+
+pub condCmpImmCodec_bijective : Bijective condCmpImmCodec
+unfolding condCmpImmCodec condCmpImmTo condCmpImmFrom
+condCmpImmCodec_bijective = partialIso_bijective condCmpImmLayout_bijective tf
+  where
+    tf : (r : CondCmpImmRaw) (i : DataProcReg)
+        → (condCmpImmTo r ≡ some i) ↔ (condCmpImmFrom i ≡ some r)
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 7: `condsel` — sf[31] op[30] 0[29] 11010100[28:21] Rm[20:16] cond[15:12] 0[11] o2[10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev CondSelRaw : Type 0
+CondSelRaw = (Width × Bool) × (RegOrZr × (Bits 4 × (Bool × (RegOrZr × RegOrZr))))
+
+unfoldable pub condSelLayout : BitCodec 32 CondSelRaw
+condSelLayout = pair (pair widthCodec (ignoreR boolCodec (constCodec 1 (0 # 1)))) (
+    ignoreL (constCodec 8 (212 # 8)) (
+      pair regZrCodec (
+        pair (bitsCodec 4)
+          (ignoreL (constCodec 1 (0 # 1)) (pair boolCodec (pair regZrCodec regZrCodec))))))
+
+unfoldable pub condSelTo : CondSelRaw → Option DataProcReg
+condSelTo ((sf, false), (rm, (condCode, (false, (rn, rd))))) =
+    some (condSel sf opCsel rm condCode rn rd)
+condSelTo ((sf, false), (rm, (condCode, (true, (rn, rd))))) =
+    some (condSel sf opCsinc rm condCode rn rd)
+condSelTo ((sf, true), (rm, (condCode, (false, (rn, rd))))) =
+    some (condSel sf opCsinv rm condCode rn rd)
+condSelTo ((sf, true), (rm, (condCode, (true, (rn, rd))))) =
+    some (condSel sf opCsneg rm condCode rn rd)
+
+unfoldable pub condSelFrom : DataProcReg → Option CondSelRaw
+condSelFrom (condSel sf opCsel rm condCode rn rd) =
+    some ((sf, false), (rm, (condCode, (false, (rn, rd)))))
+condSelFrom (condSel sf opCsinc rm condCode rn rd) =
+    some ((sf, false), (rm, (condCode, (true, (rn, rd)))))
+condSelFrom (condSel sf opCsinv rm condCode rn rd) =
+    some ((sf, true), (rm, (condCode, (false, (rn, rd)))))
+condSelFrom (condSel sf opCsneg rm condCode rn rd) =
+    some ((sf, true), (rm, (condCode, (true, (rn, rd)))))
+condSelFrom _ = none
+
+unfoldable pub condSelCodec : BitCodec 32 DataProcReg
+condSelCodec = partialIso condSelLayout condSelTo condSelFrom
+
+pub condSelLayout_bijective : Bijective condSelLayout
+unfolding condSelLayout
+condSelLayout_bijective =
+    pair_bijective
+      (pair_bijective widthCodec_bijective
+        (ignoreR_bijective boolCodec_bijective (constCodec_bijective 1 (0 # 1))))
+      (ignoreL_bijective (constCodec_bijective 8 (212 # 8)) (
+        pair_bijective regZrCodec_bijective (
+          pair_bijective (bitsCodec_bijective 4) (
+            ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+              pair_bijective boolCodec_bijective
+                (pair_bijective regZrCodec_bijective regZrCodec_bijective))))))
+
+pub condSelCodec_bijective : Bijective condSelCodec
+unfolding condSelCodec condSelTo condSelFrom
+condSelCodec_bijective = partialIso_bijective condSelLayout_bijective tf
+  where
+    tf : (r : CondSelRaw) (i : DataProcReg) → (condSelTo r ≡ some i) ↔ (condSelFrom i ≡ some r)
+    tf ((_, false), (_, (_, (false, _)))) (condSel _ opCsel _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, false), (_, (_, (true, _)))) (condSel _ opCsinc _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, true), (_, (_, (false, _)))) (condSel _ opCsinv _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, true), (_, (_, (true, _)))) (condSel _ opCsneg _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf ((_, false), (_, (_, (false, _)))) (condSel _ opCsinc _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, false), (_, (_, (false, _)))) (condSel _ opCsinv _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, false), (_, (_, (false, _)))) (condSel _ opCsneg _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, false), (_, (_, (true, _)))) (condSel _ opCsel _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, false), (_, (_, (true, _)))) (condSel _ opCsinv _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, false), (_, (_, (true, _)))) (condSel _ opCsneg _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (false, _)))) (condSel _ opCsel _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (false, _)))) (condSel _ opCsinc _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (false, _)))) (condSel _ opCsneg _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (true, _)))) (condSel _ opCsel _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (true, _)))) (condSel _ opCsinc _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf ((_, true), (_, (_, (true, _)))) (condSel _ opCsinv _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8: `dp_1src` — sf[31] 10[30:29] 11010110[28:21] 00000[20:16] opcode[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev Dp1SrcRaw : Type 0
+Dp1SrcRaw = Width × (Dp1SrcOp × (RegOrZr × RegOrZr))
+
+unfoldable pub dp1SrcLayout : BitCodec 32 Dp1SrcRaw
+dp1SrcLayout = pair (ignoreR widthCodec (constCodec 2 (2 # 2))) (
+    ignoreL (constCodec 8 (214 # 8))
+      (ignoreL (constCodec 5 (0 # 5)) (pair dp1SrcOpCodec (pair regZrCodec regZrCodec))))
+
+unfoldable pub dp1SrcToUnchecked : Dp1SrcRaw → Option DataProcReg
+dp1SrcToUnchecked (sf, (op, (rn, rd))) = some (dp1Src sf op rn rd)
+
+unfoldable pub dp1SrcFromUnchecked : DataProcReg → Option Dp1SrcRaw
+dp1SrcFromUnchecked (dp1Src sf op rn rd) = some (sf, (op, (rn, rd)))
+dp1SrcFromUnchecked _ = none
+
+unfoldable pub dp1SrcIsValid : DataProcReg → Bool
+dp1SrcIsValid (dp1Src sf op _ _) = dp1SrcValid sf op
+dp1SrcIsValid _ = false
+
+unfoldable pub dp1SrcCodec : BitCodec 32 DataProcReg
+dp1SrcCodec = guard dp1SrcIsValid (partialIso dp1SrcLayout dp1SrcToUnchecked dp1SrcFromUnchecked)
+
+pub dp1SrcLayout_bijective : Bijective dp1SrcLayout
+unfolding dp1SrcLayout
+dp1SrcLayout_bijective =
+    pair_bijective (ignoreR_bijective widthCodec_bijective (constCodec_bijective 2 (2 # 2))) (
+      ignoreL_bijective (constCodec_bijective 8 (214 # 8)) (
+        ignoreL_bijective (constCodec_bijective 5 (0 # 5)) (
+          pair_bijective dp1SrcOpCodec_bijective
+            (pair_bijective regZrCodec_bijective regZrCodec_bijective))))
+
+pub dp1SrcCodec_bijective : Bijective dp1SrcCodec
+unfolding dp1SrcCodec dp1SrcToUnchecked dp1SrcFromUnchecked
+dp1SrcCodec_bijective = guard_bijective (partialIso_bijective dp1SrcLayout_bijective tf)
+  where
+    tf : (r : Dp1SrcRaw) (i : DataProcReg)
+        → (dp1SrcToUnchecked r ≡ some i) ↔ (dp1SrcFromUnchecked i ≡ some r)
+    tf _ (dp1Src _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 9a: `dp_2src` (non-CRC32) — sf[31] 00[30:29] 11010110[28:21] Rm[20:16] opcode[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev Dp2SrcRaw : Type 0
+Dp2SrcRaw = Width × (RegOrZr × (Dp2SrcOp × (RegOrZr × RegOrZr)))
+
+unfoldable pub dp2SrcLayout : BitCodec 32 Dp2SrcRaw
+dp2SrcLayout = pair (ignoreR widthCodec (constCodec 2 (0 # 2))) (
+    ignoreL (constCodec 8 (214 # 8))
+      (pair regZrCodec (pair dp2SrcOpCodec (pair regZrCodec regZrCodec))))
+
+unfoldable pub dp2SrcTo : Dp2SrcRaw → Option DataProcReg
+dp2SrcTo (sf, (rm, (op, (rn, rd)))) = some (dp2Src sf op rm rn rd)
+
+unfoldable pub dp2SrcFrom : DataProcReg → Option Dp2SrcRaw
+dp2SrcFrom (dp2Src sf op rm rn rd) = some (sf, (rm, (op, (rn, rd))))
+dp2SrcFrom _ = none
+
+unfoldable pub dp2SrcCodec : BitCodec 32 DataProcReg
+dp2SrcCodec = partialIso dp2SrcLayout dp2SrcTo dp2SrcFrom
+
+pub dp2SrcLayout_bijective : Bijective dp2SrcLayout
+unfolding dp2SrcLayout
+dp2SrcLayout_bijective =
+    pair_bijective (ignoreR_bijective widthCodec_bijective (constCodec_bijective 2 (0 # 2))) (
+      ignoreL_bijective (constCodec_bijective 8 (214 # 8)) (
+        pair_bijective regZrCodec_bijective (
+          pair_bijective dp2SrcOpCodec_bijective
+            (pair_bijective regZrCodec_bijective regZrCodec_bijective))))
+
+pub dp2SrcCodec_bijective : Bijective dp2SrcCodec
+unfolding dp2SrcCodec dp2SrcTo dp2SrcFrom
+dp2SrcCodec_bijective = partialIso_bijective dp2SrcLayout_bijective tf
+  where
+    tf : (r : Dp2SrcRaw) (i : DataProcReg) → (dp2SrcTo r ≡ some i) ↔ (dp2SrcFrom i ≡ some r)
+    tf _ (dp2Src _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 9b: `FEAT_CRC32` (in `dp_2src`) — sf[31] 00[30:29] 11010110[28:21] Rm[20:16] 010[15:13] C[12] sz[11:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev Crc32Raw : Type 0
+Crc32Raw = Width × (RegOrZr × (Bool × (Bits 2 × (RegOrZr × RegOrZr))))
+
+unfoldable pub crc32Layout : BitCodec 32 Crc32Raw
+crc32Layout = pair (ignoreR widthCodec (constCodec 2 (0 # 2))) (
+    ignoreL (constCodec 8 (214 # 8)) (
+      pair regZrCodec (
+        ignoreL (constCodec 3 (2 # 3))
+          (pair boolCodec (pair (bitsCodec 2) (pair regZrCodec regZrCodec))))))
+
+unfoldable pub crc32ToUnchecked : Crc32Raw → Option DataProcReg
+crc32ToUnchecked (sf, (rm, (c, (sz, (rn, rd))))) = some (crc32 sf c sz rm rn rd)
+
+unfoldable pub crc32FromUnchecked : DataProcReg → Option Crc32Raw
+crc32FromUnchecked (crc32 sf c sz rm rn rd) = some (sf, (rm, (c, (sz, (rn, rd)))))
+crc32FromUnchecked _ = none
+
+unfoldable pub crc32IsValid : DataProcReg → Bool
+crc32IsValid (crc32 sf _ sz _ _ _) = crc32Valid sf sz
+crc32IsValid _ = false
+
+unfoldable pub crc32Codec : BitCodec 32 DataProcReg
+crc32Codec = guard crc32IsValid (partialIso crc32Layout crc32ToUnchecked crc32FromUnchecked)
+
+pub crc32Layout_bijective : Bijective crc32Layout
+unfolding crc32Layout
+crc32Layout_bijective =
+    pair_bijective (ignoreR_bijective widthCodec_bijective (constCodec_bijective 2 (0 # 2))) (
+      ignoreL_bijective (constCodec_bijective 8 (214 # 8)) (
+        pair_bijective regZrCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 3 (2 # 3)) (
+            pair_bijective boolCodec_bijective (
+              pair_bijective (bitsCodec_bijective 2)
+                (pair_bijective regZrCodec_bijective regZrCodec_bijective))))))
+
+pub crc32Codec_bijective : Bijective crc32Codec
+unfolding crc32Codec crc32ToUnchecked crc32FromUnchecked
+crc32Codec_bijective = guard_bijective (partialIso_bijective crc32Layout_bijective tf)
+  where
+    tf : (r : Crc32Raw) (i : DataProcReg)
+        → (crc32ToUnchecked r ≡ some i) ↔ (crc32FromUnchecked i ≡ some r)
+    tf _ (crc32 _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (logShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubShift _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExt _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubExtS _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (addSubCarry _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpImm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condCmpReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (condSel _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp1Src _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp2Src _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dp3Src _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 10: `dp_3src` — sf[31] 00[30:29] 11011[28:24] op31[23:21] Rm[20:16] o0[15] Ra[14:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev Dp3SrcRaw : Type 0
+Dp3SrcRaw = Width × (Bits 3 × (RegOrZr × (Bool × (RegOrZr × (RegOrZr × RegOrZr)))))
+
+unfoldable pub dp3SrcLayout : BitCodec 32 Dp3SrcRaw
+dp3SrcLayout = pair (ignoreR widthCodec (constCodec 2 (0 # 2))) (
+    ignoreL (constCodec 5 (27 # 5)) (
+      pair (bitsCodec 3)
+        (pair regZrCodec (pair boolCodec (pair regZrCodec (pair regZrCodec regZrCodec))))))
+
+unfoldable pub dp3SrcOpTo : Bits 3 → Bool → Option Dp3SrcOp
+dp3SrcOpTo op31 o0 = cond (nat_eqb op31.val 0) (some (cond o0 opMsub opMadd)) (
+    cond (nat_eqb op31.val 1) (some (cond o0 opSmsubl opSmaddl)) (
+      cond (nat_eqb op31.val 2) (cond o0 none (some opSmulh)) (
+        cond (nat_eqb op31.val 5) (some (cond o0 opUmsubl opUmaddl))
+          (cond (nat_eqb op31.val 6) (cond o0 none (some opUmulh)) none))))
+
+unfoldable pub dp3SrcOpFrom : Dp3SrcOp → Bits 3 × Bool
+dp3SrcOpFrom opMadd = (0 # 3, false)
+dp3SrcOpFrom opMsub = (0 # 3, true)
+dp3SrcOpFrom opSmaddl = (1 # 3, false)
+dp3SrcOpFrom opSmsubl = (1 # 3, true)
+dp3SrcOpFrom opSmulh = (2 # 3, false)
+dp3SrcOpFrom opUmaddl = (5 # 3, false)
+dp3SrcOpFrom opUmsubl = (5 # 3, true)
+dp3SrcOpFrom opUmulh = (6 # 3, false)
+
+unfoldable pub dp3SrcToUnchecked : Dp3SrcRaw → Option DataProcReg
+dp3SrcToUnchecked (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) = elim (dp3SrcOpTo op31 o0) [
+  | none ↦ none
+  | some op ↦ some (dp3Src sf op rm ra rn rd)
+]
+
+unfoldable pub dp3SrcFromUnchecked : DataProcReg → Option Dp3SrcRaw
+dp3SrcFromUnchecked (dp3Src sf op rm ra rn rd) =
+    let p = dp3SrcOpFrom op in some (sf, (p.0, (rm, (p.1, (ra, (rn, rd))))))
+dp3SrcFromUnchecked _ = none
+
+unfoldable pub dp3SrcIsValid : DataProcReg → Bool
+dp3SrcIsValid (dp3Src sf op _ _ _ _) = dp3SrcValid sf op
+dp3SrcIsValid _ = false
+
+unfoldable pub dp3SrcCodec : BitCodec 32 DataProcReg
+dp3SrcCodec = guard dp3SrcIsValid (partialIso dp3SrcLayout dp3SrcToUnchecked dp3SrcFromUnchecked)
+
+pub dp3SrcLayout_bijective : Bijective dp3SrcLayout
+unfolding dp3SrcLayout
+dp3SrcLayout_bijective =
+    pair_bijective (ignoreR_bijective widthCodec_bijective (constCodec_bijective 2 (0 # 2))) (
+      ignoreL_bijective (constCodec_bijective 5 (27 # 5)) (
+        pair_bijective (bitsCodec_bijective 3) (
+          pair_bijective regZrCodec_bijective (
+            pair_bijective boolCodec_bijective (
+              pair_bijective regZrCodec_bijective
+                (pair_bijective regZrCodec_bijective regZrCodec_bijective))))))
+
+dp3SrcOp_bijective : (op31 : Bits 3) (o0 : Bool) (op : Dp3SrcOp)
+    → (dp3SrcOpTo op31 o0 ≡ some op) ↔ (dp3SrcOpFrom op ≡ (op31, o0))
+unfolding dp3SrcOpTo dp3SrcOpFrom ofNat toNat ◌#◌
+dp3SrcOp_bijective op31 o0 opMadd =
+    (λ h.
+        let hv : op31.val ≡ 0 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ false = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 0 # 3 = sym (cc h) in
+        let hb : o0 ≡ false = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opMsub =
+    (λ h.
+        let hv : op31.val ≡ 0 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ true = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 0 # 3 = sym (cc h) in let hb : o0 ≡ true = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opSmaddl =
+    (λ h.
+        let hv : op31.val ≡ 1 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ false = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 1 # 3 = sym (cc h) in
+        let hb : o0 ≡ false = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opSmsubl =
+    (λ h.
+        let hv : op31.val ≡ 1 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ true = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 1 # 3 = sym (cc h) in let hb : o0 ≡ true = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opSmulh =
+    (λ h.
+        let hv : op31.val ≡ 2 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ false = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 2 # 3 = sym (cc h) in
+        let hb : o0 ≡ false = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opUmaddl =
+    (λ h.
+        let hv : op31.val ≡ 5 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ false = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 5 # 3 = sym (cc h) in
+        let hb : o0 ≡ false = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opUmsubl =
+    (λ h.
+        let hv : op31.val ≡ 5 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ true = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 5 # 3 = sym (cc h) in let hb : o0 ≡ true = sym (cc h) in rw (heq, hb) refl)
+dp3SrcOp_bijective op31 o0 opUmulh =
+    (λ h.
+        let hv : op31.val ≡ 6 = grind (h, toNat_lt op31) in
+        let hb : o0 ≡ false = grind (h, hv) in rw (ext hv, hb) refl,
+      λ h.
+        let heq : op31 ≡ 6 # 3 = sym (cc h) in
+        let hb : o0 ≡ false = sym (cc h) in rw (heq, hb) refl)
+
+pub dp3SrcCodec_bijective : Bijective dp3SrcCodec
+unfolding dp3SrcCodec dp3SrcToUnchecked dp3SrcFromUnchecked
+dp3SrcCodec_bijective = guard_bijective (partialIso_bijective dp3SrcLayout_bijective tf)
+  where
+    tf : (r : Dp3SrcRaw) (i : DataProcReg)
+        → (dp3SrcToUnchecked r ≡ some i) ↔ (dp3SrcFromUnchecked i ≡ some r)
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (dp3Src sf' op' rm' ra' rn' rd') = (fwd, bwd)
+      where
+        fwd :
+            elim (dp3SrcOpTo op31 o0) [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+              ≡ some (dp3Src sf' op' rm' ra' rn' rd')
+            → ◌≡◌ {A = Option Dp3SrcRaw}
+                (some
+                  (sf', ((dp3SrcOpFrom op').0, (rm', ((dp3SrcOpFrom op').1, (ra', (rn', rd')))))))
+                (some (sf, (op31, (rm, (o0, (ra, (rn, rd)))))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (dp3Src sf' op' rm' ra' rn' rd')
+                → o ≡ dp3SrcOpTo op31 o0
+                → ◌≡◌ {A = Option Dp3SrcRaw}
+                    (some (sf', ((dp3SrcOpFrom op').0, (rm', ((dp3SrcOpFrom op').1, (ra', (rn',
+                      rd')))))))
+                    (some (sf, (op31, (rm, (o0, (ra, (rn, rd)))))))}
+              (dp3SrcOpTo op31 o0) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hsf : sf ≡ sf' = cc h' in
+                let hrm : rm ≡ rm' = cc h' in
+                let hra : ra ≡ ra' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrd : rd ≡ rd' = cc h' in
+                let hpair : dp3SrcOpFrom op' ≡ (op31, o0) =
+                  (dp3SrcOp_bijective op31 o0 op').0 (sym heq ∙ ap some hop) in
+                let h0 : (dp3SrcOpFrom op').0 ≡ op31 = ap (λ p. p.0) hpair in
+                let h1 : (dp3SrcOpFrom op').1 ≡ o0 = ap (λ p. p.1) hpair in
+                rw (hsf, h0, hrm, h1, hra, hrn, hrd) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option Dp3SrcRaw}
+              (some (sf', ((dp3SrcOpFrom op').0, (rm', ((dp3SrcOpFrom op').1, (ra', (rn', rd')))))))
+              (some (sf, (op31, (rm, (o0, (ra, (rn, rd)))))))
+            → elim (dp3SrcOpTo op31 o0) [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+              ≡ some (dp3Src sf' op' rm' ra' rn' rd')
+        bwd h =
+            let hsf : sf' ≡ sf = cc h in
+            let h0 : (dp3SrcOpFrom op').0 ≡ op31 = cc h in
+            let hrm : rm' ≡ rm = cc h in
+            let h1 : (dp3SrcOpFrom op').1 ≡ o0 = cc h in
+            let hra : ra' ≡ ra = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrd : rd' ≡ rd = cc h in
+            let hpair : dp3SrcOpFrom op' ≡ (op31, o0) = λ k. (h0 k, h1 k) in
+            let hto : dp3SrcOpTo op31 o0 ≡ some op' = (dp3SrcOp_bijective op31 o0 op').1 hpair in
+            rw (hto, hsf, hrm, hra, hrn, hrd) refl
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (logShift sf' op' inv' sh' imm6' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (logShift sf' op' inv' sh' imm6' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (addSubShift sf' op' s' sh' imm6' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (addSubShift sf' op' s' sh' imm6' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (addSubExt sf' op' ext' imm3' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (addSubExt sf' op' ext' imm3' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (addSubExtS sf' op' ext' imm3' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (addSubExtS sf' op' ext' imm3' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (addSubCarry sf' op' s' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (addSubCarry sf' op' s' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (condCmpImm sf' op' imm5' cond' rn' nzcv') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (condCmpImm sf' op' imm5' cond' rn' nzcv')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (condCmpReg sf' op' rm' cond' rn' nzcv') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (condCmpReg sf' op' rm' cond' rn' nzcv')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (condSel sf' op' rm' cond' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (condSel sf' op' rm' cond' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (dp1Src sf' op' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (dp1Src sf' op' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (dp2Src sf' op' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (dp2Src sf' op' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sf, (op31, (rm, (o0, (ra, (rn, rd)))))) (crc32 sf' c' sz' rm' rn' rd') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (dp3Src sf op rm ra rn rd) ]
+                  ≡ some (crc32 sf' c' sz' rm' rn' rd')
+                → ⊥}
+              (dp3SrcOpTo op31 o0) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level DataProcReg decode / encode dispatch and bijection + tag proofs
+-- =============================================================================
+
+unfoldable pub decodeDataProcReg : DecodeConfig → Bits 32 → Option DataProcReg
+decodeDataProcReg cfg w =
+    let b28 = (bitsAt 28 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    cond (nat_eqb b28 0)
+      (cond (nat_eqb b24 0) (logShiftCodec.dec w)
+        (cond (nat_eqb (bitsAt 21 1 w).val 0) (addSubShiftCodec.dec w) (addSubExtCodec.dec w)))
+      (cond (nat_eqb b24 1) (dp3SrcCodec.dec w)
+        let op2 = (bitsAt 21 3 w).val in
+          cond (nat_ltb op2 4)
+            (cond (nat_eqb op2 0) (addSubCarryCodec.dec w) (
+              cond (nat_eqb op2 2)
+                (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                  (condCmpImmCodec.dec w))
+                none))
+            (cond (nat_eqb op2 4) (condSelCodec.dec w) (
+              cond (nat_eqb op2 6)
+                (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                  cond (nat_eqb (bitsAt 13 3 w).val 2) (cond cfg.crc32 (crc32Codec.dec w) none)
+                    (dp2SrcCodec.dec w)))
+                none)))
+
+unfoldable pub encodeDataProcReg : DecodeConfig → DataProcReg → Option (Bits 32)
+encodeDataProcReg _ (logShift sf op inv sh imm6 rm rn rd) =
+    logShiftCodec.enc (logShift sf op inv sh imm6 rm rn rd)
+encodeDataProcReg _ (addSubShift sf op s sh imm6 rm rn rd) =
+    addSubShiftCodec.enc (addSubShift sf op s sh imm6 rm rn rd)
+encodeDataProcReg _ (addSubExt sf op extTy imm3 rm rn rd) =
+    addSubExtCodec.enc (addSubExt sf op extTy imm3 rm rn rd)
+encodeDataProcReg _ (addSubExtS sf op extTy imm3 rm rn rd) =
+    addSubExtCodec.enc (addSubExtS sf op extTy imm3 rm rn rd)
+encodeDataProcReg _ (addSubCarry sf op s rm rn rd) =
+    addSubCarryCodec.enc (addSubCarry sf op s rm rn rd)
+encodeDataProcReg _ (condCmpReg sf op rm condCode rn nzcv) =
+    condCmpRegCodec.enc (condCmpReg sf op rm condCode rn nzcv)
+encodeDataProcReg _ (condCmpImm sf op imm5 condCode rn nzcv) =
+    condCmpImmCodec.enc (condCmpImm sf op imm5 condCode rn nzcv)
+encodeDataProcReg _ (condSel sf op rm condCode rn rd) =
+    condSelCodec.enc (condSel sf op rm condCode rn rd)
+encodeDataProcReg _ (dp1Src sf op rn rd) = dp1SrcCodec.enc (dp1Src sf op rn rd)
+encodeDataProcReg _ (dp2Src sf op rm rn rd) = dp2SrcCodec.enc (dp2Src sf op rm rn rd)
+encodeDataProcReg cfg (crc32 sf c sz rm rn rd) =
+    cond cfg.crc32 (crc32Codec.enc (crc32 sf c sz rm rn rd)) none
+encodeDataProcReg _ (dp3Src sf op rm ra rn rd) = dp3SrcCodec.enc (dp3Src sf op rm ra rn rd)
+
+-- =============================================================================
+-- Reusable helper lemmas for tag extraction
+-- =============================================================================
+
+partialIso_dec_raw :
+    {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → Option B} {from : B → Option A} {w : Bits n}
+    {b : B}
+    → (partialIso c to from).dec w ≡ some b
+    → (a : A) × (c.dec w ≡ some a)
+unfolding partialIso
+partialIso_dec_raw {c = c} {to = to} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some a ↦ to a ] ≡ some b
+        → o ≡ c.dec w
+        → (a : _) × (c.dec w ≡ some a)}
+      (c.dec w) (λ _ h' _. absurd (cc h')) (λ a _ _ heq. (a, sym heq)) h refl
+
+guard_dec_inner : {n : ℕ} {A : Type 0} {p : A → Bool} {c : BitCodec n A} {w : Bits n} {a : A}
+    → (guard p c).dec w ≡ some a
+    → c.dec w ≡ some a
+unfolding guard
+guard_dec_inner {p = p} {c = c} {w = w} {a = a} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a
+        → o ≡ c.dec w
+        → c.dec w ≡ some a}
+      (c.dec w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases {P = λ b. cond b (some x) none ≡ some a → c.dec w ≡ some a} (p x)
+          (λ _ h''. let eq : x ≡ a = cc h'' in rw (← eq) (sym heq)) (λ _ h''. absurd (cc h'')) h')
+      h refl
+
+-- Extract a `constCodec` match from the left of `ignoreL (constCodec m tag) cLo`.
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {cLo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) cLo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {cLo = cLo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) cLo).dec w
+        → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let d = pair_dec_some {hi = constCodec m tag} {lo = cLo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ b'. cond b' (some tt) none ≡ some p.0 → eqb s tag ≡ b' → s ≡ tag}
+            (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.0 refl in
+        let hb : p.1 ≡ b = cc h' in (htag, rw (← hb) d.1))
+      h refl
+
+-- Extract a `constCodec` match from the right of `ignoreR cHi (constCodec n tag)`.
+ignoreR_const_dec :
+    {m n : ℕ} {A : Type 0} {cHi : BitCodec m A} {tag : Bits n} {w : Bits (m + n)} {a : A}
+    → (ignoreR cHi (constCodec n tag)).dec w ≡ some a
+    → splitLo m n w ≡ tag
+unfolding ignoreR iso constCodec
+ignoreR_const_dec {m} {n} {cHi = cHi} {tag = tag} {w = w} {a = a} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.0 ] ≡ some a
+        → o ≡ (pair cHi (constCodec n tag)).dec w
+        → splitLo m n w ≡ tag}
+      ((pair cHi (constCodec n tag)).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ _ heq.
+        let d = pair_dec_some {hi = cHi} {lo = constCodec n tag} (sym heq) in
+        let s = splitLo m n w in
+        by_cases {P = λ b'. cond b' (some tt) none ≡ some p.1 → eqb s tag ≡ b' → s ≡ tag}
+          (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.1 refl)
+      h refl
+
+-- Arithmetic tag projections from fixed bit slices of `w : Bits 32`.
+tag24_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 5 (shift_right w.val 24) ≡ ofNat 5 k
+    → ((bitsAt 25 4 w).val ≡ (k / 2) % 16)
+      × ((bitsAt 28 1 w).val ≡ (k / 16) % 2)
+      × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag24_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 24 % 32 ≡ k % 32 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h28 : shift_right w.val 28 ≡ w.val / 268435456 = shift_right-div w.val 28 in
+    (rw h25 (grind (hv, h24)), rw h28 (grind (hv, h24)), rw h24 (grind hv))
+
+tag21_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 8 (shift_right w.val 21) ≡ ofNat 8 k
+    → ((bitsAt 25 4 w).val ≡ (k / 16) % 16)
+      × ((bitsAt 28 1 w).val ≡ (k / 128) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 8) % 2)
+      × ((bitsAt 21 3 w).val ≡ k % 8)
+      × ((bitsAt 21 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag21_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 21 % 256 ≡ k % 256 = ap toNat h in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h28 : shift_right w.val 28 ≡ w.val / 268435456 = shift_right-div w.val 28 in
+    (rw h25 (grind (hv, h21)), rw h28 (grind (hv, h21)), rw h24 (grind (hv, h21)),
+      rw h21 (grind hv), rw h21 (grind hv))
+
+tag_top29_to_b30 : {w : Bits 32} {k : ℕ}
+    → splitLo 1 2 (splitHi 3 29 w) ≡ ofNat 2 k
+    → (bitsAt 30 1 w).val ≡ (k / 2) % 2
+unfolding bitsAt splitLo splitHi ofNat toNat
+tag_top29_to_b30 {w = w} {k = k} h =
+    let hv : shift_right w.val 29 % 4 ≡ k % 4 = ap toNat h in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let h30 : shift_right w.val 30 ≡ w.val / 1073741824 = shift_right-div w.val 30 in
+    rw h30 (grind (hv, h29))
+
+-- Per-class tag extraction lemmas from decoded words.
+pub logShift_tag : {w : Bits 32} {i : DataProcReg}
+    → logShiftCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 5) × ((bitsAt 28 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding logShiftCodec logShiftLayout ◌#◌
+logShift_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = logShiftLayout} (guard_dec_inner h) in
+    tag24_to_fields {k = 10} (pair_ignoreL_const_tag {hi = 3} {mid = 5} {lo = 24} raw.1)
+
+pub addSubShift_tag : {w : Bits 32} {i : DataProcReg}
+    → addSubShiftCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 5)
+      × ((bitsAt 28 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding addSubShiftCodec addSubShiftLayout ◌#◌
+addSubShift_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = addSubShiftLayout} (guard_dec_inner h) in
+    let d1 = pair_dec_some raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let f24 = tag24_to_fields {k = 11} (sym (bitsAt_of_split 3 5 24 w) ∙ d2.0) in
+    let h21lo : ofNat 1 (shift_right (splitLo 5 24 (splitLo 3 29 w)).val 21) ≡ 0 # 1 =
+      pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hb21 : (bitsAt 21 1 w).val ≡ 0 =
+      let hv = ap toNat h21lo in
+      let hsh1 : shift_right (w.val % 536870912 % 16777216) 21
+          ≡ w.val % 536870912 % 16777216 / 2097152 =
+        shift_right-div (w.val % 536870912 % 16777216) 21 in
+      let hsh2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+      unfold bitsAt splitLo ofNat toNat ◌#◌ in rw hsh2 (grind (hv, hsh1)) in
+    (f24.0, f24.1, f24.2, hb21)
+
+pub addSubExt_tag : {w : Bits 32} {i : DataProcReg}
+    → addSubExtCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 5)
+      × ((bitsAt 28 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 1)
+unfolding addSubExtCodec addSubExtLayout ◌#◌
+addSubExt_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = addSubExtLayout} (guard_dec_inner h) in
+    let f = tag21_to_fields {k = 89} (pair_ignoreL_const_tag {hi = 3} {mid = 8} {lo = 21} raw.1) in
+    (f.0, f.1, f.2, f.4)
+
+pub addSubCarry_tag : {w : Bits 32} {i : DataProcReg}
+    → addSubCarryCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 0)
+unfolding addSubCarryCodec addSubCarryLayout ◌#◌
+addSubCarry_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = addSubCarryLayout} h in
+    let f = tag21_to_fields {k = 208} (pair_ignoreL_const_tag {hi = 3} {mid = 8} {lo = 21} raw.1) in
+    (f.0, f.1, f.2, f.3)
+
+pub condCmpReg_tag : {w : Bits 32} {i : DataProcReg}
+    → condCmpRegCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 2)
+      × ((bitsAt 11 1 w).val ≡ 0)
+unfolding condCmpRegCodec condCmpRegLayout ◌#◌
+condCmpReg_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = condCmpRegLayout} h in
+    let d1 = pair_dec_some raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let f = tag21_to_fields {k = 210} (sym (bitsAt_of_split 3 8 21 w) ∙ d2.0) in
+    let h10lo : ofNat 2 (shift_right (splitLo 8 21 (splitLo 3 29 w)).val 10) ≡ 0 # 2 =
+      pair_ignoreL_const_tag {hi = 9} {mid = 2} {lo = 10} d2.1 in
+    let hb11 : (bitsAt 11 1 w).val ≡ 0 =
+      let hv = ap toNat h10lo in
+      let hsh1 : shift_right (w.val % 536870912 % 2097152) 10 ≡ w.val % 536870912 % 2097152 / 1024 =
+        shift_right-div (w.val % 536870912 % 2097152) 10 in
+      let hsh2 : shift_right w.val 11 ≡ w.val / 2048 = shift_right-div w.val 11 in
+      unfold bitsAt splitLo ofNat toNat ◌#◌ in rw hsh2 (grind (hv, hsh1)) in
+    (f.0, f.1, f.2, f.3, hb11)
+
+pub condCmpImm_tag : {w : Bits 32} {i : DataProcReg}
+    → condCmpImmCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 2)
+      × ((bitsAt 11 1 w).val ≡ 1)
+unfolding condCmpImmCodec condCmpImmLayout ◌#◌
+condCmpImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = condCmpImmLayout} h in
+    let d1 = pair_dec_some raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let f = tag21_to_fields {k = 210} (sym (bitsAt_of_split 3 8 21 w) ∙ d2.0) in
+    let h10lo : ofNat 2 (shift_right (splitLo 8 21 (splitLo 3 29 w)).val 10) ≡ 2 # 2 =
+      pair_ignoreL_const_tag {hi = 9} {mid = 2} {lo = 10} d2.1 in
+    let hb11 : (bitsAt 11 1 w).val ≡ 1 =
+      let hv = ap toNat h10lo in
+      let hsh1 : shift_right (w.val % 536870912 % 2097152) 10 ≡ w.val % 536870912 % 2097152 / 1024 =
+        shift_right-div (w.val % 536870912 % 2097152) 10 in
+      let hsh2 : shift_right w.val 11 ≡ w.val / 2048 = shift_right-div w.val 11 in
+      unfold bitsAt splitLo ofNat toNat ◌#◌ in rw hsh2 (grind (hv, hsh1)) in
+    (f.0, f.1, f.2, f.3, hb11)
+
+pub condSel_tag : {w : Bits 32} {i : DataProcReg}
+    → condSelCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 4)
+unfolding condSelCodec condSelLayout ◌#◌
+condSel_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = condSelLayout} h in
+    let f = tag21_to_fields {k = 212} (pair_ignoreL_const_tag {hi = 3} {mid = 8} {lo = 21} raw.1) in
+    (f.0, f.1, f.2, f.3)
+
+pub dp1Src_tag : {w : Bits 32} {i : DataProcReg}
+    → dp1SrcCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 6)
+      × ((bitsAt 30 1 w).val ≡ 1)
+unfolding dp1SrcCodec dp1SrcLayout ◌#◌
+dp1Src_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = dp1SrcLayout} (guard_dec_inner h) in
+    let d1 = pair_dec_some raw.1 in
+    let hb30 = tag_top29_to_b30 {k = 2} (ignoreR_const_dec d1.0) in
+    let f = tag21_to_fields {k = 214} (pair_ignoreL_const_tag {hi = 3} {mid = 8} {lo = 21} raw.1) in
+    (f.0, f.1, f.2, f.3, hb30)
+
+pub dp2Src_tag : {w : Bits 32} {i : DataProcReg}
+    → dp2SrcCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 6)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × (nat_eqb (bitsAt 13 3 w).val 2 ≡ false)
+unfolding dp2SrcCodec dp2SrcLayout ◌#◌
+dp2Src_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = dp2SrcLayout} h in
+    let d1 = pair_dec_some raw.1 in
+    let hb30 = tag_top29_to_b30 {k = 0} (ignoreR_const_dec d1.0) in
+    let d2 = ignoreL_const_dec d1.1 in
+    let f = tag21_to_fields {k = 214} (sym (bitsAt_of_split 3 8 21 w) ∙ d2.0) in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let opBits = splitHi 6 10 (splitLo 5 16 (splitLo 8 21 (splitLo 3 29 w))) in
+    let hop : dp2SrcOpCodec.dec opBits ≡ some raw.0.1.1.0 = d4.0 in
+    let hne2 : nat_eqb (bitsAt 13 3 w).val 2 ≡ false =
+      let hlt12 : opBits.val < 12 =
+        unfold dp2SrcOpCodec partialIso bitsCodec dp2SrcOpTo in grind (hop, toNat_lt opBits) in
+      let hsh1 : shift_right (w.val % 536870912 % 2097152 % 65536) 10
+          ≡ w.val % 536870912 % 2097152 % 65536 / 1024 =
+        shift_right-div (w.val % 536870912 % 2097152 % 65536) 10 in
+      let hsh2 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+      unfold bitsAt splitHi splitLo ofNat toNat in rw hsh2 (grind (hlt12, hsh1)) in
+    (f.0, f.1, f.2, f.3, hb30, hne2)
+
+pub crc32_tag : {w : Bits 32} {i : DataProcReg}
+    → crc32Codec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13)
+      × ((bitsAt 28 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 3 w).val ≡ 6)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 13 3 w).val ≡ 2)
+unfolding crc32Codec crc32Layout ◌#◌
+crc32_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = crc32Layout} (guard_dec_inner h) in
+    let d1 = pair_dec_some raw.1 in
+    let hb30 = tag_top29_to_b30 {k = 0} (ignoreR_const_dec d1.0) in
+    let d2 = ignoreL_const_dec d1.1 in
+    let f = tag21_to_fields {k = 214} (sym (bitsAt_of_split 3 8 21 w) ∙ d2.0) in
+    let h13lo : ofNat 3 (shift_right (splitLo 8 21 (splitLo 3 29 w)).val 13) ≡ 2 # 3 =
+      pair_ignoreL_const_tag {hi = 5} {mid = 3} {lo = 13} d2.1 in
+    let h13 : (bitsAt 13 3 w).val ≡ 2 =
+      let hv = ap toNat h13lo in
+      let hsh1 : shift_right (w.val % 536870912 % 2097152) 13 ≡ w.val % 536870912 % 2097152 / 8192 =
+        shift_right-div (w.val % 536870912 % 2097152) 13 in
+      let hsh2 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+      unfold bitsAt splitLo ofNat toNat ◌#◌ in rw hsh2 (grind (hv, hsh1)) in
+    (f.0, f.1, f.2, f.3, hb30, h13)
+
+pub dp3Src_tag : {w : Bits 32} {i : DataProcReg}
+    → dp3SrcCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 13) × ((bitsAt 28 1 w).val ≡ 1) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding dp3SrcCodec dp3SrcLayout ◌#◌
+dp3Src_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = dp3SrcLayout} (guard_dec_inner h) in
+    tag24_to_fields {k = 27} (pair_ignoreL_const_tag {hi = 3} {mid = 5} {lo = 24} raw.1)
+
+-- =============================================================================
+-- Per-class `.enc` agreement with group `encodeDataProcReg`
+-- =============================================================================
+
+logShift_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → logShiftCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg logShiftCodec guard logShiftIsValid
+logShift_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = h
+logShift_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+logShift_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+addSubShift_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → addSubShiftCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg addSubShiftCodec guard addSubShiftIsValid
+addSubShift_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = h
+addSubShift_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+addSubShift_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+addSubExt_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → addSubExtCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg addSubExtCodec guard addSubExtIsValid
+addSubExt_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = h
+addSubExt_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = h
+addSubExt_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+addSubExt_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+addSubCarry_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → addSubCarryCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg addSubCarryCodec partialIso addSubCarryFrom
+addSubCarry_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = h
+addSubCarry_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+addSubCarry_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+condCmpReg_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → condCmpRegCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg condCmpRegCodec partialIso condCmpRegFrom
+condCmpReg_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = h
+condCmpReg_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpReg_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+condCmpImm_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → condCmpImmCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg condCmpImmCodec partialIso condCmpImmFrom
+condCmpImm_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = h
+condCmpImm_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+condCmpImm_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+condSel_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → condSelCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg condSelCodec partialIso condSelFrom
+condSel_enc_eq _ (condSel _ _ _ _ _ _) _ h = h
+condSel_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+condSel_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+dp1Src_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → dp1SrcCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg dp1SrcCodec guard dp1SrcIsValid
+dp1Src_enc_eq _ (dp1Src _ _ _ _) _ h = h
+dp1Src_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+dp1Src_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+dp2Src_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → dp2SrcCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg dp2SrcCodec partialIso dp2SrcFrom
+dp2Src_enc_eq _ (dp2Src _ _ _ _ _) _ h = h
+dp2Src_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+dp2Src_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = absurd (cc h)
+
+crc32_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → cfg.crc32 ≡ true
+    → crc32Codec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg crc32Codec guard crc32IsValid
+crc32_enc_eq _ (crc32 _ _ _ _ _ _) _ hcrc h = rw hcrc h
+crc32_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (addSubCarry _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (condCmpImm _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (condCmpReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (condSel _ _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (dp1Src _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (dp2Src _ _ _ _ _) _ _ h = absurd (cc h)
+crc32_enc_eq _ (dp3Src _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+dp3Src_enc_eq : (cfg : DecodeConfig) (i : DataProcReg) (w : Bits 32)
+    → dp3SrcCodec.enc i ≡ some w
+    → encodeDataProcReg cfg i ≡ some w
+unfolding encodeDataProcReg dp3SrcCodec guard dp3SrcIsValid
+dp3Src_enc_eq _ (dp3Src _ _ _ _ _ _) _ h = h
+dp3Src_enc_eq _ (logShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (addSubShift _ _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (addSubExt _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (addSubExtS _ _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (addSubCarry _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (condCmpImm _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (condCmpReg _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (condSel _ _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (dp1Src _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (dp2Src _ _ _ _ _) _ h = absurd (cc h)
+dp3Src_enc_eq _ (crc32 _ _ _ _ _ _) _ h = absurd (cc h)
+
+-- =============================================================================
+-- Group-level bijection and feature monotonicity for DataProcReg + FEAT_CRC32
+-- =============================================================================
+
+pub decodeDataProcReg_encodes : (cfg : DecodeConfig) (w : Bits 32) (d : DataProcReg)
+    → decodeDataProcReg cfg w ≡ some d
+    → encodeDataProcReg cfg d ≡ some w
+unfolding decodeDataProcReg
+decodeDataProcReg_encodes cfg w d h =
+    let b28 = (bitsAt 28 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let op2 = (bitsAt 21 3 w).val in
+    by_cases
+      {P = λ c28.
+        cond c28
+            (cond (nat_eqb b24 0) (logShiftCodec.dec w) (
+              cond (nat_eqb (bitsAt 21 1 w).val 0) (addSubShiftCodec.dec w) (addSubExtCodec.dec w)))
+            (cond (nat_eqb b24 1) (dp3SrcCodec.dec w) (
+              cond (nat_ltb op2 4)
+                (cond (nat_eqb op2 0) (addSubCarryCodec.dec w) (
+                  cond (nat_eqb op2 2)
+                    (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                      (condCmpImmCodec.dec w))
+                    none))
+                (cond (nat_eqb op2 4) (condSelCodec.dec w) (
+                  cond (nat_eqb op2 6)
+                    (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                      cond (nat_eqb (bitsAt 13 3 w).val 2) (cond cfg.crc32 (crc32Codec.dec w) none)
+                        (dp2SrcCodec.dec w)))
+                    none))))
+          ≡ some d
+        → encodeDataProcReg cfg d ≡ some w}
+      (nat_eqb b28 0)
+      (λ _ h28.
+        by_cases
+          {P = λ c24.
+            cond c24 (logShiftCodec.dec w) (
+                cond (nat_eqb (bitsAt 21 1 w).val 0) (addSubShiftCodec.dec w)
+                  (addSubExtCodec.dec w))
+              ≡ some d
+            → encodeDataProcReg cfg d ≡ some w}
+          (nat_eqb b24 0) (λ _ h'. logShift_enc_eq cfg d w ((logShiftCodec_bijective w d).0 h'))
+          (λ _ h24.
+            by_cases
+              {P = λ c21.
+                cond c21 (addSubShiftCodec.dec w) (addSubExtCodec.dec w) ≡ some d
+                → encodeDataProcReg cfg d ≡ some w}
+              (nat_eqb (bitsAt 21 1 w).val 0)
+              (λ _ h'. addSubShift_enc_eq cfg d w ((addSubShiftCodec_bijective w d).0 h'))
+              (λ _ h'. addSubExt_enc_eq cfg d w ((addSubExtCodec_bijective w d).0 h')) h24)
+          h28)
+      (λ _ h28.
+        by_cases
+          {P = λ c24.
+            cond c24 (dp3SrcCodec.dec w) (
+                cond (nat_ltb op2 4)
+                  (cond (nat_eqb op2 0) (addSubCarryCodec.dec w) (
+                    cond (nat_eqb op2 2)
+                      (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                        (condCmpImmCodec.dec w))
+                      none))
+                  (cond (nat_eqb op2 4) (condSelCodec.dec w) (
+                    cond (nat_eqb op2 6)
+                      (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                        cond (nat_eqb (bitsAt 13 3 w).val 2)
+                          (cond cfg.crc32 (crc32Codec.dec w) none) (dp2SrcCodec.dec w)))
+                      none)))
+              ≡ some d
+            → encodeDataProcReg cfg d ≡ some w}
+          (nat_eqb b24 1) (λ _ h'. dp3Src_enc_eq cfg d w ((dp3SrcCodec_bijective w d).0 h'))
+          (λ _ h24.
+            by_cases
+              {P = λ c4.
+                cond c4
+                    (cond (nat_eqb op2 0) (addSubCarryCodec.dec w) (
+                      cond (nat_eqb op2 2)
+                        (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                          (condCmpImmCodec.dec w))
+                        none))
+                    (cond (nat_eqb op2 4) (condSelCodec.dec w) (
+                      cond (nat_eqb op2 6)
+                        (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                          cond (nat_eqb (bitsAt 13 3 w).val 2)
+                            (cond cfg.crc32 (crc32Codec.dec w) none) (dp2SrcCodec.dec w)))
+                        none))
+                  ≡ some d
+                → encodeDataProcReg cfg d ≡ some w}
+              (nat_ltb op2 4)
+              (λ _ h4.
+                by_cases
+                  {P = λ c0.
+                    cond c0 (addSubCarryCodec.dec w) (
+                        cond (nat_eqb op2 2)
+                          (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                            (condCmpImmCodec.dec w))
+                          none)
+                      ≡ some d
+                    → encodeDataProcReg cfg d ≡ some w}
+                  (nat_eqb op2 0)
+                  (λ _ h'. addSubCarry_enc_eq cfg d w ((addSubCarryCodec_bijective w d).0 h'))
+                  (λ _ h0.
+                    by_cases
+                      {P = λ c2.
+                        cond c2
+                            (cond (nat_eqb (bitsAt 11 1 w).val 0) (condCmpRegCodec.dec w)
+                              (condCmpImmCodec.dec w))
+                            none
+                          ≡ some d
+                        → encodeDataProcReg cfg d ≡ some w}
+                      (nat_eqb op2 2)
+                      (λ _ h2.
+                        by_cases
+                          {P = λ c11.
+                            cond c11 (condCmpRegCodec.dec w) (condCmpImmCodec.dec w) ≡ some d
+                            → encodeDataProcReg cfg d ≡ some w}
+                          (nat_eqb (bitsAt 11 1 w).val 0)
+                          (λ _ h'. condCmpReg_enc_eq cfg d w ((condCmpRegCodec_bijective w d).0 h'))
+                          (λ _ h'. condCmpImm_enc_eq cfg d w ((condCmpImmCodec_bijective w d).0 h'))
+                          h2)
+                      (λ _ h'. absurd (cc h')) h0)
+                  h4)
+              (λ _ h4.
+                by_cases
+                  {P = λ c4'.
+                    cond c4' (condSelCodec.dec w) (
+                        cond (nat_eqb op2 6)
+                          (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                            cond (nat_eqb (bitsAt 13 3 w).val 2)
+                              (cond cfg.crc32 (crc32Codec.dec w) none) (dp2SrcCodec.dec w)))
+                          none)
+                      ≡ some d
+                    → encodeDataProcReg cfg d ≡ some w}
+                  (nat_eqb op2 4)
+                  (λ _ h'. condSel_enc_eq cfg d w ((condSelCodec_bijective w d).0 h'))
+                  (λ _ h4'.
+                    by_cases
+                      {P = λ c6.
+                        cond c6
+                            (cond (nat_eqb (bitsAt 30 1 w).val 1) (dp1SrcCodec.dec w) (
+                              cond (nat_eqb (bitsAt 13 3 w).val 2)
+                                (cond cfg.crc32 (crc32Codec.dec w) none) (dp2SrcCodec.dec w)))
+                            none
+                          ≡ some d
+                        → encodeDataProcReg cfg d ≡ some w}
+                      (nat_eqb op2 6)
+                      (λ _ h6.
+                        by_cases
+                          {P = λ c30.
+                            cond c30 (dp1SrcCodec.dec w) (
+                                cond (nat_eqb (bitsAt 13 3 w).val 2)
+                                  (cond cfg.crc32 (crc32Codec.dec w) none) (dp2SrcCodec.dec w))
+                              ≡ some d
+                            → encodeDataProcReg cfg d ≡ some w}
+                          (nat_eqb (bitsAt 30 1 w).val 1)
+                          (λ _ h'. dp1Src_enc_eq cfg d w ((dp1SrcCodec_bijective w d).0 h'))
+                          (λ _ h30.
+                            by_cases
+                              {P = λ c13.
+                                cond c13 (cond cfg.crc32 (crc32Codec.dec w) none)
+                                    (dp2SrcCodec.dec w)
+                                  ≡ some d
+                                → encodeDataProcReg cfg d ≡ some w}
+                              (nat_eqb (bitsAt 13 3 w).val 2)
+                              (λ _ h13.
+                                by_cases
+                                  {P = λ bc.
+                                    cond bc (crc32Codec.dec w) none ≡ some d
+                                    → cfg.crc32 ≡ bc
+                                    → encodeDataProcReg cfg d ≡ some w}
+                                  cfg.crc32
+                                  (λ _ h' hcrc.
+                                    crc32_enc_eq cfg d w hcrc ((crc32Codec_bijective w d).0 h'))
+                                  (λ _ h' _. absurd (cc h')) h13 refl)
+                              (λ _ h'. dp2Src_enc_eq cfg d w ((dp2SrcCodec_bijective w d).0 h'))
+                              h30)
+                          h6)
+                      (λ _ h'. absurd (cc h')) h4')
+                  h4)
+              h24)
+          h28)
+      h
+
+pub encodeDataProcReg_decodes : (cfg : DecodeConfig) (d : DataProcReg) (w : Bits 32)
+    → encodeDataProcReg cfg d ≡ some w
+    → (decodeDataProcReg cfg w ≡ some d) × ((bitsAt 25 4 w).val ≡ 5 ⊎ (bitsAt 25 4 w).val ≡ 13)
+unfolding decodeDataProcReg encodeDataProcReg
+encodeDataProcReg_decodes cfg (logShift sf op inv sh imm6 rm rn rd) w h =
+    let d = logShift sf op inv sh imm6 rm rn rd in
+    let hd : logShiftCodec.dec w ≡ some d = (logShiftCodec_bijective w d).1 h in
+    let tg = logShift_tag hd in (rw (tg.1, tg.2) hd, inl tg.0)
+encodeDataProcReg_decodes cfg (addSubShift sf op s sh imm6 rm rn rd) w h =
+    let d = addSubShift sf op s sh imm6 rm rn rd in
+    let hd : addSubShiftCodec.dec w ≡ some d = (addSubShiftCodec_bijective w d).1 h in
+    let tg = addSubShift_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodeDataProcReg_decodes cfg (addSubExt sf op extTy imm3 rm rn rd) w h =
+    let d = addSubExt sf op extTy imm3 rm rn rd in
+    let hd : addSubExtCodec.dec w ≡ some d = (addSubExtCodec_bijective w d).1 h in
+    let tg = addSubExt_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodeDataProcReg_decodes cfg (addSubExtS sf op extTy imm3 rm rn rd) w h =
+    let d = addSubExtS sf op extTy imm3 rm rn rd in
+    let hd : addSubExtCodec.dec w ≡ some d = (addSubExtCodec_bijective w d).1 h in
+    let tg = addSubExt_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodeDataProcReg_decodes cfg (addSubCarry sf op s rm rn rd) w h =
+    let d = addSubCarry sf op s rm rn rd in
+    let hd : addSubCarryCodec.dec w ≡ some d = (addSubCarryCodec_bijective w d).1 h in
+    let tg = addSubCarry_tag hd in (rw (tg.1, tg.2, tg.3) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (condCmpReg sf op rm condCode rn nzcv) w h =
+    let d = condCmpReg sf op rm condCode rn nzcv in
+    let hd : condCmpRegCodec.dec w ≡ some d = (condCmpRegCodec_bijective w d).1 h in
+    let tg = condCmpReg_tag hd in (rw (tg.1, tg.2, tg.3, tg.4) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (condCmpImm sf op imm5 condCode rn nzcv) w h =
+    let d = condCmpImm sf op imm5 condCode rn nzcv in
+    let hd : condCmpImmCodec.dec w ≡ some d = (condCmpImmCodec_bijective w d).1 h in
+    let tg = condCmpImm_tag hd in (rw (tg.1, tg.2, tg.3, tg.4) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (condSel sf op rm condCode rn rd) w h =
+    let d = condSel sf op rm condCode rn rd in
+    let hd : condSelCodec.dec w ≡ some d = (condSelCodec_bijective w d).1 h in
+    let tg = condSel_tag hd in (rw (tg.1, tg.2, tg.3) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (dp1Src sf op rn rd) w h =
+    let d = dp1Src sf op rn rd in
+    let hd : dp1SrcCodec.dec w ≡ some d = (dp1SrcCodec_bijective w d).1 h in
+    let tg = dp1Src_tag hd in (rw (tg.1, tg.2, tg.3, tg.4) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (dp2Src sf op rm rn rd) w h =
+    let d = dp2Src sf op rm rn rd in
+    let hd : dp2SrcCodec.dec w ≡ some d = (dp2SrcCodec_bijective w d).1 h in
+    let tg = dp2Src_tag hd in (rw (tg.1, tg.2, tg.3, tg.4, tg.5) hd, inr tg.0)
+encodeDataProcReg_decodes cfg (crc32 sf c sz rm rn rd) w h =
+    let d = crc32 sf c sz rm rn rd in
+    by_cases
+      {P = λ bc.
+        cond bc (crc32Codec.enc d) none ≡ some w
+        → cfg.crc32 ≡ bc
+        → (decodeDataProcReg cfg w ≡ some d) × ((bitsAt 25 4 w).val ≡ 5 ⊎ (bitsAt 25 4 w).val ≡ 13)}
+      cfg.crc32
+      (λ _ h' hcrc.
+        let hd : crc32Codec.dec w ≡ some d = (crc32Codec_bijective w d).1 h' in
+        let tg = crc32_tag hd in (rw (tg.1, tg.2, tg.3, tg.4, tg.5, hcrc) hd, inr tg.0))
+      (λ _ h' _. absurd (cc h')) h refl
+encodeDataProcReg_decodes cfg (dp3Src sf op rm ra rn rd) w h =
+    let d = dp3Src sf op rm ra rn rd in
+    let hd : dp3SrcCodec.dec w ≡ some d = (dp3SrcCodec_bijective w d).1 h in
+    let tg = dp3Src_tag hd in (rw (tg.1, tg.2) hd, inr tg.0)
+
+-- Feature monotonicity for DataProcReg including FEAT_CRC32 gating.
+pub encodeDataProcReg_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (d : DataProcReg) (w : Bits 32) → encodeDataProcReg c₁ d ≡ some w
+    → encodeDataProcReg c₂ d ≡ some w
+unfolding encodeDataProcReg DecodeConfig-has
+encodeDataProcReg_extends _ (logShift _ _ _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (addSubShift _ _ _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (addSubExt _ _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (addSubExtS _ _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (addSubCarry _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (condCmpImm _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (condCmpReg _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (condSel _ _ _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (dp1Src _ _ _ _) _ h = h
+encodeDataProcReg_extends _ (dp2Src _ _ _ _ _) _ h = h
+encodeDataProcReg_extends {c₁ = c₁} {c₂ = c₂} extCfg (crc32 sf c sz rm rn rd) w h =
+    let d = crc32 sf c sz rm rn rd in
+    by_cases
+      {P = λ bc.
+        cond bc (crc32Codec.enc d) none ≡ some w
+        → c₁.crc32 ≡ bc
+        → cond c₂.crc32 (crc32Codec.enc d) none ≡ some w}
+      c₁.crc32 (λ _ h' hc1. let hc2 : c₂.crc32 ≡ true = extCfg featCrc32 hc1 in rw hc2 h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeDataProcReg_extends _ (dp3Src _ _ _ _ _ _) _ h = h

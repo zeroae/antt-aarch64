@@ -1,0 +1,190 @@
+-- ARMv8.2-A EL0 execution semantics for all 10 DataProcReg Encoding Classes
+-- (with FEAT_CRC32 delegated to AArch64.Insn.Crc32).
+
+from AArch64.Base.Bits use Bits, mod64, ofNat64, trunc64
+from AArch64.Base.Size use Width, w32, w64, widthBits
+from AArch64.Insn.Alu use
+    addWithCarry, asrW, bitNotW, clsW, clzW, evalAddSub, extendReg, lslW, lsrW, nzcvLogical, ofNatW,
+    rbitW, rev16W, rev32W, rev64W, rorW, sdivW, sext32To64, shiftReg, smulh64, truncW, umulh64,
+    widthMod
+from AArch64.Insn.Crc32 use execCrc32
+from AArch64.Insn.Sem use
+    Sem, checkCond, readFlags, readRegSp, readRegZr, sval, writeFlags, writeRegSp, writeRegZr,
+    ◌>>=◌, ◌>>◌
+from AArch64.State.Flags use Flags-ofBits4
+from AArch64.State.RegFile use joinView
+from AArch64.Syntax.Instr use
+    AddSubOp, CondSelOp, DataProcReg, Dp1SrcOp, Dp2SrcOp, Dp3SrcOp, LogShiftOp, addSubCarry,
+    addSubExt, addSubExtS, addSubShift, condCmpImm, condCmpReg, condSel, crc32, dp1Src, dp2Src,
+    dp3Src, logSAnd, logSAnds, logSEor, logSOrr, logShift, opAdd, opAsrv, opCls, opClz, opCsel,
+    opCsinc, opCsinv, opCsneg, opLslv, opLsrv, opMadd, opMsub, opRbit, opRev16, opRev32, opRev64,
+    opRorv, opSdiv, opSmaddl, opSmsubl, opSmulh, opSub, opUdiv, opUmaddl, opUmsubl, opUmulh
+from AArch64.Syntax.Operand use ExtendType, RegOrSp, RegOrZr, ShiftType
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond
+
+-- Class 1: `addsub_shift` (`ADD`, `ADDS`, `SUB`, `SUBS` shifted register).
+unfoldable pub execAddSubShift :
+    Width → AddSubOp → Bool → ShiftType → Bits 6 → RegOrZr → RegOrZr → RegOrZr → Sem (Unit {0})
+execAddSubShift sf op setFlags sh imm6 rm rn rd = readRegZr sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2.
+    let shifted = ofNatW sf (shiftReg sf sh op2.0.val imm6.val) in
+    let p = evalAddSub sf op op1.0 shifted in
+    let v = joinView op1.1 op2.1 in
+    cond setFlags (writeFlags (sval p.1 v) >> writeRegZr sf rd.code (sval p.0 v))
+      (writeRegZr sf rd.code (sval p.0 v))
+
+-- Class 2: `addsub_ext` (`ADD`, `ADDS`, `SUB`, `SUBS` extended register).
+unfoldable pub execAddSubExt :
+    Width → AddSubOp → ExtendType → Bits 3 → RegOrZr → RegOrSp → RegOrSp → Sem (Unit {0})
+execAddSubExt sf op extTy imm3 rm rn rd = readRegSp sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2.
+    let extVal = ofNatW sf (extendReg sf extTy op2.0.val imm3.val) in
+    let p = evalAddSub sf op op1.0 extVal in writeRegSp sf rd.code (sval p.0 (joinView op1.1 op2.1))
+
+unfoldable pub execAddSubExtS :
+    Width → AddSubOp → ExtendType → Bits 3 → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execAddSubExtS sf op extTy imm3 rm rn rd = readRegSp sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2.
+    let extVal = ofNatW sf (extendReg sf extTy op2.0.val imm3.val) in
+    let p = evalAddSub sf op op1.0 extVal in
+    let v = joinView op1.1 op2.1 in writeFlags (sval p.1 v) >> writeRegZr sf rd.code (sval p.0 v)
+
+-- Class 3: `addsub_carry` (`ADC`, `ADCS`, `SBC`, `SBCS` with ARM inverted borrow).
+unfoldable pub execAddSubCarry :
+    Width → AddSubOp → Bool → RegOrZr → RegOrZr → RegOrZr → Sem (Unit {0})
+execAddSubCarry sf op setFlags rm rn rd = readRegZr sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2. readFlags >>= λ fl.
+    let rhs : Bits 64 = elim op [ opAdd ↦ op2.0 | opSub ↦ ofNatW sf (bitNotW sf op2.0.val) ] in
+    let p = addWithCarry sf op1.0 rhs fl.0.c in
+    let v = joinView (joinView op1.1 op2.1) fl.1 in
+    cond setFlags (writeFlags (sval p.1 v) >> writeRegZr sf rd.code (sval p.0 v))
+      (writeRegZr sf rd.code (sval p.0 v))
+
+-- Class 4: `log_shift` (`AND`, `BIC`, `ORR`, `ORN`, `EOR`, `EON`, `ANDS`, `BICS`).
+unfoldable pub execLogShift :
+    Width → LogShiftOp → Bool → ShiftType → Bits 6 → RegOrZr → RegOrZr → RegOrZr → Sem (Unit {0})
+execLogShift sf op invert sh imm6 rm rn rd = readRegZr sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2.
+    let shifted = shiftReg sf sh op2.0.val imm6.val in
+    let rhs = cond invert (bitNotW sf shifted) shifted in
+    let v = joinView op1.1 op2.1 in
+    elim op [
+      | logSAnd ↦ writeRegZr sf rd.code (sval (ofNatW sf (bit_and op1.0.val rhs)) v)
+      | logSOrr ↦ writeRegZr sf rd.code (sval (ofNatW sf (bit_or op1.0.val rhs)) v)
+      | logSEor ↦ writeRegZr sf rd.code (sval (ofNatW sf (bit_xor op1.0.val rhs)) v)
+      | logSAnds ↦
+          let res = ofNatW sf (bit_and op1.0.val rhs) in
+          writeFlags (sval (nzcvLogical sf res) v) >> writeRegZr sf rd.code (sval res v)
+    ]
+
+-- Class 5: `condcmp_imm` (`CCMN`, `CCMP` immediate).
+unfoldable pub execCondCmpImm :
+    Width → AddSubOp → Bits 5 → Bits 4 → RegOrZr → Bits 4 → Sem (Unit {0})
+execCondCmpImm sf op imm5 condCode rn nzcv = readRegZr sf rn.code >>= λ op1.
+    checkCond condCode >>= λ cv.
+    let fl = cond cv.0 (evalAddSub sf op op1.0 (ofNatW sf imm5.val)).1 (Flags-ofBits4 nzcv) in
+    writeFlags (sval fl (joinView op1.1 cv.1))
+
+-- Class 6: `condcmp_reg` (`CCMN`, `CCMP` register).
+unfoldable pub execCondCmpReg :
+    Width → AddSubOp → RegOrZr → Bits 4 → RegOrZr → Bits 4 → Sem (Unit {0})
+execCondCmpReg sf op rm condCode rn nzcv = readRegZr sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2. checkCond condCode >>= λ cv.
+    let fl = cond cv.0 (evalAddSub sf op op1.0 op2.0).1 (Flags-ofBits4 nzcv) in
+    writeFlags (sval fl (joinView (joinView op1.1 op2.1) cv.1))
+
+-- Class 7: `condsel` (`CSEL`, `CSINC`, `CSINV`, `CSNEG`).
+unfoldable pub execCondSel :
+    Width → CondSelOp → RegOrZr → Bits 4 → RegOrZr → RegOrZr → Sem (Unit {0})
+execCondSel sf op rm condCode rn rd = readRegZr sf rn.code >>= λ op1.
+    readRegZr sf rm.code >>= λ op2. checkCond condCode >>= λ cv.
+    let alt : Bits 64 = elim op [
+      | opCsel ↦ op2.0
+      | opCsinc ↦ ofNatW sf (op2.0.val + 1)
+      | opCsinv ↦ ofNatW sf (bitNotW sf op2.0.val)
+      | opCsneg ↦ ofNatW sf (bitNotW sf op2.0.val + 1)
+    ] in
+    let res = cond cv.0 op1.0 alt in
+    writeRegZr sf rd.code (sval res (joinView (joinView op1.1 op2.1) cv.1))
+
+-- Class 8: `dp_1src` (`RBIT`, `REV16`, `REV32`/`REV`, `REV64`, `CLZ`, `CLS`).
+unfoldable pub execDp1Src : Width → Dp1SrcOp → RegOrZr → RegOrZr → Sem (Unit {0})
+execDp1Src sf op rn rd = readRegZr sf rn.code >>= λ src.
+    let res : ℕ = elim op [
+      | opRbit ↦ rbitW sf src.0.val
+      | opRev16 ↦ rev16W sf src.0.val
+      | opRev32 ↦ rev32W sf src.0.val
+      | opRev64 ↦ rev64W src.0.val
+      | opClz ↦ clzW sf src.0.val
+      | opCls ↦ clsW sf src.0.val
+    ] in
+    writeRegZr sf rd.code (sval (ofNatW sf res) src.1)
+
+-- Class 9: `dp_2src` (`UDIV`, `SDIV`, `LSLV`, `LSRV`, `ASRV`, `RORV`).
+unfoldable pub execDp2Src : Width → Dp2SrcOp → RegOrZr → RegOrZr → RegOrZr → Sem (Unit {0})
+execDp2Src sf op rm rn rd = readRegZr sf rn.code >>= λ op1. readRegZr sf rm.code >>= λ op2.
+    let amt = op2.0.val % widthBits sf in
+    let res : ℕ = elim op [
+      | opUdiv ↦ cond (nat_eqb op2.0.val 0) 0 (op1.0.val / op2.0.val)
+      | opSdiv ↦ sdivW sf op1.0.val op2.0.val
+      | opLslv ↦ lslW sf op1.0.val amt
+      | opLsrv ↦ lsrW sf op1.0.val amt
+      | opAsrv ↦ asrW sf op1.0.val amt
+      | opRorv ↦ rorW sf op1.0.val amt
+    ] in
+    writeRegZr sf rd.code (sval (ofNatW sf res) (joinView op1.1 op2.1))
+
+-- Class 10: `dp_3src` (`MADD`, `MSUB`, `SMADDL`, `SMSUBL`, `SMULH`, `UMADDL`, `UMSUBL`, `UMULH`).
+-- Note `SMULH`/`UMULH` ignore `Ra` architecturally and do not read `Ra` or its Dependency View.
+unfoldable pub execDp3Src :
+    Width → Dp3SrcOp → RegOrZr → RegOrZr → RegOrZr → RegOrZr → Sem (Unit {0})
+execDp3Src sf opMadd rm ra rn rd = readRegZr sf rn.code >>= λ op1. readRegZr sf rm.code >>= λ op2.
+    readRegZr sf ra.code >>= λ acc.
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr sf rd.code (sval (ofNatW sf (acc.0.val + op1.0.val * op2.0.val)) v)
+execDp3Src sf opMsub rm ra rn rd = readRegZr sf rn.code >>= λ op1. readRegZr sf rm.code >>= λ op2.
+    readRegZr sf ra.code >>= λ acc.
+    let prod = truncW sf (op1.0.val * op2.0.val) in
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr sf rd.code (sval (ofNatW sf (acc.0.val + (widthMod sf - prod))) v)
+execDp3Src _ opSmaddl rm ra rn rd = readRegZr w32 rn.code >>= λ op1.
+    readRegZr w32 rm.code >>= λ op2. readRegZr w64 ra.code >>= λ acc.
+    let prod = trunc64 (sext32To64 op1.0.val * sext32To64 op2.0.val) in
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr w64 rd.code (sval (ofNat64 (acc.0.val + prod)) v)
+execDp3Src _ opSmsubl rm ra rn rd = readRegZr w32 rn.code >>= λ op1.
+    readRegZr w32 rm.code >>= λ op2. readRegZr w64 ra.code >>= λ acc.
+    let prod = trunc64 (sext32To64 op1.0.val * sext32To64 op2.0.val) in
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr w64 rd.code (sval (ofNat64 (acc.0.val + (mod64 - prod))) v)
+execDp3Src _ opSmulh rm _ rn rd = readRegZr w64 rn.code >>= λ op1. readRegZr w64 rm.code >>= λ op2.
+    writeRegZr w64 rd.code (sval (ofNat64 (smulh64 op1.0.val op2.0.val)) (joinView op1.1 op2.1))
+execDp3Src _ opUmaddl rm ra rn rd = readRegZr w32 rn.code >>= λ op1.
+    readRegZr w32 rm.code >>= λ op2. readRegZr w64 ra.code >>= λ acc.
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr w64 rd.code (sval (ofNat64 (acc.0.val + op1.0.val * op2.0.val)) v)
+execDp3Src _ opUmsubl rm ra rn rd = readRegZr w32 rn.code >>= λ op1.
+    readRegZr w32 rm.code >>= λ op2. readRegZr w64 ra.code >>= λ acc.
+    let prod = trunc64 (op1.0.val * op2.0.val) in
+    let v = joinView (joinView op1.1 op2.1) acc.1 in
+    writeRegZr w64 rd.code (sval (ofNat64 (acc.0.val + (mod64 - prod))) v)
+execDp3Src _ opUmulh rm _ rn rd = readRegZr w64 rn.code >>= λ op1. readRegZr w64 rm.code >>= λ op2.
+    writeRegZr w64 rd.code (sval (ofNat64 (umulh64 op1.0.val op2.0.val)) (joinView op1.1 op2.1))
+
+-- Top-level DataProcReg dispatcher across all 10 Encoding Classes (including FEAT_CRC32).
+unfoldable pub execDataProcReg : DataProcReg → Sem (Unit {0})
+execDataProcReg (addSubShift sf op s sh imm6 rm rn rd) = execAddSubShift sf op s sh imm6 rm rn rd
+execDataProcReg (addSubExt sf op extTy imm3 rm rn rd) = execAddSubExt sf op extTy imm3 rm rn rd
+execDataProcReg (addSubExtS sf op extTy imm3 rm rn rd) = execAddSubExtS sf op extTy imm3 rm rn rd
+execDataProcReg (addSubCarry sf op s rm rn rd) = execAddSubCarry sf op s rm rn rd
+execDataProcReg (logShift sf op inv sh imm6 rm rn rd) = execLogShift sf op inv sh imm6 rm rn rd
+execDataProcReg (condCmpImm sf op imm5 condCode rn nzcv) =
+    execCondCmpImm sf op imm5 condCode rn nzcv
+execDataProcReg (condCmpReg sf op rm condCode rn nzcv) = execCondCmpReg sf op rm condCode rn nzcv
+execDataProcReg (condSel sf op rm condCode rn rd) = execCondSel sf op rm condCode rn rd
+execDataProcReg (dp1Src sf op rn rd) = execDp1Src sf op rn rd
+execDataProcReg (dp2Src sf op rm rn rd) = execDp2Src sf op rm rn rd
+execDataProcReg (crc32 sf isC sz rm rn rd) = execCrc32 sf isC sz rm rn rd
+execDataProcReg (dp3Src sf op rm ra rn rd) = execDp3Src sf op rm ra rn rd
