@@ -126,8 +126,18 @@ def classify_subsystem(mod: str) -> str:
         or mod.startswith("AArch64.Insn.Simd")
     ):
         return "FpSimd"
-    if mod.startswith("AArch64.Memory.") or mod.startswith(
-        ("AArch64.Insn.LoadStore", "AArch64.Insn.Atomic", "AArch64.Insn.Mem")
+    if mod.startswith(
+        (
+            "AArch64.Memory.",
+            "AArch64.Codec.LdSt",
+            "AArch64.Codec.Atomic",
+            "AArch64.Insn.LoadStore",
+            "AArch64.Insn.Atomic",
+            "AArch64.Insn.Mem",
+            "AArch64.Machine.Memory",
+            "AArch64.Machine.Step",
+            "AArch64.Machine.Interp",
+        )
     ):
         return "Mem"
     if mod.startswith(
@@ -343,16 +353,31 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
     )
     active_subsystems.append(("Base", "base"))
 
-    for sub, bname, desc in [
-        ("Int", "int", "Scoped unfold bundle for AArch64 core integer, branch, and system semantics."),
-        ("Mem", "mem", "Scoped unfold bundle for AArch64 load/store, atomic, and memory semantics."),
-        ("FpSimd", "fpsimd", "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics."),
+    for sub, bname, desc, parents in [
+        (
+            "Int",
+            "int",
+            "Scoped unfold bundle for AArch64 core integer, branch, and system semantics.",
+            [("AArch64.Proofs.Unfold.Base", "base")],
+        ),
+        (
+            "Mem",
+            "mem",
+            "Scoped unfold bundle for AArch64 load/store, atomic, and memory semantics.",
+            [("AArch64.Proofs.Unfold.Int", "int")],
+        ),
+        (
+            "FpSimd",
+            "fpsimd",
+            "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics.",
+            [("AArch64.Proofs.Unfold.Base", "base")],
+        ),
     ]:
         if by_sub[sub]:
             files[UNFOLD_DIR / f"{sub}.antt"] = render_bundle(
                 bundle_name=bname,
                 doc=desc,
-                parent_bundles=[("AArch64.Proofs.Unfold.Base", "base")],
+                parent_bundles=parents,
                 mod_decls=by_sub[sub],
             )
             active_subsystems.append((sub, bname))
