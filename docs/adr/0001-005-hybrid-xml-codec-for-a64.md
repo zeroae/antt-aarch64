@@ -1,6 +1,6 @@
 # Hybrid ISA_A64_xml codec and canonical bitfield AST for A64
 
-Status: Proposed
+Status: Accepted
 
 `AArch64.Syntax`, `AArch64.Decode`, and `AArch64.Encode` use a canonical encoding-class AST with raw encoded bitfields (`(N, immr, imms)`, `imm8`, typed `RegOrSp`/`RegOrZr` wrappers) and single-source 32-bit bit-slice `Codec` combinators under `AArch64/Codec/<Group>.antt`, re-exported through thin `Decode` and `Encode` facades. Core integer, branch, system, scalar load/store, and LSE classes are hand-authored in AnTT so constructors and Rattle proofs stay compact, while an offline script in `tools/a64-spec/` downloads and processes Arm's pinned `ISA_A64_xml` (`2026-06`) on demand to generate sparse FP/AdvSIMD opcode data tables, mechanically audit all 80 encoding classes' masks, negative constraints, and feature gates, and emit Differential Harness test vectors.
 

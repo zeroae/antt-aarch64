@@ -1,6 +1,6 @@
 # Model AArch64 in AnTT only without a Lean twin
 
-Status: Proposed
+Status: Accepted
 
 Unlike `anthropics/rattle`'s `x86-model`, which maintains Lean 4 as the source of truth and mechanically ports it to AnTT, `antt-aarch64` is authored directly in AnTT and packaged via `@zeroae/antt` on top of AnTT's bundled `std` and `native` libraries (with no Lean-compatibility `Init`/`Std` shim). Maintaining a single AnTT source of truth eliminates dual-language drift and boilerplate while remaining directly mountable by Rattle's backend.
 

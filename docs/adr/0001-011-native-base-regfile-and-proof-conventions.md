@@ -1,6 +1,6 @@
 # Native AnTT base types, concrete register files, and proof conventions
 
-Status: Proposed
+Status: Accepted
 
 `AArch64.Base` is built directly on `@zeroae/antt`'s `Prim.Native.Nat`, `native`, and `std` libraries with zero Lean-compatibility `Init`/`Std` shim: `Bits n` is a proof-erased bounded native-`ℕ` record (`Below val (2 ^ n)`), `Table` and equality standardize on `std.HLevel.Discrete`, and `Prim.Native.Nat` arithmetic (`+ - * / %`) stays unshadowed so `omega` and `grind` fire natively. Inside `UserRegs` and `RegViews`, GPRs (`X0`–`X30`), vectors (`V0`–`V31`), and their **Dependency Views** are stored as concrete named records (`GprFile`, `VecFile`, `GprViews`, `VecViews`) with 5-level balanced bit-decoders and a `Table`-equivalent algebraic lemma surface (`get_set_same`/`get_set_other`/`ext`) proved once in `AArch64/State/RegFile.antt`, preserving `#11`'s `O(1)` ~60 K-steps/insn evaluation speed without closure chains. Across `AArch64`, `AArch64User`, and `AArch64Demo`, executable definitions use `unfoldable pub` grouped into generated scoped `Proofs/Unfold` bundles (`Base`, `Int`, `Mem`, `FpSimd`, `All`), `Ieee` uses native `Prim.Native.Nat.log2` and logarithmic-fuel Newton `isqrt`, and all proofs follow constructive `Type 0` hygiene within AnTT's default 50M-step budget.
 

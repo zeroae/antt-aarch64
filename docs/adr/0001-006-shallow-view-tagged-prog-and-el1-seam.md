@@ -1,6 +1,6 @@
 # Shallow view-tagged instruction trees with unified exceptions and EL1 seam
 
-Status: Proposed
+Status: Accepted
 
 `AArch64` models instruction execution using shallow **Instruction Trees** (`Prog` over `Req`) with pure register operations inside `Sem`, carrying per-register **Dependency Views** (`views : RegViews`) as a dedicated non-architectural field on `Regs` (separate from `UserRegs`, `SystemRegs`, and `HiddenRegs`) and passing computed `addrView`, `dataView`, and `ctrlView` timestamps on memory, atomic, cache, and branch **Requests**. `SVC #imm` exits uniformly via `Prog.exit (Exit.raise (Exception.svc imm16))` alongside all other `ESR_EL1`-aligned synchronous exceptions, LSE atomics execute as single-step `Req.rmw` **Requests** with `Option` write-back, `Req.persist` and EL1-only `Req` constructors (`tlbi`, `gic`, `stage2`) are deferred until EL1 ships, and hardware variation uses a vendor-free `CpuModel` paired with `Profile`/`Choice` (preserving `ProfileMonotone`).
 

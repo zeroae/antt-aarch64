@@ -1,6 +1,6 @@
 # Target ARMv8.2-A with LSE atomics and FP/AdvSIMD baseline
 
-Status: Proposed
+Status: Accepted
 
 The initial `AArch64` ISA baseline is ARMv8.2-A with Large System Extensions (`FEAT_LSE`), standard floating-point and AdvSIMD (`FEAT_FP`, `FEAT_AdvSIMD`), and standard ARMv8.1/v8.2 sub-extensions (`FEAT_CRC32`, `FEAT_RDM`), with half-precision floating point (`FEAT_FP16`) supported behind an optional `Feature.fp16` flag in `DecodeConfig`—deferring ARMv8.3+ and ARMv9.2-A features (SVE, SVE2, SME, PAC, MTE, BTI) to a follow-up effort. LSE provides single-instruction atomic read-modify-write operations (`LDADD`, `CAS`, `SWP`) that match modern Linux AArch64 servers and simplify concurrent Rattle backend proofs compared to ARMv8.0-A LL/SC loops alone, without taking on the surface area of SVE2 or pointer/memory tagging.
 
