@@ -1,0 +1,60 @@
+-- Deterministic 3-way A64 decoder (`decode`, `decodeBytes`) parameterized solely by DecodeConfig
+-- (ADR-0001-005). Top-level dispatch switches on `word[28:25]`.
+
+from AArch64.Base.Bits use Bits, Byte, ofBytes
+from AArch64.Codec.Combinators use bitsAt, optionToDecodeResult
+pub from AArch64.Codec.Combinators use DecodeResult, ok, undefined, unmodelled
+from AArch64.Codec.DataProcImm use decodeDataProcImm
+from AArch64.Config.DecodeConfig use DecodeConfig
+from AArch64.Syntax.Instr use dpImm
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- Scalar FEAT_FP16 encoding predicate (ARMv8.2-A half-precision scalar FP, excluding base
+-- `FCVT Sd, Hn` and `FCVT Dd, Hn` which belong to `FEAT_FP`).
+unfoldable pub isFp16Encoding : Bits 32 → Bool
+isFp16Encoding w =
+    let hi8 = (bitsAt 24 8 w).val in
+    let ftype = (bitsAt 22 2 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let op15 = (bitsAt 15 6 w).val in
+    let op10 = (bitsAt 10 5 w).val in
+    -- Scalar FP 3-source (`FMADD/FMSUB/FNMADD/FNMSUB` half-precision: [31:24]=0x1f, ftype=3).
+    let isScalarFp3 = nat_eqb hi8 31 && nat_eqb ftype 3 in
+    -- Scalar FP 1/2-src, cmp, ccmp, sel, imm ([31:24]=0x1e, ftype=3, bit21=1), excluding base FCVT.
+    let isBaseFcvtFromH = nat_eqb b21 1 && nat_eqb op10 16 && (nat_eqb op15 4 || nat_eqb op15 5) in
+    let isScalarFpOther = nat_eqb hi8 30 && nat_eqb ftype 3 && not isBaseFcvtFromH in
+    -- Scalar FP-int / FP-fix conversions with sf=1 ([31:24]=0x9e, ftype=3).
+    let isScalarFpInt64 = nat_eqb hi8 158 && nat_eqb ftype 3 in
+    isScalarFp3 || isScalarFpOther || isScalarFpInt64
+
+-- Feature gate for `simd_dp` (`op0 = x111`): rejects `FEAT_FP16` as `undefined` when `fp16 = false`
+-- and marks enabled unimplemented FP/AdvSIMD encodings as `unmodelled` (implemented in #19).
+unfoldable pub decodeFpSimdGate : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdGate cfg w =
+    cond (isFp16Encoding w) (cond (cfg.fp && cfg.fp16) unmodelled undefined)
+      (cond (cfg.fp || cfg.advsimd) unmodelled undefined)
+
+-- Top-level deterministic 3-way A64 decoder (`op0 = word[28:25]`).
+unfoldable pub decode : DecodeConfig → Bits 32 → DecodeResult
+decode cfg w =
+    let op0 = (bitsAt 25 4 w).val in
+    cond (nat_ltb op0 8)
+      (cond (nat_ltb op0 4)
+        -- 0000: Reserved / UDF (#31); 0001/0010/0011: Unallocated / SVE (undefined in ARMv8.2-A).
+        (cond (nat_eqb op0 0) unmodelled undefined)
+        -- 0100/0110: LoadStore (#18); 0101: DataProcReg (#30); 0111: FpSimd (#19).
+        (cond (nat_ltb op0 6) (cond (nat_eqb op0 4) unmodelled unmodelled)
+          (cond (nat_eqb op0 6) unmodelled (decodeFpSimdGate cfg w))))
+      (cond (nat_ltb op0 12)
+        -- 1000/1001: DataProcImm (#28); 1010/1011: Control (#31).
+        (cond (nat_ltb op0 10) (optionToDecodeResult dpImm (decodeDataProcImm cfg w)) unmodelled)
+        -- 1100/1110: LoadStore (#18); 1101: DataProcReg (#30); 1111: FpSimd (#19).
+        (cond (nat_ltb op0 14) (cond (nat_eqb op0 12) unmodelled unmodelled)
+          (cond (nat_eqb op0 14) unmodelled (decodeFpSimdGate cfg w))))
+
+-- 4-byte little-endian A64 instruction decoder.
+unfoldable pub decodeBytes : DecodeConfig → List Byte → DecodeResult
+decodeBytes cfg [ b0, b1, b2, b3 ] = decode cfg (ofBytes 32 [ b0, b1, b2, b3 ])
+decodeBytes _ _ = undefined
