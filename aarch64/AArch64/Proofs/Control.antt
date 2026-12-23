@@ -504,7 +504,8 @@ pub hints_exceptions_barriers_check :
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.brk (1 # 16)))))
     × (runCtrlWord cpu (4660 # 32) (0 # 64) r0
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.unknown (4660 # 32)))))
-    -- Privileged instructions trap cleanly at EL0 via Exit.raise (EC 0x00)
+    -- Privileged instructions trap cleanly at EL0: `MSR DAIFSet`/`DAIFClr` raise trappedSys (EC 0x18),
+    -- while other privileged instructions (incl. `MSR SPSel`/`PAN`) raise UNDEFINED (EC 0x00).
     × (runCtrlWord cpu (3600745440 # 32) (0 # 64) r0
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.unknown (3600745440 # 32)))))
     × (runCtrlWord cpu (3557478146 # 32) (0 # 64) r0
@@ -519,10 +520,17 @@ pub hints_exceptions_barriers_check :
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.unknown (3602842592 # 32)))))
     × (runCtrlWord cpu (3573563839 # 32) (0 # 64) r0
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.unknown (3573563839 # 32)))))
+    × (runCtrlWord cpu (3573563807 # 32) (0 # 64) r0
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.unknown (3573563807 # 32)))))
+    × (runCtrlWord cpu (3573760735 # 32) (0 # 64) r0
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.trappedSys (3573760735 # 32)))))
+    × (runCtrlWord cpu (3573760767 # 32) (0 # 64) r0
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.trappedSys (3573760767 # 32)))))
     -- Exact ESR_EL1.EC values for WF*, FP access trap, UNDEFINED, and trapped SYS/MRS/MSR
     × (Exc.Exception-ec (Exc.trappedWfx (3573751903 # 32)) ≡ 1 # 6)
     × (Exc.Exception-ec (Exc.fpAccessTrap (3577431041 # 32)) ≡ 7 # 6)
     × (Exc.Exception-ec (Exc.unknown (3573563839 # 32)) ≡ 0 # 6)
+    × (Exc.Exception-ec (Exc.trappedSys (3573760735 # 32)) ≡ 24 # 6)
     × (Exc.Exception-ec (Exc.trappedSys (3577221138 # 32)) ≡ 24 # 6)
     -- Barriers and CLREX emit Req.barrier / Req.clearExcl directly
     × (runCtrlWord cpu (3573759935 # 32) (0 # 64) r0
@@ -543,7 +551,7 @@ pub hints_exceptions_barriers_check :
 unfolding int driveControl runCtrlWord
 hints_exceptions_barriers_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-    refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- Slice 4b: EL0 system registers (`NZCV`, `FPCR`/`FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`, pure
 -- `CpuModel.idRegs`, `CNTVCT_EL0`, `PlatformReq.readSysReg` fallback, EL1 traps) and `SYS`/`SYSL`.
@@ -868,30 +876,34 @@ pub branch_pc_view_reset_check :
 unfolding int driveControl runCtrlWord loadWordsCtrl driveMemCtrl runSeqCtrl
 branch_pc_view_reset_check = (refl, refl, refl)
 
+-- Recorded data-translation & cache-op events for `driveDataTrans`.
+pub data DataTransEvent : Type 0 where
+  dtTrans : Trans.AccessKind → DataTransEvent
+  dtCacheOp : Req.CacheOp → RegFile.View → DataTransEvent
+
 -- Helper: drive a single instruction with configurable data-translation behavior (recording data
 -- `AccessKind` to distinguish `Access-store` vs `Access-load`, plus custom `MemAttr` / faults).
 pub driveDataTrans :
     (Bits 64 → ℕ → Trans.Access → Trans.Translation)
     → Bits 32
     → Prog.Prog Regs.Regs
-    → List (Trans.AccessKind × ControlEvent) × ProofsIsa.CycleOutcome
+    → List DataTransEvent × ProofsIsa.CycleOutcome
 driveDataTrans _ _ (Prog.done r) = ([], ProofsIsa.outDone r)
 driveDataTrans _ _ (Prog.exit ex) = ([], ProofsIsa.outExit ex)
 driveDataTrans trFn w (Prog.step (Req.translate va n acc) k) = elim acc.kind [
   | Trans.execute ↦ driveDataTrans trFn w (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
-  | _ ↦
-      let res = driveDataTrans trFn w (k (trFn va n acc)) in
-      ((acc.kind, evClearExcl) ∷ res.0, res.1)
+  | _ ↦ let res = driveDataTrans trFn w (k (trFn va n acc)) in (dtTrans acc.kind ∷ res.0, res.1)
 ]
 driveDataTrans trFn w (Prog.step (Req.fetch loc) k) =
     driveDataTrans trFn w (k (some (ofNat (8 * length loc) w.val)))
 driveDataTrans trFn w (Prog.step (Req.cacheOp op v) k) =
-    let res = driveDataTrans trFn w (k tt) in ((Trans.read, evCacheOp op v) ∷ res.0, res.1)
+    let res = driveDataTrans trFn w (k tt) in (dtCacheOp op v ∷ res.0, res.1)
 driveDataTrans _ _ (Prog.step _ _) = ([], ProofsIsa.outUnexpected)
 
--- Round 1 verification: Linux-exposed EL1 ID registers (`ID_AA64ISAR2`, `ID_AA64ZFR0`,
--- `ID_AA64DFR1`, `MPIDR`, `REVIDR`) and cache maintenance (`DC CIVAC` write permission + WnR=1,
--- `DC CVAP`, `DC CVAU`/`IC IVAU` WnR=1 abort, and `DC ZVA` Device-memory alignment fault).
+-- Round 1 & 2 verification: baseline & Linux-exposed EL1 ID registers (`MPIDR_EL1` RES1 bit 31,
+-- `ID_AA64ISAR1_EL1` DPB=1, `ID_AA64ISAR2`, `ID_AA64ZFR0`, `ID_AA64DFR1`, `REVIDR`) and cache
+-- maintenance (`DC CIVAC` read permission + WnR=1, `DC CVAP`, `DC CVAU`/`IC IVAU` WnR=1 abort,
+-- and `DC ZVA` Device-memory alignment fault).
 pub idregs_and_cache_maint_check :
     let cpu0 = CpuModel.CpuModel-baseline in
     let cpuId : CpuModel.CpuModel = record cpu0 {
@@ -929,14 +941,29 @@ pub idregs_and_cache_maint_check :
       Trans.ok (Addr.contiguous va.val n) Trans.device in
     let trFaultPerm =
       λ (_ : Bits 64) (_ : ℕ) (_ : Trans.Access). Trans.fault (Trans.permission 3) in
-    -- 1) 5 additional Linux-exposed EL1 ID registers (pure IdRegs, 0 PlatformReq events)
-    (runCtrlWord cpuId (3577217184 # 32) (0 # 64) rSeed ≡ ([],
+    -- 1a) Baseline MPIDR_EL1 (0x80000000, bit 31 RES1) & ID_AA64ISAR1_EL1 (1, FEAT_DPB)
+    (runCtrlWord cpu0 (3577217184 # 32) (0 # 64) rSeed ≡ ([],
       ProofsIsa.outDone (record rSeed {
         user = record rSeed.user {
           pc = 4100 # 64;
-          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (101 # 64);
+          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (2147483648 # 64);
         };
       })))
+    × (runCtrlWord cpu0 (3577218592 # 32) (0 # 64) rSeed ≡ ([],
+        ProofsIsa.outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (1 # 64);
+          };
+        })))
+    -- 1b) 5 additional Linux-exposed EL1 ID registers (pure IdRegs, 0 PlatformReq events)
+    × (runCtrlWord cpuId (3577217184 # 32) (0 # 64) rSeed ≡ ([],
+        ProofsIsa.outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (101 # 64);
+          };
+        })))
     × (runCtrlWord cpuId (3577217216 # 32) (0 # 64) rSeed ≡ ([],
         ProofsIsa.outDone (record rSeed {
           user = record rSeed.user {
@@ -965,33 +992,33 @@ pub idregs_and_cache_maint_check :
             gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (105 # 64);
           };
         })))
-    -- 2) DC CIVAC (`0xd50b7e21`): translates with write permission & aborts with WnR=true
+    -- 2) DC CIVAC (`0xd50b7e21`): translates with read permission & aborts with WnR=true
     × (driveDataTrans trNormal (3574300193 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.write, evClearExcl), (Trans.read, evCacheOp (Req.dcCvau 8192) 7) ],
+        ≡ ([ dtTrans Trans.read, dtCacheOp (Req.dcCvau 8192) 7 ],
             ProofsIsa.outDone (record rSeed { user = record rSeed.user { pc = 4100 # 64 } })))
     × (driveDataTrans trFaultPerm (3574300193 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.write, evClearExcl) ],
+        ≡ ([ dtTrans Trans.read ],
             ProofsIsa.outExit (Req.raise (Exc.dataAbort (8192 # 64) (Trans.permission 3) true))))
     -- 3) DC CVAP (`0xd50b7c21`, FEAT_DPB): read permission, UCI gate, WnR=true on abort
     × (driveDataTrans trNormal (3574299681 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.read, evClearExcl), (Trans.read, evCacheOp (Req.dcCvau 8192) 7) ],
+        ≡ ([ dtTrans Trans.read, dtCacheOp (Req.dcCvau 8192) 7 ],
             ProofsIsa.outDone (record rSeed { user = record rSeed.user { pc = 4100 # 64 } })))
     × (runCtrlWord cpu0 (3574299681 # 32) (0 # 64) rNoUci
         ≡ ([], ProofsIsa.outExit (Req.raise (Exc.trappedSys (3574299681 # 32)))))
     × (driveDataTrans trFaultPerm (3574299681 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.read, evClearExcl) ],
+        ≡ ([ dtTrans Trans.read ],
             ProofsIsa.outExit (Req.raise (Exc.dataAbort (8192 # 64) (Trans.permission 3) true))))
     -- 4) DC CVAU & IC IVAU: translation fault raises dataAbort with WnR=true
     × (driveDataTrans trFaultPerm (3574299425 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.read, evClearExcl) ],
+        ≡ ([ dtTrans Trans.read ],
             ProofsIsa.outExit (Req.raise (Exc.dataAbort (8192 # 64) (Trans.permission 3) true))))
     × (driveDataTrans trFaultPerm (3574297890 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.read, evClearExcl) ],
+        ≡ ([ dtTrans Trans.read ],
             ProofsIsa.outExit (Req.raise (Exc.dataAbort (12288 # 64) (Trans.permission 3) true))))
     -- 5) DC ZVA on Device memory raises Alignment fault (WnR=true) per Arm ARM C6.2.72
     × (driveDataTrans trDevice (3574297635 # 32) (Isa.instructionCycle cpu0 rSeed)
-        ≡ ([ (Trans.write, evClearExcl) ],
+        ≡ ([ dtTrans Trans.write ],
             ProofsIsa.outExit (Req.raise (Exc.dataAbort (8208 # 64) Trans.alignment true))))
 unfolding int driveControl runCtrlWord driveDataTrans
 idregs_and_cache_maint_check =
-    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

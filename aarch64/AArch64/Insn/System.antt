@@ -1,7 +1,7 @@
 -- ARMv8.2-A EL0 execution semantics for hints, barriers, exceptions, reserved UDF, EL0 system
 -- registers (`MRS`/`MSR`), generic `SYS`/`SYSL` (`DC`/`IC`), and `Privileged` EL0 traps.
 
-from AArch64.Base.Address use Loc-place
+from AArch64.Base.Address use Loc-place, PAddr
 from AArch64.Base.Bits use Bits, ofNat64, zeroBits
 from AArch64.Base.Table use get as tableGet
 from AArch64.Config.CpuModel use CpuModel, dzc, idc, ioc, ixc, ofc, ufc
@@ -10,8 +10,8 @@ from AArch64.Insn.Sem use
     readXZr, reqBarrier, reqCacheOp, reqClearExcl, reqPlatform, reqStore, reqTranslate, ret,
     setHidden, stop, stuck, writeFlags, writeFpcr, writeFpsr, writeTpidrEl0, writeXZr, ◌>>=◌
 from AArch64.Machine.Request use
-    BarrierKind, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh, osh,
-    other, plain, readSysReg, st, sy, wfe, wfi
+    BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh,
+    osh, other, plain, readSysReg, st, sy, wfe, wfi
 from AArch64.State.Exception use brk, dataAbort, fpAccessTrap, svc, trappedSys, trappedWfx, unknown
 from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
 from AArch64.State.RegFile use zeroView
@@ -196,72 +196,54 @@ execMsrReg cpu word sr rt =
             -- All other system registers trap on EL0 write (including TPIDRRO_EL0 and ID regs)
             (raise (trappedSys word)))))
 
+-- Shared EL0 VA cache-maintenance helper (`DC CVAU`/`CVAC`/`CVAP`/`CIVAC`, `IC IVAU`):
+-- gated by `SCTLR_EL1.UCI`, translates with read permission (`Access-load`), reports `WnR = 1`
+-- (`true`) on Data Abort per Arm ARM, and emits `Req.cacheOp`.
+unfoldable pub execCacheMaint : Bits 32 → RegOrZr → (PAddr → CacheOp) → Sem (Unit {0})
+execCacheMaint word rt mkOp = getSys >>= λ s.
+    cond (sctlr_uci s)
+      (readXZr rt.code >>= λ va. reqTranslate va.0 1 (Access-load el0 false false false) >>= λ tr.
+        elim tr [
+          | fault cause ↦ raise (dataAbort va.0 cause true)
+          | trOk loc _ ↦ elim loc [ [] ↦ stuck other | pa ∷ _ ↦ reqCacheOp (mkOp pa) va.1 ]
+        ])
+      (raise (trappedSys word))
+
 -- Generic EL0 `SYS` (`DC CVAU`, `DC CVAC`, `DC CVAP`, `DC CIVAC`, `IC IVAU`, `DC ZVA`) honoring
--- `SCTLR_EL1.{UCI,DZE}`, `DCZID_EL0.DZP`, write-permission on `DC CIVAC`, `WnR = 1` on cache-op
--- aborts, and Device-memory alignment fault on `DC ZVA` (Arm ARM C6.2.72).
+-- `SCTLR_EL1.{UCI,DZE}`, `DCZID_EL0.DZP`, read permission on EL0 `DC`/`IC` maintenance, `WnR = 1`
+-- on cache-op aborts, and Device-memory alignment fault on `DC ZVA` (Arm ARM C6.2.72).
 unfoldable pub execSys :
     CpuModel → Bits 32 → Bits 3 → Bits 4 → Bits 4 → Bits 3 → RegOrZr → Sem (Unit {0})
 execSys cpu word op1 crn crm op2 rt =
     let isEl0Cache = nat_eqb op1.val 3 && nat_eqb crn.val 7 && nat_eqb op2.val 1 in
-    let isWrite = true in
     cond isEl0Cache
-      -- DC CVAC (crm=10), DC CVAU (crm=11), DC CVAP (crm=12, FEAT_DPB): UCI + read permission
-      (cond (nat_eqb crm.val 11 || nat_eqb crm.val 10 || nat_eqb crm.val 12)
-        (getSys >>= λ s.
-          cond (sctlr_uci s)
-            (readXZr rt.code >>= λ va.
-              reqTranslate va.0 1 (Access-load el0 false false false) >>= λ tr. elim tr [
-                | fault cause ↦ raise (dataAbort va.0 cause isWrite)
-                | trOk loc _ ↦ elim loc [ [] ↦ stuck other | pa ∷ _ ↦ reqCacheOp (dcCvau pa) va.1 ]
-              ])
-            (raise (trappedSys word)))
-        -- DC CIVAC (crm=14): UCI + write permission
-        (cond (nat_eqb crm.val 14)
-          (getSys >>= λ s.
-            cond (sctlr_uci s)
-              (readXZr rt.code >>= λ va.
-                reqTranslate va.0 1 (Access-store el0 false false false) >>= λ tr. elim tr [
-                  | fault cause ↦ raise (dataAbort va.0 cause isWrite)
-                  | trOk loc _ ↦ elim loc [
-                    | [] ↦ stuck other
-                    | pa ∷ _ ↦ reqCacheOp (dcCvau pa) va.1
-                  ]
-                ])
-              (raise (trappedSys word)))
-          -- IC IVAU (crm=5): gated by SCTLR_EL1.UCI + read permission
-          (cond (nat_eqb crm.val 5)
+      -- DC CVAC (crm=10), DC CVAU (crm=11), DC CVAP (crm=12, FEAT_DPB), DC CIVAC (crm=14):
+      -- UCI + read permission (Arm ARM / verified on silicon: PROT_READ succeeds, PROT_NONE faults)
+      (cond (nat_eqb crm.val 11 || nat_eqb crm.val 10 || nat_eqb crm.val 12 || nat_eqb crm.val 14)
+        (execCacheMaint word rt dcCvau)
+        -- IC IVAU (crm=5): gated by SCTLR_EL1.UCI + read permission
+        (cond (nat_eqb crm.val 5) (execCacheMaint word rt icIvau)
+          -- DC ZVA (crm=4): gated by SCTLR_EL1.DZE and DCZID_EL0.DZP == 0; faults on Device mem
+          (cond (nat_eqb crm.val 4)
             (getSys >>= λ s.
-              cond (sctlr_uci s)
-                (readXZr rt.code >>= λ va.
-                  reqTranslate va.0 1 (Access-load el0 false false false) >>= λ tr. elim tr [
-                    | fault cause ↦ raise (dataAbort va.0 cause isWrite)
-                    | trOk loc _ ↦ elim loc [
-                      | [] ↦ stuck other
-                      | pa ∷ _ ↦ reqCacheOp (icIvau pa) va.1
+              let dzp = nat_eqb (bit_and (shift_right cpu.idRegs.dczid_el0.val 4) 1) 1 in
+              cond (sctlr_dze s && cond dzp false true)
+                (let bs = min (bit_and cpu.idRegs.dczid_el0.val 15) 9 in
+                  let blockBytes = shift_left 4 bs in
+                  readXZr rt.code >>= λ va.
+                  let alignedVa = ofNat64 (va.0.val - va.0.val % blockBytes) in
+                  reqTranslate alignedVa blockBytes (Access-store el0 false false false) >>= λ tr.
+                  elim tr [
+                    | fault cause ↦ raise (dataAbort va.0 cause true)
+                    | trOk loc attr ↦ elim attr [
+                      | normal ↦
+                          reqStore (Loc-place loc (zeroBits (8 * length loc))) plain va.1 zeroView
+                            zeroView
+                      | device ↦ raise (dataAbort va.0 alignment true)
                     ]
                   ])
                 (raise (trappedSys word)))
-            -- DC ZVA (crm=4): gated by SCTLR_EL1.DZE and DCZID_EL0.DZP == 0; faults on Device mem
-            (cond (nat_eqb crm.val 4)
-              (getSys >>= λ s.
-                let dzp = nat_eqb (bit_and (shift_right cpu.idRegs.dczid_el0.val 4) 1) 1 in
-                cond (sctlr_dze s && cond dzp false true)
-                  (let bs = min (bit_and cpu.idRegs.dczid_el0.val 15) 9 in
-                    let blockBytes = shift_left 4 bs in
-                    readXZr rt.code >>= λ va.
-                    let alignedVa = ofNat64 (va.0.val - va.0.val % blockBytes) in
-                    reqTranslate alignedVa blockBytes (Access-store el0 false false false) >>= λ tr.
-                    elim tr [
-                      | fault cause ↦ raise (dataAbort va.0 cause isWrite)
-                      | trOk loc attr ↦ elim attr [
-                        | normal ↦
-                            reqStore (Loc-place loc (zeroBits (8 * length loc))) plain va.1 zeroView
-                              zeroView
-                        | device ↦ raise (dataAbort va.0 alignment isWrite)
-                      ]
-                    ])
-                  (raise (trappedSys word)))
-              (raise (trappedSys word))))))
+            (raise (trappedSys word)))))
       (raise (trappedSys word))
 
 -- Top-level EL0 System dispatcher.
@@ -277,9 +259,13 @@ execSystem cpu word (msrReg sr rt) = execMsrReg cpu word sr rt
 execSystem cpu word (sys op1 crn crm op2 rt) = execSys cpu word op1 crn crm op2 rt
 execSystem _ word (sysl _ _ _ _ _) = raise (trappedSys word)
 
--- Top-level EL0 Privileged dispatcher: all privileged instructions are UNDEFINED at EL0 (EC 0x00).
+-- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) are
+-- system-access traps (`EC 0x18`, matching `MRS DAIF` when `SCTLR_EL1.UMA = 0`); all other
+-- privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
 unfoldable pub execPrivileged : Bits 32 → Privileged → Sem (Unit {0})
-execPrivileged word (msrImm _ _ _) = raise (unknown word)
+execPrivileged word (msrImm op1 _ op2) =
+    cond (nat_eqb op1.val 3 && (nat_eqb op2.val 6 || nat_eqb op2.val 7)) (raise (trappedSys word))
+      (raise (unknown word))
 execPrivileged word eret = raise (unknown word)
 execPrivileged word (hvc _) = raise (unknown word)
 execPrivileged word (smc _) = raise (unknown word)

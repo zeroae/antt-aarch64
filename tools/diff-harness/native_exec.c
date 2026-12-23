@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 typedef struct {
@@ -49,16 +50,44 @@ extern void jit_epilogue(void);
 #define JIT_MMAP_HINT   ((void *)(uintptr_t)0x0000200000000000ULL)
 
 static volatile sig_atomic_t g_current_case = -1;
+static uint8_t g_alt_stack[65536] __attribute__((aligned(16)));
 
-static void write_str_safe(const char *s) {
-    size_t len = 0;
-    while (s[len] != '\0') {
-        len++;
-    }
-    ssize_t unused = write(STDERR_FILENO, s, len);
+// Raw TLS-free syscalls for fatal_signal_handler: during JIT execution, `tpidr_el0`
+// holds the test case's `pre->tpidr_el0` (potentially 0 or unmapped), so glibc wrappers
+// that touch `errno` via TLS must never be called from the signal handler.
+static inline void raw_write_stderr(const char *buf, size_t len) {
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = STDERR_FILENO;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)len;
+    register long x8 __asm__("x8") = SYS_write;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x8)
+                     : "memory", "cc");
+#else
+    ssize_t unused = write(STDERR_FILENO, buf, len);
     (void)unused;
+#endif
 }
 
+static inline __attribute__((noreturn)) void raw_exit_group(int status) {
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = status;
+    register long x8 __asm__("x8") = SYS_exit_group;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8)
+                     : "memory", "cc");
+    __builtin_unreachable();
+#else
+    _exit(status);
+#endif
+}
+
+#define WRITE_LIT_SAFE(s) raw_write_stderr((s), sizeof(s) - 1u)
+
+__attribute__((no_stack_protector))
 static void write_int_safe(int v) {
     char buf[32];
     int pos = 0;
@@ -78,25 +107,35 @@ static void write_int_safe(int v) {
     while (rlen > 0) {
         buf[pos++] = rev[--rlen];
     }
-    ssize_t unused = write(STDERR_FILENO, buf, (size_t)pos);
-    (void)unused;
+    raw_write_stderr(buf, (size_t)pos);
 }
 
+__attribute__((no_stack_protector))
 static void fatal_signal_handler(int sig) {
-    write_str_safe("native_exec: fatal signal ");
+    WRITE_LIT_SAFE("native_exec: fatal signal ");
     write_int_safe(sig);
-    write_str_safe(" on case ");
+    WRITE_LIT_SAFE(" on case ");
     write_int_safe((int)g_current_case);
-    write_str_safe("\n");
-    _exit(128 + sig);
+    WRITE_LIT_SAFE("\n");
+    raw_exit_group(128 + sig);
 }
 
 static void install_signal_handlers(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_alt_stack;
+    ss.ss_size = sizeof(g_alt_stack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) {
+        perror("sigaltstack");
+        exit(1);
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = fatal_signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESETHAND;
+    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);

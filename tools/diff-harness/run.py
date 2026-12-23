@@ -164,8 +164,14 @@ def run_native_batch(cases: Sequence[TestCase]) -> Tuple[List[RegState], float]:
     payload = "\n".join(lines) + "\n"
 
     t0 = time.perf_counter()
-    res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True, check=True)
+    res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
     dt = time.perf_counter() - t0
+    if res.returncode != 0:
+        err = res.stderr.strip()
+        raise RuntimeError(
+            f"native_exec failed with exit code {res.returncode}"
+            + (f": {err}" if err else "")
+        )
 
     raw_lines = res.stdout.strip().splitlines()
     if len(raw_lines) != len(cases):

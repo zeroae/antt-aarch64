@@ -984,7 +984,8 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
     add("systemmove", "MSR NZCV, XZR", enc_msr_reg(SYSREG_NZCV, 31), RegState(0xF, 0, 0, 0, [0] * 31))
 
     # FPCR: ARMv8.2-A baseline writable bits [26:22] (AHP/DN/FZ/RMode = 0x07C0_0000) + RES0 noise
-    # in [63:32], [31:27], [15:3] (0xDEAD_BEEF_F800_FFF8), identically RAZ/WI on baseline & X925.
+    # in [63:32], [31:27], [15:14], [12:3] (0xDEAD_BEEF_F800_DFF8, omitting bit 13 FEAT_EBF16
+    # FPCR.EBF), identically RAZ/WI on baseline & modern ARMv8/v9 silicon.
     fpcr_vals = [0x0, 0x0040_0000, 0x07C0_0000] if quick else [
         0x0,
         0x0040_0000,  # RMode = RP (01)
@@ -995,7 +996,7 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
         0x0400_0000,  # AHP
         0x07C0_0000,  # AHP | DN | FZ | RMode=11
     ]
-    fpcr_res0_noise = 0xDEAD_BEEF_F800_FFF8
+    fpcr_res0_noise = 0xDEAD_BEEF_F800_DFF8
     for fv in fpcr_vals:
         st = det_state(rng)
         st.fpcr = fv

@@ -109,8 +109,8 @@ class TestNativeExec(unittest.TestCase):
         out = run_native_one([0xD51B4203], x=xs, nzcv=0xA)
         self.assertEqual(out["nzcv"], 0x5)
 
-        # MRS/MSR FPCR (0xd53b4406 / 0xd51b4407) with RES0 masking
-        xs[7] = 0x0580_0000 | 0xDEAD_BEEF_F800_FFF8
+        # MRS/MSR FPCR (0xd53b4406 / 0xd51b4407) with RES0 masking (omitting bit 13 FEAT_EBF16)
+        xs[7] = 0x0580_0000 | 0xDEAD_BEEF_F800_DFF8
         out = run_native_one([0xD51B4407, 0xD53B4406], x=xs)
         self.assertEqual(out["fpcr"], 0x0580_0000)
         self.assertEqual(out["x"][6], 0x0580_0000)
@@ -188,6 +188,59 @@ class TestNativeExec(unittest.TestCase):
         res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
         self.assertEqual(res.returncode, 2)
         self.assertIn("out of JIT region bounds", res.stderr)
+
+    def test_fatal_signal_handler_unmapped_sp_and_garbage_tpidr(self) -> None:
+        # UDF #0 (0x00000000) triggers SIGILL (4) while JIT holds unmapped SP and garbage TPIDR_EL0.
+        # Must run on sigaltstack with TLS-free raw syscalls, exit 128+4=132, and print case 0.
+        for sp_val, tpidr_val in ((0xDEAD_BEEF_1234_5679, 0x1234), (0, 0)):
+            with self.subTest(sp=hex(sp_val), tpidr=hex(tpidr_val)):
+                parts = [
+                    "1",
+                    "00000000",
+                    "0",
+                    "-1",
+                    "0",
+                    "0",
+                    f"{sp_val:x}",
+                    f"{tpidr_val:x}",
+                    "0",
+                    "0",
+                ]
+                parts.extend(["0"] * 31)
+                payload = " ".join(parts) + "\n"
+                res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
+                self.assertEqual(
+                    res.returncode,
+                    132,
+                    f"expected exit 132 (128+SIGILL), got {res.returncode}; stderr={res.stderr!r}",
+                )
+                self.assertIn("native_exec: fatal signal 4 on case 0", res.stderr)
+
+    def test_run_native_batch_surfaces_crash_stderr(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import RegState, TestCase
+        from run import ensure_native_exec, run_native_batch
+
+        ensure_native_exec()
+        case = TestCase(
+            name="udf_crash",
+            enc_class="perm_undef",
+            desc="UDF #0 crash stderr propagation check",
+            words=[0x00000000],
+            pre=RegState(
+                flags=0,
+                pc=0,
+                sp=0xDEAD_BEEF_1234_5679,
+                tpidr_el0=0x1234,
+                x=[0] * 31,
+            ),
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            run_native_batch([case])
+        msg = str(ctx.exception)
+        self.assertIn("132", msg)
+        self.assertIn("native_exec: fatal signal 4 on case 0", msg)
 
 
 class TestDiffHarnessOrchestrator(unittest.TestCase):
