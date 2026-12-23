@@ -1,0 +1,1266 @@
+-- Single-source 32-bit Codec for all ARMv8.2-A exclusive (LL/SC), ordered (`LDAR`/`STLR`),
+-- and `FEAT_LSE` atomic (`CAS`, `CASP`, `LD*`, `SWP`, `ST*`) Encoding Classes (ADR-0001-005).
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Base.Size use Width
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner, ignoreL,
+    ignoreL_bijective, iso, iso_bijective, pair, pair_bijective, pair_dec_some,
+    pair_ignoreL_const_tag, partialIso, partialIso_bijective, partialIso_dec_raw, regSpCodec,
+    regSpCodec_bijective, regZrCodec, regZrCodec_bijective, splitHi, splitLo, widthCodec,
+    widthCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use lse as featLse
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.Syntax.Instr use
+    AtomicMemOp, AtomicSize, Lse, amAdd, amClr, amEor, amSMax, amSMin, amSet, amSwp, amUMax, amUMin,
+    as16, as32, as64, as8, atomicMem, cas, casp, ldar, ldxp, ldxr, stlr, stxp, stxr
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Operation and size enum codecs
+-- =============================================================================
+
+-- Access size `size[31:30]`: 00=8-bit, 01=16-bit, 10=32-bit, 11=64-bit.
+unfoldable pub atomicSizeTo : Bits 2 → AtomicSize
+atomicSizeTo x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) as8 as16) (cond (nat_eqb x.val 2) as32 as64)
+
+unfoldable pub atomicSizeFrom : AtomicSize → Bits 2
+atomicSizeFrom as8 = 0 # 2
+atomicSizeFrom as16 = 1 # 2
+atomicSizeFrom as32 = 2 # 2
+atomicSizeFrom as64 = 3 # 2
+
+unfoldable pub atomicSizeCodec : BitCodec 2 AtomicSize
+atomicSizeCodec = iso (bitsCodec 2) atomicSizeTo atomicSizeFrom
+
+pub atomicSizeCodec_bijective : Bijective atomicSizeCodec
+unfolding atomicSizeCodec atomicSizeTo atomicSizeFrom ofNat toNat ◌#◌
+atomicSizeCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → atomicSizeFrom (atomicSizeTo x) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+    fromTo : (s : AtomicSize) → atomicSizeTo (atomicSizeFrom s) ≡ s
+    fromTo as8 = refl
+    fromTo as16 = refl
+    fromTo as32 = refl
+    fromTo as64 = refl
+
+-- FEAT_LSE atomic memory operation `b15:12`: 0..7 = LDADD..LDUMIN, 8 = SWP, 9..15 = unallocated.
+unfoldable pub atomicMemOpTo : Bits 4 → Option AtomicMemOp
+atomicMemOpTo x =
+    let v = x.val in
+    cond (nat_ltb v 4)
+      (cond (nat_ltb v 2) (cond (nat_eqb v 0) (some amAdd) (some amClr))
+        (cond (nat_eqb v 2) (some amEor) (some amSet)))
+      (cond (nat_ltb v 8)
+        (cond (nat_ltb v 6) (cond (nat_eqb v 4) (some amSMax) (some amSMin))
+          (cond (nat_eqb v 6) (some amUMax) (some amUMin)))
+        (cond (nat_eqb v 8) (some amSwp) none))
+
+unfoldable pub atomicMemOpFrom : AtomicMemOp → Option (Bits 4)
+atomicMemOpFrom amAdd = some (0 # 4)
+atomicMemOpFrom amClr = some (1 # 4)
+atomicMemOpFrom amEor = some (2 # 4)
+atomicMemOpFrom amSet = some (3 # 4)
+atomicMemOpFrom amSMax = some (4 # 4)
+atomicMemOpFrom amSMin = some (5 # 4)
+atomicMemOpFrom amUMax = some (6 # 4)
+atomicMemOpFrom amUMin = some (7 # 4)
+atomicMemOpFrom amSwp = some (8 # 4)
+
+unfoldable pub atomicMemOpCodec : BitCodec 4 AtomicMemOp
+atomicMemOpCodec = partialIso (bitsCodec 4) atomicMemOpTo atomicMemOpFrom
+
+pub atomicMemOpCodec_bijective : Bijective atomicMemOpCodec
+unfolding atomicMemOpCodec atomicMemOpTo atomicMemOpFrom ofNat toNat ◌#◌
+atomicMemOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 4) tf
+  where
+    tf : (x : Bits 4) (op : AtomicMemOp)
+        → (atomicMemOpTo x ≡ some op) ↔ (atomicMemOpFrom op ≡ some x)
+    tf x amAdd = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amClr = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amEor = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amSet = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amSMax = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amSMin = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amUMax = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amUMin = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x amSwp = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- =============================================================================
+-- Class 1: `LDXR{B,H,}` / `LDAXR{B,H,}`
+-- size[31:30] 001000_010_11111[29:16] o0[15] 11111[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdxrRaw : Type 0
+LdxrRaw = AtomicSize × (Bool × (RegOrSp × RegOrZr))
+
+unfoldable pub ldxrLayout : BitCodec 32 LdxrRaw
+ldxrLayout = pair atomicSizeCodec (
+    ignoreL (constCodec 14 (2143 # 14))
+      (pair boolCodec (ignoreL (constCodec 5 (31 # 5)) (pair regSpCodec regZrCodec))))
+
+unfoldable pub ldxrTo : LdxrRaw → Option Lse
+ldxrTo (sz, (acq, (rn, rt))) = some (ldxr sz acq rn rt)
+
+unfoldable pub ldxrFrom : Lse → Option LdxrRaw
+ldxrFrom (ldxr sz acq rn rt) = some (sz, (acq, (rn, rt)))
+ldxrFrom _ = none
+
+unfoldable pub ldxrCodec : BitCodec 32 Lse
+ldxrCodec = partialIso ldxrLayout ldxrTo ldxrFrom
+
+pub ldxrLayout_bijective : Bijective ldxrLayout
+unfolding ldxrLayout
+ldxrLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 14 (2143 # 14)) (
+      pair_bijective boolCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 5 (31 # 5))
+          (pair_bijective regSpCodec_bijective regZrCodec_bijective))))
+
+pub ldxrCodec_bijective : Bijective ldxrCodec
+unfolding ldxrCodec ldxrTo ldxrFrom
+ldxrCodec_bijective = partialIso_bijective ldxrLayout_bijective tf
+  where
+    tf : (r : LdxrRaw) (i : Lse) → (ldxrTo r ≡ some i) ↔ (ldxrFrom i ≡ some r)
+    tf _ (ldxr _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 2: `STXR{B,H,}` / `STLXR{B,H,}`
+-- size[31:30] 001000_000[29:21] Rs[20:16] o0[15] 11111[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev StxrRaw : Type 0
+StxrRaw = AtomicSize × (RegOrZr × (Bool × (RegOrSp × RegOrZr)))
+
+unfoldable pub stxrLayout : BitCodec 32 StxrRaw
+stxrLayout = pair atomicSizeCodec (
+    ignoreL (constCodec 9 (64 # 9)) (
+      pair regZrCodec
+        (pair boolCodec (ignoreL (constCodec 5 (31 # 5)) (pair regSpCodec regZrCodec)))))
+
+unfoldable pub stxrTo : StxrRaw → Option Lse
+stxrTo (sz, (rs, (rel, (rn, rt)))) = some (stxr sz rel rs rn rt)
+
+unfoldable pub stxrFrom : Lse → Option StxrRaw
+stxrFrom (stxr sz rel rs rn rt) = some (sz, (rs, (rel, (rn, rt))))
+stxrFrom _ = none
+
+unfoldable pub stxrCodec : BitCodec 32 Lse
+stxrCodec = partialIso stxrLayout stxrTo stxrFrom
+
+pub stxrLayout_bijective : Bijective stxrLayout
+unfolding stxrLayout
+stxrLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 9 (64 # 9)) (
+      pair_bijective regZrCodec_bijective (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 5 (31 # 5))
+            (pair_bijective regSpCodec_bijective regZrCodec_bijective)))))
+
+pub stxrCodec_bijective : Bijective stxrCodec
+unfolding stxrCodec stxrTo stxrFrom
+stxrCodec_bijective = partialIso_bijective stxrLayout_bijective tf
+  where
+    tf : (r : StxrRaw) (i : Lse) → (stxrTo r ≡ some i) ↔ (stxrFrom i ≡ some r)
+    tf _ (stxr _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 3: `LDXP` / `LDAXP`
+-- 1[31] sz[30] 001000_011_11111[29:16] o0[15] Rt2[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdxpRaw : Type 0
+LdxpRaw = Width × (Bool × (RegOrZr × (RegOrSp × RegOrZr)))
+
+unfoldable pub ldxpLayout : BitCodec 32 LdxpRaw
+ldxpLayout = ignoreL (constCodec 1 (1 # 1)) (
+    pair widthCodec (
+      ignoreL (constCodec 14 (2175 # 14))
+        (pair boolCodec (pair regZrCodec (pair regSpCodec regZrCodec)))))
+
+unfoldable pub ldxpTo : LdxpRaw → Option Lse
+ldxpTo (w, (acq, (rt2, (rn, rt)))) = some (ldxp w acq rt2 rn rt)
+
+unfoldable pub ldxpFrom : Lse → Option LdxpRaw
+ldxpFrom (ldxp w acq rt2 rn rt) = some (w, (acq, (rt2, (rn, rt))))
+ldxpFrom _ = none
+
+unfoldable pub ldxpCodec : BitCodec 32 Lse
+ldxpCodec = partialIso ldxpLayout ldxpTo ldxpFrom
+
+pub ldxpLayout_bijective : Bijective ldxpLayout
+unfolding ldxpLayout
+ldxpLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+    pair_bijective widthCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 14 (2175 # 14)) (
+        pair_bijective boolCodec_bijective (
+          pair_bijective regZrCodec_bijective
+            (pair_bijective regSpCodec_bijective regZrCodec_bijective)))))
+
+pub ldxpCodec_bijective : Bijective ldxpCodec
+unfolding ldxpCodec ldxpTo ldxpFrom
+ldxpCodec_bijective = partialIso_bijective ldxpLayout_bijective tf
+  where
+    tf : (r : LdxpRaw) (i : Lse) → (ldxpTo r ≡ some i) ↔ (ldxpFrom i ≡ some r)
+    tf _ (ldxp _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 4: `STXP` / `STLXP`
+-- 1[31] sz[30] 001000_001[29:21] Rs[20:16] o0[15] Rt2[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev StxpRaw : Type 0
+StxpRaw = Width × (RegOrZr × (Bool × (RegOrZr × (RegOrSp × RegOrZr))))
+
+unfoldable pub stxpLayout : BitCodec 32 StxpRaw
+stxpLayout = ignoreL (constCodec 1 (1 # 1)) (
+    pair widthCodec (
+      ignoreL (constCodec 9 (65 # 9))
+        (pair regZrCodec (pair boolCodec (pair regZrCodec (pair regSpCodec regZrCodec))))))
+
+unfoldable pub stxpTo : StxpRaw → Option Lse
+stxpTo (w, (rs, (rel, (rt2, (rn, rt))))) = some (stxp w rel rs rt2 rn rt)
+
+unfoldable pub stxpFrom : Lse → Option StxpRaw
+stxpFrom (stxp w rel rs rt2 rn rt) = some (w, (rs, (rel, (rt2, (rn, rt)))))
+stxpFrom _ = none
+
+unfoldable pub stxpCodec : BitCodec 32 Lse
+stxpCodec = partialIso stxpLayout stxpTo stxpFrom
+
+pub stxpLayout_bijective : Bijective stxpLayout
+unfolding stxpLayout
+stxpLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+    pair_bijective widthCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 9 (65 # 9)) (
+        pair_bijective regZrCodec_bijective (
+          pair_bijective boolCodec_bijective (
+            pair_bijective regZrCodec_bijective
+              (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))
+
+pub stxpCodec_bijective : Bijective stxpCodec
+unfolding stxpCodec stxpTo stxpFrom
+stxpCodec_bijective = partialIso_bijective stxpLayout_bijective tf
+  where
+    tf : (r : StxpRaw) (i : Lse) → (stxpTo r ≡ some i) ↔ (stxpFrom i ≡ some r)
+    tf _ (stxp _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 5: `LDAR{B,H,}`
+-- size[31:30] 001000_110_11111_1_11111[29:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdarRaw : Type 0
+LdarRaw = AtomicSize × (RegOrSp × RegOrZr)
+
+unfoldable pub ldarLayout : BitCodec 32 LdarRaw
+ldarLayout =
+    pair atomicSizeCodec (ignoreL (constCodec 20 (145407 # 20)) (pair regSpCodec regZrCodec))
+
+unfoldable pub ldarTo : LdarRaw → Option Lse
+ldarTo (sz, (rn, rt)) = some (ldar sz rn rt)
+
+unfoldable pub ldarFrom : Lse → Option LdarRaw
+ldarFrom (ldar sz rn rt) = some (sz, (rn, rt))
+ldarFrom _ = none
+
+unfoldable pub ldarCodec : BitCodec 32 Lse
+ldarCodec = partialIso ldarLayout ldarTo ldarFrom
+
+pub ldarLayout_bijective : Bijective ldarLayout
+unfolding ldarLayout
+ldarLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 20 (145407 # 20))
+      (pair_bijective regSpCodec_bijective regZrCodec_bijective))
+
+pub ldarCodec_bijective : Bijective ldarCodec
+unfolding ldarCodec ldarTo ldarFrom
+ldarCodec_bijective = partialIso_bijective ldarLayout_bijective tf
+  where
+    tf : (r : LdarRaw) (i : Lse) → (ldarTo r ≡ some i) ↔ (ldarFrom i ≡ some r)
+    tf _ (ldar _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 6: `STLR{B,H,}`
+-- size[31:30] 001000_100_11111_1_11111[29:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev StlrRaw : Type 0
+StlrRaw = AtomicSize × (RegOrSp × RegOrZr)
+
+unfoldable pub stlrLayout : BitCodec 32 StlrRaw
+stlrLayout =
+    pair atomicSizeCodec (ignoreL (constCodec 20 (141311 # 20)) (pair regSpCodec regZrCodec))
+
+unfoldable pub stlrTo : StlrRaw → Option Lse
+stlrTo (sz, (rn, rt)) = some (stlr sz rn rt)
+
+unfoldable pub stlrFrom : Lse → Option StlrRaw
+stlrFrom (stlr sz rn rt) = some (sz, (rn, rt))
+stlrFrom _ = none
+
+unfoldable pub stlrCodec : BitCodec 32 Lse
+stlrCodec = partialIso stlrLayout stlrTo stlrFrom
+
+pub stlrLayout_bijective : Bijective stlrLayout
+unfolding stlrLayout
+stlrLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 20 (141311 # 20))
+      (pair_bijective regSpCodec_bijective regZrCodec_bijective))
+
+pub stlrCodec_bijective : Bijective stlrCodec
+unfolding stlrCodec stlrTo stlrFrom
+stlrCodec_bijective = partialIso_bijective stlrLayout_bijective tf
+  where
+    tf : (r : StlrRaw) (i : Lse) → (stlrTo r ≡ some i) ↔ (stlrFrom i ≡ some r)
+    tf _ (stlr _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 7: `FEAT_LSE` `CAS{,A,L,AL}{B,H,}`
+-- size[31:30] 001000_1[29:23] L[22] 1[21] Rs[20:16] o0[15] 11111[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev CasRaw : Type 0
+CasRaw = AtomicSize × (Bool × (RegOrZr × (Bool × (RegOrSp × RegOrZr))))
+
+unfoldable pub casLayout : BitCodec 32 CasRaw
+casLayout = pair atomicSizeCodec (
+    ignoreL (constCodec 7 (17 # 7)) (
+      pair boolCodec (
+        ignoreL (constCodec 1 (1 # 1)) (
+          pair regZrCodec
+            (pair boolCodec (ignoreL (constCodec 5 (31 # 5)) (pair regSpCodec regZrCodec)))))))
+
+unfoldable pub casTo : CasRaw → Option Lse
+casTo (sz, (acq, (rs, (rel, (rn, rt))))) = some (cas sz acq rel rs rn rt)
+
+unfoldable pub casFrom : Lse → Option CasRaw
+casFrom (cas sz acq rel rs rn rt) = some (sz, (acq, (rs, (rel, (rn, rt)))))
+casFrom _ = none
+
+unfoldable pub casCodec : BitCodec 32 Lse
+casCodec = partialIso casLayout casTo casFrom
+
+pub casLayout_bijective : Bijective casLayout
+unfolding casLayout
+casLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (17 # 7)) (
+      pair_bijective boolCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+          pair_bijective regZrCodec_bijective (
+            pair_bijective boolCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 5 (31 # 5))
+                (pair_bijective regSpCodec_bijective regZrCodec_bijective)))))))
+
+pub casCodec_bijective : Bijective casCodec
+unfolding casCodec casTo casFrom
+casCodec_bijective = partialIso_bijective casLayout_bijective tf
+  where
+    tf : (r : CasRaw) (i : Lse) → (casTo r ≡ some i) ↔ (casFrom i ≡ some r)
+    tf _ (cas _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8: `FEAT_LSE` `CASP{,A,L,AL}` (Rs even, Rt even)
+-- 0[31] sz[30] 001000_0[29:23] L[22] 1[21] Rs[20:16] o0[15] 11111[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev CaspRaw : Type 0
+CaspRaw = Width × (Bool × (RegOrZr × (Bool × (RegOrSp × RegOrZr))))
+
+unfoldable pub caspLayout : BitCodec 32 CaspRaw
+caspLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair widthCodec (
+      ignoreL (constCodec 7 (16 # 7)) (
+        pair boolCodec (
+          ignoreL (constCodec 1 (1 # 1)) (
+            pair regZrCodec
+              (pair boolCodec (ignoreL (constCodec 5 (31 # 5)) (pair regSpCodec regZrCodec))))))))
+
+-- ARMv8.1-A FEAT_LSE `CASP`: both `Rs` and `Rt` must have bit 0 == 0 (even register index).
+unfoldable pub caspIsValid : Lse → Bool
+caspIsValid (casp _ _ _ rs _ rt) = nat_eqb (rs.code.val % 2) 0 && nat_eqb (rt.code.val % 2) 0
+caspIsValid _ = false
+
+unfoldable pub caspToUnchecked : CaspRaw → Option Lse
+caspToUnchecked (w, (acq, (rs, (rel, (rn, rt))))) = some (casp w acq rel rs rn rt)
+
+unfoldable pub caspFromUnchecked : Lse → Option CaspRaw
+caspFromUnchecked (casp w acq rel rs rn rt) = some (w, (acq, (rs, (rel, (rn, rt)))))
+caspFromUnchecked _ = none
+
+unfoldable pub caspCodec : BitCodec 32 Lse
+caspCodec = guard caspIsValid (partialIso caspLayout caspToUnchecked caspFromUnchecked)
+
+pub caspLayout_bijective : Bijective caspLayout
+unfolding caspLayout
+caspLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective widthCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 7 (16 # 7)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+            pair_bijective regZrCodec_bijective (
+              pair_bijective boolCodec_bijective (
+                ignoreL_bijective (constCodec_bijective 5 (31 # 5))
+                  (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))))
+
+pub caspCodec_bijective : Bijective caspCodec
+unfolding caspCodec caspToUnchecked caspFromUnchecked
+caspCodec_bijective = guard_bijective (partialIso_bijective caspLayout_bijective tf)
+  where
+    tf : (r : CaspRaw) (i : Lse) → (caspToUnchecked r ≡ some i) ↔ (caspFromUnchecked i ≡ some r)
+    tf _ (casp _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 9: `FEAT_LSE` `ldst_memop` (`LDADD..LDUMIN`, `SWP`, and `ST*` aliases)
+-- size[31:30] 111000[29:24] A[23] R[22] 1[21] Rs[20:16] opc[15:12] 00[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev AtomicMemRaw : Type 0
+AtomicMemRaw = AtomicSize × ((Bool × Bool) × ((RegOrZr × AtomicMemOp) × (RegOrSp × RegOrZr)))
+
+unfoldable pub atomicMemLayout : BitCodec 32 AtomicMemRaw
+atomicMemLayout = pair atomicSizeCodec (
+    ignoreL (constCodec 6 (56 # 6)) (
+      pair (pair boolCodec boolCodec) (
+        ignoreL (constCodec 1 (1 # 1)) (
+          pair (pair regZrCodec atomicMemOpCodec)
+            (ignoreL (constCodec 2 (0 # 2)) (pair regSpCodec regZrCodec))))))
+
+unfoldable pub atomicMemTo : AtomicMemRaw → Option Lse
+atomicMemTo (sz, ((acq, rel), ((rs, op), (rn, rt)))) = some (atomicMem sz op acq rel rs rn rt)
+
+unfoldable pub atomicMemFrom : Lse → Option AtomicMemRaw
+atomicMemFrom (atomicMem sz op acq rel rs rn rt) = some (sz, ((acq, rel), ((rs, op), (rn, rt))))
+atomicMemFrom _ = none
+
+unfoldable pub atomicMemCodec : BitCodec 32 Lse
+atomicMemCodec = partialIso atomicMemLayout atomicMemTo atomicMemFrom
+
+pub atomicMemLayout_bijective : Bijective atomicMemLayout
+unfolding atomicMemLayout
+atomicMemLayout_bijective = pair_bijective atomicSizeCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 6 (56 # 6)) (
+      pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+        ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+          pair_bijective (pair_bijective regZrCodec_bijective atomicMemOpCodec_bijective) (
+            ignoreL_bijective (constCodec_bijective 2 (0 # 2))
+              (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))
+
+pub atomicMemCodec_bijective : Bijective atomicMemCodec
+unfolding atomicMemCodec atomicMemTo atomicMemFrom
+atomicMemCodec_bijective = partialIso_bijective atomicMemLayout_bijective tf
+  where
+    tf : (r : AtomicMemRaw) (i : Lse) → (atomicMemTo r ≡ some i) ↔ (atomicMemFrom i ≡ some r)
+    tf _ (atomicMem _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldxr _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxr _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldxp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stxp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldar _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (stlr _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (cas _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (casp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level Atomic decode / encode dispatch (with `DecodeConfig.lse` gating)
+-- =============================================================================
+
+-- `op0 = 4, b29 = 0, b24 = 0`: Exclusive (LL/SC), Ordered (`LDAR`/`STLR`), and `FEAT_LSE` `CAS`/`CASP`.
+unfoldable pub decodeAtomicOp4 : DecodeConfig → Bits 32 → Option Lse
+decodeAtomicOp4 cfg w =
+    let o2 = (bitsAt 23 1 w).val in
+    let l = (bitsAt 22 1 w).val in
+    let o1 = (bitsAt 21 1 w).val in
+    let b31 = (bitsAt 31 1 w).val in
+    cond (nat_eqb o2 0)
+      (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+        cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+          (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))))
+      (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+        (cond cfg.lse (casCodec.dec w) none))
+
+-- `op0 = 12, b29 = 1, b24 = 0, b21 = 1, b11:10 = 00`: `FEAT_LSE` atomic memory ops (`LD*`/`SWP`/`ST*`).
+unfoldable pub decodeAtomicOp12 : DecodeConfig → Bits 32 → Option Lse
+decodeAtomicOp12 cfg w = cond cfg.lse (atomicMemCodec.dec w) none
+
+unfoldable pub encodeLse : DecodeConfig → Lse → Option (Bits 32)
+encodeLse _ (ldxr sz acq rn rt) = ldxrCodec.enc (ldxr sz acq rn rt)
+encodeLse _ (stxr sz rel rs rn rt) = stxrCodec.enc (stxr sz rel rs rn rt)
+encodeLse _ (ldxp w acq rt2 rn rt) = ldxpCodec.enc (ldxp w acq rt2 rn rt)
+encodeLse _ (stxp w rel rs rt2 rn rt) = stxpCodec.enc (stxp w rel rs rt2 rn rt)
+encodeLse _ (ldar sz rn rt) = ldarCodec.enc (ldar sz rn rt)
+encodeLse _ (stlr sz rn rt) = stlrCodec.enc (stlr sz rn rt)
+encodeLse cfg (cas sz acq rel rs rn rt) = cond cfg.lse (casCodec.enc (cas sz acq rel rs rn rt)) none
+encodeLse cfg (casp w acq rel rs rn rt) =
+    cond cfg.lse (caspCodec.enc (casp w acq rel rs rn rt)) none
+encodeLse cfg (atomicMem sz op acq rel rs rn rt) =
+    cond cfg.lse (atomicMemCodec.enc (atomicMem sz op acq rel rs rn rt)) none
+
+-- =============================================================================
+-- Tag extraction helpers and group-level bijection + monotonicity theorems
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {cLo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) cLo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {cLo = cLo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) cLo).dec w
+        → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let d = pair_dec_some {hi = constCodec m tag} {lo = cLo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ b'. cond b' (some tt) none ≡ some p.0 → eqb s tag ≡ b' → s ≡ tag}
+            (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.0 refl in
+        let hb : p.1 ≡ b = cc h' in (htag, rw (← hb) d.1))
+      h refl
+
+-- Project `b29:21` (9 bits, shifted right 21) to `(op0, b29, b24, o2, L, o1)`.
+tag21_9_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 9 (shift_right w.val 21) ≡ ofNat 9 k
+    → ((bitsAt 25 4 w).val ≡ (k / 16) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 256) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 8) % 2)
+      × ((bitsAt 23 1 w).val ≡ (k / 4) % 2)
+      × ((bitsAt 22 1 w).val ≡ (k / 2) % 2)
+      × ((bitsAt 21 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag21_9_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 21 % 512 ≡ k % 512 = ap toNat h in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h22 : shift_right w.val 22 ≡ w.val / 4194304 = shift_right-div w.val 22 in
+    let h23 : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h21)), rw h29 (grind (hv, h21)), rw h24 (grind (hv, h21)),
+      rw h23 (grind (hv, h21)), rw h22 (grind (hv, h21)), rw h21 (grind hv))
+
+-- Project `b29:16` (14 bits) to `(op0, b29, b24, o2, L, o1)`.
+tag16_14_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 14 (shift_right w.val 16) ≡ ofNat 14 k
+    → ((bitsAt 25 4 w).val ≡ (k / 512) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 8192) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 256) % 2)
+      × ((bitsAt 23 1 w).val ≡ (k / 128) % 2)
+      × ((bitsAt 22 1 w).val ≡ (k / 64) % 2)
+      × ((bitsAt 21 1 w).val ≡ (k / 32) % 2)
+unfolding bitsAt ofNat toNat
+tag16_14_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 16 % 16384 ≡ k % 16384 = ap toNat h in
+    let h16 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h22 : shift_right w.val 22 ≡ w.val / 4194304 = shift_right-div w.val 22 in
+    let h23 : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h16)), rw h29 (grind (hv, h16)), rw h24 (grind (hv, h16)),
+      rw h23 (grind (hv, h16)), rw h22 (grind (hv, h16)), rw h21 (grind (hv, h16)))
+
+-- Project `b29:10` (20 bits) to `(op0, b29, b24, o2, L, o1)`.
+tag10_20_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 20 (shift_right w.val 10) ≡ ofNat 20 k
+    → ((bitsAt 25 4 w).val ≡ (k / 32768) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 524288) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 16384) % 2)
+      × ((bitsAt 23 1 w).val ≡ (k / 8192) % 2)
+      × ((bitsAt 22 1 w).val ≡ (k / 4096) % 2)
+      × ((bitsAt 21 1 w).val ≡ (k / 2048) % 2)
+unfolding bitsAt ofNat toNat
+tag10_20_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 10 % 1048576 ≡ k % 1048576 = ap toNat h in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h22 : shift_right w.val 22 ≡ w.val / 4194304 = shift_right-div w.val 22 in
+    let h23 : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h10)), rw h29 (grind (hv, h10)), rw h24 (grind (hv, h10)),
+      rw h23 (grind (hv, h10)), rw h22 (grind (hv, h10)), rw h21 (grind (hv, h10)))
+
+-- Project `b29:23` (7 bits) to `(op0, b29, b24, o2)`.
+tag23_7_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 7 (shift_right w.val 23) ≡ ofNat 7 k
+    → ((bitsAt 25 4 w).val ≡ (k / 4) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 64) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 2) % 2)
+      × ((bitsAt 23 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag23_7_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 23 % 128 ≡ k % 128 = ap toNat h in
+    let h23 : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h23)), rw h29 (grind (hv, h23)), rw h24 (grind (hv, h23)),
+      rw h23 (grind hv))
+
+-- Project `b29:24` (6 bits) to `(op0, b29, b24)`.
+tag24_6_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 6 (shift_right w.val 24) ≡ ofNat 6 k
+    → ((bitsAt 25 4 w).val ≡ (k / 2) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 32) % 2)
+      × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag24_6_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 24 % 64 ≡ k % 64 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h24)), rw h29 (grind (hv, h24)), rw h24 (grind hv))
+
+-- Per-class tag extraction lemmas.
+ldxr_tag : {w : Bits 32} {a : Lse}
+    → ldxrCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding ldxrCodec ldxrLayout ◌#◌
+ldxr_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldxrLayout} h in
+    tag16_14_to_fields {k = 2143} (pair_ignoreL_const_tag {hi = 2} {mid = 14} {lo = 16} raw.1)
+
+stxr_tag : {w : Bits 32} {a : Lse}
+    → stxrCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding stxrCodec stxrLayout ◌#◌
+stxr_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = stxrLayout} h in
+    tag21_9_to_fields {k = 64} (pair_ignoreL_const_tag {hi = 2} {mid = 9} {lo = 21} raw.1)
+
+ldxp_tag : {w : Bits 32} {a : Lse}
+    → ldxpCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 31 1 w).val ≡ 1)
+unfolding ldxpCodec ldxpLayout bitsAt splitHi splitLo ofNat toNat ◌#◌
+ldxp_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldxpLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 : (bitsAt 31 1 w).val ≡ 1 =
+      let hv : shift_right w.val 31 ≡ 1 = ap toNat d0.0 in rw hv refl in
+    let h14Raw = pair_ignoreL_const_tag {hi = 1} {mid = 14} {lo = 16} d0.1 in
+    let hv14 : shift_right (w.val % 2147483648) 16 % 16384 ≡ 2175 = ap toNat h14Raw in
+    let hs1 : shift_right (w.val % 2147483648) 16 ≡ w.val % 2147483648 / 65536 =
+      shift_right-div (w.val % 2147483648) 16 in
+    let hs2 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    let h14 : ofNat 14 (shift_right w.val 16) ≡ ofNat 14 2175 = ext (rw hs2 (grind (hv14, hs1))) in
+    let t = tag16_14_to_fields {w = w} {k = 2175} h14 in (t.0, t.1, t.2, t.3, t.4, t.5, hb31)
+
+stxp_tag : {w : Bits 32} {a : Lse}
+    → stxpCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 31 1 w).val ≡ 1)
+unfolding stxpCodec stxpLayout bitsAt splitHi splitLo ofNat toNat ◌#◌
+stxp_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = stxpLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 : (bitsAt 31 1 w).val ≡ 1 =
+      let hv : shift_right w.val 31 ≡ 1 = ap toNat d0.0 in rw hv refl in
+    let h9Raw = pair_ignoreL_const_tag {hi = 1} {mid = 9} {lo = 21} d0.1 in
+    let hv9 : shift_right (w.val % 2147483648) 21 % 512 ≡ 65 = ap toNat h9Raw in
+    let hs1 : shift_right (w.val % 2147483648) 21 ≡ w.val % 2147483648 / 2097152 =
+      shift_right-div (w.val % 2147483648) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h9 : ofNat 9 (shift_right w.val 21) ≡ ofNat 9 65 = ext (rw hs2 (grind (hv9, hs1))) in
+    let t = tag21_9_to_fields {w = w} {k = 65} h9 in (t.0, t.1, t.2, t.3, t.4, t.5, hb31)
+
+ldar_tag : {w : Bits 32} {a : Lse}
+    → ldarCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 1)
+      × ((bitsAt 22 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding ldarCodec ldarLayout ◌#◌
+ldar_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldarLayout} h in
+    tag10_20_to_fields {k = 145407} (pair_ignoreL_const_tag {hi = 2} {mid = 20} {lo = 10} raw.1)
+
+stlr_tag : {w : Bits 32} {a : Lse}
+    → stlrCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 1)
+      × ((bitsAt 22 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding stlrCodec stlrLayout ◌#◌
+stlr_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = stlrLayout} h in
+    tag10_20_to_fields {k = 141311} (pair_ignoreL_const_tag {hi = 2} {mid = 20} {lo = 10} raw.1)
+
+cas_tag : {w : Bits 32} {a : Lse}
+    → casCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 1)
+      × ((bitsAt 21 1 w).val ≡ 1)
+unfolding casCodec casLayout bitsAt splitLo ofNat toNat ◌#◌
+cas_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = casLayout} h in
+    let t23 =
+      tag23_7_to_fields {w = w} {k = 17}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 7} {lo = 23} raw.1) in
+    let d1 = pair_dec_some {hi = atomicSizeCodec} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 1} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 8388608) 21 % 2 ≡ 1 = ap toNat h21Raw in
+    let hs1 : shift_right (w.val % 1073741824 % 8388608) 21
+        ≡ w.val % 1073741824 % 8388608 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 8388608) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    (t23.0, t23.1, t23.2, t23.3, rw hs2 (grind (hv21, hs1)))
+
+casp_tag : {w : Bits 32} {a : Lse}
+    → caspCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 4)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 31 1 w).val ≡ 0)
+unfolding caspCodec caspLayout bitsAt splitHi splitLo ofNat toNat ◌#◌
+casp_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = caspLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 : (bitsAt 31 1 w).val ≡ 0 =
+      let hv : shift_right w.val 31 ≡ 0 = ap toNat d0.0 in rw hv refl in
+    let h7Raw = pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 23} d0.1 in
+    let hv7 : shift_right (w.val % 2147483648) 23 % 128 ≡ 16 = ap toNat h7Raw in
+    let hs7a : shift_right (w.val % 2147483648) 23 ≡ w.val % 2147483648 / 8388608 =
+      shift_right-div (w.val % 2147483648) 23 in
+    let hs7b : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h7 : ofNat 7 (shift_right w.val 23) ≡ ofNat 7 16 = ext (rw hs7b (grind (hv7, hs7a))) in
+    let t23 = tag23_7_to_fields {w = w} {k = 16} h7 in
+    let d1 = pair_dec_some {hi = widthCodec} d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 1} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 2147483648 % 1073741824 % 8388608) 21 % 2 ≡ 1 =
+      ap toNat h21Raw in
+    let hs21a : shift_right (w.val % 2147483648 % 1073741824 % 8388608) 21
+        ≡ w.val % 2147483648 % 1073741824 % 8388608 / 2097152 =
+      shift_right-div (w.val % 2147483648 % 1073741824 % 8388608) 21 in
+    let hs21b : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    (t23.0, t23.1, t23.2, t23.3, rw hs21b (grind (hv21, hs21a)), hb31)
+
+atomicMem_tag : {w : Bits 32} {a : Lse}
+    → atomicMemCodec.dec w ≡ some a
+    → ((bitsAt 25 4 w).val ≡ 12)
+      × ((bitsAt 29 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+unfolding atomicMemCodec atomicMemLayout bitsAt splitLo ofNat toNat ◌#◌
+atomicMem_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = atomicMemLayout} h in
+    let t24 =
+      tag24_6_to_fields {w = w} {k = 56}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1) in
+    let d1 = pair_dec_some {hi = atomicSizeCodec} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 16777216) 21 % 2 ≡ 1 = ap toNat h21Raw in
+    let hs21a : shift_right (w.val % 1073741824 % 16777216) 21
+        ≡ w.val % 1073741824 % 16777216 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 16777216) 21 in
+    let hs21b : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let d3 = pair_dec_some {hi = pair boolCodec boolCodec} d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let h10Raw = pair_ignoreL_const_tag {hi = 9} {mid = 2} {lo = 10} d4.1 in
+    let hv10 : shift_right (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10 % 4 ≡ 0 =
+      ap toNat h10Raw in
+    let hs10a : shift_right (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10
+        ≡ w.val % 1073741824 % 16777216 % 4194304 % 2097152 / 1024 =
+      shift_right-div (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10 in
+    let hs10b : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (t24.0, t24.1, t24.2, rw hs21b (grind (hv21, hs21a)), rw hs10b (grind (hv10, hs10a)))
+
+-- Per-class `.enc` agreement with `encodeLse`.
+ldxr_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → ldxrCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse ldxrCodec partialIso ldxrFrom
+ldxr_enc_eq _ (ldxr _ _ _ _) _ h = h
+ldxr_enc_eq _ (stxr _ _ _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (ldxp _ _ _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (stxp _ _ _ _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (ldar _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (stlr _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+ldxr_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+stxr_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → stxrCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse stxrCodec partialIso stxrFrom
+stxr_enc_eq _ (stxr _ _ _ _ _) _ h = h
+stxr_enc_eq _ (ldxr _ _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (ldxp _ _ _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (stxp _ _ _ _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (ldar _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (stlr _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+stxr_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+ldxp_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → ldxpCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse ldxpCodec partialIso ldxpFrom
+ldxp_enc_eq _ (ldxp _ _ _ _ _) _ h = h
+ldxp_enc_eq _ (ldxr _ _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (stxr _ _ _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (stxp _ _ _ _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (ldar _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (stlr _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+ldxp_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+stxp_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → stxpCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse stxpCodec partialIso stxpFrom
+stxp_enc_eq _ (stxp _ _ _ _ _ _) _ h = h
+stxp_enc_eq _ (ldxr _ _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (stxr _ _ _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (ldxp _ _ _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (ldar _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (stlr _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+stxp_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+ldar_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → ldarCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse ldarCodec partialIso ldarFrom
+ldar_enc_eq _ (ldar _ _ _) _ h = h
+ldar_enc_eq _ (ldxr _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (stxr _ _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (ldxp _ _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (stxp _ _ _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (stlr _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+ldar_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+stlr_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → stlrCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse stlrCodec partialIso stlrFrom
+stlr_enc_eq _ (stlr _ _ _) _ h = h
+stlr_enc_eq _ (ldxr _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (stxr _ _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (ldxp _ _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (stxp _ _ _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (ldar _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (cas _ _ _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (casp _ _ _ _ _ _) _ h = absurd (cc h)
+stlr_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ h = absurd (cc h)
+
+cas_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → cfg.lse ≡ true
+    → casCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse casCodec partialIso casFrom
+cas_enc_eq _ (cas _ _ _ _ _ _) _ hlse h = rw hlse h
+cas_enc_eq _ (ldxr _ _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (stxr _ _ _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (ldxp _ _ _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (stxp _ _ _ _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (ldar _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (stlr _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (casp _ _ _ _ _ _) _ _ h = absurd (cc h)
+cas_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+casp_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → cfg.lse ≡ true
+    → caspCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse caspCodec guard caspIsValid
+casp_enc_eq _ (casp _ _ _ _ _ _) _ hlse h = rw hlse h
+casp_enc_eq _ (ldxr _ _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (stxr _ _ _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (ldxp _ _ _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (stxp _ _ _ _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (ldar _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (stlr _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (cas _ _ _ _ _ _) _ _ h = absurd (cc h)
+casp_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+atomicMem_enc_eq : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → cfg.lse ≡ true
+    → atomicMemCodec.enc a ≡ some w
+    → encodeLse cfg a ≡ some w
+unfolding encodeLse atomicMemCodec partialIso atomicMemFrom
+atomicMem_enc_eq _ (atomicMem _ _ _ _ _ _ _) _ hlse h = rw hlse h
+atomicMem_enc_eq _ (ldxr _ _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (stxr _ _ _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (ldxp _ _ _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (stxp _ _ _ _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (ldar _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (stlr _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (cas _ _ _ _ _ _) _ _ h = absurd (cc h)
+atomicMem_enc_eq _ (casp _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+-- Forward round-trip proofs for `decodeAtomicOp4` and `decodeAtomicOp12`.
+pub decodeAtomicOp4_encodes : (cfg : DecodeConfig) (w : Bits 32) (a : Lse)
+    → decodeAtomicOp4 cfg w ≡ some a
+    → encodeLse cfg a ≡ some w
+unfolding decodeAtomicOp4
+decodeAtomicOp4_encodes cfg w a h0 =
+    let o2 = (bitsAt 23 1 w).val in
+    let l = (bitsAt 22 1 w).val in
+    let o1 = (bitsAt 21 1 w).val in
+    let b31 = (bitsAt 31 1 w).val in
+    by_cases
+      {P = λ co2.
+        cond co2
+            (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+              cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+                (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))))
+            (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+              (cond cfg.lse (casCodec.dec w) none))
+          ≡ some a
+        → encodeLse cfg a ≡ some w}
+      (nat_eqb o2 0)
+      (λ _ ho2.
+        by_cases
+          {P = λ co1.
+            cond co1 (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+                cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+                  (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w)))
+              ≡ some a
+            → encodeLse cfg a ≡ some w}
+          (nat_eqb o1 0)
+          (λ _ ho1.
+            by_cases
+              {P = λ cl.
+                cond cl (stxrCodec.dec w) (ldxrCodec.dec w) ≡ some a → encodeLse cfg a ≡ some w}
+              (nat_eqb l 0) (λ _ h. stxr_enc_eq cfg a w ((stxrCodec_bijective w a).0 h))
+              (λ _ h. ldxr_enc_eq cfg a w ((ldxrCodec_bijective w a).0 h)) ho1)
+          (λ _ ho1.
+            by_cases
+              {P = λ cb31.
+                cond cb31 (cond cfg.lse (caspCodec.dec w) none)
+                    (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))
+                  ≡ some a
+                → encodeLse cfg a ≡ some w}
+              (nat_eqb b31 0)
+              (λ _ hb31.
+                by_cases
+                  {P = λ clse.
+                    cond clse (caspCodec.dec w) none ≡ some a
+                    → cfg.lse ≡ clse
+                    → encodeLse cfg a ≡ some w}
+                  cfg.lse (λ _ h hlse. casp_enc_eq cfg a w hlse ((caspCodec_bijective w a).0 h))
+                  (λ _ h _. absurd (cc h)) hb31 refl)
+              (λ _ hb31.
+                by_cases
+                  {P = λ cl.
+                    cond cl (stxpCodec.dec w) (ldxpCodec.dec w) ≡ some a → encodeLse cfg a ≡ some w}
+                  (nat_eqb l 0) (λ _ h. stxp_enc_eq cfg a w ((stxpCodec_bijective w a).0 h))
+                  (λ _ h. ldxp_enc_eq cfg a w ((ldxpCodec_bijective w a).0 h)) hb31)
+              ho1)
+          ho2)
+      (λ _ ho2.
+        by_cases
+          {P = λ co1.
+            cond co1 (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+                (cond cfg.lse (casCodec.dec w) none)
+              ≡ some a
+            → encodeLse cfg a ≡ some w}
+          (nat_eqb o1 0)
+          (λ _ ho1.
+            by_cases
+              {P = λ cl.
+                cond cl (stlrCodec.dec w) (ldarCodec.dec w) ≡ some a → encodeLse cfg a ≡ some w}
+              (nat_eqb l 0) (λ _ h. stlr_enc_eq cfg a w ((stlrCodec_bijective w a).0 h))
+              (λ _ h. ldar_enc_eq cfg a w ((ldarCodec_bijective w a).0 h)) ho1)
+          (λ _ ho1.
+            by_cases
+              {P = λ clse.
+                cond clse (casCodec.dec w) none ≡ some a
+                → cfg.lse ≡ clse
+                → encodeLse cfg a ≡ some w}
+              cfg.lse (λ _ h hlse. cas_enc_eq cfg a w hlse ((casCodec_bijective w a).0 h))
+              (λ _ h _. absurd (cc h)) ho1 refl)
+          ho2)
+      h0
+
+pub decodeAtomicOp12_encodes : (cfg : DecodeConfig) (w : Bits 32) (a : Lse)
+    → decodeAtomicOp12 cfg w ≡ some a
+    → encodeLse cfg a ≡ some w
+unfolding decodeAtomicOp12
+decodeAtomicOp12_encodes cfg w a h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (atomicMemCodec.dec w) none ≡ some a → cfg.lse ≡ clse → encodeLse cfg a ≡ some w}
+      cfg.lse (λ _ h hlse. atomicMem_enc_eq cfg a w hlse ((atomicMemCodec_bijective w a).0 h))
+      (λ _ h _. absurd (cc h)) h0 refl
+
+-- Backward round-trip proof for `encodeLse`.
+pub encodeLse_decodes : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → encodeLse cfg a ≡ some w
+    → (((bitsAt 25 4 w).val ≡ 4)
+        × ((bitsAt 29 1 w).val ≡ 0)
+        × ((bitsAt 24 1 w).val ≡ 0)
+        × (decodeAtomicOp4 cfg w ≡ some a))
+      ⊎ (((bitsAt 25 4 w).val ≡ 12)
+          × ((bitsAt 29 1 w).val ≡ 1)
+          × ((bitsAt 24 1 w).val ≡ 0)
+          × ((bitsAt 21 1 w).val ≡ 1)
+          × ((bitsAt 10 2 w).val ≡ 0)
+          × (decodeAtomicOp12 cfg w ≡ some a))
+unfolding encodeLse decodeAtomicOp4 decodeAtomicOp12
+encodeLse_decodes _ (ldxr sz acq rn rt) w h =
+    let hd = (ldxrCodec_bijective w (ldxr sz acq rn rt)).1 h in
+    let t = ldxr_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, hd) refl)
+encodeLse_decodes _ (stxr sz rel rs rn rt) w h =
+    let hd = (stxrCodec_bijective w (stxr sz rel rs rn rt)).1 h in
+    let t = stxr_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, hd) refl)
+encodeLse_decodes _ (ldxp sz acq rt2 rn rt) w h =
+    let hd = (ldxpCodec_bijective w (ldxp sz acq rt2 rn rt)).1 h in
+    let t = ldxp_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, t.6, hd) refl)
+encodeLse_decodes _ (stxp sz rel rs rt2 rn rt) w h =
+    let hd = (stxpCodec_bijective w (stxp sz rel rs rt2 rn rt)).1 h in
+    let t = stxp_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, t.6, hd) refl)
+encodeLse_decodes _ (ldar sz rn rt) w h =
+    let hd = (ldarCodec_bijective w (ldar sz rn rt)).1 h in
+    let t = ldar_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, hd) refl)
+encodeLse_decodes _ (stlr sz rn rt) w h =
+    let hd = (stlrCodec_bijective w (stlr sz rn rt)).1 h in
+    let t = stlr_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, hd) refl)
+encodeLse_decodes cfg (cas sz acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (casCodec.enc (cas sz acq rel rs rn rt)) none ≡ some w
+        → cfg.lse ≡ clse
+        → (((bitsAt 25 4 w).val ≡ 4)
+            × ((bitsAt 29 1 w).val ≡ 0)
+            × ((bitsAt 24 1 w).val ≡ 0)
+            × let o2 = (bitsAt 23 1 w).val in
+              let l = (bitsAt 22 1 w).val in
+              let o1 = (bitsAt 21 1 w).val in
+              let b31 = (bitsAt 31 1 w).val in
+              cond (nat_eqb o2 0)
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+                  cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+                    (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))))
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+                  (cond cfg.lse (casCodec.dec w) none))
+              ≡ some (cas sz acq rel rs rn rt))
+          ⊎ (((bitsAt 25 4 w).val ≡ 12)
+              × ((bitsAt 29 1 w).val ≡ 1)
+              × ((bitsAt 24 1 w).val ≡ 0)
+              × ((bitsAt 21 1 w).val ≡ 1)
+              × ((bitsAt 10 2 w).val ≡ 0)
+              × (cond cfg.lse (atomicMemCodec.dec w) none ≡ some (cas sz acq rel rs rn rt)))}
+      cfg.lse
+      (λ _ h hlse.
+        let hd = (casCodec_bijective w (cas sz acq rel rs rn rt)).1 h in
+        let t = cas_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, hlse, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeLse_decodes cfg (casp sz acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (caspCodec.enc (casp sz acq rel rs rn rt)) none ≡ some w
+        → cfg.lse ≡ clse
+        → (((bitsAt 25 4 w).val ≡ 4)
+            × ((bitsAt 29 1 w).val ≡ 0)
+            × ((bitsAt 24 1 w).val ≡ 0)
+            × let o2 = (bitsAt 23 1 w).val in
+              let l = (bitsAt 22 1 w).val in
+              let o1 = (bitsAt 21 1 w).val in
+              let b31 = (bitsAt 31 1 w).val in
+              cond (nat_eqb o2 0)
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+                  cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+                    (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))))
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+                  (cond cfg.lse (casCodec.dec w) none))
+              ≡ some (casp sz acq rel rs rn rt))
+          ⊎ (((bitsAt 25 4 w).val ≡ 12)
+              × ((bitsAt 29 1 w).val ≡ 1)
+              × ((bitsAt 24 1 w).val ≡ 0)
+              × ((bitsAt 21 1 w).val ≡ 1)
+              × ((bitsAt 10 2 w).val ≡ 0)
+              × (cond cfg.lse (atomicMemCodec.dec w) none ≡ some (casp sz acq rel rs rn rt)))}
+      cfg.lse
+      (λ _ h hlse.
+        let hd = (caspCodec_bijective w (casp sz acq rel rs rn rt)).1 h in
+        let t = casp_tag hd in inl (t.0, t.1, t.2, rw (t.3, t.4, t.5, hlse, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeLse_decodes cfg (atomicMem sz op acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (atomicMemCodec.enc (atomicMem sz op acq rel rs rn rt)) none ≡ some w
+        → cfg.lse ≡ clse
+        → (((bitsAt 25 4 w).val ≡ 4)
+            × ((bitsAt 29 1 w).val ≡ 0)
+            × ((bitsAt 24 1 w).val ≡ 0)
+            × let o2 = (bitsAt 23 1 w).val in
+              let l = (bitsAt 22 1 w).val in
+              let o1 = (bitsAt 21 1 w).val in
+              let b31 = (bitsAt 31 1 w).val in
+              cond (nat_eqb o2 0)
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stxrCodec.dec w) (ldxrCodec.dec w)) (
+                  cond (nat_eqb b31 0) (cond cfg.lse (caspCodec.dec w) none)
+                    (cond (nat_eqb l 0) (stxpCodec.dec w) (ldxpCodec.dec w))))
+                (cond (nat_eqb o1 0) (cond (nat_eqb l 0) (stlrCodec.dec w) (ldarCodec.dec w))
+                  (cond cfg.lse (casCodec.dec w) none))
+              ≡ some (atomicMem sz op acq rel rs rn rt))
+          ⊎ (((bitsAt 25 4 w).val ≡ 12)
+              × ((bitsAt 29 1 w).val ≡ 1)
+              × ((bitsAt 24 1 w).val ≡ 0)
+              × ((bitsAt 21 1 w).val ≡ 1)
+              × ((bitsAt 10 2 w).val ≡ 0)
+              × (cond cfg.lse (atomicMemCodec.dec w) none
+                  ≡ some (atomicMem sz op acq rel rs rn rt)))}
+      cfg.lse
+      (λ _ h hlse.
+        let hd = (atomicMemCodec_bijective w (atomicMem sz op acq rel rs rn rt)).1 h in
+        let t = atomicMem_tag hd in inr (t.0, t.1, t.2, t.3, t.4, rw (hlse, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+
+-- Feature monotonicity of exclusive, ordered, and FEAT_LSE encoding under `DecodeConfig-Extends`.
+pub encodeLse_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (a : Lse) (w : Bits 32) → encodeLse c₁ a ≡ some w
+    → encodeLse c₂ a ≡ some w
+unfolding encodeLse DecodeConfig-has
+encodeLse_extends _ (ldxr _ _ _ _) _ h = h
+encodeLse_extends _ (stxr _ _ _ _ _) _ h = h
+encodeLse_extends _ (ldxp _ _ _ _ _) _ h = h
+encodeLse_extends _ (stxp _ _ _ _ _ _) _ h = h
+encodeLse_extends _ (ldar _ _ _) _ h = h
+encodeLse_extends _ (stlr _ _ _) _ h = h
+encodeLse_extends {c₁ = c₁} {c₂ = c₂} hext (cas sz acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (casCodec.enc (cas sz acq rel rs rn rt)) none ≡ some w
+        → c₁.lse ≡ clse
+        → cond c₂.lse (casCodec.enc (cas sz acq rel rs rn rt)) none ≡ some w}
+      c₁.lse (λ _ h hlse. let h2 : c₂.lse ≡ true = hext featLse hlse in rw h2 h)
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeLse_extends {c₁ = c₁} {c₂ = c₂} hext (casp sz acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (caspCodec.enc (casp sz acq rel rs rn rt)) none ≡ some w
+        → c₁.lse ≡ clse
+        → cond c₂.lse (caspCodec.enc (casp sz acq rel rs rn rt)) none ≡ some w}
+      c₁.lse (λ _ h hlse. let h2 : c₂.lse ≡ true = hext featLse hlse in rw h2 h)
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeLse_extends {c₁ = c₁} {c₂ = c₂} hext (atomicMem sz op acq rel rs rn rt) w h0 =
+    by_cases
+      {P = λ clse.
+        cond clse (atomicMemCodec.enc (atomicMem sz op acq rel rs rn rt)) none ≡ some w
+        → c₁.lse ≡ clse
+        → cond c₂.lse (atomicMemCodec.enc (atomicMem sz op acq rel rs rn rt)) none ≡ some w}
+      c₁.lse (λ _ h hlse. let h2 : c₂.lse ≡ true = hext featLse hlse in rw h2 h)
+      (λ _ h _. absurd (cc h)) h0 refl

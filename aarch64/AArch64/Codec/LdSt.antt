@@ -4,6 +4,9 @@
 -- and `ldstpair_pre`, plus feature-gated FP/AdvSIMD load/store dispatch for #19.
 
 from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Atomic use
+    decodeAtomicOp12, decodeAtomicOp12_encodes, decodeAtomicOp4, decodeAtomicOp4_encodes, encodeLse,
+    encodeLse_decodes
 from AArch64.Codec.Combinators use
     Bijective, BitCodec, DecodeResult, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec,
     boolCodec_bijective, constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner,
@@ -14,12 +17,12 @@ from AArch64.Codec.Combinators use
 from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends
 from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
 from AArch64.Syntax.Instr use
-    Instr, LdStImmMode, LdStOp, LoadLitOp, LoadStore, PairMode, PairOp, RegOffExtend, ldStImm,
+    Instr, LdStImmMode, LdStOp, LoadLitOp, LoadStore, Lse, PairMode, PairOp, RegOffExtend, ldStImm,
     ldStPair, ldStPos, ldStReg, litLdrSW, litLdrW, litLdrX, litPrfm, loadLit, loadStore, lsLdrB,
     lsLdrH, lsLdrSB32, lsLdrSB64, lsLdrSH32, lsLdrSH64, lsLdrSW, lsLdrW, lsLdrX, lsPostIdx,
-    lsPreIdx, lsPrfm, lsStrB, lsStrH, lsStrW, lsStrX, lsUnpriv, lsUnscaled, pairLdpSW, pairLdpW,
-    pairLdpX, pairNonTemp, pairOffset, pairPostIdx, pairPreIdx, pairStpW, pairStpX, roLsl, roSxtw,
-    roSxtx, roUxtw
+    lsPreIdx, lsPrfm, lsStrB, lsStrH, lsStrW, lsStrX, lsUnpriv, lsUnscaled, lse, pairLdpSW,
+    pairLdpW, pairLdpX, pairNonTemp, pairOffset, pairPostIdx, pairPreIdx, pairStpW, pairStpX, roLsl,
+    roSxtw, roSxtx, roUxtw
 from AArch64.Syntax.Operand use RegOrSp, RegOrZr
 from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌
 from native.Bool use eqb as nat_eqb, ltb as nat_ltb
@@ -899,10 +902,10 @@ ldStPairCodec_bijective = guard_bijective (partialIso_bijective ldStPairLayout_b
 
 -- Scalar `op0 = 4` (`0100`, `V = 0`, `b28 = 0`): pairs (`b29 = 1`) and exclusive/ordered/CAS space (`b29 = 0`).
 unfoldable pub decodeLdStOp4 : DecodeConfig → Bits 32 → DecodeResult
-decodeLdStOp4 _ w =
-    cond (nat_eqb (bitsAt 29 1 w).val 1) (optionToDecodeResult loadStore (ldStPairCodec.dec w))
-      -- `b29 = 0, b24 = 0`: Exclusive / Ordered / CAS / CASP (wired in #36); `b24 = 1`: unallocated.
-      (cond (nat_eqb (bitsAt 24 1 w).val 0) unmodelled undefined)
+decodeLdStOp4 cfg w =
+    cond (nat_eqb (bitsAt 29 1 w).val 1) (optionToDecodeResult loadStore (ldStPairCodec.dec w)) (
+      cond (nat_eqb (bitsAt 24 1 w).val 0) (optionToDecodeResult lse (decodeAtomicOp4 cfg w))
+        undefined)
 
 -- SIMD&FP `op0 = 6` (`0110`, `V = 1`, `b28 = 0`): AdvSIMD struct (`b29 = 0`) and SIMD&FP pair (`b29 = 1`).
 unfoldable pub decodeFpSimdLdStOp6 : DecodeConfig → Bits 32 → DecodeResult
@@ -923,8 +926,7 @@ decodeLdStOp12 cfg w =
         cond (nat_eqb (bitsAt 21 1 w).val 0) (optionToDecodeResult loadStore (ldStImmCodec.dec w))
           let b10 = (bitsAt 10 2 w).val in
             cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w))
-              -- `b11:10 = 0`: FEAT_LSE atomic memop (wired in #36); `01`/`11`: v8.3 PAuth (undefined).
-              (cond (nat_eqb b10 0) (cond cfg.lse unmodelled undefined) undefined)))
+              (cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined)))
 
 -- SIMD&FP `op0 = 14` (`1110`, `V = 1`, `b28 = 1`): SIMD&FP literal and single-register load/store.
 unfoldable pub decodeFpSimdLdStOp14 : DecodeConfig → Bits 32 → DecodeResult
@@ -1146,31 +1148,54 @@ decodeFpSimdLdStOp14_ne_ok cfg w i h = grind h
 -- Forward round-trip proofs for `op0 = 4` and `op0 = 12`.
 pub decodeLdStOp4_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
     → decodeLdStOp4 cfg w ≡ ok i
-    → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)
+    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))
 unfolding decodeLdStOp4 optionToDecodeResult
 decodeLdStOp4_encodes cfg w i h0 =
     by_cases
       {P = λ b29.
-        cond b29 (optionToDecodeResult loadStore (ldStPairCodec.dec w))
-            (cond (nat_eqb (bitsAt 24 1 w).val 0) unmodelled undefined)
+        cond b29 (optionToDecodeResult loadStore (ldStPairCodec.dec w)) (
+            cond (nat_eqb (bitsAt 24 1 w).val 0) (optionToDecodeResult lse (decodeAtomicOp4 cfg w))
+              undefined)
           ≡ ok i
-        → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+        → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
       (nat_eqb (bitsAt 29 1 w).val 1)
       (λ _ h.
         by_option
           {P = λ o.
             optionToDecodeResult loadStore o ≡ ok i
             → o ≡ ldStPairCodec.dec w
-            → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
           (ldStPairCodec.dec w) (λ _ h' _. absurd (cc h'))
-          (λ ls _ h' heq. (ls, sym (cc h'),
+          (λ ls _ h' heq. inl (ls, sym (cc h'),
             ldStPair_enc_eq cfg ls w ((ldStPairCodec_bijective w ls).0 (sym heq))))
           h refl)
-      (λ _ h. absurd (grind h)) h0
+      (λ _ h29.
+        by_cases
+          {P = λ b24.
+            cond b24 (optionToDecodeResult lse (decodeAtomicOp4 cfg w)) undefined ≡ ok i
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+          (nat_eqb (bitsAt 24 1 w).val 0)
+          (λ _ h.
+            by_option
+              {P = λ o.
+                optionToDecodeResult lse o ≡ ok i
+                → o ≡ decodeAtomicOp4 cfg w
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+              (decodeAtomicOp4 cfg w) (λ _ h' _. absurd (cc h'))
+              (λ a _ h' heq. inr (a, sym (cc h'), decodeAtomicOp4_encodes cfg w a (sym heq))) h
+              refl)
+          (λ _ h. absurd (cc h)) h29)
+      h0
 
 pub decodeLdStOp12_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
     → decodeLdStOp12 cfg w ≡ ok i
-    → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)
+    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))
 unfolding decodeLdStOp12 optionToDecodeResult
 decodeLdStOp12_encodes cfg w i h0 =
     let b29 = (bitsAt 29 1 w).val in
@@ -1183,25 +1208,29 @@ decodeLdStOp12_encodes cfg w i h0 =
               cond (nat_eqb (bitsAt 21 1 w).val 0)
                 (optionToDecodeResult loadStore (ldStImmCodec.dec w))
                 let b10 = (bitsAt 10 2 w).val in
-                  cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w))
-                    (cond (nat_eqb b10 0) (cond cfg.lse unmodelled undefined) undefined)))
+                  cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                    cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                      undefined)))
           ≡ ok i
-        → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+        → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
       (nat_eqb b29 0)
       (λ _ h29.
         by_cases
           {P = λ cb24.
             cond cb24 (optionToDecodeResult loadStore (loadLitCodec.dec w)) undefined ≡ ok i
-            → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
           (nat_eqb b24 0)
           (λ _ h.
             by_option
               {P = λ o.
                 optionToDecodeResult loadStore o ≡ ok i
                 → o ≡ loadLitCodec.dec w
-                → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
               (loadLitCodec.dec w) (λ _ h' _. absurd (cc h'))
-              (λ ls _ h' heq. (ls, sym (cc h'),
+              (λ ls _ h' heq. inl (ls, sym (cc h'),
                 loadLit_enc_eq cfg ls w ((loadLitCodec_bijective w ls).0 (sym heq))))
               h refl)
           (λ _ h. absurd (cc h)) h29)
@@ -1212,19 +1241,22 @@ decodeLdStOp12_encodes cfg w i h0 =
                 cond (nat_eqb (bitsAt 21 1 w).val 0)
                   (optionToDecodeResult loadStore (ldStImmCodec.dec w))
                   let b10 = (bitsAt 10 2 w).val in
-                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w))
-                      (cond (nat_eqb b10 0) (cond cfg.lse unmodelled undefined) undefined))
+                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                      cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                        undefined))
               ≡ ok i
-            → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
           (nat_eqb b24 1)
           (λ _ h.
             by_option
               {P = λ o.
                 optionToDecodeResult loadStore o ≡ ok i
                 → o ≡ ldStPosCodec.dec w
-                → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
               (ldStPosCodec.dec w) (λ _ h' _. absurd (cc h'))
-              (λ ls _ h' heq. (ls, sym (cc h'),
+              (λ ls _ h' heq. inl (ls, sym (cc h'),
                 ldStPos_enc_eq cfg ls w ((ldStPosCodec_bijective w ls).0 (sym heq))))
               h refl)
           (λ _ h24.
@@ -1232,44 +1264,83 @@ decodeLdStOp12_encodes cfg w i h0 =
               {P = λ cb21.
                 cond cb21 (optionToDecodeResult loadStore (ldStImmCodec.dec w)) (
                     let b10 = (bitsAt 10 2 w).val in
-                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w))
-                      (cond (nat_eqb b10 0) (cond cfg.lse unmodelled undefined) undefined))
+                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                      cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                        undefined))
                   ≡ ok i
-                → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
               (nat_eqb (bitsAt 21 1 w).val 0)
               (λ _ h.
                 by_option
                   {P = λ o.
                     optionToDecodeResult loadStore o ≡ ok i
                     → o ≡ ldStImmCodec.dec w
-                    → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
                   (ldStImmCodec.dec w) (λ _ h' _. absurd (cc h'))
-                  (λ ls _ h' heq. (ls, sym (cc h'),
+                  (λ ls _ h' heq. inl (ls, sym (cc h'),
                     ldStImm_enc_eq cfg ls w ((ldStImmCodec_bijective w ls).0 (sym heq))))
                   h refl)
               (λ _ h21.
                 by_cases
                   {P = λ cb10.
                     cond cb10 (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
-                        cond (nat_eqb (bitsAt 10 2 w).val 0) (cond cfg.lse unmodelled undefined)
-                          undefined)
+                        cond (nat_eqb (bitsAt 10 2 w).val 0)
+                          (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined)
                       ≡ ok i
-                    → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
                   (nat_eqb (bitsAt 10 2 w).val 2)
                   (λ _ h.
                     by_option
                       {P = λ o.
                         optionToDecodeResult loadStore o ≡ ok i
                         → o ≡ ldStRegCodec.dec w
-                        → (ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w)}
+                        → ((ls : LoadStore) × (i ≡ loadStore ls)
+                            × (encodeLoadStore cfg ls ≡ some w))
+                          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
                       (ldStRegCodec.dec w) (λ _ h' _. absurd (cc h'))
-                      (λ ls _ h' heq. (ls, sym (cc h'),
+                      (λ ls _ h' heq. inl (ls, sym (cc h'),
                         ldStReg_enc_eq cfg ls w ((ldStRegCodec_bijective w ls).0 (sym heq))))
                       h refl)
-                  (λ _ h. absurd (grind h)) h21)
+                  (λ _ h10.
+                    by_cases
+                      {P = λ cb0.
+                        cond cb0 (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined
+                          ≡ ok i
+                        → ((ls : LoadStore) × (i ≡ loadStore ls)
+                            × (encodeLoadStore cfg ls ≡ some w))
+                          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                      (nat_eqb (bitsAt 10 2 w).val 0)
+                      (λ _ h.
+                        by_option
+                          {P = λ o.
+                            optionToDecodeResult lse o ≡ ok i
+                            → o ≡ decodeAtomicOp12 cfg w
+                            → ((ls : LoadStore) × (i ≡ loadStore ls)
+                                × (encodeLoadStore cfg ls ≡ some w))
+                              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                          (decodeAtomicOp12 cfg w) (λ _ h' _. absurd (cc h'))
+                          (λ a _ h' heq.
+                            inr (a, sym (cc h'), decodeAtomicOp12_encodes cfg w a (sym heq)))
+                          h refl)
+                      (λ _ h. absurd (cc h)) h10)
+                  h21)
               h24)
           h29)
       h0
+
+-- Backward round-trip proof for `encodeLse` through `decodeLdStOp4`/`decodeLdStOp12`.
+pub encodeLse_decodes_ldst : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → encodeLse cfg a ≡ some w
+    → (((bitsAt 25 4 w).val ≡ 4) × (decodeLdStOp4 cfg w ≡ ok (lse a)))
+      ⊎ (((bitsAt 25 4 w).val ≡ 12) × (decodeLdStOp12 cfg w ≡ ok (lse a)))
+unfolding decodeLdStOp4 decodeLdStOp12 optionToDecodeResult
+encodeLse_decodes_ldst cfg a w h = elim (encodeLse_decodes cfg a w h) [
+  | inl p ↦ inl (p.0, rw (p.1, p.2, p.3) refl)
+  | inr p ↦ inr (p.0, rw (p.1, p.2, p.3, p.4, p.5) refl)
+]
 
 -- Backward round-trip proof for `encodeLoadStore`.
 pub encodeLoadStore_decodes : (cfg : DecodeConfig) (ls : LoadStore) (w : Bits 32)
