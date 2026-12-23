@@ -10,6 +10,14 @@ A formal small-step semantics of AArch64 processors and Linux user-space process
 The fixed-width 32-bit instruction set executed in the AArch64 execution state.
 _Avoid_: ARM64 ISA, ARMv8 assembly
 
+**Encoding Class**:
+One of Arm's orthogonal 32-bit **A64** bit-layout families dispatched by opcode bits `[28:25]` and subclass fields.
+_Avoid_: Opcode map, instruction group
+
+**Decode Config**:
+The set of enabled **A64** architectural features governing whether a 32-bit word decodes to an instruction, `undefined`, or `unmodelled`, independent of **Profile**.
+_Avoid_: Dialect, ISA config, feature mask
+
 **Instruction Tree**:
 The finite interaction tree (`Prog`) denoting one **A64** instruction's execution as a sequence of **Requests** ending in updated registers, a fault, a halt, or `stuck`.
 _Avoid_: Effect tree, denotation tree
