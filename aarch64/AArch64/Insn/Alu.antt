@@ -1,0 +1,140 @@
+-- Shared ARMv8.2-A integer/ALU helpers for DataProcImm and DataProcReg semantics.
+
+from AArch64.Base.Bits use Bits, mask32, mask64, mod32, mod64, ofNat64, sign32, sign64, trunc32
+from AArch64.Base.Size use Width, w32, w64, widthBits
+from AArch64.State.Flags use Flags
+from AArch64.Syntax.Instr use AddSubOp, LogImmOp, logAnd, logEor, logOrr, opAdd, opSub
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, shift_left, shift_right, ℕ, ◌%◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+
+unfoldable pub widthMask : Width → ℕ
+widthMask w32 = mask32
+widthMask w64 = mask64
+
+unfoldable pub widthMod : Width → ℕ
+widthMod w32 = mod32
+widthMod w64 = mod64
+
+unfoldable pub widthSign : Width → ℕ
+widthSign w32 = sign32
+widthSign w64 = sign64
+
+unfoldable pub truncW : Width → ℕ → ℕ
+truncW sf x = bit_and x (widthMask sf)
+
+unfoldable pub ofNatW : Width → ℕ → Bits 64
+ofNatW w32 v = ofNat64 (trunc32 v)
+ofNatW w64 v = ofNat64 v
+
+unfoldable pub bitNotW : Width → ℕ → ℕ
+bitNotW sf x = widthMask sf - truncW sf x
+
+unfoldable pub signBitW : Width → ℕ → Bool
+signBitW sf x = nat_leb (widthSign sf) (truncW sf x)
+
+-- ARMv8-A `AddWithCarry(x, y, carry_in)` at 32-bit or 64-bit width.
+unfoldable pub addWithCarry : Width → Bits 64 → Bits 64 → Bool → Bits 64 × Flags
+addWithCarry sf x y carryIn =
+    let ux = truncW sf x.val in
+    let uy = truncW sf y.val in
+    let cin = cond carryIn 1 0 in
+    let usum = ux + uy + cin in
+    let res = truncW sf usum in
+    let nx = signBitW sf ux in
+    let ny = signBitW sf uy in
+    let nr = signBitW sf res in
+    let fl : Flags = record {
+      n = nr;
+      z = nat_eqb res 0;
+      c = nat_leb (widthMod sf) usum;
+      v = beq nx ny && not (beq nx nr);
+    } in
+    (ofNat64 res, fl)
+
+-- ARMv8-A logical flag computation (`ANDS`, `BICS`): N = result<N-1>, Z = (result == 0), C = 0, V = 0.
+unfoldable pub nzcvLogical : Width → Bits 64 → Flags
+nzcvLogical sf res =
+    let u = truncW sf res.val in record { n = signBitW sf u; z = nat_eqb u 0; c = false; v = false }
+
+-- Evaluate ADD/SUB (`opAdd` / `opSub`) via `addWithCarry` at width `sf`.
+unfoldable pub evalAddSub : Width → AddSubOp → Bits 64 → Bits 64 → Bits 64 × Flags
+evalAddSub sf opAdd x y = addWithCarry sf x y false
+evalAddSub sf opSub x y = addWithCarry sf x (ofNatW sf (bitNotW sf y.val)) true
+
+-- Evaluate bitwise logical immediate operation at width `sf`.
+unfoldable pub evalLogImmOp : Width → LogImmOp → ℕ → ℕ → Bits 64
+evalLogImmOp sf logAnd x y = ofNatW sf (bit_and x y)
+evalLogImmOp sf logOrr x y = ofNatW sf (bit_or x y)
+evalLogImmOp sf logEor x y = ofNatW sf (bit_xor x y)
+
+-- Width-aware shift and rotate primitives (`LSL`, `LSR`, `ASR`, `ROR`).
+unfoldable pub lslW : Width → ℕ → ℕ → ℕ
+lslW sf x amt = cond (nat_ltb amt (widthBits sf)) (truncW sf (shift_left (truncW sf x) amt)) 0
+
+unfoldable pub lsrW : Width → ℕ → ℕ → ℕ
+lsrW sf x amt = cond (nat_ltb amt (widthBits sf)) (shift_right (truncW sf x) amt) 0
+
+unfoldable pub asrW : Width → ℕ → ℕ → ℕ
+asrW sf x amt =
+    let w = widthBits sf in
+    let u = truncW sf x in
+    let neg = signBitW sf u in
+    cond (nat_eqb amt 0) u (
+      cond (nat_ltb amt w)
+        (let lo = shift_right u amt in
+          cond neg (bit_or lo (truncW sf (shift_left (widthMask sf) (w - amt)))) lo)
+        (cond neg (widthMask sf) 0))
+
+unfoldable pub rorW : Width → ℕ → ℕ → ℕ
+rorW sf x amt =
+    let w = widthBits sf in
+    let u = truncW sf x in
+    let s = amt % w in
+    cond (nat_eqb s 0) u (bit_or (shift_right u s) (truncW sf (shift_left u (w - s))))
+
+-- Rotate right within an `esize`-bit element (`esize ∈ {2, 4, 8, 16, 32, 64}`).
+unfoldable pub rorESize : ℕ → ℕ → ℕ → ℕ
+rorESize esize x amt =
+    let mask = shift_left 1 esize - 1 in
+    let u = bit_and x mask in
+    let s = amt % esize in
+    cond (nat_eqb s 0) u (bit_or (shift_right u s) (bit_and (shift_left u (esize - s)) mask))
+
+-- Replicate an `esize`-bit element across 64 bits.
+unfoldable pub replicate64 : ℕ → ℕ → ℕ
+replicate64 esize x = cond (nat_eqb esize 64) x (
+    cond (nat_eqb esize 32) (bit_or x (shift_left x 32)) (
+      cond (nat_eqb esize 16) (let x2 = bit_or x (shift_left x 16) in bit_or x2 (shift_left x2 32))
+        (cond (nat_eqb esize 8)
+          (let x2 = bit_or x (shift_left x 8) in
+            let x4 = bit_or x2 (shift_left x2 16) in bit_or x4 (shift_left x4 32))
+          (cond (nat_eqb esize 4)
+            (let x2 = bit_or x (shift_left x 4) in
+              let x4 = bit_or x2 (shift_left x2 8) in
+              let x8 = bit_or x4 (shift_left x4 16) in bit_or x8 (shift_left x8 32))
+            let x2 = bit_or x (shift_left x 2) in
+              let x4 = bit_or x2 (shift_left x2 4) in
+              let x8 = bit_or x4 (shift_left x4 8) in
+              let x16 = bit_or x8 (shift_left x8 16) in bit_or x16 (shift_left x16 32)))))
+
+-- Element size `esize = 2^len ∈ {2, 4, 8, 16, 32, 64}` from `(immN, imms)`.
+unfoldable pub bitMaskESize : Bool → Bits 6 → ℕ
+bitMaskESize true _ = 64
+bitMaskESize false imms =
+    let notImms = 63 - imms.val in
+    cond (nat_leb 32 notImms) 32
+      (cond (nat_leb 16 notImms) 16 (cond (nat_leb 8 notImms) 8 (cond (nat_leb 4 notImms) 4 2)))
+
+-- ARMv8-A `DecodeBitMasks(immN, imms, immr)` returning `(wmask, tmask)` truncated to width `sf`.
+unfoldable pub decodeBitMasks : Width → Bool → Bits 6 → Bits 6 → ℕ × ℕ
+decodeBitMasks sf n imms immr =
+    let esize = bitMaskESize n imms in
+    let levels = esize - 1 in
+    let s = bit_and imms.val levels in
+    let r = bit_and immr.val levels in
+    let d = bit_and (esize + s - r) levels in
+    let welem = shift_left 1 (s + 1) - 1 in
+    let telem = shift_left 1 (d + 1) - 1 in
+    let wmask = truncW sf (replicate64 esize (rorESize esize welem r)) in
+    let tmask = truncW sf (replicate64 esize telem) in (wmask, tmask)

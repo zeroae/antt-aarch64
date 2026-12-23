@@ -1,0 +1,757 @@
+-- Concrete refl verification of EL0 instructionCycle, cycleWithin, aarch64Isa, and DataProcImm.
+
+use AArch64.Base.Address as Addr
+from AArch64.Base.Bits use Bits, eqb, ofNat, ◌#◌
+use AArch64.Base.Table as Table
+use AArch64.Config.CpuModel as CpuModel
+use AArch64.Isa as Isa
+use AArch64.Machine.Prog as Prog
+use AArch64.Machine.Request as Req
+from AArch64.Proofs.Unfold.Int use int
+use AArch64.State.Exception as Exc
+use AArch64.State.RegFile as RegFile
+use AArch64.State.Regs as Regs
+use AArch64.State.SystemRegs as SysRegs
+use AArch64.State.Translation as Trans
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Outcome helper for concrete single- and multi-instruction cycle tests.
+pub data CycleOutcome : Type 0 where
+  outDone : Regs.Regs → CycleOutcome
+  outExit : Req.Exit → CycleOutcome
+  outUnexpected : CycleOutcome
+
+-- Drive one translate + fetch cycle with explicit translation and optional fetched 32-bit word.
+pub driveOne : Trans.Translation → Option (Bits 32) → Prog.Prog Regs.Regs → CycleOutcome
+driveOne _ _ (Prog.done r) = outDone r
+driveOne _ _ (Prog.exit ex) = outExit ex
+driveOne tr mf (Prog.step (Req.translate _ _ _) k) = driveOne tr mf (k tr)
+driveOne tr (some w) (Prog.step (Req.fetch loc) k) =
+    driveOne tr (some w) (k (some (ofNat (8 * length loc) w.val)))
+driveOne tr none (Prog.step (Req.fetch _) k) = driveOne tr none (k none)
+driveOne _ _ (Prog.step _ _) = outUnexpected
+
+-- Slice 1: PC alignment fault, translation fault, staleCode, undefined/unmodelled decode,
+-- subset rejection, and non-instruction EntryPoint handling.
+pub isa_cycle_errors_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let rBase = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rUnaligned =
+      Regs.initRegs (record Regs.zeroUserRegs { pc = 4098 # 64 }) SysRegs.el0SystemRegs in
+    let okTr = Trans.ok (Addr.contiguous 4096 4) Trans.normal in
+    let faultTr = Trans.fault (Trans.translation 3) in
+    let addWord = 2432994336 # 32 in
+    let undefWord = 1388314624 # 32 in
+    let unmodWord = 505554976 # 32 in
+    let rejectAll : Isa.InstrSet = λ _ _ _. false in
+    -- 1) Unaligned PC raises pcAlignment before any translate Request.
+    (Isa.instructionCycle cpu rUnaligned ≡ Prog.exit (Req.raise (Exc.pcAlignment (4098 # 64))))
+    -- 2) Translation fault raises instAbort with start.pc and cause.
+    × (driveOne faultTr none (Isa.instructionCycle cpu rBase)
+        ≡ outExit (Req.raise (Exc.instAbort (4096 # 64) (Trans.translation 3))))
+    -- 3) Stale fetch (none) exits stuck staleCode.
+    × (driveOne okTr none (Isa.instructionCycle cpu rBase) ≡ outExit (Req.stuck Req.staleCode))
+    -- 4) Undefined encoding raises Exception.unknown word.
+    × (driveOne okTr (some undefWord) (Isa.instructionCycle cpu rBase)
+        ≡ outExit (Req.raise (Exc.unknown undefWord)))
+    -- 5) Unmodelled encoding exits stuck (instruction word).
+    × (driveOne okTr (some unmodWord) (Isa.instructionCycle cpu rBase)
+        ≡ outExit (Req.stuck (Req.instruction unmodWord)))
+    -- 6) cycleWithin rejecting word exits stuck (instruction word).
+    × (driveOne okTr (some addWord) (Isa.cycleWithin rejectAll cpu rBase)
+        ≡ outExit (Req.stuck (Req.instruction addWord)))
+    -- 7) Non-instruction EntryPoints (exception / interrupt) exit stuck Unmodelled.system.
+    × (Isa.aarch64Isa cpu rBase (CpuModel.exception (Exc.svc (0 # 16)))
+        ≡ Prog.exit (Req.stuck Req.system))
+    × (Isa.aarch64Isa cpu rBase (CpuModel.interrupt Exc.irq) ≡ Prog.exit (Req.stuck Req.system))
+unfolding int driveOne
+isa_cycle_errors_check = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Helper: run one aligned instruction word at `r.user.pc` through `instructionCycle`.
+pub runWord : CpuModel.CpuModel → Bits 32 → Regs.Regs → CycleOutcome
+runWord cpu w r =
+    driveOne (Trans.ok (Addr.contiguous r.user.pc.val 4) Trans.normal) (some w)
+      (Isa.instructionCycle cpu r)
+
+-- Slice 2: `addsub_imm` (`ADD`, `ADDS`, `SUB`, `SUBS`, `CMP`, `SP`/`WSP`, `LSL #12`, NZCV, views).
+pub dpimm_addsub_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        sp = 65536 # 64;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set r0.user.gpr RegFile.x1 (4096 # 64))
+                    RegFile.x2
+                    (3735928559 # 64))
+                  RegFile.x3
+                  (6442450943 # 64))
+                RegFile.x5
+                (0 # 64))
+              RegFile.x7
+              (2147483648 # 64);
+      };
+      views = record Regs.zeroViews {
+        sp = 7;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 5)
+                    RegFile.x2 99)
+                  RegFile.x3 4)
+                RegFile.x5 6)
+              RegFile.x7 8;
+      };
+    } in
+    let rCmp = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (256 # 64) };
+    } in
+    let rWsp = record rSeed {
+      user = record rSeed.user {
+        sp = 4294967296 # 64;
+        gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (4294967301 # 64);
+      };
+      views = record rSeed.views { sp = 12 };
+    } in
+    -- 1) `add x0, x1, #0x123` (pc advances 4096 -> 4100, x0 = 4387, view = 5)
+    (runWord cpu (2432994336 # 32) rSeed
+      ≡ outDone (record rSeed {
+        user = record rSeed.user {
+          pc = 4100 # 64;
+          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (4387 # 64);
+        };
+        views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 5 };
+      }))
+    -- 2) `add x0, sp, #0x10, lsl #12` (sp = 0x10000 -> x0 = 0x20000 = 131072, view = 7)
+    × (runWord cpu (2436908000 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (131072 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 7 };
+        }))
+    -- 3) `adds w2, w3, #1` (0x7fffffff + 1 = 0x80000000; N=1 Z=0 C=0 V=1; replaces x2 view 99->4)
+    × (runWord cpu (822084706 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            flags = record { n = true; z = false; c = false; v = true };
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x2 (2147483648 # 64);
+          };
+          views = record rSeed.views {
+            flags = 4;
+            gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x2 4;
+          };
+        }))
+    -- 4) `subs x4, x5, #1` (0 - 1 = mask64; N=1 Z=0 C=0 V=0; view = 6)
+    × (runWord cpu (4043310244 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            flags = record { n = true; z = false; c = false; v = false };
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x4 (18446744073709551615 # 64);
+          };
+          views = record rSeed.views {
+            flags = 6;
+            gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x4 6;
+          };
+        }))
+    -- 5) `subs w6, w7, #1` (INT32_MIN - 1 = INT32_MAX; N=0 Z=0 C=1 V=1; view = 8)
+    × (runWord cpu (1895826662 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            flags = record { n = false; z = false; c = true; v = true };
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x6 (2147483647 # 64);
+          };
+          views = record rSeed.views {
+            flags = 8;
+            gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x6 8;
+          };
+        }))
+    -- 6) `cmp x1, #0x100` (256 - 256 = 0; N=0 Z=1 C=1 V=0; XZR discards write)
+    × (runWord cpu (4043571263 # 32) rCmp
+        ≡ outDone (record rCmp {
+          user = record rCmp.user {
+            flags = record { n = false; z = true; c = true; v = false };
+            pc = 4100 # 64;
+          };
+          views = record rCmp.views { flags = 5 };
+        }))
+    -- 7) `add sp, x1, #0x20` (writes SP and views.sp)
+    × (runWord cpu (2432729151 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user { pc = 4100 # 64; sp = 4128 # 64 };
+          views = record rSeed.views { sp = 5 };
+        }))
+    -- 8) `add wsp, w1, #0x10` (32-bit write zero-extends SP and replaces views.sp 12->5)
+    × (runWord cpu (285229119 # 32) rWsp
+        ≡ outDone (record rWsp {
+          user = record rWsp.user { pc = 4100 # 64; sp = 21 # 64 };
+          views = record rWsp.views { sp = 5 };
+        }))
+unfolding int driveOne runWord
+dpimm_addsub_check = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Slice 3: `log_imm` (`AND`, `ORR`, `EOR`, `ANDS`, `TST`, `SP` dest, `DecodeBitMasks` across esize 2/8/64).
+pub dpimm_logimm_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        flags = record { n = false; z = true; c = true; v = true };
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set r0.user.gpr RegFile.x1 (1311768467463790325 # 64))
+                  RegFile.x2
+                  (18446744073709551615 # 64))
+                RegFile.x3
+                (4311876356 # 64))
+              RegFile.x5
+              (18446744073709551615 # 64);
+      };
+      views = record Regs.zeroViews {
+        sp = 11;
+        flags = 9;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 5)
+                  RegFile.x2 99)
+                RegFile.x3 4)
+              RegFile.x5 6;
+      };
+    } in
+    let rSign = record rSeed {
+      user = record rSeed.user {
+        gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (9223372036854775809 # 64);
+      };
+    } in
+    let rTst = record rSeed {
+      user = record rSeed.user {
+        gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x3 (4042322160 # 64);
+      };
+    } in
+    let rSpAlign = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (65551 # 64) };
+    } in
+    -- 1) `and x0, x1, #0xff` (esize=64)
+    (runWord cpu (2453675040 # 32) rSeed
+      ≡ outDone (record rSeed {
+        user = record rSeed.user {
+          pc = 4100 # 64;
+          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (245 # 64);
+        };
+        views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 5 };
+      }))
+    -- 2) `orr w2, w3, #0xf0f0f0f0` (esize=8, R=4, 32-bit zero-ext & view replacement 99->4)
+    × (runWord cpu (839175266 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x2 (4059231220 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x2 4 };
+        }))
+    -- 3) `eor x4, x5, #0x5555555555555555` (esize=2)
+    × (runWord cpu (3523276964 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x4 (12297829382473034410 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x4 6 };
+        }))
+    -- 4) `ands x6, x1, #0x8000000000000000` (esize=64, R=1; sets N=1, clears C=0 V=0)
+    × (runWord cpu (4064346150 # 32) rSign
+        ≡ outDone (record rSign {
+          user = record rSign.user {
+            flags = record { n = true; z = false; c = false; v = false };
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSign.user.gpr RegFile.x6 (9223372036854775808 # 64);
+          };
+          views = record rSign.views {
+            flags = 5;
+            gpr = RegFile.GprMap-set rSign.views.gpr RegFile.x6 5;
+          };
+        }))
+    -- 5) `tst w3, #0x0f0f0f0f` (Rd=WZR; sets Z=1, C=0, V=0)
+    × (runWord cpu (1912654975 # 32) rTst
+        ≡ outDone (record rTst {
+          user = record rTst.user {
+            flags = record { n = false; z = true; c = false; v = false };
+            pc = 4100 # 64;
+          };
+          views = record rTst.views { flags = 4 };
+        }))
+    -- 6) `and sp, x1, #0xfffffffffffffff0` (Rd=SP; writes SP and views.sp)
+    × (runWord cpu (2457660479 # 32) rSpAlign
+        ≡ outDone (record rSpAlign {
+          user = record rSpAlign.user { pc = 4100 # 64; sp = 65536 # 64 };
+          views = record rSpAlign.views { sp = 5 };
+        }))
+unfolding int driveOne runWord
+dpimm_logimm_check = (refl, refl, refl, refl, refl, refl)
+
+-- Slice 4: `movewide` (`MOVZ`, `MOVN`, `MOVK`) and `pcreladdr` (`ADR`, `ADRP` using held `start.pc`).
+pub dpimm_movewide_pcrel_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4100 # 64 }) SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set r0.user.gpr RegFile.x0 (1229801703532086340 # 64))
+                  RegFile.x1
+                  (18446744073709551615 # 64))
+                RegFile.x2
+                (999 # 64))
+              RegFile.x3
+              (16045481047696365176 # 64);
+      };
+      views = record Regs.zeroViews {
+        pc = 3;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x0 7)
+                  RegFile.x1 77)
+                RegFile.x2 55)
+              RegFile.x3 13;
+      };
+    } in
+    let rPage = record rSeed { user = record rSeed.user { pc = 4660 # 64 } } in
+    -- 1) `movz x0, #0x1234, lsl #16` (clears other bits and zeros x0 view 7->0)
+    (runWord cpu (3533850240 # 32) rSeed
+      ≡ outDone (record rSeed {
+        user = record rSeed.user {
+          pc = 4104 # 64;
+          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (305397760 # 64);
+        };
+        views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 0 };
+      }))
+    -- 2) `movn w1, #0x5678` (32-bit bitwise NOT zero-extended, view 77->0)
+    × (runWord cpu (311086849 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (4294945159 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x1 0 };
+        }))
+    -- 3) `movn x2, #0x1234, lsl #32` (64-bit bitwise NOT, view 55->0)
+    × (runWord cpu (2462205570 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x2 (18446724059161952255 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x2 0 };
+        }))
+    -- 4) `movk x0, #0xabcd, lsl #48` (replaces lane 3, preserves other bits and x0 view = 7)
+    × (runWord cpu (4076173728 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (12379588480994591812 # 64);
+          };
+        }))
+    -- 5) `movk w3, #0xbeef, lsl #16` (32-bit lane replace, zeros upper 32 bits, preserves x3 view = 13)
+    × (runWord cpu (1924652515 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x3 (3203356280 # 64);
+          };
+        }))
+    -- 6) `adr x0, .+256` at pc=4100 (uses held start.pc=4100 -> 4356, view = pc.view = 3, pc -> 4104)
+    × (runWord cpu (268437504 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (4356 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 3 };
+        }))
+    -- 7) `adr x1, .-16` at pc=4100 (negative 21-bit offset -> 4084)
+    × (runWord cpu (285212545 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4104 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (4084 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x1 3 };
+        }))
+    -- 8) `adrp x0, page+0` at pc=0x1234 (4660) -> page base 0x1000 (4096)
+    × (runWord cpu (2415919104 # 32) rPage
+        ≡ outDone (record rPage {
+          user = record rPage.user {
+            pc = 4664 # 64;
+            gpr = RegFile.GprMap-set rPage.user.gpr RegFile.x0 (4096 # 64);
+          };
+          views = record rPage.views { gpr = RegFile.GprMap-set rPage.views.gpr RegFile.x0 3 };
+        }))
+    -- 9) `adrp x1, page+2` at pc=0x1234 -> 0x3000 (12288)
+    × (runWord cpu (3489660929 # 32) rPage
+        ≡ outDone (record rPage {
+          user = record rPage.user {
+            pc = 4664 # 64;
+            gpr = RegFile.GprMap-set rPage.user.gpr RegFile.x1 (12288 # 64);
+          };
+          views = record rPage.views { gpr = RegFile.GprMap-set rPage.views.gpr RegFile.x1 3 };
+        }))
+    -- 10) `adrp x2, page-1` at pc=0x1234 -> 0x0 (0)
+    × (runWord cpu (4043309026 # 32) rPage
+        ≡ outDone (record rPage {
+          user = record rPage.user {
+            pc = 4664 # 64;
+            gpr = RegFile.GprMap-set rPage.user.gpr RegFile.x2 (0 # 64);
+          };
+          views = record rPage.views { gpr = RegFile.GprMap-set rPage.views.gpr RegFile.x2 3 };
+        }))
+unfolding int driveOne runWord
+dpimm_movewide_pcrel_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Slice 5: `bitfield` (`SBFM`/`BFM`/`UBFM`, both `S >= R` and `S < R`, 32/64-bit) and `extract` (`EXTR`, `ROR`).
+pub dpimm_bitfield_extract_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set
+                      (RegFile.GprMap-set
+                        (RegFile.GprMap-set
+                          (RegFile.GprMap-set r0.user.gpr RegFile.x1 (1311768467463769840 # 64))
+                          RegFile.x2
+                          (18364758544493064720 # 64))
+                        RegFile.x3
+                        (1234605616436508553 # 64))
+                      RegFile.x4
+                      (12302652060662169617 # 64))
+                    RegFile.x5
+                    (81985529216486895 # 64))
+                  RegFile.x7
+                  (3735879743 # 64))
+                RegFile.x8
+                (1229801703532086340 # 64))
+              RegFile.x9
+              (16045690981402826360 # 64);
+      };
+      views = record Regs.zeroViews {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set
+                      (RegFile.GprMap-set
+                        (RegFile.GprMap-set
+                          (RegFile.GprMap-set
+                            (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 5)
+                            RegFile.x2 9)
+                          RegFile.x3 4)
+                        RegFile.x4 11)
+                      RegFile.x5 6)
+                    RegFile.x6 88)
+                  RegFile.x7 3)
+                RegFile.x8 12)
+              RegFile.x9 2;
+      };
+    } in
+    -- 1) `sbfx x0, x1, #4, #12` (S >= R, sign-extends 0x8ef -> 0xfffffffffffff8ef, view = 5)
+    (runWord cpu (2470722592 # 32) rSeed
+      ≡ outDone (record rSeed {
+        user = record rSeed.user {
+          pc = 4100 # 64;
+          gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (18446744073709549807 # 64);
+        };
+        views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 5 };
+      }))
+    -- 2) `sbfiz w2, w3, #4, #8` (S < R, 32-bit sign-ext & zero-ext to 64, replaces x2 view 9->4)
+    × (runWord cpu (320609378 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x2 (4294965392 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x2 4 };
+        }))
+    -- 3) `ubfx x4, x5, #8, #16` (S >= R, replaces x4 view 11->6)
+    × (runWord cpu (3544734884 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x4 (43981 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x4 6 };
+        }))
+    -- 4) `ubfiz w6, w7, #5, #6` (S < R, 32-bit, replaces x6 view 88->3)
+    × (runWord cpu (1394283750 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x6 (2016 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x6 3 };
+        }))
+    -- 5) `bfxil x8, x1, #4, #8` (BFM reads Rd & Rn: joins max(5, 12) = 12)
+    × (runWord cpu (3007589416 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x8 (1229801703532086511 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x8 12 };
+        }))
+    -- 6) `bfi w9, w3, #8, #8` (BFM 32-bit zero-ext & joins max(4, 2) = 4)
+    × (runWord cpu (857218153 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x9 (305432952 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x9 4 };
+        }))
+    -- 7) `extr x10, x1, x2, #12` (joins max(5, 9) = 9)
+    × (runWord cpu (2478977066 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x10 (17226248558693803331 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x10 9 };
+        }))
+    -- 8) `extr w11, w3, w4, #7` (32-bit, joins max(4, 11) = 11)
+    × (runWord cpu (327425131 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x11 (333315584 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x11 11 };
+        }))
+    -- 9) `ror x12, x1, #16` (`extr x12, x1, x1, #16`, view = 5)
+    × (runWord cpu (2478915628 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x12 (10299752363794668220 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x12 5 };
+        }))
+    -- 10) `extr x13, x1, x2, #0` (lsb = 0 still joins syntactic view max(5, 9) = 9!)
+    × (runWord cpu (2478964781 # 32) rSeed
+        ≡ outDone (record rSeed {
+          user = record rSeed.user {
+            pc = 4100 # 64;
+            gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x13 (18364758544493064720 # 64);
+          };
+          views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x13 9 };
+        }))
+unfolding int driveOne runWord
+dpimm_bitfield_extract_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Helper: load a list of 32-bit instruction words into little-endian byte memory starting at `base`.
+pub loadWords : Addr.PAddr → List (Bits 32) → Addr.Contents → Addr.Contents
+loadWords _ [] mem = mem
+loadWords base (w ∷ ws) mem =
+    let loc = [ base, base + 1, base + 2, base + 3 ] in
+    let mem' = Addr.Contents-write mem (Addr.Loc-place loc w) in loadWords (base + 4) ws mem'
+
+-- Helper: drive one cycle against a flat 1-to-1 physical byte memory `mem`.
+pub driveMem : Addr.Contents → Prog.Prog Regs.Regs → CycleOutcome
+driveMem _ (Prog.done r) = outDone r
+driveMem _ (Prog.exit ex) = outExit ex
+driveMem mem (Prog.step (Req.translate va n _) k) =
+    driveMem mem (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
+driveMem mem (Prog.step (Req.fetch loc) k) = driveMem mem (k (some (Addr.Contents-read mem loc)))
+driveMem _ (Prog.step _ _) = outUnexpected
+
+-- Helper: execute `n` consecutive instruction cycles via `aarch64Isa` over `mem`.
+pub runSeq : ℕ → CpuModel.CpuModel → Addr.Contents → Regs.Regs → CycleOutcome
+runSeq zero _ _ r = outDone r
+runSeq (suc n) cpu mem r = elim (driveMem mem (Isa.aarch64Isa cpu r CpuModel.instruction)) [
+  | outDone r' ↦ runSeq n cpu mem r'
+  | outExit ex ↦ outExit ex
+  | outUnexpected ↦ outUnexpected
+]
+
+-- Slice 6: 9-instruction straight-line DataProcImm sequence fetched from little-endian byte memory
+-- via `aarch64Isa` / `instructionCycle`, exercising all 6 classes, PC-relative `ADR`, NZCV flags,
+-- and multi-step Dependency View propagation (verified against native AArch64 silicon).
+pub dpimm_multi_insn_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let prog : List (Bits 32) = [ 3531753088 # 32, 4071280384 # 32, 2433220642 # 32,
+      3011259456 # 32, 2470984707 # 32, 3523276900 # 32, 2479243397 # 32, 268435975 # 32,
+      1895826600 # 32 ] in
+    let mem = loadWords 4096 prog (Table.const (0 # 8)) in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rStart : Regs.Regs = record r0 {
+      user = record r0.user {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set r0.user.gpr RegFile.x0 (11068046444225730969 # 64))
+                  RegFile.x1
+                  (256 # 64))
+                RegFile.x6
+                (16045690984503098046 # 64))
+              RegFile.x8
+              (18446744073709551615 # 64);
+      };
+      views = record Regs.zeroViews {
+        pc = 2;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x0 99)
+                  RegFile.x1 5)
+                RegFile.x6 9)
+              RegFile.x8 77;
+      };
+    } in
+    let rExpected : Regs.Regs = record rStart {
+      user = record rStart.user {
+        flags = record { n = true; z = false; c = true; v = false };
+        pc = 4132 # 64;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set
+                      (RegFile.GprMap-set
+                        (RegFile.GprMap-set rStart.user.gpr RegFile.x0 (1450717188 # 64))
+                        RegFile.x2
+                        (768 # 64))
+                      RegFile.x3
+                      (48 # 64))
+                    RegFile.x4
+                    (6148914691236517221 # 64))
+                  RegFile.x5
+                  (6153569303685745406 # 64))
+                RegFile.x7
+                (4188 # 64))
+              RegFile.x8
+              (3203386109 # 64);
+      };
+      views = record rStart.views {
+        flags = 9;
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set
+                (RegFile.GprMap-set
+                  (RegFile.GprMap-set
+                    (RegFile.GprMap-set
+                      (RegFile.GprMap-set
+                        (RegFile.GprMap-set rStart.views.gpr RegFile.x0 5)
+                        RegFile.x2 5)
+                      RegFile.x3 5)
+                    RegFile.x4 5)
+                  RegFile.x5 9)
+                RegFile.x7 2)
+              RegFile.x8 9;
+      };
+    } in
+    runSeq 9 cpu mem rStart ≡ outDone rExpected
+unfolding int loadWords driveMem runSeq
+dpimm_multi_insn_check = refl
+
+-- Edge cases: DecodeBitMasks esize 4/16/32 with Rn=XZR, PC wrap at 2^64-4, ADR wrap at 0,
+-- XZR write no-op, all misaligned pc[1:0] residues (1, 2, 3), and selective cycleWithin subset.
+pub dpimm_edge_cases_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let rZero = Regs.initRegs Regs.zeroUserRegs SysRegs.el0SystemRegs in
+    let rTop =
+      Regs.initRegs
+        (record Regs.zeroUserRegs { pc = 18446744073709551612 # 64 })
+        SysRegs.el0SystemRegs in
+    let rMis1 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4097 # 64 }) SysRegs.el0SystemRegs in
+    let rMis3 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4099 # 64 }) SysRegs.el0SystemRegs in
+    let wAdd = 2432994336 # 32 in
+    let wOrr4 = 2986403808 # 32 in
+    let onlyAdd : Isa.InstrSet = λ _ w _. eqb w wAdd in
+    let okTr0 = Trans.ok (Addr.contiguous 0 4) Trans.normal in
+    -- 1) `orr x0, xzr, #0x3333333333333333` (esize = 4, Rn = XZR)
+    (runWord cpu wOrr4 rZero
+      ≡ outDone (record rZero {
+        user = record rZero.user {
+          pc = 4 # 64;
+          gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x0 (3689348814741910323 # 64);
+        };
+      }))
+    -- 2) `orr x1, xzr, #0x00ff00ff00ff00ff` (esize = 16)
+    × (runWord cpu (2986385377 # 32) rZero
+        ≡ outDone (record rZero {
+          user = record rZero.user {
+            pc = 4 # 64;
+            gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x1 (71777214294589695 # 64);
+          };
+        }))
+    -- 3) `orr x2, xzr, #0x0000ffff0000ffff` (esize = 32)
+    × (runWord cpu (2986360802 # 32) rZero
+        ≡ outDone (record rZero {
+          user = record rZero.user {
+            pc = 4 # 64;
+            gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x2 (281470681808895 # 64);
+          };
+        }))
+    -- 4) `orr w3, wzr, #0x000f000f` (esize = 16, 32-bit)
+    × (runWord cpu (838897635 # 32) rZero
+        ≡ outDone (record rZero {
+          user = record rZero.user {
+            pc = 4 # 64;
+            gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x3 (983055 # 64);
+          };
+        }))
+    -- 5) `adr x4, .-4` at pc = 0 wraps to 0xfffffffffffffffc and advances pc -> 4
+    × (runWord cpu (285212644 # 32) rZero
+        ≡ outDone (record rZero {
+          user = record rZero.user {
+            pc = 4 # 64;
+            gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x4 (18446744073709551612 # 64);
+          };
+        }))
+    -- 6) `movz xzr, #0x1234` at pc = 0xfffffffffffffffc is a GPR no-op and wraps pc -> 0
+    × (runWord cpu (3531753119 # 32) rTop
+        ≡ outDone (record rTop { user = record rTop.user { pc = 0 # 64 } }))
+    -- 7) Misaligned PC residues 1 and 3 raise pcAlignment
+    × (Isa.instructionCycle cpu rMis1 ≡ Prog.exit (Req.raise (Exc.pcAlignment (4097 # 64))))
+    × (Isa.instructionCycle cpu rMis3 ≡ Prog.exit (Req.raise (Exc.pcAlignment (4099 # 64))))
+    -- 8) Selective `cycleWithin` accepts matching word and rejects non-matching word
+    × (driveOne okTr0 (some wAdd) (Isa.cycleWithin onlyAdd cpu rZero)
+        ≡ outDone (record rZero {
+          user = record rZero.user {
+            pc = 4 # 64;
+            gpr = RegFile.GprMap-set rZero.user.gpr RegFile.x0 (291 # 64);
+          };
+        }))
+    × (driveOne okTr0 (some wOrr4) (Isa.cycleWithin onlyAdd cpu rZero)
+        ≡ outExit (Req.stuck (Req.instruction wOrr4)))
+unfolding int driveOne runWord
+dpimm_edge_cases_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
