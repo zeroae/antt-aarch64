@@ -1,0 +1,233 @@
+-- ARMv8.2-A EL0 execution semantics for hints, barriers, exceptions, reserved UDF, EL0 system
+-- registers (`MRS`/`MSR`), generic `SYS`/`SYSL` (`DC`/`IC`), and `Privileged` EL0 traps.
+
+from AArch64.Base.Address use Loc-place
+from AArch64.Base.Bits use Bits, ofNat64, zeroBits, ◌#◌
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.Sem use
+    Sem, getHidden, getSys, lift1, pureVal, raise, readFlags, readFpcr, readFpsr, readTpidrEl0,
+    readXZr, reqBarrier, reqCacheOp, reqClearExcl, reqPlatform, reqStore, reqTranslate, ret,
+    setHidden, stop, stuck, writeFlags, writeFpcr, writeFpsr, writeTpidrEl0, writeXZr, ◌>>=◌
+from AArch64.Machine.Request use
+    BarrierKind, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh, osh,
+    other, plain, readSysReg, st, sy, wfe, wfi
+from AArch64.State.Exception use brk, dataAbort, fpTrap, svc, trappedSys, unknown
+from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
+from AArch64.State.RegFile use zeroView
+from AArch64.State.SystemRegs use
+    cntkctl_el0pcten, cntkctl_el0vcten, cpacr_fpen, sctlr_dze, sctlr_ntwe, sctlr_ntwi, sctlr_uci,
+    sctlr_uct
+from AArch64.State.Translation use Access-load, Access-store, el0, fault, ok as trOk
+from AArch64.Syntax.Instr use
+    BarrierOp, Privileged, System, barrier, brk as instrBrk, clrex, dcps, drps, eret, hint, hlt,
+    hvc, mrs, msrImm, msrReg, opDmb, opDsb, opIsb, smc, svc as instrSvc, sys, sysl, udf
+from AArch64.Syntax.Operand use RegOrZr
+from Prim.Native.Nat use bit_and, bit_or, min, shift_left, shift_right, ◌%◌, ◌*◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.List use length
+from std.Bool use cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+
+-- Decode 4-bit barrier option `CRm` into `(ShareDomain, BarrierKind)`.
+-- Per Arm ARM, reserved `CRm[1:0] == 0b00` executes as full-system `SY` barrier.
+unfoldable pub decodeBarrierDomain : Bits 4 → ShareDomain
+decodeBarrierDomain crm =
+    let d = shift_right crm.val 2 in
+    cond (nat_ltb d 2) (cond (nat_eqb d 0) osh nsh) (cond (nat_eqb d 2) ish sy)
+
+unfoldable pub decodeBarrierOption : Bits 4 → ShareDomain × BarrierKind
+decodeBarrierOption crm =
+    let k = bit_and crm.val 3 in
+    cond (nat_eqb k 0) (sy, full)
+      (cond (nat_eqb k 1) (decodeBarrierDomain crm, ld)
+        (cond (nat_eqb k 2) (decodeBarrierDomain crm, st) (decodeBarrierDomain crm, full)))
+
+-- Hints: `NOP` (0), `YIELD` (1), `WFE` (2), `WFI` (3), `SEV` (4), `SEVL` (5), and all other
+-- `HINT #0..#127` (including ARMv8.3+/v8.5+ `PACIASP`/`BTI`) executing cleanly as `NOP`.
+unfoldable pub execHint : Bits 32 → Bits 7 → Sem (Unit {0})
+execHint word imm7 =
+    let k = imm7.val in
+    cond (nat_eqb k 2)
+      -- WFE: if eventReg is set, clear and continue (no trap even if nTWE=0); else check nTWE.
+      (getHidden >>= λ h.
+        cond h.eventReg (setHidden (record h { eventReg = false }))
+          (getSys >>= λ s. cond (sctlr_ntwe s) (stop wfe) (raise (trappedSys word))))
+      (cond (nat_eqb k 3)
+        -- WFI: honor SCTLR_EL1.nTWI trap gate, otherwise Exit.stop Stop.wfi.
+        (getSys >>= λ s. cond (sctlr_ntwi s) (stop wfi) (raise (trappedSys word)))
+        (cond (nat_eqb k 4 || nat_eqb k 5)
+          -- SEV / SEVL: set local PE event register.
+          (getHidden >>= λ h. setHidden (record h { eventReg = true }))
+          -- NOP, YIELD, and all other HINT #0..#127 execute as NOP.
+          (ret tt)))
+
+-- Barriers (`DMB`, `DSB`, `ISB`) emit `Req.barrier` directly.
+unfoldable pub execBarrier : BarrierOp → Bits 4 → Sem (Unit {0})
+execBarrier opIsb _ = reqBarrier isb
+execBarrier opDmb crm = let p = decodeBarrierOption crm in reqBarrier (dmb p.0 p.1)
+execBarrier opDsb crm = let p = decodeBarrierOption crm in reqBarrier (dsb p.0 p.1)
+
+-- Pure `CpuModel.idRegs` EL1 feature/ID register reads (never routed through `PlatformReq`).
+unfoldable pub execMrsEl1Id : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
+execMrsEl1Id cpu word sr rt =
+    let id = sr.val in
+    cond (nat_eqb id 49152) (writeXZr rt.code (pureVal cpu.idRegs.midr_el1)) (
+      cond (nat_eqb id 49184) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64pfr0_el1)) (
+        cond (nat_eqb id 49185) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64pfr1_el1)) (
+          cond (nat_eqb id 49192) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64dfr0_el1)) (
+            cond (nat_eqb id 49200) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64isar0_el1)) (
+              cond (nat_eqb id 49201) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64isar1_el1)) (
+                cond (nat_eqb id 49208) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64mmfr0_el1)) (
+                  cond (nat_eqb id 49209) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64mmfr1_el1)) (
+                    cond (nat_eqb id 49210) (writeXZr rt.code (pureVal cpu.idRegs.id_aa64mmfr2_el1))
+                      (raise (trappedSys word))))))))))
+
+-- EL0 `MRS Xt, sysreg` execution.
+unfoldable pub execMrs : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
+execMrs cpu word sr rt =
+    let id = sr.val in
+    -- NZCV (0xda10 = 55824)
+    cond (nat_eqb id 55824) (readFlags >>= λ fl. writeXZr rt.code (lift1 Flags-toNZCV fl))
+      -- FPCR (0xda20 = 55840)
+      (cond (nat_eqb id 55840)
+        (getSys >>= λ s.
+          cond (nat_eqb (cpacr_fpen s).val 3) (readFpcr >>= writeXZr rt.code)
+            (raise (fpTrap (0 # 25))))
+        -- FPSR (0xda21 = 55841)
+        (cond (nat_eqb id 55841)
+          (getSys >>= λ s.
+            cond (nat_eqb (cpacr_fpen s).val 3) (readFpsr >>= writeXZr rt.code)
+              (raise (fpTrap (0 # 25))))
+          -- TPIDR_EL0 (0xde82 = 56962)
+          (cond (nat_eqb id 56962) (readTpidrEl0 >>= writeXZr rt.code)
+            -- TPIDRRO_EL0 (0xde83 = 56963)
+            (cond (nat_eqb id 56963) (getSys >>= λ s. writeXZr rt.code (pureVal s.tpidrro_el0))
+              -- CTR_EL0 (0xd801 = 55297): honors SCTLR_EL1.UCT, pure CpuModel.idRegs read
+              (cond (nat_eqb id 55297)
+                (getSys >>= λ s.
+                  cond (sctlr_uct s) (writeXZr rt.code (pureVal cpu.idRegs.ctr_el0))
+                    (raise (trappedSys word)))
+                -- DCZID_EL0 (0xd807 = 55303): pure CpuModel.idRegs read (sets DZP bit 4 if DZE=0)
+                (cond (nat_eqb id 55303)
+                  (getSys >>= λ s.
+                    let raw = cpu.idRegs.dczid_el0 in
+                    let val = cond (sctlr_dze s) raw (ofNat64 (bit_or raw.val 16)) in
+                    writeXZr rt.code (pureVal val))
+                  -- CNTFRQ_EL0 (0xdf00 = 57088): pure CpuModel.idRegs read (honors EL0PCTEN/EL0VCTEN)
+                  (cond (nat_eqb id 57088)
+                    (getSys >>= λ s.
+                      cond (cntkctl_el0pcten s || cntkctl_el0vcten s)
+                        (writeXZr rt.code (pureVal cpu.idRegs.cntfrq_el0))
+                        (raise (trappedSys word)))
+                    -- CNTVCT_EL0 (0xdf02 = 57090): via PlatformReq.counter (honors EL0VCTEN)
+                    (cond (nat_eqb id 57090)
+                      (getSys >>= λ s.
+                        cond (cntkctl_el0vcten s)
+                          (reqPlatform counter >>= λ v. writeXZr rt.code (pureVal v))
+                          (raise (trappedSys word)))
+                      -- CNTPCT_EL0 (0xdf01 = 57089): via PlatformReq.readSysReg iff EL0PCTEN=1
+                      (cond (nat_eqb id 57089)
+                        (getSys >>= λ s.
+                          cond (cntkctl_el0pcten s)
+                            (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
+                            (raise (trappedSys word)))
+                        -- DAIF (0xda11 = 55825): EL1+ only, traps at EL0
+                        (cond (nat_eqb id 55825) (raise (trappedSys word))
+                          -- Other EL0-space (op0=3, op1=3 -> 0xd800..0xdfff): PlatformReq.readSysReg
+                          (cond (nat_leb 55296 id && nat_ltb id 57344)
+                            (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
+                            -- Pure Linux-exposed EL1 ID registers, or EL0 trap
+                            (execMrsEl1Id cpu word sr rt))))))))))))
+
+-- EL0 `MSR sysreg, Xt` execution.
+unfoldable pub execMsrReg : Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
+execMsrReg word sr rt =
+    let id = sr.val in
+    -- NZCV (0xda10 = 55824)
+    cond (nat_eqb id 55824) (readXZr rt.code >>= λ v. writeFlags (lift1 Flags-ofNZCV v))
+      -- FPCR (0xda20 = 55840)
+      (cond (nat_eqb id 55840)
+        (getSys >>= λ s.
+          cond (nat_eqb (cpacr_fpen s).val 3) (readXZr rt.code >>= writeFpcr)
+            (raise (fpTrap (0 # 25))))
+        -- FPSR (0xda21 = 55841)
+        (cond (nat_eqb id 55841)
+          (getSys >>= λ s.
+            cond (nat_eqb (cpacr_fpen s).val 3) (readXZr rt.code >>= writeFpsr)
+              (raise (fpTrap (0 # 25))))
+          -- TPIDR_EL0 (0xde82 = 56962)
+          (cond (nat_eqb id 56962) (readXZr rt.code >>= writeTpidrEl0)
+            -- All other system registers trap on EL0 write (including TPIDRRO_EL0 and ID regs)
+            (raise (trappedSys word)))))
+
+-- Generic EL0 `SYS` (`DC CVAU`, `DC CVAC`/`CIVAC`, `IC IVAU`, `DC ZVA`) honoring `UCI` and `DZE`.
+unfoldable pub execSys :
+    CpuModel → Bits 32 → Bits 3 → Bits 4 → Bits 4 → Bits 3 → RegOrZr → Sem (Unit {0})
+execSys cpu word op1 crn crm op2 rt =
+    let isEl0Cache = nat_eqb op1.val 3 && nat_eqb crn.val 7 && nat_eqb op2.val 1 in
+    cond isEl0Cache
+      -- DC CVAU (crm=11), DC CVAC (crm=10), DC CIVAC (crm=14): gated by SCTLR_EL1.UCI
+      (cond (nat_eqb crm.val 11 || nat_eqb crm.val 10 || nat_eqb crm.val 14)
+        (getSys >>= λ s.
+          cond (sctlr_uci s)
+            (readXZr rt.code >>= λ va.
+              reqTranslate va.0 1 (Access-load el0 false false false) >>= λ tr. elim tr [
+                | fault cause ↦ raise (dataAbort va.0 cause false)
+                | trOk loc _ ↦ elim loc [ [] ↦ stuck other | pa ∷ _ ↦ reqCacheOp (dcCvau pa) va.1 ]
+              ])
+            (raise (trappedSys word)))
+        -- IC IVAU (crm=5): gated by SCTLR_EL1.UCI
+        (cond (nat_eqb crm.val 5)
+          (getSys >>= λ s.
+            cond (sctlr_uci s)
+              (readXZr rt.code >>= λ va.
+                reqTranslate va.0 1 (Access-load el0 false false false) >>= λ tr. elim tr [
+                  | fault cause ↦ raise (dataAbort va.0 cause false)
+                  | trOk loc _ ↦ elim loc [
+                    | [] ↦ stuck other
+                    | pa ∷ _ ↦ reqCacheOp (icIvau pa) va.1
+                  ]
+                ])
+              (raise (trappedSys word)))
+          -- DC ZVA (crm=4): gated by SCTLR_EL1.DZE and DCZID_EL0.DZP == 0
+          (cond (nat_eqb crm.val 4)
+            (getSys >>= λ s.
+              let dzp = nat_eqb (bit_and (shift_right cpu.idRegs.dczid_el0.val 4) 1) 1 in
+              cond (sctlr_dze s && cond dzp false true)
+                (let bs = min (bit_and cpu.idRegs.dczid_el0.val 15) 9 in
+                  let blockBytes = shift_left 4 bs in
+                  readXZr rt.code >>= λ va.
+                  let alignedVa = ofNat64 (va.0.val - va.0.val % blockBytes) in
+                  reqTranslate alignedVa blockBytes (Access-store el0 false false false) >>= λ tr.
+                  elim tr [
+                    | fault cause ↦ raise (dataAbort va.0 cause true)
+                    | trOk loc _ ↦
+                        reqStore (Loc-place loc (zeroBits (8 * length loc))) plain va.1 zeroView
+                          zeroView
+                  ])
+                (raise (trappedSys word)))
+            (raise (trappedSys word)))))
+      (raise (trappedSys word))
+
+-- Top-level EL0 System dispatcher.
+unfoldable pub execSystem : CpuModel → Bits 32 → System → Sem (Unit {0})
+execSystem _ word (hint imm7) = execHint word imm7
+execSystem _ _ (barrier op crm) = execBarrier op crm
+execSystem _ _ (clrex _) = reqClearExcl
+execSystem _ _ (instrSvc imm16) = raise (svc imm16)
+execSystem _ _ (instrBrk imm16) = raise (brk imm16)
+execSystem _ word (udf _) = raise (unknown word)
+execSystem cpu word (mrs sr rt) = execMrs cpu word sr rt
+execSystem _ word (msrReg sr rt) = execMsrReg word sr rt
+execSystem cpu word (sys op1 crn crm op2 rt) = execSys cpu word op1 crn crm op2 rt
+execSystem _ word (sysl _ _ _ _ _) = raise (trappedSys word)
+
+-- Top-level EL0 Privileged dispatcher: all privileged instructions trap cleanly via `Exit.raise`.
+unfoldable pub execPrivileged : Bits 32 → Privileged → Sem (Unit {0})
+execPrivileged word (msrImm _ _ _) = raise (trappedSys word)
+execPrivileged word eret = raise (unknown word)
+execPrivileged word (hvc _) = raise (unknown word)
+execPrivileged word (smc _) = raise (unknown word)
+execPrivileged word (hlt _) = raise (unknown word)
+execPrivileged word (dcps _ _) = raise (unknown word)
+execPrivileged word drps = raise (unknown word)

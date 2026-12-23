@@ -1,0 +1,1946 @@
+-- Single-source 32-bit Codec for all 12 Control + Reserved Encoding Classes (ADR-0001-005):
+-- `branch_imm`, `branch_reg`, `compbranch`, `condbranch`, `testbranch`, `hints`, `exception`,
+-- `barriers`, `pstate`, `systeminstrs`, `systemmove`, and `perm_undef`.
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌, ◌+++◌
+from AArch64.Base.Size use Width
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    concat_split, constCodec, constCodec_bijective, ignoreL, ignoreL_bijective, ignoreR,
+    ignoreR_bijective, iso, pair, pair_bijective, pair_dec_some, pair_ignoreL_const_tag, partialIso,
+    partialIso_bijective, regZrCodec, regZrCodec_bijective, splitHi, splitHi_concat, splitLo,
+    splitLo_concat, widthCodec, widthCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.Syntax.Instr use
+    Branch, Instr, Privileged, System, barrier, branch, branchCond, branchImm, branchReg, brk,
+    clrex, compBranch, dcps, dpImm, dpReg, drps, eret, fpSimd, hint, hlt, hvc, loadStore, lse, mrs,
+    msrImm, msrReg, opBlr, opBr, opDmb, opDsb, opIsb, opRet, privileged, smc, svc, sys, sysl,
+    system, testBranch, udf
+from AArch64.Syntax.Operand use RegOrZr, RegOrZr-ext, regZr
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Reusable tag-extraction helpers for Control + Reserved layouts
+-- =============================================================================
+
+partialIso_dec_raw :
+    {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → Option B} {from : B → Option A} {w : Bits n}
+    {b : B}
+    → (partialIso c to from).dec w ≡ some b
+    → (a : A) × (c.dec w ≡ some a)
+unfolding partialIso
+partialIso_dec_raw {c = c} {to = to} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some a ↦ to a ] ≡ some b
+        → o ≡ c.dec w
+        → (a : _) × (c.dec w ≡ some a)}
+      (c.dec w) (λ _ h' _. absurd (cc h')) (λ a _ _ heq. (a, sym heq)) h refl
+
+-- Any `ignoreL (constCodec mid tag) cLo` decoding `w` guarantees `splitHi mid lo w ≡ tag`.
+ignoreL_const_tag :
+    {mid lo : ℕ} {B : Type 0} {tag : Bits mid} {cLo : BitCodec lo B} {w : Bits (mid + lo)} {res : B}
+    → (ignoreL (constCodec mid tag) cLo).dec w ≡ some res
+    → splitHi mid lo w ≡ tag
+unfolding ignoreL iso constCodec pair
+ignoreL_const_tag {mid} {lo} {tag = tag} {cLo = cLo} {w = w} {res = res} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some res
+        → o ≡ (pair (constCodec mid tag) cLo).dec w
+        → splitHi mid lo w ≡ tag}
+      ((pair (constCodec mid tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ _ heq.
+        let d = pair_dec_some_hi {mid = mid} {lo = lo} {tag = tag} {cLo = cLo} (sym heq) in d)
+      h refl
+  where
+    pair_dec_some_hi :
+        {mid lo : ℕ} {B : Type 0} {tag : Bits mid} {cLo : BitCodec lo B} {w : Bits (mid + lo)}
+        {p : Unit {0} × B}
+        → (pair (constCodec mid tag) cLo).dec w ≡ some p
+        → splitHi mid lo w ≡ tag
+    pair_dec_some_hi {mid} {lo} {tag = tag} {cLo = cLo} {w = w} {p = p} hp =
+        let s = splitHi mid lo w in
+        by_option
+          {P = λ o.
+            elim o [
+              | none ↦ none
+              | some a ↦ elim (cLo.dec (splitLo mid lo w)) [ none ↦ none | some b ↦ some (a, b) ]
+            ]
+              ≡ some p
+            → o ≡ cond (eqb s tag) (some tt) none
+            → s ≡ tag}
+          (cond (eqb s tag) (some tt) none) (λ _ h' _. absurd (cc h'))
+          (λ _ _ _ heq.
+            by_cases {P = λ b. some tt ≡ cond b (some tt) none → eqb s tag ≡ b → s ≡ tag}
+              (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) heq refl)
+          hp refl
+
+-- =============================================================================
+-- Class 1: `branch_imm` (`B`, `BL`) — op[31] 00101[30:26] imm26[25:0]
+-- =============================================================================
+
+abbrev BranchImmRaw : Type 0
+BranchImmRaw = Bool × Bits 26
+
+unfoldable pub branchImmLayout : BitCodec 32 BranchImmRaw
+branchImmLayout = pair boolCodec (ignoreL (constCodec 5 (5 # 5)) (bitsCodec 26))
+
+unfoldable pub branchImmTo : BranchImmRaw → Option Instr
+branchImmTo (link, imm26) = some (branch (branchImm link imm26))
+
+unfoldable pub branchImmFrom : Instr → Option BranchImmRaw
+branchImmFrom (branch (branchImm link imm26)) = some (link, imm26)
+branchImmFrom _ = none
+
+unfoldable pub branchImmCodec : BitCodec 32 Instr
+branchImmCodec = partialIso branchImmLayout branchImmTo branchImmFrom
+
+pub branchImmLayout_bijective : Bijective branchImmLayout
+unfolding branchImmLayout
+branchImmLayout_bijective =
+    pair_bijective boolCodec_bijective
+      (ignoreL_bijective (constCodec_bijective 5 (5 # 5)) (bitsCodec_bijective 26))
+
+pub branchImmCodec_bijective : Bijective branchImmCodec
+unfolding branchImmCodec branchImmTo branchImmFrom
+branchImmCodec_bijective = partialIso_bijective branchImmLayout_bijective tf
+  where
+    tf : (r : BranchImmRaw) (i : Instr) → (branchImmTo r ≡ some i) ↔ (branchImmFrom i ≡ some r)
+    tf _ (branch (branchImm _ _)) = (λ h. cc h, λ h. cc h)
+    tf _ (branch (branchReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchCond _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (compBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (testBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub branchImm_tag : {w : Bits 32} {i : Instr}
+    → branchImmCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10 ⊎ (bitsAt 25 4 w).val ≡ 11)
+      × ((bitsAt 29 3 w).val ≡ 0 ⊎ (bitsAt 29 3 w).val ≡ 4)
+unfolding branchImmCodec branchImmLayout bitsAt ofNat toNat ◌#◌
+branchImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = branchImmLayout} h in
+    let ht : ofNat 5 (shift_right w.val 26) ≡ 5 # 5 =
+      pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 26} raw.1 in
+    let hv : shift_right w.val 26 % 32 ≡ 5 = ap toNat ht in
+    let h26 : shift_right w.val 26 ≡ w.val / 67108864 = shift_right-div w.val 26 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let hOp0 =
+      by_cases
+        {P = λ b.
+          nat_eqb (w.val / 33554432 % 16) 10 ≡ b
+          → w.val / 33554432 % 16 ≡ 10 ⊎ w.val / 33554432 % 16 ≡ 11}
+        (nat_eqb (w.val / 33554432 % 16) 10) (λ _ eq. inl (grind eq))
+        (λ _ eq. inr (grind (eq, hv, h26))) refl in
+    let hOpHi =
+      by_cases
+        {P = λ b.
+          nat_eqb (w.val / 536870912 % 8) 0 ≡ b
+          → w.val / 536870912 % 8 ≡ 0 ⊎ w.val / 536870912 % 8 ≡ 4}
+        (nat_eqb (w.val / 536870912 % 8) 0) (λ _ eq. inl (grind eq))
+        (λ _ eq. inr (grind (eq, hv, h26, hw))) refl in
+    (rw h25 hOp0, rw h29 hOpHi)
+
+-- =============================================================================
+-- Class 2: `compbranch` (`CBZ`, `CBNZ`) — sf[31] 011010[30:25] op[24] imm19[23:5] Rt[4:0]
+-- =============================================================================
+
+abbrev CompBranchRaw : Type 0
+CompBranchRaw = Width × (Bool × (Bits 19 × RegOrZr))
+
+unfoldable pub compBranchLayout : BitCodec 32 CompBranchRaw
+compBranchLayout =
+    pair widthCodec
+      (ignoreL (constCodec 6 (26 # 6)) (pair boolCodec (pair (bitsCodec 19) regZrCodec)))
+
+unfoldable pub compBranchTo : CompBranchRaw → Option Instr
+compBranchTo (sf, (op, (imm19, rt))) = some (branch (compBranch sf op imm19 rt))
+
+unfoldable pub compBranchFrom : Instr → Option CompBranchRaw
+compBranchFrom (branch (compBranch sf op imm19 rt)) = some (sf, (op, (imm19, rt)))
+compBranchFrom _ = none
+
+unfoldable pub compBranchCodec : BitCodec 32 Instr
+compBranchCodec = partialIso compBranchLayout compBranchTo compBranchFrom
+
+pub compBranchLayout_bijective : Bijective compBranchLayout
+unfolding compBranchLayout
+compBranchLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 6 (26 # 6)) (
+      pair_bijective boolCodec_bijective
+        (pair_bijective (bitsCodec_bijective 19) regZrCodec_bijective)))
+
+pub compBranchCodec_bijective : Bijective compBranchCodec
+unfolding compBranchCodec compBranchTo compBranchFrom
+compBranchCodec_bijective = partialIso_bijective compBranchLayout_bijective tf
+  where
+    tf : (r : CompBranchRaw) (i : Instr) → (compBranchTo r ≡ some i) ↔ (compBranchFrom i ≡ some r)
+    tf _ (branch (compBranch _ _ _ _)) = (λ h. cc h, λ h. cc h)
+    tf _ (branch (branchImm _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchCond _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (testBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub compBranch_tag : {w : Bits 32} {i : Instr}
+    → compBranchCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 1 ⊎ (bitsAt 29 3 w).val ≡ 5)
+      × ((bitsAt 25 1 w).val ≡ 0)
+unfolding compBranchCodec compBranchLayout bitsAt ofNat toNat ◌#◌
+compBranch_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = compBranchLayout} h in
+    let ht : ofNat 6 (shift_right w.val 25) ≡ 26 # 6 =
+      pair_ignoreL_const_tag {hi = 1} {mid = 6} {lo = 25} raw.1 in
+    let hv : shift_right w.val 25 % 64 ≡ 26 = ap toNat ht in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let hOpHi =
+      by_cases
+        {P = λ b.
+          nat_eqb (w.val / 536870912 % 8) 1 ≡ b
+          → w.val / 536870912 % 8 ≡ 1 ⊎ w.val / 536870912 % 8 ≡ 5}
+        (nat_eqb (w.val / 536870912 % 8) 1) (λ _ eq. inl (grind eq))
+        (λ _ eq. inr (grind (eq, hv, h25, hw))) refl in
+    (rw h25 (grind (hv, h25)), rw h29 hOpHi, rw h25 (grind (hv, h25)))
+
+-- =============================================================================
+-- Class 3: `testbranch` (`TBZ`, `TBNZ`) — b5[31] 011011[30:25] op[24] b40[23:19] imm14[18:5] Rt[4:0]
+-- =============================================================================
+
+abbrev TestBranchRaw : Type 0
+TestBranchRaw = Bits 1 × (Bool × (Bits 5 × (Bits 14 × RegOrZr)))
+
+unfoldable pub testBranchLayout : BitCodec 32 TestBranchRaw
+testBranchLayout = pair (bitsCodec 1) (
+    ignoreL (constCodec 6 (27 # 6))
+      (pair boolCodec (pair (bitsCodec 5) (pair (bitsCodec 14) regZrCodec))))
+
+unfoldable pub testBranchTo : TestBranchRaw → Option Instr
+testBranchTo (b5, (op, (b40, (imm14, rt)))) = some (branch (testBranch op (b5 +++ b40) imm14 rt))
+
+unfoldable pub testBranchFrom : Instr → Option TestBranchRaw
+testBranchFrom (branch (testBranch op b6 imm14 rt)) =
+    some (splitHi 1 5 b6, (op, (splitLo 1 5 b6, (imm14, rt))))
+testBranchFrom _ = none
+
+unfoldable pub testBranchCodec : BitCodec 32 Instr
+testBranchCodec = partialIso testBranchLayout testBranchTo testBranchFrom
+
+pub testBranchLayout_bijective : Bijective testBranchLayout
+unfolding testBranchLayout
+testBranchLayout_bijective = pair_bijective (bitsCodec_bijective 1) (
+    ignoreL_bijective (constCodec_bijective 6 (27 # 6)) (
+      pair_bijective boolCodec_bijective (
+        pair_bijective (bitsCodec_bijective 5)
+          (pair_bijective (bitsCodec_bijective 14) regZrCodec_bijective))))
+
+pub testBranchCodec_bijective : Bijective testBranchCodec
+unfolding testBranchCodec testBranchTo testBranchFrom
+testBranchCodec_bijective = partialIso_bijective testBranchLayout_bijective tf
+  where
+    tf : (r : TestBranchRaw) (i : Instr) → (testBranchTo r ≡ some i) ↔ (testBranchFrom i ≡ some r)
+    tf (b5, (op, (b40, (imm14, rt)))) (branch (testBranch op' b6 imm14' rt')) = (fwd, bwd)
+      where
+        fwd :
+            some (branch (testBranch op (b5 +++ b40) imm14 rt))
+              ≡ some (branch (testBranch op' b6 imm14' rt'))
+            → ◌≡◌ {A = Option TestBranchRaw}
+                (some (splitHi 1 5 b6, (op', (splitLo 1 5 b6, (imm14', rt')))))
+                (some (b5, (op, (b40, (imm14, rt)))))
+        fwd h =
+            let hop : op' ≡ op = sym (cc h) in
+            let hb : b6 ≡ b5 +++ b40 = sym (cc h) in
+            let himm : imm14' ≡ imm14 = sym (cc h) in
+            let hrt : rt' ≡ rt = sym (cc h) in
+            rw (hop, hb, himm, hrt, splitHi_concat b5 b40, splitLo_concat b5 b40) refl
+
+        bwd :
+            ◌≡◌ {A = Option TestBranchRaw}
+              (some (splitHi 1 5 b6, (op', (splitLo 1 5 b6, (imm14', rt')))))
+              (some (b5, (op, (b40, (imm14, rt)))))
+            → some (branch (testBranch op (b5 +++ b40) imm14 rt))
+              ≡ some (branch (testBranch op' b6 imm14' rt'))
+        bwd h =
+            let hb5 : b5 ≡ splitHi 1 5 b6 = sym (cc h) in
+            let hop : op ≡ op' = sym (cc h) in
+            let hb40 : b40 ≡ splitLo 1 5 b6 = sym (cc h) in
+            let himm : imm14 ≡ imm14' = sym (cc h) in
+            let hrt : rt ≡ rt' = sym (cc h) in
+            rw (hb5, hop, hb40, himm, hrt, concat_split {m = 1} {n = 5} b6) refl
+    tf _ (branch (branchImm _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchCond _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (compBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub testBranch_tag : {w : Bits 32} {i : Instr}
+    → testBranchCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 11)
+      × ((bitsAt 29 3 w).val ≡ 1 ⊎ (bitsAt 29 3 w).val ≡ 5)
+      × ((bitsAt 25 1 w).val ≡ 1)
+unfolding testBranchCodec testBranchLayout bitsAt ofNat toNat ◌#◌
+testBranch_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = testBranchLayout} h in
+    let ht : ofNat 6 (shift_right w.val 25) ≡ 27 # 6 =
+      pair_ignoreL_const_tag {hi = 1} {mid = 6} {lo = 25} raw.1 in
+    let hv : shift_right w.val 25 % 64 ≡ 27 = ap toNat ht in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let hOpHi =
+      by_cases
+        {P = λ b.
+          nat_eqb (w.val / 536870912 % 8) 1 ≡ b
+          → w.val / 536870912 % 8 ≡ 1 ⊎ w.val / 536870912 % 8 ≡ 5}
+        (nat_eqb (w.val / 536870912 % 8) 1) (λ _ eq. inl (grind eq))
+        (λ _ eq. inr (grind (eq, hv, h25, hw))) refl in
+    (rw h25 (grind (hv, h25)), rw h29 hOpHi, rw h25 (grind (hv, h25)))
+
+-- =============================================================================
+-- Class 4: `condbranch` (`B.cond`) — 01010100[31:24] imm19[23:5] 0[4] cond[3:0]
+-- =============================================================================
+
+abbrev CondBranchRaw : Type 0
+CondBranchRaw = Bits 19 × Bits 4
+
+unfoldable pub condBranchLayout : BitCodec 32 CondBranchRaw
+condBranchLayout =
+    ignoreL (constCodec 8 (84 # 8))
+      (pair (bitsCodec 19) (ignoreL (constCodec 1 (0 # 1)) (bitsCodec 4)))
+
+unfoldable pub condBranchTo : CondBranchRaw → Option Instr
+condBranchTo (imm19, c) = some (branch (branchCond imm19 c))
+
+unfoldable pub condBranchFrom : Instr → Option CondBranchRaw
+condBranchFrom (branch (branchCond imm19 c)) = some (imm19, c)
+condBranchFrom _ = none
+
+unfoldable pub condBranchCodec : BitCodec 32 Instr
+condBranchCodec = partialIso condBranchLayout condBranchTo condBranchFrom
+
+pub condBranchLayout_bijective : Bijective condBranchLayout
+unfolding condBranchLayout
+condBranchLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (84 # 8)) (
+    pair_bijective (bitsCodec_bijective 19)
+      (ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (bitsCodec_bijective 4)))
+
+pub condBranchCodec_bijective : Bijective condBranchCodec
+unfolding condBranchCodec condBranchTo condBranchFrom
+condBranchCodec_bijective = partialIso_bijective condBranchLayout_bijective tf
+  where
+    tf : (r : CondBranchRaw) (i : Instr) → (condBranchTo r ≡ some i) ↔ (condBranchFrom i ≡ some r)
+    tf _ (branch (branchCond _ _)) = (λ h. cc h, λ h. cc h)
+    tf _ (branch (branchImm _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (branchReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (compBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch (testBranch _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub condBranch_tag : {w : Bits 32} {i : Instr}
+    → condBranchCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10) × ((bitsAt 29 3 w).val ≡ 2) × ((bitsAt 25 1 w).val ≡ 0)
+unfolding condBranchCodec condBranchLayout splitHi bitsAt ofNat toNat ◌#◌
+condBranch_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = condBranchLayout} h in
+    let ht : splitHi 8 24 w ≡ 84 # 8 = ignoreL_const_tag {mid = 8} {lo = 24} raw.1 in
+    let hv : shift_right w.val 24 ≡ 84 = ap toNat ht in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h24)), rw h29 (grind (hv, h24)), rw h25 (grind (hv, h24)))
+
+-- =============================================================================
+-- Class 5: `branch_reg` (`BR`, `BLR`, `RET`, `ERET`, `DRPS`)
+-- 1101011[31:25] opc[24:21] 11111000000[20:10] Rn[9:5] 00000[4:0]
+-- =============================================================================
+
+abbrev BranchRegRaw : Type 0
+BranchRegRaw = Bits 4 × RegOrZr
+
+unfoldable pub branchRegLayout : BitCodec 32 BranchRegRaw
+branchRegLayout = ignoreL (constCodec 7 (107 # 7)) (
+    pair (bitsCodec 4)
+      (ignoreL (constCodec 11 (1984 # 11)) (ignoreR regZrCodec (constCodec 5 (0 # 5)))))
+
+unfoldable pub branchRegTo : BranchRegRaw → Option Instr
+branchRegTo (opc, rn) = cond (nat_eqb opc.val 0) (some (branch (branchReg opBr rn))) (
+    cond (nat_eqb opc.val 1) (some (branch (branchReg opBlr rn))) (
+      cond (nat_eqb opc.val 2) (some (branch (branchReg opRet rn))) (
+        cond (nat_eqb opc.val 4) (cond (nat_eqb rn.code.val 31) (some (privileged eret)) none) (
+          cond (nat_eqb opc.val 5) (cond (nat_eqb rn.code.val 31) (some (privileged drps)) none)
+            none))))
+
+unfoldable pub branchRegFrom : Instr → Option BranchRegRaw
+branchRegFrom (branch (branchReg opBr rn)) = some (0 # 4, rn)
+branchRegFrom (branch (branchReg opBlr rn)) = some (1 # 4, rn)
+branchRegFrom (branch (branchReg opRet rn)) = some (2 # 4, rn)
+branchRegFrom (privileged eret) = some (4 # 4, regZr (31 # 5))
+branchRegFrom (privileged drps) = some (5 # 4, regZr (31 # 5))
+branchRegFrom _ = none
+
+unfoldable pub branchRegCodec : BitCodec 32 Instr
+branchRegCodec = partialIso branchRegLayout branchRegTo branchRegFrom
+
+pub branchRegLayout_bijective : Bijective branchRegLayout
+unfolding branchRegLayout
+branchRegLayout_bijective = ignoreL_bijective (constCodec_bijective 7 (107 # 7)) (
+    pair_bijective (bitsCodec_bijective 4) (
+      ignoreL_bijective (constCodec_bijective 11 (1984 # 11))
+        (ignoreR_bijective regZrCodec_bijective (constCodec_bijective 5 (0 # 5)))))
+
+pub branchRegCodec_bijective : Bijective branchRegCodec
+unfolding branchRegCodec branchRegTo branchRegFrom regZr ofNat toNat ◌#◌
+branchRegCodec_bijective = partialIso_bijective branchRegLayout_bijective tf
+  where
+    tf : (r : BranchRegRaw) (i : Instr) → (branchRegTo r ≡ some i) ↔ (branchRegFrom i ≡ some r)
+    tf (opc, rn) (branch (branchReg opBr rn')) =
+        (λ h.
+            let ho : opc.val ≡ 0 = grind h in
+            let heq : opc ≡ 0 # 4 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : opc ≡ 0 # 4 = sym (cc h) in rw ho (cc h))
+    tf (opc, rn) (branch (branchReg opBlr rn')) =
+        (λ h.
+            let ho : opc.val ≡ 1 = grind h in
+            let heq : opc ≡ 1 # 4 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : opc ≡ 1 # 4 = sym (cc h) in rw ho (cc h))
+    tf (opc, rn) (branch (branchReg opRet rn')) =
+        (λ h.
+            let ho : opc.val ≡ 2 = grind h in
+            let heq : opc ≡ 2 # 4 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : opc ≡ 2 # 4 = sym (cc h) in rw ho (cc h))
+    tf (opc, rn) (privileged eret) =
+        (λ h.
+            let ho : opc.val ≡ 4 = grind h in
+            let hr : rn.code.val ≡ 31 = grind h in
+            let heqo : opc ≡ 4 # 4 = ext ho in
+            let heqr : rn ≡ record { code = 31 # 5 } = RegOrZr-ext (ext hr) in rw (heqo, heqr) refl,
+          λ h.
+            let ho : opc ≡ 4 # 4 = sym (cc h) in
+            let hr : rn ≡ record { code = 31 # 5 } = sym (cc h) in rw (ho, hr) refl)
+    tf (opc, rn) (privileged drps) =
+        (λ h.
+            let ho : opc.val ≡ 5 = grind h in
+            let hr : rn.code.val ≡ 31 = grind h in
+            let heqo : opc ≡ 5 # 4 = ext ho in
+            let heqr : rn ≡ record { code = 31 # 5 } = RegOrZr-ext (ext hr) in rw (heqo, heqr) refl,
+          λ h.
+            let ho : opc ≡ 5 # 4 = sym (cc h) in
+            let hr : rn ≡ record { code = 31 # 5 } = sym (cc h) in rw (ho, hr) refl)
+    tf (opc, _) (branch (branchImm _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (branch (branchCond _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (branch (compBranch _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (branch (testBranch _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (privileged (hvc _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (privileged (smc _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (privileged (hlt _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (privileged (msrImm _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (privileged (dcps _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (dpImm _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (dpReg _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (system _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (loadStore _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (lse _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf (opc, _) (fpSimd _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+
+pub branchReg_tag : {w : Bits 32} {i : Instr}
+    → branchRegCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 11) × ((bitsAt 29 3 w).val ≡ 6) × ((bitsAt 25 1 w).val ≡ 1)
+unfolding branchRegCodec branchRegLayout splitHi bitsAt ofNat toNat ◌#◌
+branchReg_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = branchRegLayout} h in
+    let ht : splitHi 7 25 w ≡ 107 # 7 = ignoreL_const_tag {mid = 7} {lo = 25} raw.1 in
+    let hv : shift_right w.val 25 ≡ 107 = ap toNat ht in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h25)), rw h29 (grind (hv, h25)), rw h25 (grind (hv, h25)))
+
+-- =============================================================================
+-- Class 6: `exception` (`SVC`, `HVC`, `SMC`, `BRK`, `HLT`, `DCPS1/2/3`)
+-- 11010100[31:24] opc[23:21] imm16[20:5] 000[4:2] LL[1:0]
+-- =============================================================================
+
+abbrev ExceptionRaw : Type 0
+ExceptionRaw = Bits 3 × (Bits 16 × Bits 2)
+
+unfoldable pub exceptionLayout : BitCodec 32 ExceptionRaw
+exceptionLayout =
+    ignoreL (constCodec 8 (212 # 8))
+      (pair (bitsCodec 3) (pair (bitsCodec 16) (ignoreL (constCodec 3 (0 # 3)) (bitsCodec 2))))
+
+unfoldable pub exceptionTo : ExceptionRaw → Option Instr
+exceptionTo (opc, (imm16, ll)) =
+    cond (nat_eqb opc.val 0)
+      (cond (nat_eqb ll.val 1) (some (system (svc imm16))) (
+        cond (nat_eqb ll.val 2) (some (privileged (hvc imm16)))
+          (cond (nat_eqb ll.val 3) (some (privileged (smc imm16))) none)))
+      (cond (nat_eqb opc.val 1) (cond (nat_eqb ll.val 0) (some (system (brk imm16))) none) (
+        cond (nat_eqb opc.val 2) (cond (nat_eqb ll.val 0) (some (privileged (hlt imm16))) none) (
+          cond (nat_eqb opc.val 5)
+            (cond (nat_eqb ll.val 0) none (some (privileged (dcps ll imm16)))) none)))
+
+unfoldable pub exceptionFrom : Instr → Option ExceptionRaw
+exceptionFrom (system (svc imm16)) = some (0 # 3, (imm16, 1 # 2))
+exceptionFrom (privileged (hvc imm16)) = some (0 # 3, (imm16, 2 # 2))
+exceptionFrom (privileged (smc imm16)) = some (0 # 3, (imm16, 3 # 2))
+exceptionFrom (system (brk imm16)) = some (1 # 3, (imm16, 0 # 2))
+exceptionFrom (privileged (hlt imm16)) = some (2 # 3, (imm16, 0 # 2))
+exceptionFrom (privileged (dcps ll imm16)) =
+    cond (nat_eqb ll.val 0) none (some (5 # 3, (imm16, ll)))
+exceptionFrom _ = none
+
+unfoldable pub exceptionCodec : BitCodec 32 Instr
+exceptionCodec = partialIso exceptionLayout exceptionTo exceptionFrom
+
+pub exceptionLayout_bijective : Bijective exceptionLayout
+unfolding exceptionLayout
+exceptionLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (212 # 8)) (
+    pair_bijective (bitsCodec_bijective 3) (
+      pair_bijective (bitsCodec_bijective 16)
+        (ignoreL_bijective (constCodec_bijective 3 (0 # 3)) (bitsCodec_bijective 2))))
+
+pub exceptionCodec_bijective : Bijective exceptionCodec
+unfolding exceptionCodec exceptionTo exceptionFrom ofNat toNat ◌#◌
+exceptionCodec_bijective = partialIso_bijective exceptionLayout_bijective tf
+  where
+    tf : (r : ExceptionRaw) (i : Instr) → (exceptionTo r ≡ some i) ↔ (exceptionFrom i ≡ some r)
+    tf (opc, (imm16, ll)) (system (svc imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 0 = grind h in
+            let hl : ll.val ≡ 1 = grind h in
+            let heqo : opc ≡ 0 # 3 = ext ho in
+            let heql : ll ≡ 1 # 2 = ext hl in
+            let h' = rw (heqo, heql) at h in rw (heqo, heql) (cc h'),
+          λ h.
+            let ho : opc ≡ 0 # 3 = sym (cc h) in
+            let hl : ll ≡ 1 # 2 = sym (cc h) in rw (ho, hl) (cc h))
+    tf (opc, (imm16, ll)) (privileged (hvc imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 0 = grind h in
+            let hl : ll.val ≡ 2 = grind h in
+            let heqo : opc ≡ 0 # 3 = ext ho in
+            let heql : ll ≡ 2 # 2 = ext hl in
+            let h' = rw (heqo, heql) at h in rw (heqo, heql) (cc h'),
+          λ h.
+            let ho : opc ≡ 0 # 3 = sym (cc h) in
+            let hl : ll ≡ 2 # 2 = sym (cc h) in rw (ho, hl) (cc h))
+    tf (opc, (imm16, ll)) (privileged (smc imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 0 = grind h in
+            let hl : ll.val ≡ 3 = grind h in
+            let heqo : opc ≡ 0 # 3 = ext ho in
+            let heql : ll ≡ 3 # 2 = ext hl in
+            let h' = rw (heqo, heql) at h in rw (heqo, heql) (cc h'),
+          λ h.
+            let ho : opc ≡ 0 # 3 = sym (cc h) in
+            let hl : ll ≡ 3 # 2 = sym (cc h) in rw (ho, hl) (cc h))
+    tf (opc, (imm16, ll)) (system (brk imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 1 = grind h in
+            let hl : ll.val ≡ 0 = grind h in
+            let heqo : opc ≡ 1 # 3 = ext ho in
+            let heql : ll ≡ 0 # 2 = ext hl in
+            let h' = rw (heqo, heql) at h in rw (heqo, heql) (cc h'),
+          λ h.
+            let ho : opc ≡ 1 # 3 = sym (cc h) in
+            let hl : ll ≡ 0 # 2 = sym (cc h) in rw (ho, hl) (cc h))
+    tf (opc, (imm16, ll)) (privileged (hlt imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 2 = grind h in
+            let hl : ll.val ≡ 0 = grind h in
+            let heqo : opc ≡ 2 # 3 = ext ho in
+            let heql : ll ≡ 0 # 2 = ext hl in
+            let h' = rw (heqo, heql) at h in rw (heqo, heql) (cc h'),
+          λ h.
+            let ho : opc ≡ 2 # 3 = sym (cc h) in
+            let hl : ll ≡ 0 # 2 = sym (cc h) in rw (ho, hl) (cc h))
+    tf (opc, (imm16, ll)) (privileged (dcps ll' imm16')) =
+        (λ h.
+            let ho : opc.val ≡ 5 = grind h in
+            let heqo : opc ≡ 5 # 3 = ext ho in
+            let hne : nat_eqb ll.val 0 ≡ false = grind h in
+            let h' = rw (heqo, hne) at h in
+            let hll : ll' ≡ ll = sym (cc h') in
+            let himm : imm16' ≡ imm16 = sym (cc h') in rw (heqo, hll, himm, hne) refl,
+          λ h.
+            by_cases
+              {P = λ b.
+                cond {A = Option ExceptionRaw} b none (some (5 # 3, (imm16', ll')))
+                  ≡ some (opc, (imm16, ll))
+                → nat_eqb ll'.val 0 ≡ b
+                → exceptionTo (opc, (imm16, ll)) ≡ some (privileged (dcps ll' imm16'))}
+              (nat_eqb ll'.val 0) (λ _ h' _. absurd (cc h'))
+              (λ _ h' hne.
+                let ho : opc ≡ 5 # 3 = sym (cc h') in
+                let himm : imm16 ≡ imm16' = sym (cc h') in
+                let hll : ll ≡ ll' = sym (cc h') in rw (ho, himm, hll, hne) refl)
+              h refl)
+    tf _ (system (hint _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (barrier _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (clrex _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (udf _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (mrs _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (msrReg _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (sys _ _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (sysl _ _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (privileged eret) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (privileged (msrImm _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (privileged drps) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (branch _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+
+pub exception_tag : {w : Bits 32} {i : Instr}
+    → exceptionCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+unfolding exceptionCodec exceptionLayout splitHi bitsAt ofNat toNat ◌#◌
+exception_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = exceptionLayout} h in
+    let ht : splitHi 8 24 w ≡ 212 # 8 = ignoreL_const_tag {mid = 8} {lo = 24} raw.1 in
+    let hv : shift_right w.val 24 ≡ 212 = ap toNat ht in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h24)), rw h29 (grind (hv, h24)), rw h25 (grind (hv, h24)),
+      rw h24 (grind (hv, h24)))
+
+-- =============================================================================
+-- Class 7: `hints` (uniform `HINT #0..#127`) — 0xd5032[31:12] imm7[11:5] 11111[4:0]
+-- =============================================================================
+
+unfoldable pub hintsLayout : BitCodec 32 (Bits 7)
+hintsLayout = ignoreL (constCodec 20 (872498 # 20)) (ignoreR (bitsCodec 7) (constCodec 5 (31 # 5)))
+
+unfoldable pub hintsTo : Bits 7 → Option Instr
+hintsTo imm7 = some (system (hint imm7))
+
+unfoldable pub hintsFrom : Instr → Option (Bits 7)
+hintsFrom (system (hint imm7)) = some imm7
+hintsFrom _ = none
+
+unfoldable pub hintsCodec : BitCodec 32 Instr
+hintsCodec = partialIso hintsLayout hintsTo hintsFrom
+
+pub hintsLayout_bijective : Bijective hintsLayout
+unfolding hintsLayout
+hintsLayout_bijective =
+    ignoreL_bijective (constCodec_bijective 20 (872498 # 20))
+      (ignoreR_bijective (bitsCodec_bijective 7) (constCodec_bijective 5 (31 # 5)))
+
+pub hintsCodec_bijective : Bijective hintsCodec
+unfolding hintsCodec hintsTo hintsFrom
+hintsCodec_bijective = partialIso_bijective hintsLayout_bijective tf
+  where
+    tf : (r : Bits 7) (i : Instr) → (hintsTo r ≡ some i) ↔ (hintsFrom i ≡ some r)
+    tf _ (system (hint _)) = (λ h. cc h, λ h. cc h)
+    tf _ (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (udf _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (mrs _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (msrReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (sys _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (sysl _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub hints_tag : {w : Bits 32} {i : Instr}
+    → hintsCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 19 3 w).val ≡ 0)
+      × ((bitsAt 12 4 w).val ≡ 2)
+unfolding hintsCodec hintsLayout splitHi bitsAt ofNat toNat ◌#◌
+hints_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = hintsLayout} h in
+    let ht : splitHi 20 12 w ≡ 872498 # 20 = ignoreL_const_tag {mid = 20} {lo = 12} raw.1 in
+    let hv : shift_right w.val 12 ≡ 872498 = ap toNat ht in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h19 : shift_right w.val 19 ≡ w.val / 524288 = shift_right-div w.val 19 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h12)), rw h29 (grind (hv, h12)), rw h25 (grind (hv, h12)),
+      rw h24 (grind (hv, h12)), rw h19 (grind (hv, h12)), rw h12 (grind (hv, h12)))
+
+-- =============================================================================
+-- Class 8: `barriers` (`CLREX`, `DSB`, `DMB`, `ISB`) — 0xd5033[31:12] CRm[11:8] op2[7:5] 11111[4:0]
+-- =============================================================================
+
+abbrev BarriersRaw : Type 0
+BarriersRaw = Bits 4 × Bits 3
+
+unfoldable pub barriersLayout : BitCodec 32 BarriersRaw
+barriersLayout =
+    ignoreL (constCodec 20 (872499 # 20))
+      (ignoreR (pair (bitsCodec 4) (bitsCodec 3)) (constCodec 5 (31 # 5)))
+
+unfoldable pub barriersTo : BarriersRaw → Option Instr
+barriersTo (crm, op2) = cond (nat_eqb op2.val 2) (some (system (clrex crm))) (
+    cond (nat_eqb op2.val 4) (some (system (barrier opDsb crm))) (
+      cond (nat_eqb op2.val 5) (some (system (barrier opDmb crm)))
+        (cond (nat_eqb op2.val 6) (some (system (barrier opIsb crm))) none)))
+
+unfoldable pub barriersFrom : Instr → Option BarriersRaw
+barriersFrom (system (clrex crm)) = some (crm, 2 # 3)
+barriersFrom (system (barrier opDsb crm)) = some (crm, 4 # 3)
+barriersFrom (system (barrier opDmb crm)) = some (crm, 5 # 3)
+barriersFrom (system (barrier opIsb crm)) = some (crm, 6 # 3)
+barriersFrom _ = none
+
+unfoldable pub barriersCodec : BitCodec 32 Instr
+barriersCodec = partialIso barriersLayout barriersTo barriersFrom
+
+pub barriersLayout_bijective : Bijective barriersLayout
+unfolding barriersLayout
+barriersLayout_bijective = ignoreL_bijective (constCodec_bijective 20 (872499 # 20)) (
+    ignoreR_bijective (pair_bijective (bitsCodec_bijective 4) (bitsCodec_bijective 3))
+      (constCodec_bijective 5 (31 # 5)))
+
+pub barriersCodec_bijective : Bijective barriersCodec
+unfolding barriersCodec barriersTo barriersFrom ofNat toNat ◌#◌
+barriersCodec_bijective = partialIso_bijective barriersLayout_bijective tf
+  where
+    tf : (r : BarriersRaw) (i : Instr) → (barriersTo r ≡ some i) ↔ (barriersFrom i ≡ some r)
+    tf (crm, op2) (system (clrex crm')) =
+        (λ h.
+            let ho : op2.val ≡ 2 = grind h in
+            let heq : op2 ≡ 2 # 3 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : op2 ≡ 2 # 3 = sym (cc h) in rw ho (cc h))
+    tf (crm, op2) (system (barrier opDsb crm')) =
+        (λ h.
+            let ho : op2.val ≡ 4 = grind h in
+            let heq : op2 ≡ 4 # 3 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : op2 ≡ 4 # 3 = sym (cc h) in rw ho (cc h))
+    tf (crm, op2) (system (barrier opDmb crm')) =
+        (λ h.
+            let ho : op2.val ≡ 5 = grind h in
+            let heq : op2 ≡ 5 # 3 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : op2 ≡ 5 # 3 = sym (cc h) in rw ho (cc h))
+    tf (crm, op2) (system (barrier opIsb crm')) =
+        (λ h.
+            let ho : op2.val ≡ 6 = grind h in
+            let heq : op2 ≡ 6 # 3 = ext ho in let h' = rw heq at h in rw heq (cc h'),
+          λ h. let ho : op2 ≡ 6 # 3 = sym (cc h) in rw ho (cc h))
+    tf _ (system (hint _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (svc _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (brk _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (udf _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (mrs _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (msrReg _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (sys _ _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (system (sysl _ _ _ _ _)) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (branch _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (grind h), λ h. absurd (cc h))
+
+pub barriers_tag : {w : Bits 32} {i : Instr}
+    → barriersCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 19 3 w).val ≡ 0)
+      × ((bitsAt 12 4 w).val ≡ 3)
+unfolding barriersCodec barriersLayout splitHi bitsAt ofNat toNat ◌#◌
+barriers_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = barriersLayout} h in
+    let ht : splitHi 20 12 w ≡ 872499 # 20 = ignoreL_const_tag {mid = 20} {lo = 12} raw.1 in
+    let hv : shift_right w.val 12 ≡ 872499 = ap toNat ht in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h19 : shift_right w.val 19 ≡ w.val / 524288 = shift_right-div w.val 19 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h12)), rw h29 (grind (hv, h12)), rw h25 (grind (hv, h12)),
+      rw h24 (grind (hv, h12)), rw h19 (grind (hv, h12)), rw h12 (grind (hv, h12)))
+
+-- =============================================================================
+-- Class 9: `pstate` (`MSR (immediate)`)
+-- 1101010100000[31:19] op1[18:16] 0100[15:12] CRm[11:8] op2[7:5] 11111[4:0]
+-- =============================================================================
+
+abbrev PstateRaw : Type 0
+PstateRaw = Bits 3 × (Bits 4 × Bits 3)
+
+unfoldable pub pstateLayout : BitCodec 32 PstateRaw
+pstateLayout = ignoreL (constCodec 13 (6816 # 13)) (
+    pair (bitsCodec 3) (
+      ignoreL (constCodec 4 (4 # 4))
+        (ignoreR (pair (bitsCodec 4) (bitsCodec 3)) (constCodec 5 (31 # 5)))))
+
+unfoldable pub pstateTo : PstateRaw → Option Instr
+pstateTo (op1, (crm, op2)) = some (privileged (msrImm op1 crm op2))
+
+unfoldable pub pstateFrom : Instr → Option PstateRaw
+pstateFrom (privileged (msrImm op1 crm op2)) = some (op1, (crm, op2))
+pstateFrom _ = none
+
+unfoldable pub pstateCodec : BitCodec 32 Instr
+pstateCodec = partialIso pstateLayout pstateTo pstateFrom
+
+pub pstateLayout_bijective : Bijective pstateLayout
+unfolding pstateLayout
+pstateLayout_bijective = ignoreL_bijective (constCodec_bijective 13 (6816 # 13)) (
+    pair_bijective (bitsCodec_bijective 3) (
+      ignoreL_bijective (constCodec_bijective 4 (4 # 4)) (
+        ignoreR_bijective (pair_bijective (bitsCodec_bijective 4) (bitsCodec_bijective 3))
+          (constCodec_bijective 5 (31 # 5)))))
+
+pub pstateCodec_bijective : Bijective pstateCodec
+unfolding pstateCodec pstateTo pstateFrom
+pstateCodec_bijective = partialIso_bijective pstateLayout_bijective tf
+  where
+    tf : (r : PstateRaw) (i : Instr) → (pstateTo r ≡ some i) ↔ (pstateFrom i ≡ some r)
+    tf _ (privileged (msrImm _ _ _)) = (λ h. cc h, λ h. cc h)
+    tf _ (privileged eret) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged (hvc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged (smc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged (hlt _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged (dcps _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged drps) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub pstate_tag : {w : Bits 32} {i : Instr}
+    → pstateCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 19 3 w).val ≡ 0)
+      × ((bitsAt 12 4 w).val ≡ 4)
+unfolding pstateCodec pstateLayout ignoreL iso splitHi splitLo bitsAt ofNat toNat ◌#◌
+pstate_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = pstateLayout} h in
+    let ht : splitHi 13 19 w ≡ 6816 # 13 = ignoreL_const_tag {mid = 13} {lo = 19} raw.1 in
+    let hv : shift_right w.val 19 ≡ 6816 = ap toNat ht in
+    let h19 : shift_right w.val 19 ≡ w.val / 524288 = shift_right-div w.val 19 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hcrn : ofNat 4 (shift_right (splitLo 13 19 w).val 12) ≡ 4 # 4 = extract_crn raw.1 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h12lo : shift_right (w.val % 524288) 12 ≡ w.val % 524288 / 4096 =
+      shift_right-div (w.val % 524288) 12 in
+    let hcrnv : shift_right (w.val % 524288) 12 % 16 ≡ 4 = ap toNat hcrn in
+    (rw h25 (grind (hv, h19)), rw h29 (grind (hv, h19)), rw h25 (grind (hv, h19)),
+      rw h24 (grind (hv, h19)), rw h19 (grind (hv, h19)), rw h12 (grind (hcrnv, h12lo)))
+  where
+    extract_crn : {w : Bits 32} {r : PstateRaw}
+        → pstateLayout.dec w ≡ some r
+        → ofNat 4 (shift_right (splitLo 13 19 w).val 12) ≡ 4 # 4
+    extract_crn {w = w} {r = r} hr =
+        let inner = pair (bitsCodec 3) (
+          ignoreL (constCodec 4 (4 # 4))
+            (ignoreR (pair (bitsCodec 4) (bitsCodec 3)) (constCodec 5 (31 # 5)))) in
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some r
+            → o ≡ (pair (constCodec 13 (6816 # 13)) inner).dec w
+            → ofNat 4 (shift_right (splitLo 13 19 w).val 12) ≡ 4 # 4}
+          ((pair (constCodec 13 (6816 # 13)) inner).dec w) (λ _ h' _. absurd (cc h'))
+          (λ p _ _ heq.
+            let d = pair_dec_some {hi = constCodec 13 (6816 # 13)} {lo = inner} (sym heq) in
+            pair_ignoreL_const_tag {hi = 3} {mid = 4} {lo = 12} d.1)
+          hr refl
+
+-- =============================================================================
+-- Class 10: `systeminstrs` (`SYS`, `SYSL`)
+-- 1101010100[31:22] L[21] 01[20:19] op1[18:16] CRn[15:12] CRm[11:8] op2[7:5] Rt[4:0]
+-- =============================================================================
+
+abbrev SysInstrRaw : Type 0
+SysInstrRaw = Bool × (Bits 3 × (Bits 4 × (Bits 4 × (Bits 3 × RegOrZr))))
+
+unfoldable pub sysInstrLayout : BitCodec 32 SysInstrRaw
+sysInstrLayout = ignoreL (constCodec 10 (852 # 10)) (
+    pair boolCodec (
+      ignoreL (constCodec 2 (1 # 2)) (
+        pair (bitsCodec 3)
+          (pair (bitsCodec 4) (pair (bitsCodec 4) (pair (bitsCodec 3) regZrCodec))))))
+
+unfoldable pub sysInstrTo : SysInstrRaw → Option Instr
+sysInstrTo (false, (op1, (crn, (crm, (op2, rt))))) = some (system (sys op1 crn crm op2 rt))
+sysInstrTo (true, (op1, (crn, (crm, (op2, rt))))) = some (system (sysl op1 crn crm op2 rt))
+
+unfoldable pub sysInstrFrom : Instr → Option SysInstrRaw
+sysInstrFrom (system (sys op1 crn crm op2 rt)) = some (false, (op1, (crn, (crm, (op2, rt)))))
+sysInstrFrom (system (sysl op1 crn crm op2 rt)) = some (true, (op1, (crn, (crm, (op2, rt)))))
+sysInstrFrom _ = none
+
+unfoldable pub sysInstrCodec : BitCodec 32 Instr
+sysInstrCodec = partialIso sysInstrLayout sysInstrTo sysInstrFrom
+
+pub sysInstrLayout_bijective : Bijective sysInstrLayout
+unfolding sysInstrLayout
+sysInstrLayout_bijective = ignoreL_bijective (constCodec_bijective 10 (852 # 10)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+        pair_bijective (bitsCodec_bijective 3) (
+          pair_bijective (bitsCodec_bijective 4) (
+            pair_bijective (bitsCodec_bijective 4)
+              (pair_bijective (bitsCodec_bijective 3) regZrCodec_bijective))))))
+
+pub sysInstrCodec_bijective : Bijective sysInstrCodec
+unfolding sysInstrCodec sysInstrTo sysInstrFrom
+sysInstrCodec_bijective = partialIso_bijective sysInstrLayout_bijective tf
+  where
+    tf : (r : SysInstrRaw) (i : Instr) → (sysInstrTo r ≡ some i) ↔ (sysInstrFrom i ≡ some r)
+    tf (false, _) (system (sys _ _ _ _ _)) = (λ h. cc h, λ h. cc h)
+    tf (true, _) (system (sys _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (sysl _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (sysl _ _ _ _ _)) = (λ h. cc h, λ h. cc h)
+    tf (false, _) (system (hint _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (hint _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (udf _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (udf _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (mrs _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (mrs _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (msrReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (msrReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub sysInstr_tag : {w : Bits 32} {i : Instr}
+    → sysInstrCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 19 3 w).val ≡ 1 ⊎ (bitsAt 19 3 w).val ≡ 5)
+unfolding sysInstrCodec sysInstrLayout ignoreL iso splitHi splitLo bitsAt ofNat toNat ◌#◌
+sysInstr_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = sysInstrLayout} h in
+    let ht : splitHi 10 22 w ≡ 852 # 10 = ignoreL_const_tag {mid = 10} {lo = 22} raw.1 in
+    let hv : shift_right w.val 22 ≡ 852 = ap toNat ht in
+    let h22 : shift_right w.val 22 ≡ w.val / 4194304 = shift_right-div w.val 22 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hop0 : ofNat 2 (shift_right (splitLo 10 22 w).val 19) ≡ 1 # 2 = extract_op0 raw.1 in
+    let h19 : shift_right w.val 19 ≡ w.val / 524288 = shift_right-div w.val 19 in
+    let h19lo : shift_right (w.val % 4194304) 19 ≡ w.val % 4194304 / 524288 =
+      shift_right-div (w.val % 4194304) 19 in
+    let hop0v : shift_right (w.val % 4194304) 19 % 4 ≡ 1 = ap toNat hop0 in
+    let hSysOp =
+      by_cases
+        {P = λ b.
+          nat_eqb (w.val / 524288 % 8) 1 ≡ b → w.val / 524288 % 8 ≡ 1 ⊎ w.val / 524288 % 8 ≡ 5}
+        (nat_eqb (w.val / 524288 % 8) 1) (λ _ eq. inl (grind eq))
+        (λ _ eq. inr (grind (eq, hop0v, h19lo))) refl in
+    (rw h25 (grind (hv, h22)), rw h29 (grind (hv, h22)), rw h25 (grind (hv, h22)),
+      rw h24 (grind (hv, h22)), rw h19 hSysOp)
+  where
+    extract_op0 : {w : Bits 32} {r : SysInstrRaw}
+        → sysInstrLayout.dec w ≡ some r
+        → ofNat 2 (shift_right (splitLo 10 22 w).val 19) ≡ 1 # 2
+    extract_op0 {w = w} {r = r} hr =
+        let inner = pair boolCodec (
+          ignoreL (constCodec 2 (1 # 2)) (
+            pair (bitsCodec 3)
+              (pair (bitsCodec 4) (pair (bitsCodec 4) (pair (bitsCodec 3) regZrCodec))))) in
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some r
+            → o ≡ (pair (constCodec 10 (852 # 10)) inner).dec w
+            → ofNat 2 (shift_right (splitLo 10 22 w).val 19) ≡ 1 # 2}
+          ((pair (constCodec 10 (852 # 10)) inner).dec w) (λ _ h' _. absurd (cc h'))
+          (λ p _ _ heq.
+            let d = pair_dec_some {hi = constCodec 10 (852 # 10)} {lo = inner} (sym heq) in
+            pair_ignoreL_const_tag {hi = 1} {mid = 2} {lo = 19} d.1)
+          hr refl
+
+-- =============================================================================
+-- Class 11: `systemmove` (`MSR (register)`, `MRS`)
+-- 1101010100[31:22] L[21] 1[20] sysregLo15[19:5] Rt[4:0]
+-- =============================================================================
+
+abbrev SysMoveRaw : Type 0
+SysMoveRaw = Bool × (Bits 15 × RegOrZr)
+
+unfoldable pub sysMoveLayout : BitCodec 32 SysMoveRaw
+sysMoveLayout =
+    ignoreL (constCodec 10 (852 # 10))
+      (pair boolCodec (ignoreL (constCodec 1 (1 # 1)) (pair (bitsCodec 15) regZrCodec)))
+
+unfoldable pub sysMoveTo : SysMoveRaw → Option Instr
+sysMoveTo (false, (lo15, rt)) = some (system (msrReg ((1 # 1) +++ lo15) rt))
+sysMoveTo (true, (lo15, rt)) = some (system (mrs ((1 # 1) +++ lo15) rt))
+
+unfoldable pub sysMoveFrom : Instr → Option SysMoveRaw
+sysMoveFrom (system (msrReg sr rt)) =
+    cond (nat_eqb (splitHi 1 15 sr).val 1) (some (false, (splitLo 1 15 sr, rt))) none
+sysMoveFrom (system (mrs sr rt)) =
+    cond (nat_eqb (splitHi 1 15 sr).val 1) (some (true, (splitLo 1 15 sr, rt))) none
+sysMoveFrom _ = none
+
+unfoldable pub sysMoveCodec : BitCodec 32 Instr
+sysMoveCodec = partialIso sysMoveLayout sysMoveTo sysMoveFrom
+
+pub sysMoveLayout_bijective : Bijective sysMoveLayout
+unfolding sysMoveLayout
+sysMoveLayout_bijective = ignoreL_bijective (constCodec_bijective 10 (852 # 10)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+        (pair_bijective (bitsCodec_bijective 15) regZrCodec_bijective)))
+
+pub sysMoveCodec_bijective : Bijective sysMoveCodec
+unfolding sysMoveCodec sysMoveTo sysMoveFrom ofNat toNat ◌#◌
+sysMoveCodec_bijective = partialIso_bijective sysMoveLayout_bijective tf
+  where
+    tf : (r : SysMoveRaw) (i : Instr) → (sysMoveTo r ≡ some i) ↔ (sysMoveFrom i ≡ some r)
+    tf (false, (lo15, rt)) (system (msrReg sr rt')) = (fwd, bwd)
+      where
+        fwd :
+            some (system (msrReg ((1 # 1) +++ lo15) rt)) ≡ some (system (msrReg sr rt'))
+            → cond {A = Option SysMoveRaw}
+                (nat_eqb (splitHi 1 15 sr).val 1)
+                (some (false, (splitLo 1 15 sr, rt')))
+                none
+              ≡ some (false, (lo15, rt))
+        fwd h =
+            let hsr : sr ≡ (1 # 1) +++ lo15 = sym (cc h) in
+            let hrt : rt' ≡ rt = sym (cc h) in
+            rw (hsr, hrt, splitHi_concat (1 # 1) lo15, splitLo_concat (1 # 1) lo15) refl
+
+        bwd :
+            cond {A = Option SysMoveRaw}
+                (nat_eqb (splitHi 1 15 sr).val 1)
+                (some (false, (splitLo 1 15 sr, rt')))
+                none
+              ≡ some (false, (lo15, rt))
+            → some (system (msrReg ((1 # 1) +++ lo15) rt)) ≡ some (system (msrReg sr rt'))
+        bwd h =
+            by_cases
+              {P = λ b.
+                cond {A = Option SysMoveRaw} b (some (false, (splitLo 1 15 sr, rt'))) none
+                  ≡ some (false, (lo15, rt))
+                → nat_eqb (splitHi 1 15 sr).val 1 ≡ b
+                → some (system (msrReg ((1 # 1) +++ lo15) rt)) ≡ some (system (msrReg sr rt'))}
+              (nat_eqb (splitHi 1 15 sr).val 1)
+              (λ _ h' hb.
+                let hhi : splitHi 1 15 sr ≡ 1 # 1 = ext (grind hb) in
+                let hlo : lo15 ≡ splitLo 1 15 sr = sym (cc h') in
+                let hrt : rt ≡ rt' = sym (cc h') in
+                rw (sym hhi, hlo, hrt, concat_split {m = 1} {n = 15} sr) refl)
+              (λ _ h' _. absurd (cc h')) h refl
+    tf (true, (lo15, rt)) (system (mrs sr rt')) = (fwd, bwd)
+      where
+        fwd :
+            some (system (mrs ((1 # 1) +++ lo15) rt)) ≡ some (system (mrs sr rt'))
+            → cond {A = Option SysMoveRaw}
+                (nat_eqb (splitHi 1 15 sr).val 1)
+                (some (true, (splitLo 1 15 sr, rt')))
+                none
+              ≡ some (true, (lo15, rt))
+        fwd h =
+            let hsr : sr ≡ (1 # 1) +++ lo15 = sym (cc h) in
+            let hrt : rt' ≡ rt = sym (cc h) in
+            rw (hsr, hrt, splitHi_concat (1 # 1) lo15, splitLo_concat (1 # 1) lo15) refl
+
+        bwd :
+            cond {A = Option SysMoveRaw}
+                (nat_eqb (splitHi 1 15 sr).val 1)
+                (some (true, (splitLo 1 15 sr, rt')))
+                none
+              ≡ some (true, (lo15, rt))
+            → some (system (mrs ((1 # 1) +++ lo15) rt)) ≡ some (system (mrs sr rt'))
+        bwd h =
+            by_cases
+              {P = λ b.
+                cond {A = Option SysMoveRaw} b (some (true, (splitLo 1 15 sr, rt'))) none
+                  ≡ some (true, (lo15, rt))
+                → nat_eqb (splitHi 1 15 sr).val 1 ≡ b
+                → some (system (mrs ((1 # 1) +++ lo15) rt)) ≡ some (system (mrs sr rt'))}
+              (nat_eqb (splitHi 1 15 sr).val 1)
+              (λ _ h' hb.
+                let hhi : splitHi 1 15 sr ≡ 1 # 1 = ext (grind hb) in
+                let hlo : lo15 ≡ splitLo 1 15 sr = sym (cc h') in
+                let hrt : rt ≡ rt' = sym (cc h') in
+                rw (sym hhi, hlo, hrt, concat_split {m = 1} {n = 15} sr) refl)
+              (λ _ h' _. absurd (cc h')) h refl
+    tf (true, _) (system (msrReg _ _)) = (λ h. absurd (cc h), λ h. absurd (grind h))
+    tf (false, _) (system (mrs _ _)) = (λ h. absurd (cc h), λ h. absurd (grind h))
+    tf (false, _) (system (hint _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (hint _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (udf _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (udf _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (sys _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (sys _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (system (sysl _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (system (sysl _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (false, _) (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (true, _) (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub sysMove_tag : {w : Bits 32} {i : Instr}
+    → sysMoveCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 10)
+      × ((bitsAt 29 3 w).val ≡ 6)
+      × ((bitsAt 25 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × (nat_eqb (bitsAt 19 3 w).val 0 ≡ false)
+      × (nat_eqb (bitsAt 19 3 w).val 1 ≡ false)
+      × (nat_eqb (bitsAt 19 3 w).val 4 ≡ false)
+      × (nat_eqb (bitsAt 19 3 w).val 5 ≡ false)
+unfolding sysMoveCodec sysMoveLayout ignoreL iso splitHi splitLo bitsAt ofNat toNat ◌#◌
+sysMove_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = sysMoveLayout} h in
+    let ht : splitHi 10 22 w ≡ 852 # 10 = ignoreL_const_tag {mid = 10} {lo = 22} raw.1 in
+    let hv : shift_right w.val 22 ≡ 852 = ap toNat ht in
+    let h22 : shift_right w.val 22 ≡ w.val / 4194304 = shift_right-div w.val 22 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    let hb20 : ofNat 1 (shift_right (splitLo 10 22 w).val 20) ≡ 1 # 1 = extract_b20 raw.1 in
+    let h19 : shift_right w.val 19 ≡ w.val / 524288 = shift_right-div w.val 19 in
+    let h20lo : shift_right (w.val % 4194304) 20 ≡ w.val % 4194304 / 1048576 =
+      shift_right-div (w.val % 4194304) 20 in
+    let hb20v : shift_right (w.val % 4194304) 20 % 2 ≡ 1 = ap toNat hb20 in
+    (rw h25 (grind (hv, h22)), rw h29 (grind (hv, h22)), rw h25 (grind (hv, h22)),
+      rw h24 (grind (hv, h22)), rw h19 (grind (hb20v, h20lo)), rw h19 (grind (hb20v, h20lo)),
+      rw h19 (grind (hb20v, h20lo)), rw h19 (grind (hb20v, h20lo)))
+  where
+    extract_b20 : {w : Bits 32} {r : SysMoveRaw}
+        → sysMoveLayout.dec w ≡ some r
+        → ofNat 1 (shift_right (splitLo 10 22 w).val 20) ≡ 1 # 1
+    extract_b20 {w = w} {r = r} hr =
+        let inner =
+          pair boolCodec (ignoreL (constCodec 1 (1 # 1)) (pair (bitsCodec 15) regZrCodec)) in
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some r
+            → o ≡ (pair (constCodec 10 (852 # 10)) inner).dec w
+            → ofNat 1 (shift_right (splitLo 10 22 w).val 20) ≡ 1 # 1}
+          ((pair (constCodec 10 (852 # 10)) inner).dec w) (λ _ h' _. absurd (cc h'))
+          (λ p _ _ heq.
+            let d = pair_dec_some {hi = constCodec 10 (852 # 10)} {lo = inner} (sym heq) in
+            pair_ignoreL_const_tag {hi = 1} {mid = 1} {lo = 20} d.1)
+          hr refl
+
+-- =============================================================================
+-- Class 12: `perm_undef` (`UDF #imm16`, Reserved `op0 = 0000`) — 0x0000[31:16] imm16[15:0]
+-- =============================================================================
+
+unfoldable pub udfLayout : BitCodec 32 (Bits 16)
+udfLayout = ignoreL (constCodec 16 (0 # 16)) (bitsCodec 16)
+
+unfoldable pub udfTo : Bits 16 → Option Instr
+udfTo imm16 = some (system (udf imm16))
+
+unfoldable pub udfFrom : Instr → Option (Bits 16)
+udfFrom (system (udf imm16)) = some imm16
+udfFrom _ = none
+
+unfoldable pub udfCodec : BitCodec 32 Instr
+udfCodec = partialIso udfLayout udfTo udfFrom
+
+pub udfLayout_bijective : Bijective udfLayout
+unfolding udfLayout
+udfLayout_bijective = ignoreL_bijective (constCodec_bijective 16 (0 # 16)) (bitsCodec_bijective 16)
+
+pub udfCodec_bijective : Bijective udfCodec
+unfolding udfCodec udfTo udfFrom
+udfCodec_bijective = partialIso_bijective udfLayout_bijective tf
+  where
+    tf : (r : Bits 16) (i : Instr) → (udfTo r ≡ some i) ↔ (udfFrom i ≡ some r)
+    tf _ (system (udf _)) = (λ h. cc h, λ h. cc h)
+    tf _ (system (hint _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (barrier _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (clrex _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (svc _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (brk _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (mrs _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (msrReg _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (sys _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (system (sysl _ _ _ _ _)) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpImm _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (dpReg _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (branch _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (privileged _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (loadStore _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (lse _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpSimd _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+pub udf_tag : {w : Bits 32} {i : Instr} → udfCodec.dec w ≡ some i → (bitsAt 25 4 w).val ≡ 0
+unfolding udfCodec udfLayout splitHi bitsAt ofNat toNat ◌#◌
+udf_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = udfLayout} h in
+    let ht : splitHi 16 16 w ≡ 0 # 16 = ignoreL_const_tag {mid = 16} {lo = 16} raw.1 in
+    let hv : shift_right w.val 16 ≡ 0 = ap toNat ht in
+    let h16 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    rw h25 (grind (hv, h16))
+
+-- =============================================================================
+-- Group-level Control + Reserved decode / encode dispatch and bijection proofs
+-- =============================================================================
+
+unfoldable pub decodeSystem : Bits 32 → Option Instr
+decodeSystem w =
+    let sysOp = (bitsAt 19 3 w).val in
+    cond (nat_eqb sysOp 0)
+      (let crn = (bitsAt 12 4 w).val in
+        cond (nat_eqb crn 2) (hintsCodec.dec w) (
+          cond (nat_eqb crn 3) (barriersCodec.dec w)
+            (cond (nat_eqb crn 4) (pstateCodec.dec w) none)))
+      (cond (nat_eqb sysOp 1 || nat_eqb sysOp 5) (sysInstrCodec.dec w)
+        (cond (nat_eqb sysOp 4) none (sysMoveCodec.dec w)))
+
+unfoldable pub decodeControl : DecodeConfig → Bits 32 → Option Instr
+decodeControl _ w =
+    let opHi = (bitsAt 29 3 w).val in
+    let b25 = (bitsAt 25 1 w).val in
+    cond (nat_ltb opHi 4)
+      (cond (nat_ltb opHi 2)
+        (cond (nat_eqb opHi 0) (branchImmCodec.dec w)
+          (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+        (cond (nat_eqb opHi 2) (cond (nat_eqb b25 0) (condBranchCodec.dec w) none) none))
+      (cond (nat_ltb opHi 6)
+        (cond (nat_eqb opHi 4) (branchImmCodec.dec w)
+          (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+        (cond (nat_eqb opHi 6)
+          (cond (nat_eqb b25 0)
+            (cond (nat_eqb (bitsAt 24 1 w).val 0) (exceptionCodec.dec w) (decodeSystem w))
+            (branchRegCodec.dec w))
+          none))
+
+unfoldable pub decodeReserved : DecodeConfig → Bits 32 → Option Instr
+decodeReserved _ w = udfCodec.dec w
+
+unfoldable pub encodeBranch : DecodeConfig → Branch → Option (Bits 32)
+encodeBranch _ (branchImm link imm26) = branchImmCodec.enc (branch (branchImm link imm26))
+encodeBranch _ (branchReg op rn) = branchRegCodec.enc (branch (branchReg op rn))
+encodeBranch _ (branchCond imm19 c) = condBranchCodec.enc (branch (branchCond imm19 c))
+encodeBranch _ (compBranch sf op imm19 rt) =
+    compBranchCodec.enc (branch (compBranch sf op imm19 rt))
+encodeBranch _ (testBranch op b6 imm14 rt) =
+    testBranchCodec.enc (branch (testBranch op b6 imm14 rt))
+
+unfoldable pub encodeSystem : DecodeConfig → System → Option (Bits 32)
+encodeSystem _ (hint imm7) = hintsCodec.enc (system (hint imm7))
+encodeSystem _ (barrier op crm) = barriersCodec.enc (system (barrier op crm))
+encodeSystem _ (clrex crm) = barriersCodec.enc (system (clrex crm))
+encodeSystem _ (svc imm16) = exceptionCodec.enc (system (svc imm16))
+encodeSystem _ (brk imm16) = exceptionCodec.enc (system (brk imm16))
+encodeSystem _ (udf imm16) = udfCodec.enc (system (udf imm16))
+encodeSystem _ (mrs sr rt) = sysMoveCodec.enc (system (mrs sr rt))
+encodeSystem _ (msrReg sr rt) = sysMoveCodec.enc (system (msrReg sr rt))
+encodeSystem _ (sys op1 crn crm op2 rt) = sysInstrCodec.enc (system (sys op1 crn crm op2 rt))
+encodeSystem _ (sysl op1 crn crm op2 rt) = sysInstrCodec.enc (system (sysl op1 crn crm op2 rt))
+
+unfoldable pub encodePrivileged : DecodeConfig → Privileged → Option (Bits 32)
+encodePrivileged _ eret = branchRegCodec.enc (privileged eret)
+encodePrivileged _ (hvc imm16) = exceptionCodec.enc (privileged (hvc imm16))
+encodePrivileged _ (smc imm16) = exceptionCodec.enc (privileged (smc imm16))
+encodePrivileged _ (hlt imm16) = exceptionCodec.enc (privileged (hlt imm16))
+encodePrivileged _ (msrImm op1 crm op2) = pstateCodec.enc (privileged (msrImm op1 crm op2))
+encodePrivileged _ (dcps ll imm16) = exceptionCodec.enc (privileged (dcps ll imm16))
+encodePrivileged _ drps = branchRegCodec.enc (privileged drps)
+
+-- Combined Control+Reserved encoder helper used to state `decodeControl_encodes` cleanly.
+unfoldable pub encodeControlInstr : DecodeConfig → Instr → Option (Bits 32)
+encodeControlInstr cfg (branch b) = encodeBranch cfg b
+encodeControlInstr cfg (system s) = encodeSystem cfg s
+encodeControlInstr cfg (privileged p) = encodePrivileged cfg p
+encodeControlInstr _ _ = none
+
+-- Per-class agreement between class codec `.enc` and `encodeControlInstr`.
+branchImm_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → branchImmCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeBranch branchImmCodec partialIso branchImmFrom
+branchImm_enc_eq _ (branch (branchImm _ _)) _ h = h
+branchImm_enc_eq _ (branch (branchReg _ _)) _ h = absurd (cc h)
+branchImm_enc_eq _ (branch (branchCond _ _)) _ h = absurd (cc h)
+branchImm_enc_eq _ (branch (compBranch _ _ _ _)) _ h = absurd (cc h)
+branchImm_enc_eq _ (branch (testBranch _ _ _ _)) _ h = absurd (cc h)
+branchImm_enc_eq _ (dpImm _) _ h = absurd (cc h)
+branchImm_enc_eq _ (dpReg _) _ h = absurd (cc h)
+branchImm_enc_eq _ (system _) _ h = absurd (cc h)
+branchImm_enc_eq _ (privileged _) _ h = absurd (cc h)
+branchImm_enc_eq _ (loadStore _) _ h = absurd (cc h)
+branchImm_enc_eq _ (lse _) _ h = absurd (cc h)
+branchImm_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+compBranch_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → compBranchCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeBranch compBranchCodec partialIso compBranchFrom
+compBranch_enc_eq _ (branch (compBranch _ _ _ _)) _ h = h
+compBranch_enc_eq _ (branch (branchImm _ _)) _ h = absurd (cc h)
+compBranch_enc_eq _ (branch (branchReg _ _)) _ h = absurd (cc h)
+compBranch_enc_eq _ (branch (branchCond _ _)) _ h = absurd (cc h)
+compBranch_enc_eq _ (branch (testBranch _ _ _ _)) _ h = absurd (cc h)
+compBranch_enc_eq _ (dpImm _) _ h = absurd (cc h)
+compBranch_enc_eq _ (dpReg _) _ h = absurd (cc h)
+compBranch_enc_eq _ (system _) _ h = absurd (cc h)
+compBranch_enc_eq _ (privileged _) _ h = absurd (cc h)
+compBranch_enc_eq _ (loadStore _) _ h = absurd (cc h)
+compBranch_enc_eq _ (lse _) _ h = absurd (cc h)
+compBranch_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+testBranch_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → testBranchCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeBranch testBranchCodec partialIso testBranchFrom
+testBranch_enc_eq _ (branch (testBranch _ _ _ _)) _ h = h
+testBranch_enc_eq _ (branch (branchImm _ _)) _ h = absurd (cc h)
+testBranch_enc_eq _ (branch (branchReg _ _)) _ h = absurd (cc h)
+testBranch_enc_eq _ (branch (branchCond _ _)) _ h = absurd (cc h)
+testBranch_enc_eq _ (branch (compBranch _ _ _ _)) _ h = absurd (cc h)
+testBranch_enc_eq _ (dpImm _) _ h = absurd (cc h)
+testBranch_enc_eq _ (dpReg _) _ h = absurd (cc h)
+testBranch_enc_eq _ (system _) _ h = absurd (cc h)
+testBranch_enc_eq _ (privileged _) _ h = absurd (cc h)
+testBranch_enc_eq _ (loadStore _) _ h = absurd (cc h)
+testBranch_enc_eq _ (lse _) _ h = absurd (cc h)
+testBranch_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+condBranch_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → condBranchCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeBranch condBranchCodec partialIso condBranchFrom
+condBranch_enc_eq _ (branch (branchCond _ _)) _ h = h
+condBranch_enc_eq _ (branch (branchImm _ _)) _ h = absurd (cc h)
+condBranch_enc_eq _ (branch (branchReg _ _)) _ h = absurd (cc h)
+condBranch_enc_eq _ (branch (compBranch _ _ _ _)) _ h = absurd (cc h)
+condBranch_enc_eq _ (branch (testBranch _ _ _ _)) _ h = absurd (cc h)
+condBranch_enc_eq _ (dpImm _) _ h = absurd (cc h)
+condBranch_enc_eq _ (dpReg _) _ h = absurd (cc h)
+condBranch_enc_eq _ (system _) _ h = absurd (cc h)
+condBranch_enc_eq _ (privileged _) _ h = absurd (cc h)
+condBranch_enc_eq _ (loadStore _) _ h = absurd (cc h)
+condBranch_enc_eq _ (lse _) _ h = absurd (cc h)
+condBranch_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+branchReg_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → branchRegCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeBranch encodePrivileged branchRegCodec partialIso branchRegFrom
+branchReg_enc_eq _ (branch (branchReg _ _)) _ h = h
+branchReg_enc_eq _ (privileged eret) _ h = h
+branchReg_enc_eq _ (privileged drps) _ h = h
+branchReg_enc_eq _ (branch (branchImm _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (branch (branchCond _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (branch (compBranch _ _ _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (branch (testBranch _ _ _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (privileged (hvc _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (privileged (smc _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (privileged (hlt _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (privileged (msrImm _ _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (privileged (dcps _ _)) _ h = absurd (cc h)
+branchReg_enc_eq _ (dpImm _) _ h = absurd (cc h)
+branchReg_enc_eq _ (dpReg _) _ h = absurd (cc h)
+branchReg_enc_eq _ (system _) _ h = absurd (cc h)
+branchReg_enc_eq _ (loadStore _) _ h = absurd (cc h)
+branchReg_enc_eq _ (lse _) _ h = absurd (cc h)
+branchReg_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+exception_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → exceptionCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem encodePrivileged exceptionCodec partialIso exceptionFrom
+exception_enc_eq _ (system (svc _)) _ h = h
+exception_enc_eq _ (system (brk _)) _ h = h
+exception_enc_eq _ (privileged (hvc _)) _ h = h
+exception_enc_eq _ (privileged (smc _)) _ h = h
+exception_enc_eq _ (privileged (hlt _)) _ h = h
+exception_enc_eq _ (privileged (dcps _ _)) _ h = h
+exception_enc_eq _ (system (hint _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (barrier _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (clrex _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (udf _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (mrs _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (msrReg _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (sys _ _ _ _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (system (sysl _ _ _ _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (privileged eret) _ h = absurd (cc h)
+exception_enc_eq _ (privileged (msrImm _ _ _)) _ h = absurd (cc h)
+exception_enc_eq _ (privileged drps) _ h = absurd (cc h)
+exception_enc_eq _ (dpImm _) _ h = absurd (cc h)
+exception_enc_eq _ (dpReg _) _ h = absurd (cc h)
+exception_enc_eq _ (branch _) _ h = absurd (cc h)
+exception_enc_eq _ (loadStore _) _ h = absurd (cc h)
+exception_enc_eq _ (lse _) _ h = absurd (cc h)
+exception_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+hints_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → hintsCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem hintsCodec partialIso hintsFrom
+hints_enc_eq _ (system (hint _)) _ h = h
+hints_enc_eq _ (system (barrier _ _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (clrex _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (svc _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (brk _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (udf _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (mrs _ _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (msrReg _ _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (sys _ _ _ _ _)) _ h = absurd (cc h)
+hints_enc_eq _ (system (sysl _ _ _ _ _)) _ h = absurd (cc h)
+hints_enc_eq _ (dpImm _) _ h = absurd (cc h)
+hints_enc_eq _ (dpReg _) _ h = absurd (cc h)
+hints_enc_eq _ (branch _) _ h = absurd (cc h)
+hints_enc_eq _ (privileged _) _ h = absurd (cc h)
+hints_enc_eq _ (loadStore _) _ h = absurd (cc h)
+hints_enc_eq _ (lse _) _ h = absurd (cc h)
+hints_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+barriers_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → barriersCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem barriersCodec partialIso barriersFrom
+barriers_enc_eq _ (system (barrier _ _)) _ h = h
+barriers_enc_eq _ (system (clrex _)) _ h = h
+barriers_enc_eq _ (system (hint _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (svc _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (brk _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (udf _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (mrs _ _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (msrReg _ _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (sys _ _ _ _ _)) _ h = absurd (cc h)
+barriers_enc_eq _ (system (sysl _ _ _ _ _)) _ h = absurd (cc h)
+barriers_enc_eq _ (dpImm _) _ h = absurd (cc h)
+barriers_enc_eq _ (dpReg _) _ h = absurd (cc h)
+barriers_enc_eq _ (branch _) _ h = absurd (cc h)
+barriers_enc_eq _ (privileged _) _ h = absurd (cc h)
+barriers_enc_eq _ (loadStore _) _ h = absurd (cc h)
+barriers_enc_eq _ (lse _) _ h = absurd (cc h)
+barriers_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+pstate_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → pstateCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodePrivileged pstateCodec partialIso pstateFrom
+pstate_enc_eq _ (privileged (msrImm _ _ _)) _ h = h
+pstate_enc_eq _ (privileged eret) _ h = absurd (cc h)
+pstate_enc_eq _ (privileged (hvc _)) _ h = absurd (cc h)
+pstate_enc_eq _ (privileged (smc _)) _ h = absurd (cc h)
+pstate_enc_eq _ (privileged (hlt _)) _ h = absurd (cc h)
+pstate_enc_eq _ (privileged (dcps _ _)) _ h = absurd (cc h)
+pstate_enc_eq _ (privileged drps) _ h = absurd (cc h)
+pstate_enc_eq _ (dpImm _) _ h = absurd (cc h)
+pstate_enc_eq _ (dpReg _) _ h = absurd (cc h)
+pstate_enc_eq _ (branch _) _ h = absurd (cc h)
+pstate_enc_eq _ (system _) _ h = absurd (cc h)
+pstate_enc_eq _ (loadStore _) _ h = absurd (cc h)
+pstate_enc_eq _ (lse _) _ h = absurd (cc h)
+pstate_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+sysInstr_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → sysInstrCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem sysInstrCodec partialIso sysInstrFrom
+sysInstr_enc_eq _ (system (sys _ _ _ _ _)) _ h = h
+sysInstr_enc_eq _ (system (sysl _ _ _ _ _)) _ h = h
+sysInstr_enc_eq _ (system (hint _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (barrier _ _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (clrex _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (svc _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (brk _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (udf _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (mrs _ _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (system (msrReg _ _)) _ h = absurd (cc h)
+sysInstr_enc_eq _ (dpImm _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (dpReg _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (branch _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (privileged _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (loadStore _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (lse _) _ h = absurd (cc h)
+sysInstr_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+sysMove_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → sysMoveCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem sysMoveCodec partialIso sysMoveFrom
+sysMove_enc_eq _ (system (mrs _ _)) _ h = h
+sysMove_enc_eq _ (system (msrReg _ _)) _ h = h
+sysMove_enc_eq _ (system (hint _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (barrier _ _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (clrex _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (svc _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (brk _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (udf _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (sys _ _ _ _ _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (system (sysl _ _ _ _ _)) _ h = absurd (cc h)
+sysMove_enc_eq _ (dpImm _) _ h = absurd (cc h)
+sysMove_enc_eq _ (dpReg _) _ h = absurd (cc h)
+sysMove_enc_eq _ (branch _) _ h = absurd (cc h)
+sysMove_enc_eq _ (privileged _) _ h = absurd (cc h)
+sysMove_enc_eq _ (loadStore _) _ h = absurd (cc h)
+sysMove_enc_eq _ (lse _) _ h = absurd (cc h)
+sysMove_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+udf_enc_eq : (cfg : DecodeConfig) (i : Instr) (w : Bits 32)
+    → udfCodec.enc i ≡ some w
+    → encodeControlInstr cfg i ≡ some w
+unfolding encodeControlInstr encodeSystem udfCodec partialIso udfFrom
+udf_enc_eq _ (system (udf _)) _ h = h
+udf_enc_eq _ (system (hint _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (barrier _ _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (clrex _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (svc _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (brk _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (mrs _ _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (msrReg _ _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (sys _ _ _ _ _)) _ h = absurd (cc h)
+udf_enc_eq _ (system (sysl _ _ _ _ _)) _ h = absurd (cc h)
+udf_enc_eq _ (dpImm _) _ h = absurd (cc h)
+udf_enc_eq _ (dpReg _) _ h = absurd (cc h)
+udf_enc_eq _ (branch _) _ h = absurd (cc h)
+udf_enc_eq _ (privileged _) _ h = absurd (cc h)
+udf_enc_eq _ (loadStore _) _ h = absurd (cc h)
+udf_enc_eq _ (lse _) _ h = absurd (cc h)
+udf_enc_eq _ (fpSimd _) _ h = absurd (cc h)
+
+-- Forward direction for `decodeSystem`, `decodeControl`, and `decodeReserved`.
+decodeSystem_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeSystem w ≡ some i
+    → encodeControlInstr cfg i ≡ some w
+unfolding decodeSystem
+decodeSystem_encodes cfg w i h =
+    let sysOp = (bitsAt 19 3 w).val in
+    let crn = (bitsAt 12 4 w).val in
+    by_cases
+      {P = λ b0.
+        cond b0
+            (cond (nat_eqb crn 2) (hintsCodec.dec w) (
+              cond (nat_eqb crn 3) (barriersCodec.dec w)
+                (cond (nat_eqb crn 4) (pstateCodec.dec w) none)))
+            (cond (nat_eqb sysOp 1 || nat_eqb sysOp 5) (sysInstrCodec.dec w)
+              (cond (nat_eqb sysOp 4) none (sysMoveCodec.dec w)))
+          ≡ some i
+        → encodeControlInstr cfg i ≡ some w}
+      (nat_eqb sysOp 0)
+      (λ _ h0.
+        by_cases
+          {P = λ b2.
+            cond b2 (hintsCodec.dec w) (
+                cond (nat_eqb crn 3) (barriersCodec.dec w)
+                  (cond (nat_eqb crn 4) (pstateCodec.dec w) none))
+              ≡ some i
+            → encodeControlInstr cfg i ≡ some w}
+          (nat_eqb crn 2) (λ _ h2. hints_enc_eq cfg i w ((hintsCodec_bijective w i).0 h2))
+          (λ _ h2.
+            by_cases
+              {P = λ b3.
+                cond b3 (barriersCodec.dec w) (cond (nat_eqb crn 4) (pstateCodec.dec w) none)
+                  ≡ some i
+                → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb crn 3) (λ _ h3. barriers_enc_eq cfg i w ((barriersCodec_bijective w i).0 h3))
+              (λ _ h3.
+                by_cases
+                  {P = λ b4.
+                    cond b4 (pstateCodec.dec w) none ≡ some i → encodeControlInstr cfg i ≡ some w}
+                  (nat_eqb crn 4) (λ _ h4. pstate_enc_eq cfg i w ((pstateCodec_bijective w i).0 h4))
+                  (λ _ h4. absurd (cc h4)) h3)
+              h2)
+          h0)
+      (λ _ h0.
+        by_cases
+          {P = λ b15.
+            cond b15 (sysInstrCodec.dec w) (cond (nat_eqb sysOp 4) none (sysMoveCodec.dec w))
+              ≡ some i
+            → encodeControlInstr cfg i ≡ some w}
+          (nat_eqb sysOp 1 || nat_eqb sysOp 5)
+          (λ _ h15. sysInstr_enc_eq cfg i w ((sysInstrCodec_bijective w i).0 h15))
+          (λ _ h15.
+            by_cases
+              {P = λ b4.
+                cond b4 none (sysMoveCodec.dec w) ≡ some i → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb sysOp 4) (λ _ h4. absurd (cc h4))
+              (λ _ h4. sysMove_enc_eq cfg i w ((sysMoveCodec_bijective w i).0 h4)) h15)
+          h0)
+      h
+
+pub decodeControl_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeControl cfg w ≡ some i
+    → encodeControlInstr cfg i ≡ some w
+unfolding decodeControl
+decodeControl_encodes cfg w i h =
+    let opHi = (bitsAt 29 3 w).val in
+    let b25 = (bitsAt 25 1 w).val in
+    by_cases
+      {P = λ b4.
+        cond b4
+            (cond (nat_ltb opHi 2)
+              (cond (nat_eqb opHi 0) (branchImmCodec.dec w)
+                (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+              (cond (nat_eqb opHi 2) (cond (nat_eqb b25 0) (condBranchCodec.dec w) none) none))
+            (cond (nat_ltb opHi 6)
+              (cond (nat_eqb opHi 4) (branchImmCodec.dec w)
+                (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+              (cond (nat_eqb opHi 6)
+                (cond (nat_eqb b25 0)
+                  (cond (nat_eqb (bitsAt 24 1 w).val 0) (exceptionCodec.dec w) (decodeSystem w))
+                  (branchRegCodec.dec w))
+                none))
+          ≡ some i
+        → encodeControlInstr cfg i ≡ some w}
+      (nat_ltb opHi 4)
+      (λ _ h4.
+        by_cases
+          {P = λ b2.
+            cond b2
+                (cond (nat_eqb opHi 0) (branchImmCodec.dec w)
+                  (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+                (cond (nat_eqb opHi 2) (cond (nat_eqb b25 0) (condBranchCodec.dec w) none) none)
+              ≡ some i
+            → encodeControlInstr cfg i ≡ some w}
+          (nat_ltb opHi 2)
+          (λ _ h2.
+            by_cases
+              {P = λ b0.
+                cond b0 (branchImmCodec.dec w)
+                    (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w))
+                  ≡ some i
+                → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb opHi 0)
+              (λ _ h0. branchImm_enc_eq cfg i w ((branchImmCodec_bijective w i).0 h0))
+              (λ _ h0.
+                by_cases
+                  {P = λ bz.
+                    cond bz (compBranchCodec.dec w) (testBranchCodec.dec w) ≡ some i
+                    → encodeControlInstr cfg i ≡ some w}
+                  (nat_eqb b25 0)
+                  (λ _ hz. compBranch_enc_eq cfg i w ((compBranchCodec_bijective w i).0 hz))
+                  (λ _ hz. testBranch_enc_eq cfg i w ((testBranchCodec_bijective w i).0 hz)) h0)
+              h2)
+          (λ _ h2.
+            by_cases
+              {P = λ beq2.
+                cond beq2 (cond (nat_eqb b25 0) (condBranchCodec.dec w) none) none ≡ some i
+                → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb opHi 2)
+              (λ _ heq2.
+                by_cases
+                  {P = λ bz.
+                    cond bz (condBranchCodec.dec w) none ≡ some i
+                    → encodeControlInstr cfg i ≡ some w}
+                  (nat_eqb b25 0)
+                  (λ _ hz. condBranch_enc_eq cfg i w ((condBranchCodec_bijective w i).0 hz))
+                  (λ _ hz. absurd (cc hz)) heq2)
+              (λ _ heq2. absurd (cc heq2)) h2)
+          h4)
+      (λ _ h4.
+        by_cases
+          {P = λ b6.
+            cond b6
+                (cond (nat_eqb opHi 4) (branchImmCodec.dec w)
+                  (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w)))
+                (cond (nat_eqb opHi 6)
+                  (cond (nat_eqb b25 0)
+                    (cond (nat_eqb (bitsAt 24 1 w).val 0) (exceptionCodec.dec w) (decodeSystem w))
+                    (branchRegCodec.dec w))
+                  none)
+              ≡ some i
+            → encodeControlInstr cfg i ≡ some w}
+          (nat_ltb opHi 6)
+          (λ _ h6.
+            by_cases
+              {P = λ beq4.
+                cond beq4 (branchImmCodec.dec w)
+                    (cond (nat_eqb b25 0) (compBranchCodec.dec w) (testBranchCodec.dec w))
+                  ≡ some i
+                → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb opHi 4)
+              (λ _ heq4. branchImm_enc_eq cfg i w ((branchImmCodec_bijective w i).0 heq4))
+              (λ _ heq4.
+                by_cases
+                  {P = λ bz.
+                    cond bz (compBranchCodec.dec w) (testBranchCodec.dec w) ≡ some i
+                    → encodeControlInstr cfg i ≡ some w}
+                  (nat_eqb b25 0)
+                  (λ _ hz. compBranch_enc_eq cfg i w ((compBranchCodec_bijective w i).0 hz))
+                  (λ _ hz. testBranch_enc_eq cfg i w ((testBranchCodec_bijective w i).0 hz)) heq4)
+              h6)
+          (λ _ h6.
+            by_cases
+              {P = λ beq6.
+                cond beq6
+                    (cond (nat_eqb b25 0)
+                      (cond (nat_eqb (bitsAt 24 1 w).val 0) (exceptionCodec.dec w) (decodeSystem w))
+                      (branchRegCodec.dec w))
+                    none
+                  ≡ some i
+                → encodeControlInstr cfg i ≡ some w}
+              (nat_eqb opHi 6)
+              (λ _ heq6.
+                by_cases
+                  {P = λ bz.
+                    cond bz
+                        (cond (nat_eqb (bitsAt 24 1 w).val 0) (exceptionCodec.dec w)
+                          (decodeSystem w))
+                        (branchRegCodec.dec w)
+                      ≡ some i
+                    → encodeControlInstr cfg i ≡ some w}
+                  (nat_eqb b25 0)
+                  (λ _ hz.
+                    by_cases
+                      {P = λ b24.
+                        cond b24 (exceptionCodec.dec w) (decodeSystem w) ≡ some i
+                        → encodeControlInstr cfg i ≡ some w}
+                      (nat_eqb (bitsAt 24 1 w).val 0)
+                      (λ _ h24. exception_enc_eq cfg i w ((exceptionCodec_bijective w i).0 h24))
+                      (λ _ h24. decodeSystem_encodes cfg w i h24) hz)
+                  (λ _ hz. branchReg_enc_eq cfg i w ((branchRegCodec_bijective w i).0 hz)) heq6)
+              (λ _ heq6. absurd (cc heq6)) h6)
+          h4)
+      h
+
+pub decodeReserved_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeReserved cfg w ≡ some i
+    → encodeControlInstr cfg i ≡ some w
+unfolding decodeReserved
+decodeReserved_encodes cfg w i h = udf_enc_eq cfg i w ((udfCodec_bijective w i).0 h)
+
+-- Backward direction: encoding any Branch, System, or Privileged instruction decodes identically.
+pub encodeBranch_decodes : (cfg : DecodeConfig) (b : Branch) (w : Bits 32)
+    → encodeBranch cfg b ≡ some w
+    → (decodeControl cfg w ≡ some (branch b))
+      × ((bitsAt 25 4 w).val ≡ 10 ⊎ (bitsAt 25 4 w).val ≡ 11)
+unfolding decodeControl encodeBranch
+encodeBranch_decodes _ (branchImm link imm26) w h =
+    let i = branch (branchImm link imm26) in
+    let hd : branchImmCodec.dec w ≡ some i = (branchImmCodec_bijective w i).1 h in
+    let tg = branchImm_tag hd in (elim tg.1 [ inl e0 ↦ rw e0 hd | inr e4 ↦ rw e4 hd ], tg.0)
+encodeBranch_decodes _ (branchReg op rn) w h =
+    let i = branch (branchReg op rn) in
+    let hd : branchRegCodec.dec w ≡ some i = (branchRegCodec_bijective w i).1 h in
+    let tg = branchReg_tag hd in (rw (tg.1, tg.2) hd, inr tg.0)
+encodeBranch_decodes _ (branchCond imm19 c) w h =
+    let i = branch (branchCond imm19 c) in
+    let hd : condBranchCodec.dec w ≡ some i = (condBranchCodec_bijective w i).1 h in
+    let tg = condBranch_tag hd in (rw (tg.1, tg.2) hd, inl tg.0)
+encodeBranch_decodes _ (compBranch sf op imm19 rt) w h =
+    let i = branch (compBranch sf op imm19 rt) in
+    let hd : compBranchCodec.dec w ≡ some i = (compBranchCodec_bijective w i).1 h in
+    let tg = compBranch_tag hd in
+    (elim tg.1 [ inl e1 ↦ rw (e1, tg.2) hd | inr e5 ↦ rw (e5, tg.2) hd ], inl tg.0)
+encodeBranch_decodes _ (testBranch op b6 imm14 rt) w h =
+    let i = branch (testBranch op b6 imm14 rt) in
+    let hd : testBranchCodec.dec w ≡ some i = (testBranchCodec_bijective w i).1 h in
+    let tg = testBranch_tag hd in
+    (elim tg.1 [ inl e1 ↦ rw (e1, tg.2) hd | inr e5 ↦ rw (e5, tg.2) hd ], inr tg.0)
+
+pub encodeSystem_decodes : (cfg : DecodeConfig) (s : System) (w : Bits 32)
+    → encodeSystem cfg s ≡ some w
+    → ((bitsAt 25 4 w).val ≡ 0 × (decodeReserved cfg w ≡ some (system s)))
+      ⊎ ((bitsAt 25 4 w).val ≡ 10 × (decodeControl cfg w ≡ some (system s)))
+unfolding decodeControl decodeSystem decodeReserved encodeSystem
+encodeSystem_decodes _ (hint imm7) w h =
+    let i = system (hint imm7) in
+    let hd : hintsCodec.dec w ≡ some i = (hintsCodec_bijective w i).1 h in
+    let tg = hints_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3, tg.4, tg.5) hd)
+encodeSystem_decodes _ (barrier op crm) w h =
+    let i = system (barrier op crm) in
+    let hd : barriersCodec.dec w ≡ some i = (barriersCodec_bijective w i).1 h in
+    let tg = barriers_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3, tg.4, tg.5) hd)
+encodeSystem_decodes _ (clrex crm) w h =
+    let i = system (clrex crm) in
+    let hd : barriersCodec.dec w ≡ some i = (barriersCodec_bijective w i).1 h in
+    let tg = barriers_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3, tg.4, tg.5) hd)
+encodeSystem_decodes _ (svc imm16) w h =
+    let i = system (svc imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3) hd)
+encodeSystem_decodes _ (brk imm16) w h =
+    let i = system (brk imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3) hd)
+encodeSystem_decodes _ (udf imm16) w h =
+    let i = system (udf imm16) in
+    let hd : udfCodec.dec w ≡ some i = (udfCodec_bijective w i).1 h in inl (udf_tag hd, hd)
+encodeSystem_decodes _ (mrs sr rt) w h =
+    let i = system (mrs sr rt) in
+    let hd : sysMoveCodec.dec w ≡ some i = (sysMoveCodec_bijective w i).1 h in
+    let tg = sysMove_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3, tg.4, tg.5, tg.6, tg.7) hd)
+encodeSystem_decodes _ (msrReg sr rt) w h =
+    let i = system (msrReg sr rt) in
+    let hd : sysMoveCodec.dec w ≡ some i = (sysMoveCodec_bijective w i).1 h in
+    let tg = sysMove_tag hd in inr (tg.0, rw (tg.1, tg.2, tg.3, tg.4, tg.5, tg.6, tg.7) hd)
+encodeSystem_decodes _ (sys op1 crn crm op2 rt) w h =
+    let i = system (sys op1 crn crm op2 rt) in
+    let hd : sysInstrCodec.dec w ≡ some i = (sysInstrCodec_bijective w i).1 h in
+    let tg = sysInstr_tag hd in
+    inr (tg.0,
+      elim tg.4 [ inl e1 ↦ rw (tg.1, tg.2, tg.3, e1) hd | inr e5 ↦ rw (tg.1, tg.2, tg.3, e5) hd ])
+encodeSystem_decodes _ (sysl op1 crn crm op2 rt) w h =
+    let i = system (sysl op1 crn crm op2 rt) in
+    let hd : sysInstrCodec.dec w ≡ some i = (sysInstrCodec_bijective w i).1 h in
+    let tg = sysInstr_tag hd in
+    inr (tg.0,
+      elim tg.4 [ inl e1 ↦ rw (tg.1, tg.2, tg.3, e1) hd | inr e5 ↦ rw (tg.1, tg.2, tg.3, e5) hd ])
+
+pub encodePrivileged_decodes : (cfg : DecodeConfig) (p : Privileged) (w : Bits 32)
+    → encodePrivileged cfg p ≡ some w
+    → (decodeControl cfg w ≡ some (privileged p))
+      × ((bitsAt 25 4 w).val ≡ 10 ⊎ (bitsAt 25 4 w).val ≡ 11)
+unfolding decodeControl decodeSystem encodePrivileged
+encodePrivileged_decodes _ eret w h =
+    let i = privileged eret in
+    let hd : branchRegCodec.dec w ≡ some i = (branchRegCodec_bijective w i).1 h in
+    let tg = branchReg_tag hd in (rw (tg.1, tg.2) hd, inr tg.0)
+encodePrivileged_decodes _ (hvc imm16) w h =
+    let i = privileged (hvc imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodePrivileged_decodes _ (smc imm16) w h =
+    let i = privileged (smc imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodePrivileged_decodes _ (hlt imm16) w h =
+    let i = privileged (hlt imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodePrivileged_decodes _ (msrImm op1 crm op2) w h =
+    let i = privileged (msrImm op1 crm op2) in
+    let hd : pstateCodec.dec w ≡ some i = (pstateCodec_bijective w i).1 h in
+    let tg = pstate_tag hd in (rw (tg.1, tg.2, tg.3, tg.4, tg.5) hd, inl tg.0)
+encodePrivileged_decodes _ (dcps ll imm16) w h =
+    let i = privileged (dcps ll imm16) in
+    let hd : exceptionCodec.dec w ≡ some i = (exceptionCodec_bijective w i).1 h in
+    let tg = exception_tag hd in (rw (tg.1, tg.2, tg.3) hd, inl tg.0)
+encodePrivileged_decodes _ drps w h =
+    let i = privileged drps in
+    let hd : branchRegCodec.dec w ≡ some i = (branchRegCodec_bijective w i).1 h in
+    let tg = branchReg_tag hd in (rw (tg.1, tg.2) hd, inr tg.0)
+
+-- Feature monotonicity for all 12 Control + Reserved classes (all are base ARMv8.2-A).
+pub encodeBranch_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (b : Branch) (w : Bits 32) → encodeBranch c₁ b ≡ some w
+    → encodeBranch c₂ b ≡ some w
+unfolding encodeBranch
+encodeBranch_extends _ (branchImm _ _) _ h = h
+encodeBranch_extends _ (branchReg _ _) _ h = h
+encodeBranch_extends _ (branchCond _ _) _ h = h
+encodeBranch_extends _ (compBranch _ _ _ _) _ h = h
+encodeBranch_extends _ (testBranch _ _ _ _) _ h = h
+
+pub encodeSystem_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (s : System) (w : Bits 32) → encodeSystem c₁ s ≡ some w
+    → encodeSystem c₂ s ≡ some w
+unfolding encodeSystem
+encodeSystem_extends _ (hint _) _ h = h
+encodeSystem_extends _ (barrier _ _) _ h = h
+encodeSystem_extends _ (clrex _) _ h = h
+encodeSystem_extends _ (svc _) _ h = h
+encodeSystem_extends _ (brk _) _ h = h
+encodeSystem_extends _ (udf _) _ h = h
+encodeSystem_extends _ (mrs _ _) _ h = h
+encodeSystem_extends _ (msrReg _ _) _ h = h
+encodeSystem_extends _ (sys _ _ _ _ _) _ h = h
+encodeSystem_extends _ (sysl _ _ _ _ _) _ h = h
+
+pub encodePrivileged_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (p : Privileged) (w : Bits 32) → encodePrivileged c₁ p ≡ some w
+    → encodePrivileged c₂ p ≡ some w
+unfolding encodePrivileged
+encodePrivileged_extends _ eret _ h = h
+encodePrivileged_extends _ (hvc _) _ h = h
+encodePrivileged_extends _ (smc _) _ h = h
+encodePrivileged_extends _ (hlt _) _ h = h
+encodePrivileged_extends _ (msrImm _ _ _) _ h = h
+encodePrivileged_extends _ (dcps _ _) _ h = h
+encodePrivileged_extends _ drps _ h = h
