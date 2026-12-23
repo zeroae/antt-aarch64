@@ -10,6 +10,7 @@ A formal, AnTT-first small-step semantics of AArch64 processors and Linux user-s
 | `aarch64-user/` | Linux 6.18 user-space process semantics on top of `aarch64` |
 | `aarch64-demo/` | End-to-end verified mini-compiler targeting AArch64 Linux |
 | `docs/` | Claims, coverage, memory model notes, and ADRs |
+| `negative-control/` | Unified negative-control suite proving axioms, unimplemented features, and bad encodings are rejected |
 | `tools/` | Native AArch64 differential testing / fuzzing harnesses |
 
 ## Checking

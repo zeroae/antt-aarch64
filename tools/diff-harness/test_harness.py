@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,8 @@ def run_native_one(
     sp: int = 0xDEAD_BEEF_1234_5679,
     nzcv: int = 0,
     tpidr: int = 0x1122_3344_5566_7788,
+    fpcr: int = 0,
+    fpsr: int = 0,
     branch_delta: int = 0,
     patch_reg: int = -1,
     pc_align: int = 0,
@@ -38,19 +41,21 @@ def run_native_one(
     parts = [str(len(words))]
     parts.extend(f"{w:08x}" for w in words)
     parts.extend([str(branch_delta), str(patch_reg), str(pc_align)])
-    parts.extend([f"{nzcv & 0xF:x}", f"{sp:x}", f"{tpidr:x}"])
+    parts.extend([f"{nzcv & 0xF:x}", f"{sp:x}", f"{tpidr:x}", f"{fpcr:x}", f"{fpsr:x}"])
     parts.extend(f"{v:x}" for v in xs)
     payload = " ".join(parts) + "\n"
     res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True, check=True)
     toks = res.stdout.strip().split()
-    assert len(toks) == 36, f"expected 36 tokens, got {len(toks)}: {res.stdout!r}"
+    assert len(toks) == 38, f"expected 38 tokens, got {len(toks)}: {res.stdout!r}"
     return {
         "pc_in": int(toks[0], 16),
         "nzcv": int(toks[1], 16),
         "pc_out": int(toks[2], 16),
         "sp": int(toks[3], 16),
         "tpidr": int(toks[4], 16),
-        "x": [int(toks[5 + i], 16) for i in range(31)],
+        "fpcr": int(toks[5], 16),
+        "fpsr": int(toks[6], 16),
+        "x": [int(toks[7 + i], 16) for i in range(31)],
     }
 
 
@@ -59,14 +64,24 @@ class TestNativeExec(unittest.TestCase):
     def setUpClass(cls) -> None:
         compile_native_exec()
 
-    def test_zero_reserved_gpr_sp_nzcv_tpidr_preservation(self) -> None:
-        # NOP (0xd503201f) preserves all 31 GPRs, unaligned SP, NZCV, TPIDR_EL0, and advances PC by 4.
+    def test_zero_reserved_gpr_sp_nzcv_tpidr_fpcr_fpsr_preservation(self) -> None:
+        # NOP (0xd503201f) preserves all 31 GPRs, unaligned SP, NZCV, TPIDR_EL0, FPCR, FPSR, and advances PC by 4.
         xs = [(0xCAFE_0000_0000_0000 ^ (i * 0x0123_4567_89AB_CDEF)) & MASK64 for i in range(31)]
-        out = run_native_one([0xD503201F], x=xs, sp=0xDEAD_BEEF_1234_5679, nzcv=0xA, tpidr=0xABCD_EF01_2345_6789)
+        out = run_native_one(
+            [0xD503201F],
+            x=xs,
+            sp=0xDEAD_BEEF_1234_5679,
+            nzcv=0xA,
+            tpidr=0xABCD_EF01_2345_6789,
+            fpcr=0x07C0_0000,
+            fpsr=0x0800_009F,
+        )
         self.assertEqual(out["x"], xs)
         self.assertEqual(out["sp"], 0xDEAD_BEEF_1234_5679)
         self.assertEqual(out["nzcv"], 0xA)
         self.assertEqual(out["tpidr"], 0xABCD_EF01_2345_6789)
+        self.assertEqual(out["fpcr"], 0x07C0_0000)
+        self.assertEqual(out["fpsr"], 0x0800_009F)
         self.assertEqual(out["pc_out"], out["pc_in"] + 4)
 
     def test_adr_and_adrp_with_nonzero_pc_align(self) -> None:
@@ -82,7 +97,7 @@ class TestNativeExec(unittest.TestCase):
         self.assertEqual(out_adrp["x"][1], (out_adrp["pc_in"] & ~0xFFF) + 2 * 4096)
         self.assertEqual(out_adrp["pc_out"], out_adrp["pc_in"] + 4)
 
-    def test_el0_system_nzcv_tpidr_hints_barriers(self) -> None:
+    def test_el0_system_nzcv_tpidr_fpcr_fpsr_hints_barriers(self) -> None:
         # MRS X2, NZCV (0xd53b4202)
         out = run_native_one([0xD53B4202], nzcv=0xD)
         self.assertEqual(out["x"][2], 0xD << 28)
@@ -93,6 +108,18 @@ class TestNativeExec(unittest.TestCase):
         xs[3] = 0x5 << 28
         out = run_native_one([0xD51B4203], x=xs, nzcv=0xA)
         self.assertEqual(out["nzcv"], 0x5)
+
+        # MRS/MSR FPCR (0xd53b4406 / 0xd51b4407) with RES0 masking
+        xs[7] = 0x0580_0000 | 0xDEAD_BEEF_F800_FFF8
+        out = run_native_one([0xD51B4407, 0xD53B4406], x=xs)
+        self.assertEqual(out["fpcr"], 0x0580_0000)
+        self.assertEqual(out["x"][6], 0x0580_0000)
+
+        # MRS/MSR FPSR (0xd53b4428 / 0xd51b4429) with RES0 masking (excluding AArch32 NZCV [31:28])
+        xs[9] = 0xFFFF_FFFF_0FFF_FFFF
+        out = run_native_one([0xD51B4429, 0xD53B4428], x=xs)
+        self.assertEqual(out["fpsr"], 0x0800_009F)
+        self.assertEqual(out["x"][8], 0x0800_009F)
 
         # MRS X4, TPIDR_EL0 (0xd53bd044) & MSR TPIDR_EL0, X5 (0xd51bd045)
         xs[5] = 0xFEDC_BA98_7654_3210
@@ -153,6 +180,15 @@ class TestNativeExec(unittest.TestCase):
         self.assertEqual(out_ret["pc_out"], out_ret["pc_in"] + 256)
         self.assertEqual(out_ret["x"][30], out_ret["pc_in"] + 256)
 
+    def test_branch_delta_extreme_bounds_rejected_cleanly(self) -> None:
+        # Extreme int64 branch_delta must be rejected with exit 2 (no signed overflow UB).
+        parts = ["1", "d503201f", str((1 << 62) & ~3), "-1", "0", "0", "0", "0", "0", "0"]
+        parts.extend(["0"] * 31)
+        payload = " ".join(parts) + "\n"
+        res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("out of JIT region bounds", res.stderr)
+
 
 class TestDiffHarnessOrchestrator(unittest.TestCase):
     RUN_PY = HERE / "run.py"
@@ -165,8 +201,10 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertIn("0 mismatches", res.stdout)
+        self.assertIn("Steps/insn", res.stdout)
+        self.assertIn("Baseline comparison:", res.stdout)
 
-    def test_ci_mode_full_classes_and_1000_insn_snippet(self) -> None:
+    def test_ci_mode_full_classes_1000_insn_and_inject_failure_gate(self) -> None:
         res = subprocess.run(
             [sys.executable, str(self.RUN_PY), "--ci"],
             text=True,
@@ -175,19 +213,50 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertIn("25 Encoding Classes", res.stdout)
         self.assertIn("1000", res.stdout)
+        self.assertIn("CI self-check: PASS", res.stdout)
         self.assertIn("0 mismatches", res.stdout)
 
-    def test_failure_injection_triggers_nf_dump_and_exits_nonzero(self) -> None:
+    def test_failure_injection_triggers_nf_dump_for_f5_and_f19_and_exits_1(self) -> None:
         res = subprocess.run(
             [sys.executable, str(self.RUN_PY), "--inject-failure"],
             text=True,
             capture_output=True,
         )
-        self.assertNotEqual(res.returncode, 0, "expected non-zero exit on injected failure")
+        self.assertEqual(res.returncode, 1, f"expected exit 1, got {res.returncode}\n{res.stdout}\n{res.stderr}")
         combined = res.stdout + "\n" + res.stderr
-        self.assertIn("antt nf --whole", combined)
+        self.assertIn("Failing case IDs (2): t5, t19", combined)
+        self.assertIn("antt nf --whole Run/NfFail.antt f5", combined)
+        self.assertIn("antt nf --whole Run/NfFail.antt f19", combined)
         self.assertIn("diffOk", combined)
         self.assertIn("flags =", combined)
+
+    def test_invalid_antt_bin_fails_loudly(self) -> None:
+        env = os.environ.copy()
+        env["ANTT_BIN"] = "/nonexistent/path/to/antt"
+        res = subprocess.run(
+            [sys.executable, str(self.RUN_PY), "--quick"],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ANTT_BIN", res.stderr)
+
+    def test_relative_antt_cache_dir_is_resolved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rel_cache = "rel-cache-dir"
+            env = os.environ.copy()
+            env["ANTT_CACHE_DIR"] = rel_cache
+            res = subprocess.run(
+                [sys.executable, str(self.RUN_PY), "--quick", "--no-benchmark"],
+                cwd=tmp,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            expected_path = str((Path(tmp) / rel_cache).resolve())
+            self.assertIn(expected_path, res.stdout)
 
 
 if __name__ == "__main__":

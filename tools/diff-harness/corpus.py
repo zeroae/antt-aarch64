@@ -56,6 +56,8 @@ class RegState:
     sp: int
     tpidr_el0: int
     x: List[int]  # 31 elements: x0..x30
+    fpcr: int = 0
+    fpsr: int = 0
 
     def flags_tuple(self) -> Tuple[bool, bool, bool, bool]:
         return (
@@ -340,6 +342,8 @@ def enc_msr_reg(sysreg16: int, rt: int) -> int:
 
 
 SYSREG_NZCV = 0xDA10
+SYSREG_FPCR = 0xDA20
+SYSREG_FPSR = 0xDA21
 SYSREG_TPIDR_EL0 = 0xDE82
 
 
@@ -966,7 +970,7 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
     ):
         add("barriers", mn, enc_barrier(op2, crm))
 
-    # ---- 25. systemmove (MRS/MSR NZCV, MRS/MSR TPIDR_EL0) ----
+    # ---- 25. systemmove (MRS/MSR NZCV, FPCR, FPSR, TPIDR_EL0) ----
     for fl in ([0x0, 0x5, 0xA, 0xF] if quick else range(16)):
         st = det_state(rng)
         st.flags = fl
@@ -978,6 +982,77 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
         st.x[29] = (fl << 28) | 0xF000_0000_0FFF_FFFF  # noise outside [31:28] must be ignored!
         add("systemmove", f"MSR NZCV, x29 (fl={fl:#x})", enc_msr_reg(SYSREG_NZCV, 29), st)
     add("systemmove", "MSR NZCV, XZR", enc_msr_reg(SYSREG_NZCV, 31), RegState(0xF, 0, 0, 0, [0] * 31))
+
+    # FPCR: ARMv8.2-A baseline writable bits [26:22] (AHP/DN/FZ/RMode = 0x07C0_0000) + RES0 noise
+    # in [63:32], [31:27], [15:3] (0xDEAD_BEEF_F800_FFF8), identically RAZ/WI on baseline & X925.
+    fpcr_vals = [0x0, 0x0040_0000, 0x07C0_0000] if quick else [
+        0x0,
+        0x0040_0000,  # RMode = RP (01)
+        0x0080_0000,  # RMode = RM (10)
+        0x00C0_0000,  # RMode = RZ (11)
+        0x0100_0000,  # FZ
+        0x0200_0000,  # DN
+        0x0400_0000,  # AHP
+        0x07C0_0000,  # AHP | DN | FZ | RMode=11
+    ]
+    fpcr_res0_noise = 0xDEAD_BEEF_F800_FFF8
+    for fv in fpcr_vals:
+        st = det_state(rng)
+        st.fpcr = fv
+        add("systemmove", f"MRS x21, FPCR ({fv:#x})", enc_mrs(SYSREG_FPCR, 21), st)
+        st2 = det_state(rng)
+        st2.fpcr = 0x07C0_0000 ^ fv
+        st2.x[22] = fv | fpcr_res0_noise
+        add("systemmove", f"MSR FPCR, x22 ({fv:#x} | RES0)", enc_msr_reg(SYSREG_FPCR, 22), st2)
+    st_fpcr_zr = det_state(rng)
+    st_fpcr_zr.fpcr = 0x07C0_0000
+    add("systemmove", "MSR FPCR, XZR", enc_msr_reg(SYSREG_FPCR, 31), st_fpcr_zr)
+    st_fpcr_rt = det_state(rng)
+    st_fpcr_rt.x[22] = 0x0580_0000 | fpcr_res0_noise
+    cases.append(
+        TestCase(
+            name=f"systemmove_{len(cases)}",
+            enc_class="systemmove",
+            desc="MSR FPCR, x22; MRS x23, FPCR (RES0 masking round-trip)",
+            words=[enc_msr_reg(SYSREG_FPCR, 22), enc_mrs(SYSREG_FPCR, 23)],
+            pre=st_fpcr_rt,
+        )
+    )
+
+    # FPSR: writable bits 0x0800_009F (QC, IDC, IXC/UFC/OFC/DZC/IOC) + RES0 noise in
+    # [63:32], [26:8], [6:5] (0xFFFF_FFFF_07FF_FF60), omitting [31:28] which are RW on AArch32-capable
+    # cores and RAZ/WI on AArch64-only cores.
+    fpsr_vals = [0x0, 0x0000_009F, 0x0800_009F] if quick else [
+        0x0,
+        0x0000_0001,  # IOC
+        0x0000_001F,  # IXC..IOC
+        0x0000_0080,  # IDC
+        0x0800_0000,  # QC
+        0x0800_009F,  # all writable FPSR bits
+    ]
+    fpsr_res0_noise = 0xFFFF_FFFF_07FF_FF60
+    for sv in fpsr_vals:
+        st = det_state(rng)
+        st.fpsr = sv
+        add("systemmove", f"MRS x24, FPSR ({sv:#x})", enc_mrs(SYSREG_FPSR, 24), st)
+        st2 = det_state(rng)
+        st2.fpsr = 0x0800_009F ^ sv
+        st2.x[25] = sv | fpsr_res0_noise
+        add("systemmove", f"MSR FPSR, x25 ({sv:#x} | RES0)", enc_msr_reg(SYSREG_FPSR, 25), st2)
+    st_fpsr_zr = det_state(rng)
+    st_fpsr_zr.fpsr = 0x0800_009F
+    add("systemmove", "MSR FPSR, XZR", enc_msr_reg(SYSREG_FPSR, 31), st_fpsr_zr)
+    st_fpsr_rt = det_state(rng)
+    st_fpsr_rt.x[25] = 0x0800_009F | fpsr_res0_noise
+    cases.append(
+        TestCase(
+            name=f"systemmove_{len(cases)}",
+            enc_class="systemmove",
+            desc="MSR FPSR, x25 (all writable | RES0); MRS x26, FPSR (RES0 masking round-trip)",
+            words=[enc_msr_reg(SYSREG_FPSR, 25), enc_mrs(SYSREG_FPSR, 26)],
+            pre=st_fpsr_rt,
+        )
+    )
 
     for tp in (0, 0x1122_3344_5566_7788, MASK64):
         st = det_state(rng)

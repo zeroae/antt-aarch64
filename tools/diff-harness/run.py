@@ -10,7 +10,7 @@ warm `ANTT_CACHE_DIR` and minimal `antt nf --whole` failure dumps.
 
 Usage:
     python3 tools/diff-harness/run.py                 # full class + 1000-insn + benchmark
-    python3 tools/diff-harness/run.py --ci            # CI gate (full class + 1000-insn)
+    python3 tools/diff-harness/run.py --ci            # CI gate (full class + 1000-insn + inject-failure self-check)
     python3 tools/diff-harness/run.py --quick         # fast smoke run
     python3 tools/diff-harness/run.py --inject-failure  # verify non-zero exit + nf dump
 """
@@ -21,7 +21,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -55,11 +54,31 @@ from corpus import (  # noqa: E402
 def resolve_antt_binary() -> Tuple[Path, Path]:
     """Resolve the direct native `@zeroae/antt` binary and its std/native lib directory."""
     env_bin = os.environ.get("ANTT_BIN")
-    if env_bin and Path(env_bin).is_file():
-        antt_bin = Path(env_bin).resolve()
-        lib_candidate = antt_bin.parent.parent.parent / "antt" / "lib"
-        if lib_candidate.is_dir():
-            return antt_bin, lib_candidate
+    if env_bin is not None:
+        p = Path(env_bin)
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise RuntimeError(
+                f"ANTT_BIN={env_bin!r} does not exist or is not executable"
+            )
+        antt_bin = p.resolve()
+        # Resolve lib_dir via `<antt_bin> home`, falling back to sibling ../antt/lib or AARCH64_DIR/.antt/lib.
+        try:
+            home_out = subprocess.check_output([str(antt_bin), "home"], text=True).strip()
+            if home_out:
+                home_lib = Path(home_out).resolve() / "lib"
+                if home_lib.is_dir():
+                    return antt_bin, home_lib
+        except (subprocess.SubprocessError, OSError):
+            pass
+        for cand in (
+            antt_bin.parent.parent.parent / "antt" / "lib",
+            AARCH64_DIR / ".antt" / "lib",
+        ):
+            if cand.is_dir():
+                return antt_bin, cand.resolve()
+        raise RuntimeError(
+            f"Could not locate AnTT std/native lib directory for ANTT_BIN={antt_bin}"
+        )
 
     for sym in (AARCH64_DIR / ".antt" / "lib", RUN_PROJ_DIR / ".antt" / "lib"):
         if sym.is_symlink() or sym.is_dir():
@@ -88,8 +107,8 @@ def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
 
 def resolve_cache_dir() -> Path:
     env_cache = os.environ.get("ANTT_CACHE_DIR")
-    if env_cache and Path(env_cache).is_absolute():
-        p = Path(env_cache)
+    if env_cache:
+        p = Path(env_cache).resolve()
     else:
         p = DEFAULT_CACHE_DIR.resolve()
     p.mkdir(parents=True, exist_ok=True)
@@ -131,7 +150,15 @@ def run_native_batch(cases: Sequence[TestCase]) -> Tuple[List[RegState], float]:
         parts = [str(len(c.words))]
         parts.extend(f"{w:08x}" for w in c.words)
         parts.extend([str(c.branch_delta), str(c.patch_reg), str(c.pc_align)])
-        parts.extend([f"{c.pre.flags & 0xF:x}", f"{c.pre.sp:x}", f"{c.pre.tpidr_el0:x}"])
+        parts.extend(
+            [
+                f"{c.pre.flags & 0xF:x}",
+                f"{c.pre.sp:x}",
+                f"{c.pre.tpidr_el0:x}",
+                f"{c.pre.fpcr:x}",
+                f"{c.pre.fpsr:x}",
+            ]
+        )
         parts.extend(f"{v:x}" for v in c.pre.x)
         lines.append(" ".join(parts))
     payload = "\n".join(lines) + "\n"
@@ -147,7 +174,7 @@ def run_native_batch(cases: Sequence[TestCase]) -> Tuple[List[RegState], float]:
     outs: List[RegState] = []
     for c, line in zip(cases, raw_lines):
         toks = line.split()
-        if len(toks) != 36:
+        if len(toks) != 38:
             raise RuntimeError(f"Unexpected native_exec tokens ({len(toks)}): {line}")
         pc_in = int(toks[0], 16)
         c.pre.pc = pc_in
@@ -158,8 +185,20 @@ def run_native_batch(cases: Sequence[TestCase]) -> Tuple[List[RegState], float]:
         pc_out = int(toks[2], 16)
         sp_out = int(toks[3], 16)
         tpidr_out = int(toks[4], 16)
-        xs_out = [int(toks[5 + i], 16) for i in range(31)]
-        outs.append(RegState(flags=flags_out, pc=pc_out, sp=sp_out, tpidr_el0=tpidr_out, x=xs_out))
+        fpcr_out = int(toks[5], 16)
+        fpsr_out = int(toks[6], 16)
+        xs_out = [int(toks[7 + i], 16) for i in range(31)]
+        outs.append(
+            RegState(
+                flags=flags_out,
+                pc=pc_out,
+                sp=sp_out,
+                tpidr_el0=tpidr_out,
+                x=xs_out,
+                fpcr=fpcr_out,
+                fpsr=fpsr_out,
+            )
+        )
     return outs, dt
 
 
@@ -191,6 +230,8 @@ pub record DiffSnap : Type 0 where
   pub pc : ℕ
   pub sp : ℕ
   pub tpidr_el0 : ℕ
+  pub fpcr : ℕ
+  pub fpsr : ℕ
   pub gpr : GprMap ℕ
 
 pub data CycleRaw : Type 0 where
@@ -210,8 +251,8 @@ snapToRegs s = initRegs (record {
   sp = ofNat64 s.sp;
   gpr = GprMap-map ofNat64 s.gpr;
   vec = VecMap-const (zeroBits 128);
-  fpcr = zeroBits 64;
-  fpsr = zeroBits 64;
+  fpcr = ofNat64 s.fpcr;
+  fpsr = ofNat64 s.fpsr;
   tpidr_el0 = ofNat64 s.tpidr_el0;
 }) el0SystemRegs
 
@@ -221,6 +262,8 @@ regsToSnap r = record {
   pc = r.user.pc.val;
   sp = r.user.sp.val;
   tpidr_el0 = r.user.tpidr_el0.val;
+  fpcr = r.user.fpcr.val;
+  fpsr = r.user.fpsr.val;
   gpr = GprMap-map (λ b. b.val) r.user.gpr;
 }
 
@@ -265,6 +308,7 @@ def fmt_snap(st: RegState) -> str:
         f"record {{ "
         f"flags = record {{ n = {fmt_bool(n)}; z = {fmt_bool(z)}; c = {fmt_bool(c)}; v = {fmt_bool(v)} }}; "
         f"pc = {st.pc}; sp = {st.sp}; tpidr_el0 = {st.tpidr_el0}; "
+        f"fpcr = {st.fpcr}; fpsr = {st.fpsr}; "
         f"gpr = record {{ {gpr_fields} }} }}"
     )
 
@@ -382,6 +426,11 @@ def run_sharded_check(
     return res.returncode, dt, res.stdout + res.stderr
 
 
+def parse_failing_ids(check_output: str) -> List[int]:
+    """Extract sorted unique failing `t<id>` case IDs from `antt check` output."""
+    return sorted({int(m) for m in re.findall(r"in `t(\d+)`", check_output)})
+
+
 def dump_nf_failures(
     antt_bin: Path,
     lib_dir: Path,
@@ -389,14 +438,18 @@ def dump_nf_failures(
     cases: Sequence[TestCase],
     expected: Sequence[RegState],
     check_output: str,
-) -> None:
-    """Minimal `antt nf --whole` failure dump for any failing `t<id>` declaration."""
-    fail_ids = sorted({int(m) for m in re.findall(r"in `t(\d+)`", check_output)})
+) -> List[str]:
+    """Minimal `antt nf --whole` failure dump for any failing `t<id>` declaration.
+
+    Returns the list of dumped `f<id>` declaration names whose `antt nf --whole`
+    succeeded with exit code 0.
+    """
+    fail_ids = parse_failing_ids(check_output)
     print("\n=== DIFFERENTIAL MISMATCH DETECTED ===", file=sys.stderr)
     if not fail_ids:
         print("Could not extract failing `t<id>` from `antt check` output:", file=sys.stderr)
         print(check_output[-2000:], file=sys.stderr)
-        return
+        return []
 
     print(f"Failing case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
     src_dir = setup_run_project(lib_dir, shard_names=[], extra_mods=["NfFail"])
@@ -414,6 +467,7 @@ def dump_nf_failures(
         )
     (src_dir / "NfFail.antt").write_text("".join(lines))
 
+    dumped: List[str] = []
     for fid in fail_ids[:16]:
         c = cases[fid]
         exp = expected[fid]
@@ -425,12 +479,46 @@ def dump_nf_failures(
             f"  silicon : {fmt_snap(exp)}",
             file=sys.stderr,
         )
-        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFail.antt", f"f{fid}"]
+        decl_name = f"f{fid}"
+        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFail.antt", decl_name]
         res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
-        print(f"  model (`antt nf --whole Run/NfFail.antt f{fid}`, exit={res.returncode}):", file=sys.stderr)
-        print((res.stdout or res.stderr).strip(), file=sys.stderr)
+        out_text = (res.stdout or res.stderr).strip()
+        print(f"  model (`antt nf --whole Run/NfFail.antt {decl_name}`, exit={res.returncode}):", file=sys.stderr)
+        print(out_text, file=sys.stderr)
+        if res.returncode == 0 and ("diffOk" in out_text or "diffExit" in out_text):
+            dumped.append(decl_name)
     if len(fail_ids) > 16:
         print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
+    return dumped
+
+
+def run_inject_failure_gate(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    seed: int,
+    shards: int,
+    jobs: int,
+) -> Tuple[bool, str]:
+    """Run the 2-mismatch failure-injection self-check; verifies exact failing IDs `[5, 19]`
+    and successful `antt nf --whole` dumps of both `f5` and `f19`."""
+    cases = build_class_corpus(seed=seed, quick=True)[:32]
+    expected, _ = run_native_batch(cases)
+    # Deliberately corrupt flags on case 5 and x0 on case 19
+    expected[5].flags ^= 0b0010
+    expected[19].x[0] ^= 0x1_0000_0000
+    rc, dt, out = run_sharded_check(antt_bin, lib_dir, cache_dir, cases, expected, min(shards, 4), min(jobs, 4))
+    summary = f"Injected 2 mismatches into 32-case batch -> antt check exited {rc} in {dt*1000:.1f} ms"
+    if rc == 0:
+        return False, f"{summary}; ERROR: injected mismatch unexpectedly passed!"
+    fail_ids = parse_failing_ids(out)
+    if fail_ids != [5, 19]:
+        print(out[-2000:], file=sys.stderr)
+        return False, f"{summary}; ERROR: expected failing IDs [5, 19], got {fail_ids}"
+    dumped = dump_nf_failures(antt_bin, lib_dir, cache_dir, cases, expected, out)
+    if dumped != ["f5", "f19"]:
+        return False, f"{summary}; ERROR: expected nf dumps ['f5', 'f19'], got {dumped}"
+    return True, summary
 
 
 def run_report_single(
@@ -471,7 +559,11 @@ def run_report_single(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Tier 1 native AArch64 Differential Harness")
-    parser.add_argument("--ci", action="store_true", help="CI gate mode: full class corpus + 1000-insn snippet")
+    parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="CI gate mode: full class corpus + 1000-insn snippet + inject-failure self-check",
+    )
     parser.add_argument("--quick", action="store_true", help="Fast smoke mode (reduced vectors, snippets up to 100)")
     parser.add_argument("--seed", type=int, default=0xA64_2026, help="Deterministic PRNG seed")
     parser.add_argument("--shards", type=int, default=0, help="Shard count (default: min(nproc, 16))")
@@ -499,17 +591,10 @@ def main() -> int:
     print(f"  Shards/Jobs : {shards} / {jobs}")
 
     if args.inject_failure:
-        cases = build_class_corpus(seed=args.seed, quick=True)[:32]
-        expected, _ = run_native_batch(cases)
-        # Deliberately corrupt flags on case 5 and x0 on case 19
-        expected[5].flags ^= 0b0010
-        expected[19].x[0] ^= 0x1_0000_0000
-        rc, dt, out = run_sharded_check(antt_bin, lib_dir, cache_dir, cases, expected, min(shards, 4), min(jobs, 4))
-        print(f"  Injected 2 mismatches into 32-case batch -> antt check exited {rc} in {dt*1000:.1f} ms")
-        if rc == 0:
-            print("ERROR: injected mismatch unexpectedly passed!", file=sys.stderr)
+        ok, msg = run_inject_failure_gate(antt_bin, lib_dir, cache_dir, args.seed, shards, jobs)
+        print(f"  {msg}")
+        if not ok:
             return 2
-        dump_nf_failures(antt_bin, lib_dir, cache_dir, cases, expected, out)
         return 1
 
     # 1. Deterministic full-class corpus
@@ -543,8 +628,10 @@ def main() -> int:
         print("\n--- Multi-Instruction Snippet Scaling & Polymorphic RegFile Benchmark (`antt report`) ---")
         print(
             f"  {'Insns':>6} {'Native(ms)':>10} {'Wall(ms)':>9} {'Elab':>10} {'Kernel':>11} "
-            f"{'K/insn':>9} {'% of 50M':>9} {'Peak K':>10} {'Status':>8}"
+            f"{'Steps/insn':>11} {'% of 50M':>9} {'Peak K':>10} {'Status':>8}"
         )
+        last_steps_per_insn: float | None = None
+        last_k = 0
         for k in snip_lens:
             scase = build_snippet_case(k, args.seed)
             sexp, dt_sn = run_native_batch([scase])
@@ -561,13 +648,28 @@ def main() -> int:
                 pk = int(c["kernel_peak_bytes"])
                 es = f"{e_val:,}"
                 ks = f"{k_val:,}"
-                k_per = f"{k_val / k:,.1f}"
+                last_steps_per_insn = k_val / k
+                last_k = k
+                k_per = f"{last_steps_per_insn:,.1f}"
                 pct = f"{k_val / 50_000_000 * 100:.3f}%"
                 peak_k = f"{pk / 1024:.1f} KiB" if pk < 1024 * 1024 else f"{pk / (1024 * 1024):.2f} MiB"
             print(
                 f"  {k:6d} {dt_sn*1000:10.2f} {dt_rep*1000:9.1f} {es:>10} {ks:>11} "
-                f"{k_per:>9} {pct:>9} {peak_k:>10} {'PASS':>8}"
+                f"{k_per:>11} {pct:>9} {peak_k:>10} {'PASS':>8}"
             )
+        if last_steps_per_insn is not None:
+            print(
+                f"  Baseline comparison: {last_steps_per_insn:,.1f} kernel steps/insn at {last_k} insns "
+                f"(vs Prototype #11 raw-ℕ baseline ~60-92 kernel steps/insn; full AArch64.Isa + Codec + Bits + Views)"
+            )
+
+    # 3. In --ci mode, also verify the failure-injection self-check gate catches [5, 19] & dumps f5/f19.
+    if args.ci:
+        ok, msg = run_inject_failure_gate(antt_bin, lib_dir, cache_dir, args.seed, shards, jobs)
+        if not ok:
+            print(f"FAIL: --ci inject-failure gate failed: {msg}", file=sys.stderr)
+            return 2
+        print(f"  CI self-check: PASS ({msg}; verified failing IDs [5, 19] and nf dumps f5, f19)")
 
     print("\nPASS: 0 mismatches across all Encoding Classes and snippets.")
     return 0

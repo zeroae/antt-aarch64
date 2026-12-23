@@ -8,7 +8,7 @@ ANTT="${ANTT_BIN:-npx -y @zeroae/antt}"
 JOBS="${ANTT_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 warnings_only() {
-  grep -E '^([^ ].*:[0-9]+:[0-9]+|antt): warning: ' <<<"$1"
+  grep -E '^([^ ].*(:[0-9]+:[0-9]+|\.antt)|antt): warning: ' <<<"$1"
 }
 
 axioms_only() {
@@ -16,7 +16,7 @@ axioms_only() {
 }
 
 warnings_and_axioms() {
-  grep -E '^([^ ].*:[0-9]+:[0-9]+|antt): warning: |^[^ ].*: axiom: ' <<<"$1"
+  grep -E '^([^ ].*(:[0-9]+:[0-9]+|\.antt)|antt): warning: |^[^ ].*: axiom: ' <<<"$1"
 }
 
 check_fmt_dir() {
@@ -73,10 +73,10 @@ check_negative_controls() {
   local fixtures=()
   while IFS= read -r f; do
     fixtures+=("$f")
-  done < <(find "$nc_dir/src" -maxdepth 1 -name 'False*.antt' | sort)
+  done < <(find "$nc_dir/src" -maxdepth 1 -name '*.antt' ! -name 'Lib.antt' | sort)
 
   if [ "${#fixtures[@]}" -eq 0 ]; then
-    echo "FAIL: no negative-control/src/False*.antt fixtures found" >&2
+    echo "FAIL: no negative-control/src/*.antt fixtures found" >&2
     return 1
   fi
 
@@ -128,7 +128,7 @@ check_negative_controls() {
       fi
     fi
 
-    err_lines="$(grep -E '^[^ ].*:[0-9]+:[0-9]+: [A-Za-z][A-Za-z0-9_]*: ' <<<"$out" || true)"
+    err_lines="$(grep -E '^[^ ].*:[0-9]+:[0-9]+: [A-Za-z][A-Za-z0-9_]*: ' <<<"$out" | grep -vE '^[^ ].*:[0-9]+:[0-9]+: note: ' || true)"
     if [ -z "$err_lines" ]; then
       printf '%s\n' "$out" >&2
       echo "FAIL: $fixture produced no diagnostic error line" >&2
@@ -193,11 +193,16 @@ echo "OK: all .antt files match antt fmt"
 python3 tools/gen-unfold.py --check
 
 step_limit_flag="--step""-limit"
-scan_paths=("check.sh")
-for d in tools scripts .github; do
-  [ -d "$d" ] && scan_paths+=("$d")
-done
-if grep -rnF -- "$step_limit_flag" "${scan_paths[@]}" >&2; then
+scan_files=()
+while IFS= read -r f; do
+  case "$f" in
+    *.md) continue ;;
+    check.sh|package.json|tools/*|scripts/*|.github/*)
+      scan_files+=("$f")
+      ;;
+  esac
+done < <(git ls-files)
+if [ "${#scan_files[@]}" -gt 0 ] && grep -rnF -- "$step_limit_flag" "${scan_files[@]}" >&2; then
   echo "FAIL: forbidden ${step_limit_flag} override found in scripts or workflows" >&2
   exit 1
 fi

@@ -1,18 +1,21 @@
 // Production Tier 1 Differential Harness AArch64 trampoline:
 // preserves 100% of X0..X30 (zero reserved GPRs via fmov d0, x0), arbitrary SP,
-// exact post-PC (via d1), PSTATE.NZCV, and TPIDR_EL0 while restoring host TLS/state.
+// exact post-PC (via d1), PSTATE.NZCV, TPIDR_EL0, FPCR, and FPSR while restoring
+// host TLS/FP/callee-saved state.
 //
-// Layout of TestState (280 bytes):
+// Layout of TestState (296 bytes):
 //   offset   0..240 : uint64_t x[31]      (x0 at 0, ..., x30 at 240)
 //   offset 248      : uint64_t sp
 //   offset 256      : uint64_t pc
 //   offset 264      : uint64_t nzcv       (raw MRS/MSR NZCV bits [31:28])
 //   offset 272      : uint64_t tpidr_el0
+//   offset 280      : uint64_t fpcr
+//   offset 288      : uint64_t fpsr
 
     .bss
     .balign 16
 g_host_save:
-    .skip 144          // x19..x30 (96) + sp (8) + d0 (8) + d1 (8) + tpidr_el0 (8) + post_ptr (8) + pad (8)
+    .skip 160          // x19..x30 (96) + sp (8) + d0 (8) + d1 (8) + tpidr_el0 (8) + post_ptr (8) + fpcr (8) + fpsr (8) + pad (8)
 
     .text
     .balign 16
@@ -26,7 +29,7 @@ run_jit_trampoline:
     adrp    x9, g_host_save
     add     x9, x9, :lo12:g_host_save
 
-    // Save host callee-saved registers, host SP, host D0/D1, host TPIDR_EL0, and `post` pointer.
+    // Save host callee-saved registers, host SP, host D0/D1, host TPIDR_EL0, `post` ptr, FPCR, FPSR.
     stp     x19, x20, [x9, #0]
     stp     x21, x22, [x9, #16]
     stp     x23, x24, [x9, #32]
@@ -40,12 +43,20 @@ run_jit_trampoline:
     mrs     x10, tpidr_el0
     str     x10, [x9, #120]
     str     x2, [x9, #128]
+    mrs     x10, fpcr
+    str     x10, [x9, #136]
+    mrs     x10, fpsr
+    str     x10, [x9, #144]
 
     // Stash pre->x[0] in d0; keep jit_entry in x0 until `br x0`.
     ldr     x10, [x1, #0]
     fmov    d0, x10
 
-    // Load pre->tpidr_el0, pre->nzcv, and pre->sp.
+    // Load pre->fpcr, pre->fpsr, pre->tpidr_el0, pre->nzcv, and pre->sp.
+    ldr     x10, [x1, #280]
+    msr     fpcr, x10
+    ldr     x10, [x1, #288]
+    msr     fpsr, x10
     ldr     x10, [x1, #272]
     msr     tpidr_el0, x10
     ldr     x10, [x1, #264]
@@ -78,7 +89,7 @@ run_jit_trampoline:
     .global jit_epilogue
     .type jit_epilogue, %function
 // Entered from JIT landing pad with post-test x0 in d0, post-test pc in d1,
-// and x1..x30, sp, nzcv, tpidr_el0 live.
+// and x1..x30, sp, nzcv, tpidr_el0, fpcr, fpsr live.
 jit_epilogue:
     adrp    x0, g_host_save
     add     x0, x0, :lo12:g_host_save
@@ -102,7 +113,7 @@ jit_epilogue:
     stp     x28, x29, [x0, #224]
     str     x30,      [x0, #240]
 
-    // Save post->x[0], post->sp, post->pc, post->nzcv, post->tpidr_el0
+    // Save post->x[0], post->sp, post->pc, post->nzcv, post->tpidr_el0, post->fpcr, post->fpsr
     fmov    x1, d0
     str     x1, [x0, #0]
     mov     x1, sp
@@ -113,12 +124,20 @@ jit_epilogue:
     str     x1, [x0, #264]
     mrs     x1, tpidr_el0
     str     x1, [x0, #272]
+    mrs     x1, fpcr
+    str     x1, [x0, #280]
+    mrs     x1, fpsr
+    str     x1, [x0, #288]
 
-    // Restore host context (TLS pointer first!)
+    // Restore host context (TLS pointer & FP control/status first!)
     adrp    x9, g_host_save
     add     x9, x9, :lo12:g_host_save
     ldr     x10, [x9, #120]
     msr     tpidr_el0, x10
+    ldr     x10, [x9, #136]
+    msr     fpcr, x10
+    ldr     x10, [x9, #144]
+    msr     fpsr, x10
     ldr     d1, [x9, #112]
     ldr     d0, [x9, #104]
     ldr     x10, [x9, #96]

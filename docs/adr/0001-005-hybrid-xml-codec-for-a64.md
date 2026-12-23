@@ -17,7 +17,7 @@ Status: Accepted
 
 ## Consequences
 
-- **Never commit or redistribute `ISA_A64_xml` files in git or publish them.** `tools/a64-spec/` stores only the Arm CDN URL and downloads, caches (gitignored), decompresses, and processes the archive locally on demand; the root `NOTICE` file records Arm's provenance, copyright, and no-implied-warranties caveats.
-- **Exact headline theorem surface (`AArch64`):** `EncodeDecodes`, `EncodeComplete` (strengthened by canonical bitfields to an exact two-sided bijection: `decode cfg w ≡ ok i ↔ encode cfg i ≡ some w`), `EncodeExtendsDecodes` (feature monotonicity), and `SubsetMonotone` (lifted to `AArch64User.SubsetSuffices`), plus 4-byte little-endian `decodeBytes`/`encodeBytes` wrappers.
+- **Never commit or redistribute `ISA_A64_xml` files in git or publish them.** `tools/a64-spec/` (staged for `#18`/`#19` alongside LoadStore/LSE and FP/AdvSIMD codecs) stores only the Arm CDN URL and downloads, caches (gitignored), decompresses, and processes the archive locally on demand; the root `NOTICE` file records Arm's provenance, copyright, and no-implied-warranties caveats.
+- **Exact headline theorem surface (`AArch64`):** `EncodeDecodes`, `EncodeComplete` (strengthened by canonical bitfields to an exact two-sided bijection: `decode cfg w ≡ ok i ↔ encode cfg i ≡ some w`), `EncodeExtendsDecodes` (feature monotonicity), and `SubsetMonotone` (staged for `#18`/`#19`/`#20` and lifted to `AArch64User.SubsetSuffices`), plus 4-byte little-endian `decodeBytes`/`encodeBytes` wrappers.
 - **Scoped unfold bundles:** `AArch64/Proofs/Unfold/{Base,Int,Mem,FpSimd,All}.antt` prevent integer Differential Harness runs from loading FP/AdvSIMD modules into the AnTT session.
 - **Ergonomic aliases:** Assembly mnemonics (`mov`, `cmp`, `mul`, `lsl`, `cset`, `nop`, `yield`, etc.) live as smart constructors in `AArch64/Syntax/Alias.antt` alongside an `ExecUnit` classifier for Rattle's `KeepsToSubset`.
