@@ -72,6 +72,14 @@ _Avoid_: Environment, host OS
 The parameter to the **Kernel** governing virtual address placement, mapping refusals, and demand-paging decisions.
 _Avoid_: Memory manager, mmap policy
 
+**Host**:
+The configured processor array, Linux **Kernel** settings, and optional vDSO image on which a **User Machine** executes.
+_Avoid_: Target machine, platform config
+
+**Launch**:
+The process startup parameters—command-line arguments, environment, auxiliary vector, signal dispositions, seccomp filter, and open descriptors—validated before loading an ELF executable into a **User Machine**.
+_Avoid_: Exec args, startup config
+
 ### Validation & Verification
 
 **Differential Harness**:
