@@ -1,0 +1,59 @@
+# AArch64 AnTT Model
+
+A formal small-step semantics of AArch64 processors and Linux user-space processes in AnTT, serving as a verified compilation target for Rattle.
+
+## Language
+
+### Architecture & Machine
+
+**A64**:
+The fixed-width 32-bit instruction set executed in the AArch64 execution state.
+_Avoid_: ARM64 ISA, ARMv8 assembly
+
+**Instruction Tree**:
+The finite interaction tree (`Prog`) denoting one **A64** instruction's execution as a sequence of **Requests** ending in updated registers, a fault, a halt, or `stuck`.
+_Avoid_: Effect tree, denotation tree
+
+**Request**:
+A single atomic interaction (`Req`) an **Instruction Tree** makes with the rest of the machine, such as a memory load, store, atomic read-modify-write, barrier, translation, or nondeterministic choice.
+_Avoid_: Machine event, effect op
+
+**Profile**:
+A configuration fixing which optional or implementation-defined processor behaviors (**Choices**) a machine never, sometimes, or always exhibits.
+_Avoid_: CPU preset, hardware config
+
+**Choice**:
+A named point of architectural underspecification or microarchitectural variation parameterized by a **Profile**.
+_Avoid_: Feature flag, quirk switch
+
+### User-Space Linux Model
+
+**User Machine**:
+The multi-threaded state of one or more Linux user-space processes executing **Instruction Trees** over a shared memory system with an **Address Space** and **Kernel** in place of hardware paging and interrupts.
+_Avoid_: Process VM, OS simulator
+
+**Address Space**:
+The per-process virtual-to-physical memory mapping maintained by the **Kernel** to answer translation **Requests** from threads of a **User Machine**.
+_Avoid_: Page table, VMA map
+
+**Kernel**:
+The formal specification of Linux 6.18 system calls, faults, signals, and process lifecycle that handles transitions out of user code in a **User Machine**.
+_Avoid_: OS layer, syscall handler
+
+**World**:
+The external I/O automaton that closes a **User Machine** by answering external system-call requests and injecting asynchronous events such as signals and timers.
+_Avoid_: Environment, host OS
+
+**Allocator**:
+The parameter to the **Kernel** governing virtual address placement, mapping refusals, and demand-paging decisions.
+_Avoid_: Memory manager, mmap policy
+
+### Validation & Verification
+
+**Differential Harness**:
+A lightweight native test runner that executes individual **A64** instructions or short snippets on both the AnTT model and real AArch64 silicon and compares resulting architectural state.
+_Avoid_: Binary runner, emulator
+
+**Negative Control**:
+A deliberately invalid AnTT proof fixture that the checker must reject with a specific expected error kind, verifying that soundness boundaries actually refuse false claims.
+_Avoid_: Should-fail test, broken proof
