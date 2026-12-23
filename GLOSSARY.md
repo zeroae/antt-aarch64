@@ -30,6 +30,18 @@ _Avoid_: Machine event, effect op
 A logical memory-log timestamp (`View`) carried per architectural register inside machine state to propagate syntactic address, data, and control dependencies under Armv8-MCA without emitting register-access **Requests**.
 _Avoid_: Register timestamp, taint tag, view clock
 
+**Promise**:
+A future memory write appended to the global write log before its issuing thread executes the store **Instruction Tree**, tracked in the thread's pending set until fulfilled.
+_Avoid_: Speculative store, early write, write buffer entry
+
+**Certification**:
+A finite, thread-local execution witness demonstrating that a thread can fulfill all of its pending **Promises** without interference from other threads.
+_Avoid_: Fulfillment proof, promise check
+
+**Execution Graph**:
+A finite set of whole-cell memory and barrier events with program-order, dependency, reads-from, and coherence relations defining validity under the axiomatic Armv8-MCA reference model.
+_Avoid_: Litmus graph, candidate execution
+
 **Profile**:
 A configuration fixing which optional or implementation-defined processor behaviors (**Choices**) a machine never, sometimes, or always exhibits.
 _Avoid_: CPU preset, hardware config
