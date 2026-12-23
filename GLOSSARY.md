@@ -26,6 +26,10 @@ _Avoid_: Effect tree, denotation tree
 A single atomic interaction (`Req`) an **Instruction Tree** makes with the rest of the machine, such as a memory load, store, atomic read-modify-write, barrier, translation, or nondeterministic choice.
 _Avoid_: Machine event, effect op
 
+**Dependency View**:
+A logical memory-log timestamp (`View`) carried per architectural register inside machine state to propagate syntactic address, data, and control dependencies under Armv8-MCA without emitting register-access **Requests**.
+_Avoid_: Register timestamp, taint tag, view clock
+
 **Profile**:
 A configuration fixing which optional or implementation-defined processor behaviors (**Choices**) a machine never, sometimes, or always exhibits.
 _Avoid_: CPU preset, hardware config
