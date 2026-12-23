@@ -1,0 +1,131 @@
+-- ARMv8.2-A EL0 execution semantics for all 6 DataProcImm Encoding Classes.
+
+from AArch64.Base.Bits use Bits, bit, ofNat64, sext, trunc64
+from AArch64.Base.Size use Width, w64, widthBits, widthToBool
+from AArch64.Insn.Alu use
+    bitNotW, decodeBitMasks, evalAddSub, evalLogImmOp, nzcvLogical, ofNatW, rorW, truncW, widthMask
+from AArch64.Insn.Sem use
+    Sem, pureVal, readPc, readRegSp, readRegZr, sval, writeFlags, writeRegSp, writeRegZr, ◌>>=◌,
+    ◌>>◌
+from AArch64.State.RegFile use joinView
+from AArch64.Syntax.Instr use
+    AddSubOp, BitfieldOp, DataProcImm, LogImmOp, MoveWideOp, PcRelOp, addSubImm, addSubImmS,
+    bitfield, extract, logImm, logImmS, moveWide, opAdr, opAdrp, opBfm, opMovk, opMovn, opMovz,
+    opSbfm, opUbfm, pcRelAddr
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr
+from Prim.Native.Nat use bit_and, bit_or, shift_left, shift_right, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond
+
+-- Class 1: `addsub_imm` (`ADD`, `ADDS`, `SUB`, `SUBS` immediate).
+unfoldable pub execAddSubImm :
+    Width → AddSubOp → Bool → Bits 12 → RegOrSp → RegOrSp → Sem (Unit {0})
+execAddSubImm sf op sh imm12 rn rd =
+    let imm = ofNatW sf (cond sh (shift_left imm12.val 12) imm12.val) in
+    readRegSp sf rn.code >>= λ op1.
+    let p = evalAddSub sf op op1.0 imm in writeRegSp sf rd.code (sval p.0 op1.1)
+
+unfoldable pub execAddSubImmS :
+    Width → AddSubOp → Bool → Bits 12 → RegOrSp → RegOrZr → Sem (Unit {0})
+execAddSubImmS sf op sh imm12 rn rd =
+    let imm = ofNatW sf (cond sh (shift_left imm12.val 12) imm12.val) in
+    readRegSp sf rn.code >>= λ op1.
+    let p = evalAddSub sf op op1.0 imm in
+    writeFlags (sval p.1 op1.1) >> writeRegZr sf rd.code (sval p.0 op1.1)
+
+-- Class 2: `log_imm` (`AND`, `ORR`, `EOR`, `ANDS` immediate via `DecodeBitMasks`).
+unfoldable pub execLogImm :
+    Width → LogImmOp → Bool → Bits 6 → Bits 6 → RegOrZr → RegOrSp → Sem (Unit {0})
+execLogImm sf op n immr imms rn rd =
+    let imm = (decodeBitMasks sf n imms immr).0 in
+    readRegZr sf rn.code >>= λ op1.
+    writeRegSp sf rd.code (sval (evalLogImmOp sf op op1.0.val imm) op1.1)
+
+unfoldable pub execLogImmS : Width → Bool → Bits 6 → Bits 6 → RegOrZr → RegOrZr → Sem (Unit {0})
+execLogImmS sf n immr imms rn rd =
+    let imm = (decodeBitMasks sf n imms immr).0 in
+    readRegZr sf rn.code >>= λ op1.
+    let res = ofNatW sf (bit_and op1.0.val imm) in
+    writeFlags (sval (nzcvLogical sf res) op1.1) >> writeRegZr sf rd.code (sval res op1.1)
+
+-- Class 3: `movewide` (`MOVN`, `MOVZ`, `MOVK`).
+unfoldable pub execMoveWide : Width → MoveWideOp → Bits 2 → Bits 16 → RegOrZr → Sem (Unit {0})
+execMoveWide sf opMovz hw imm16 rd =
+    let shifted = shift_left imm16.val (hw.val * 16) in
+    writeRegZr sf rd.code (pureVal (ofNatW sf shifted))
+execMoveWide sf opMovn hw imm16 rd =
+    let shifted = shift_left imm16.val (hw.val * 16) in
+    writeRegZr sf rd.code (pureVal (ofNatW sf (bitNotW sf shifted)))
+execMoveWide sf opMovk hw imm16 rd =
+    let pos = hw.val * 16 in
+    let shifted = shift_left imm16.val pos in
+    let laneMask = shift_left 65535 pos in
+    readRegZr sf rd.code >>= λ old.
+    let cleared = bit_and old.0.val (widthMask sf - laneMask) in
+    writeRegZr sf rd.code (sval (ofNatW sf (bit_or cleared shifted)) old.1)
+
+-- Class 4: `pcreladdr` (`ADR`, `ADRP` using held `start.pc`).
+unfoldable pub execPcRelAddr : PcRelOp → Bits 21 → RegOrZr → Sem (Unit {0})
+execPcRelAddr opAdr imm21 rd =
+    let offset = (sext 64 imm21).val in
+    readPc >>= λ pcVal. writeRegZr w64 rd.code (sval (ofNat64 (pcVal.0.val + offset)) pcVal.1)
+execPcRelAddr opAdrp imm21 rd =
+    let offset = trunc64 (shift_left (sext 64 imm21).val 12) in
+    readPc >>= λ pcVal.
+    let base = bit_and pcVal.0.val 18446744073709547520 in
+    writeRegZr w64 rd.code (sval (ofNat64 (base + offset)) pcVal.1)
+
+-- Class 5: `bitfield` (`SBFM`, `BFM`, `UBFM`).
+unfoldable pub execBitfield :
+    Width → BitfieldOp → Bits 6 → Bits 6 → RegOrZr → RegOrZr → Sem (Unit {0})
+execBitfield sf opUbfm immr imms rn rd =
+    let masks = decodeBitMasks sf (widthToBool sf) imms immr in
+    let wmask = masks.0 in
+    let tmask = masks.1 in
+    readRegZr sf rn.code >>= λ src.
+    let bot = bit_and (rorW sf src.0.val immr.val) wmask in
+    writeRegZr sf rd.code (sval (ofNatW sf (bit_and bot tmask)) src.1)
+execBitfield sf opSbfm immr imms rn rd =
+    let masks = decodeBitMasks sf (widthToBool sf) imms immr in
+    let wmask = masks.0 in
+    let tmask = masks.1 in
+    let notTmask = bitNotW sf tmask in
+    let sIdx = bit_and imms.val (cond (widthToBool sf) 63 31) in
+    readRegZr sf rn.code >>= λ src.
+    let bot = bit_and (rorW sf src.0.val immr.val) wmask in
+    let top = cond (bit src.0 sIdx) (widthMask sf) 0 in
+    let res = bit_or (bit_and top notTmask) (bit_and bot tmask) in
+    writeRegZr sf rd.code (sval (ofNatW sf res) src.1)
+execBitfield sf opBfm immr imms rn rd =
+    let masks = decodeBitMasks sf (widthToBool sf) imms immr in
+    let wmask = masks.0 in
+    let tmask = masks.1 in
+    let notWmask = bitNotW sf wmask in
+    let notTmask = bitNotW sf tmask in
+    readRegZr sf rn.code >>= λ src. readRegZr sf rd.code >>= λ dst.
+    let bot = bit_or (bit_and dst.0.val notWmask) (bit_and (rorW sf src.0.val immr.val) wmask) in
+    let res = bit_or (bit_and dst.0.val notTmask) (bit_and bot tmask) in
+    writeRegZr sf rd.code (sval (ofNatW sf res) (joinView src.1 dst.1))
+
+-- Class 6: `extract` (`EXTR`, `ROR` immediate).
+unfoldable pub execExtract : Width → RegOrZr → Bits 6 → RegOrZr → RegOrZr → Sem (Unit {0})
+execExtract sf rm imms rn rd =
+    let w = widthBits sf in
+    let lsb = imms.val % w in
+    readRegZr sf rn.code >>= λ op1. readRegZr sf rm.code >>= λ op2.
+    let hi = truncW sf op1.0.val in
+    let lo = truncW sf op2.0.val in
+    let res =
+      cond (nat_eqb lsb 0) lo (bit_or (shift_right lo lsb) (truncW sf (shift_left hi (w - lsb)))) in
+    writeRegZr sf rd.code (sval (ofNatW sf res) (joinView op1.1 op2.1))
+
+-- Top-level DataProcImm dispatcher across all 6 Encoding Classes.
+unfoldable pub execDataProcImm : DataProcImm → Sem (Unit {0})
+execDataProcImm (addSubImm sf op sh imm12 rn rd) = execAddSubImm sf op sh imm12 rn rd
+execDataProcImm (addSubImmS sf op sh imm12 rn rd) = execAddSubImmS sf op sh imm12 rn rd
+execDataProcImm (logImm sf op n immr imms rn rd) = execLogImm sf op n immr imms rn rd
+execDataProcImm (logImmS sf n immr imms rn rd) = execLogImmS sf n immr imms rn rd
+execDataProcImm (moveWide sf op hw imm16 rd) = execMoveWide sf op hw imm16 rd
+execDataProcImm (pcRelAddr op imm21 rd) = execPcRelAddr op imm21 rd
+execDataProcImm (bitfield sf op immr imms rn rd) = execBitfield sf op immr imms rn rd
+execDataProcImm (extract sf rm imms rn rd) = execExtract sf rm imms rn rd

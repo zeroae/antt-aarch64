@@ -1,0 +1,538 @@
+-- Single-source 32-bit bit-slice Codec combinators and reusable bijection lemmas (ADR-0001-005).
+-- Pairing extraction and insertion in a single `BitCodec` ensures decoder and encoder bit positions
+-- can never drift apart and reduces per-class round-trip proofs to structural composition.
+
+from AArch64.Base.Bits use Bits, concat, eqb, erase, ext, ofBool, ofNat, toNat, toNat_lt, ◌+++◌
+from AArch64.Base.Size use Width, w32, w64, widthOfBool, widthToBool
+from AArch64.Proofs.Basics use Bits_eqb_refl, by_cases, by_option, eq_of_Bits_eqb
+from AArch64.Syntax.Instr use Instr
+from AArch64.Syntax.Operand use
+    ExtendType, ExtendType-ofBits3, ExtendType-toBits3, RegOrSp, RegOrZr, ShiftType,
+    ShiftType-ofBits2, ShiftType-toBits2, extSxtb, extSxth, extSxtw, extSxtx, extUxtb, extUxth,
+    extUxtw, extUxtx, regSp, regZr, shAsr, shLsl, shLsr, shRor
+from Prim.Native.Nat use
+    shift_left, shift_left-mul, shift_right, shift_right-div, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌,
+    ◌≤◌
+from native.Bits use two-pow-pos
+from native.Bool use eqb as nat_eqb, eqb-eq-true_iff
+from native.Nat use
+    div-add-mod', div-eq_of_lt-le, div-mul-le_self, lt_of_mul-lt-mul_right, mod-eq_of_lt, mod-lt,
+    mul-add-mod_self_right, mul-pos, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Deterministic 3-way A64 decode result (ADR-0001-005).
+pub data DecodeResult : Type 0 where
+  ok : Instr → DecodeResult
+  undefined : DecodeResult
+  unmodelled : DecodeResult
+
+unfoldable pub optionToDecodeResult : {A : Type 0} → (A → Instr) → Option A → DecodeResult
+optionToDecodeResult f none = undefined
+optionToDecodeResult f (some a) = ok (f a)
+
+-- Bit-slice split helpers (`w : Bits (m + n)` into upper `m` bits and lower `n` bits).
+pub splitHi_lt : (m n : ℕ) (w : Bits (m + n)) → shift_right w.val n < 2 ^ m
+unfolding toNat
+splitHi_lt m n w =
+    let hsh : shift_right w.val n ≡ w.val / 2 ^ n = shift_right-div w.val n in
+    let hp : 2 ^ (m + n) ≡ 2 ^ m * 2 ^ n = pow-add 2 m n in
+    let hw : w.val < 2 ^ m * 2 ^ n = rw (← hp) (toNat_lt w) in
+    let hle : w.val / 2 ^ n * 2 ^ n ≤ w.val = div-mul-le_self w.val (2 ^ n) in
+    let hmul : w.val / 2 ^ n * 2 ^ n < 2 ^ m * 2 ^ n = omega (hle, hw) in
+    rw hsh (lt_of_mul-lt-mul_right (2 ^ n) hmul)
+
+unfoldable pub splitHi : (m n : ℕ) → Bits (m + n) → Bits m
+splitHi m n w = record { val = shift_right w.val n; isLt = erase (splitHi_lt m n w) }
+
+unfoldable pub splitLo : (m n : ℕ) → Bits (m + n) → Bits n
+splitLo _ n w = ofNat n w.val
+
+-- Fast bit-field extraction for top-level and group opcode dispatch: bits [lo + w - 1 : lo].
+unfoldable pub bitsAt : (lo w : ℕ) → Bits 32 → Bits w
+bitsAt lo w x = ofNat w (shift_right x.val lo)
+
+-- Fundamental bit-split / concat round-trip lemmas.
+pub splitHi_concat : {m n : ℕ} (x : Bits m) (y : Bits n) → splitHi m n (x +++ y) ≡ x
+unfolding splitHi ◌+++◌ concat toNat
+splitHi_concat {m} {n} x y =
+    let hshL : shift_left x.val n ≡ x.val * 2 ^ n = shift_left-mul x.val n in
+    let hshR : shift_right (shift_left x.val n + y.val) n ≡ (shift_left x.val n + y.val) / 2 ^ n =
+      shift_right-div (shift_left x.val n + y.val) n in
+    let hy : y.val < 2 ^ n = toNat_lt y in
+    let hdiv : (x.val * 2 ^ n + y.val) / 2 ^ n ≡ x.val =
+      div-eq_of_lt-le (2 ^ n) (omega hy) (grind hy) in
+    ext (hshR ∙ rw hshL hdiv)
+
+pub splitLo_concat : {m n : ℕ} (x : Bits m) (y : Bits n) → splitLo m n (x +++ y) ≡ y
+unfolding splitLo ◌+++◌ concat ofNat toNat
+splitLo_concat {m} {n} x y =
+    let hshL : shift_left x.val n ≡ x.val * 2 ^ n = shift_left-mul x.val n in
+    let hy : y.val < 2 ^ n = toNat_lt y in
+    let hmod : (x.val * 2 ^ n + y.val) % 2 ^ n ≡ y.val =
+      mul-add-mod_self_right x.val (2 ^ n) y.val ∙ mod-eq_of_lt hy in
+    ext (rw hshL hmod)
+
+pub concat_split : {m n : ℕ} (w : Bits (m + n)) → splitHi m n w +++ splitLo m n w ≡ w
+unfolding splitHi splitLo ◌+++◌ concat ofNat toNat
+concat_split {m} {n} w =
+    let hshR : shift_right w.val n ≡ w.val / 2 ^ n = shift_right-div w.val n in
+    let hshL : shift_left (shift_right w.val n) n ≡ shift_right w.val n * 2 ^ n =
+      shift_left-mul (shift_right w.val n) n in
+    let hdm : w.val / 2 ^ n * 2 ^ n + w.val % 2 ^ n ≡ w.val = div-add-mod' w.val (2 ^ n) in
+    ext (rw (hshL, hshR) hdm)
+
+-- Arithmetic identity linking nested `splitHi`/`splitLo` to `ofNat mid (shift_right w.val lo)`.
+pub mod_mul_div_eq : (a M L : ℕ) → zero < M → zero < L → a % (M * L) / L ≡ a / L % M
+mod_mul_div_eq a M L hM hL =
+    let q = a / (M * L) in
+    let r = a % (M * L) in
+    let s = r / L in
+    let t = r % L in
+    let hML : zero < M * L = mul-pos hM hL in
+    let ha : q * (M * L) + r ≡ a = div-add-mod' a (M * L) in
+    let hr : s * L + t ≡ r = div-add-mod' r L in
+    let hrlt : r < M * L = mod-lt a hML in
+    let htlt : t < L = mod-lt r hL in
+    let hslt : s < M = lt_of_mul-lt-mul_right L (omega (div-mul-le_self r L, hrlt)) in
+    let ha2 : (q * M + s) * L + t ≡ a = grind (ha, hr) in
+    let hdiv : a / L ≡ q * M + s = div-eq_of_lt-le L (omega (ha2, htlt)) (grind (ha2, htlt)) in
+    let hmod : (q * M + s) % M ≡ s = mul-add-mod_self_right q M s ∙ mod-eq_of_lt hslt in
+    sym (rw hdiv hmod)
+
+pub bitsAt_of_split : (hi mid lo : ℕ) (w : Bits (hi + (mid + lo)))
+    → splitHi mid lo (splitLo hi (mid + lo) w) ≡ ofNat mid (shift_right w.val lo)
+unfolding splitHi splitLo ofNat toNat
+bitsAt_of_split hi mid lo w =
+    let hp : 2 ^ (mid + lo) ≡ 2 ^ mid * 2 ^ lo = pow-add 2 mid lo in
+    let h1 : shift_right (w.val % 2 ^ (mid + lo)) lo ≡ w.val % 2 ^ (mid + lo) / 2 ^ lo =
+      shift_right-div (w.val % 2 ^ (mid + lo)) lo in
+    let h2 : shift_right w.val lo ≡ w.val / 2 ^ lo = shift_right-div w.val lo in
+    let h3 : w.val % (2 ^ mid * 2 ^ lo) / 2 ^ lo ≡ w.val / 2 ^ lo % 2 ^ mid =
+      mod_mul_div_eq w.val (2 ^ mid) (2 ^ lo) (two-pow-pos mid) (two-pow-pos lo) in
+    ext (h1 ∙ rw (hp, h2) h3)
+
+-- Single-source bidirectional n-bit Codec.
+pub record BitCodec (n : ℕ) (A : Type 0) : Type 0 where
+  pub dec : Bits n → Option A
+  pub enc : A → Option (Bits n)
+
+-- Exact two-sided bijection specification for a BitCodec.
+abbrev pub Bijective : {n : ℕ} {A : Type 0} → BitCodec n A → Type 0
+Bijective {n} {A} c = (w : Bits n) (a : A) → (c.dec w ≡ some a) ↔ (c.enc a ≡ some w)
+
+-- Primitive codecs.
+unfoldable pub bitsCodec : (k : ℕ) → BitCodec k (Bits k)
+bitsCodec k = record { dec = λ w. some w; enc = λ a. some a }
+
+pub bitsCodec_bijective : (k : ℕ) → Bijective (bitsCodec k)
+unfolding bitsCodec
+bitsCodec_bijective k w a = (λ h. ap some (sym (some_inj.0 h)), λ h. ap some (sym (some_inj.0 h)))
+
+unfoldable pub constCodec : (k : ℕ) → Bits k → BitCodec k (Unit {0})
+constCodec k v = record { dec = λ w. cond (eqb w v) (some tt) none; enc = λ _. some v }
+
+pub constCodec_bijective : (k : ℕ) (v : Bits k) → Bijective (constCodec k v)
+unfolding constCodec
+constCodec_bijective k v w u = (fwd, bwd)
+  where
+    fwd : cond (eqb w v) (some u) none ≡ some u → some v ≡ some w
+    fwd h =
+        by_cases {P = λ b. cond b (some u) none ≡ some u → some v ≡ some w} (eqb w v)
+          (λ heq _. ap some (sym (eq_of_Bits_eqb heq))) (λ _ h'. absurd (cc h')) h
+
+    bwd : some v ≡ some w → cond (eqb w v) (some u) none ≡ some u
+    bwd h = let eq : w ≡ v = sym (some_inj.0 h) in rw (eq, Bits_eqb_refl v) refl
+
+unfoldable pub boolCodec : BitCodec 1 Bool
+boolCodec = record { dec = λ w. some (nat_eqb w.val 1); enc = λ b. some (ofBool b) }
+
+pub boolCodec_bijective : Bijective boolCodec
+unfolding boolCodec ofBool ofNat toNat
+boolCodec_bijective w b = (fwd, bwd)
+  where
+    fwd : some (nat_eqb w.val 1) ≡ some b → some (cond b (ofNat 1 1) (ofNat 1 0)) ≡ some w
+    fwd h =
+        let hb : nat_eqb w.val 1 ≡ b = some_inj.0 h in
+        let hw : w.val < 2 = toNat_lt w in
+        by_cases {P = λ x. nat_eqb w.val 1 ≡ x → some (cond x (ofNat 1 1) (ofNat 1 0)) ≡ some w} b
+          (λ _ eq. let hv : w.val ≡ 1 = (eqb-eq-true_iff w.val 1).0 eq in ap some (ext (sym hv)))
+          (λ _ eq. let hne : w.val ≡ 0 = grind (eq, hw) in ap some (ext (sym hne))) hb
+
+    bwd : some (cond b (ofNat 1 1) (ofNat 1 0)) ≡ some w → some (nat_eqb w.val 1) ≡ some b
+    bwd h =
+        let hw : cond b (ofNat 1 1) (ofNat 1 0) ≡ w = some_inj.0 h in
+        by_cases {P = λ x. cond x (ofNat 1 1) (ofNat 1 0) ≡ w → some (nat_eqb w.val 1) ≡ some x} b
+          (λ _ eq. rw (sym eq) refl) (λ _ eq. rw (sym eq) refl) hw
+
+-- Combinators: pair (MSB-first concatenation), ignoreL, ignoreR, iso, guard, partialIso.
+unfoldable pub pair :
+    {m n : ℕ} {A B : Type 0} → BitCodec m A → BitCodec n B → BitCodec (m + n) (A × B)
+pair {m} {n} hi lo = record {
+  dec = λ w. elim (hi.dec (splitHi m n w)) [
+    | none ↦ none
+    | some a ↦ elim (lo.dec (splitLo m n w)) [ none ↦ none | some b ↦ some (a, b) ]
+  ];
+  enc = λ p. elim (hi.enc p.0) [
+    | none ↦ none
+    | some x ↦ elim (lo.enc p.1) [ none ↦ none | some y ↦ some (x +++ y) ]
+  ];
+}
+
+infixr 65 ◌<&>◌
+unfoldable pub ◌<&>◌ :
+    {m n : ℕ} {A B : Type 0} → BitCodec m A → BitCodec n B → BitCodec (m + n) (A × B)
+hi <&> lo = pair hi lo
+
+pub pair_dec_some :
+    {m n : ℕ} {A B : Type 0} {hi : BitCodec m A} {lo : BitCodec n B} {w : Bits (m + n)} {p : A × B}
+    → (pair hi lo).dec w ≡ some p
+    → (hi.dec (splitHi m n w) ≡ some p.0) × (lo.dec (splitLo m n w) ≡ some p.1)
+unfolding pair
+pair_dec_some {m} {n} {hi = hi} {lo = lo} {w = w} {p = p} h =
+    by_option
+      {P = λ o.
+        elim o [
+          | none ↦ none
+          | some a ↦ elim (lo.dec (splitLo m n w)) [ none ↦ none | some b ↦ some (a, b) ]
+        ]
+          ≡ some p
+        → (o ≡ some p.0) × (lo.dec (splitLo m n w) ≡ some p.1)}
+      (hi.dec (splitHi m n w)) (λ _ h'. absurd (cc h'))
+      (λ a _ h'.
+        by_option
+          {P = λ o'.
+            elim o' [ none ↦ none | some b ↦ some (a, b) ] ≡ some p
+            → (some a ≡ some p.0) × (o' ≡ some p.1)}
+          (lo.dec (splitLo m n w)) (λ _ h''. absurd (cc h''))
+          (λ b _ h''.
+            let peq : (a, b) ≡ p = some_inj.0 h'' in
+            (ap (λ q. some q.0) peq, ap (λ q. some q.1) peq))
+          h')
+      h
+
+pub pair_enc_some :
+    {m n : ℕ} {A B : Type 0} {hi : BitCodec m A} {lo : BitCodec n B} {p : A × B} {w : Bits (m + n)}
+    → (pair hi lo).enc p ≡ some w
+    → (x : Bits m) × (y : Bits n) × (hi.enc p.0 ≡ some x) × (lo.enc p.1 ≡ some y) × (x +++ y ≡ w)
+unfolding pair
+pair_enc_some {hi = hi} {lo = lo} {p = p} {w = w} h =
+    by_option
+      {P = λ o.
+        elim o [
+          | none ↦ none
+          | some x ↦ elim (lo.enc p.1) [ none ↦ none | some y ↦ some (x +++ y) ]
+        ]
+          ≡ some w
+        → (x : Bits _) × (y : Bits _) × (o ≡ some x) × (lo.enc p.1 ≡ some y) × (x +++ y ≡ w)}
+      (hi.enc p.0) (λ _ h'. absurd (cc h'))
+      (λ x _ h'.
+        by_option
+          {P = λ o'.
+            elim o' [ none ↦ none | some y ↦ some (x +++ y) ] ≡ some w
+            → (x' : Bits _) × (y : Bits _) × (some x ≡ some x') × (o' ≡ some y) × (x' +++ y ≡ w)}
+          (lo.enc p.1) (λ _ h''. absurd (cc h'')) (λ y _ h''. (x, y, refl, refl, some_inj.0 h''))
+          h')
+      h
+
+pub pair_bijective : {m n : ℕ} {A B : Type 0} {hi : BitCodec m A} {lo : BitCodec n B}
+    → Bijective hi
+    → Bijective lo
+    → Bijective (pair hi lo)
+unfolding pair
+pair_bijective {m} {n} {hi = hi} {lo = lo} hHi hLo w p = (fwd, bwd)
+  where
+    fwd : (pair hi lo).dec w ≡ some p → (pair hi lo).enc p ≡ some w
+    fwd h =
+        let ds = pair_dec_some {hi = hi} {lo = lo} h in
+        let e1 : hi.enc p.0 ≡ some (splitHi m n w) = (hHi (splitHi m n w) p.0).0 ds.0 in
+        let e2 : lo.enc p.1 ≡ some (splitLo m n w) = (hLo (splitLo m n w) p.1).0 ds.1 in
+        rw (e1, e2) (ap some (concat_split w))
+
+    bwd : (pair hi lo).enc p ≡ some w → (pair hi lo).dec w ≡ some p
+    bwd h =
+        let es = pair_enc_some {hi = hi} {lo = lo} h in
+        let x = es.0 in
+        let y = es.1 in
+        let hx = es.2 in
+        let hy = es.3 in
+        let hxy = es.4 in
+        let d1 : hi.dec (splitHi m n w) ≡ some p.0 =
+          rw (sym hxy, splitHi_concat x y) ((hHi x p.0).1 hx) in
+        let d2 : lo.dec (splitLo m n w) ≡ some p.1 =
+          rw (sym hxy, splitLo_concat x y) ((hLo y p.1).1 hy) in
+        rw (d1, d2) refl
+
+unfoldable pub iso : {n : ℕ} {A B : Type 0} → BitCodec n A → (A → B) → (B → A) → BitCodec n B
+iso c to from = record {
+  dec = λ w. elim (c.dec w) [ none ↦ none | some a ↦ some (to a) ];
+  enc = λ b. c.enc (from b);
+}
+
+pub iso_bijective : {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → B} {from : B → A}
+    → Bijective c
+    → ((a : A) → from (to a) ≡ a)
+    → ((b : B) → to (from b) ≡ b)
+    → Bijective (iso c to from)
+unfolding iso
+iso_bijective {c = c} {to = to} {from = from} hc hft htf w b = (fwd, bwd)
+  where
+    fwd : elim (c.dec w) [ none ↦ none | some a ↦ some (to a) ] ≡ some b → c.enc (from b) ≡ some w
+    fwd h =
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some a ↦ some (to a) ] ≡ some b
+            → o ≡ c.dec w
+            → c.enc (from b) ≡ some w}
+          (c.dec w) (λ _ h' _. absurd (cc h'))
+          (λ a _ h' heq.
+            let eqb : to a ≡ b = some_inj.0 h' in
+            let eqa : from b ≡ a = rw (sym eqb) (hft a) in rw eqa ((hc w a).0 (sym heq)))
+          h refl
+
+    bwd : c.enc (from b) ≡ some w → elim (c.dec w) [ none ↦ none | some a ↦ some (to a) ] ≡ some b
+    bwd h = let hd : c.dec w ≡ some (from b) = (hc w (from b)).1 h in rw hd (ap some (htf b))
+
+unfoldable pub ignoreL :
+    {m n : ℕ} {B : Type 0} → BitCodec m (Unit {0}) → BitCodec n B → BitCodec (m + n) B
+ignoreL hi lo = iso (pair hi lo) (λ p. p.1) λ b. (tt, b)
+
+infixr 65 ◌&>◌
+unfoldable pub ◌&>◌ :
+    {m n : ℕ} {B : Type 0} → BitCodec m (Unit {0}) → BitCodec n B → BitCodec (m + n) B
+hi &> lo = ignoreL hi lo
+
+pub ignoreL_bijective : {m n : ℕ} {B : Type 0} {hi : BitCodec m (Unit {0})} {lo : BitCodec n B}
+    → Bijective hi
+    → Bijective lo
+    → Bijective (ignoreL hi lo)
+unfolding ignoreL
+ignoreL_bijective hHi hLo = iso_bijective (pair_bijective hHi hLo) (λ _. refl) λ _. refl
+
+unfoldable pub ignoreR :
+    {m n : ℕ} {A : Type 0} → BitCodec m A → BitCodec n (Unit {0}) → BitCodec (m + n) A
+ignoreR hi lo = iso (pair hi lo) (λ p. p.0) λ a. (a, tt)
+
+infixr 65 ◌<&◌
+unfoldable pub ◌<&◌ :
+    {m n : ℕ} {A : Type 0} → BitCodec m A → BitCodec n (Unit {0}) → BitCodec (m + n) A
+hi <& lo = ignoreR hi lo
+
+pub ignoreR_bijective : {m n : ℕ} {A : Type 0} {hi : BitCodec m A} {lo : BitCodec n (Unit {0})}
+    → Bijective hi
+    → Bijective lo
+    → Bijective (ignoreR hi lo)
+unfolding ignoreR
+ignoreR_bijective hHi hLo = iso_bijective (pair_bijective hHi hLo) (λ _. refl) λ _. refl
+
+unfoldable pub guard : {n : ℕ} {A : Type 0} → (A → Bool) → BitCodec n A → BitCodec n A
+guard p c = record {
+  dec = λ w. elim (c.dec w) [ none ↦ none | some a ↦ cond (p a) (some a) none ];
+  enc = λ a. cond (p a) (c.enc a) none;
+}
+
+pub guard_bijective :
+    {n : ℕ} {A : Type 0} {p : A → Bool} {c : BitCodec n A} → Bijective c → Bijective (guard p c)
+unfolding guard
+guard_bijective {p = p} {c = c} hc w a = (fwd, bwd)
+  where
+    fwd :
+        elim (c.dec w) [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a
+        → cond (p a) (c.enc a) none ≡ some w
+    fwd h =
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a
+            → o ≡ c.dec w
+            → cond (p a) (c.enc a) none ≡ some w}
+          (c.dec w) (λ _ h' _. absurd (cc h'))
+          (λ x _ h' heq.
+            by_cases
+              {P = λ b.
+                cond b (some x) none ≡ some a → p x ≡ b → cond (p a) (c.enc a) none ≡ some w}
+              (p x)
+              (λ _ h'' hpx.
+                let eq : x ≡ a = some_inj.0 h'' in
+                let hpa : p a ≡ true = rw (sym eq) hpx in
+                let hd : c.dec w ≡ some a = rw (← eq) (sym heq) in rw hpa ((hc w a).0 hd))
+              (λ _ h'' _. absurd (cc h'')) h' refl)
+          h refl
+
+    bwd :
+        cond (p a) (c.enc a) none ≡ some w
+        → elim (c.dec w) [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a
+    bwd h =
+        by_cases
+          {P = λ b.
+            cond b (c.enc a) none ≡ some w
+            → p a ≡ b
+            → elim (c.dec w) [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a}
+          (p a) (λ _ h' hpa. let hd : c.dec w ≡ some a = (hc w a).1 h' in rw (hd, hpa) refl)
+          (λ _ h' _. absurd (cc h')) h refl
+
+unfoldable pub partialIso :
+    {n : ℕ} {A B : Type 0} → BitCodec n A → (A → Option B) → (B → Option A) → BitCodec n B
+partialIso c to from = record {
+  dec = λ w. elim (c.dec w) [ none ↦ none | some a ↦ to a ];
+  enc = λ b. elim (from b) [ none ↦ none | some a ↦ c.enc a ];
+}
+
+pub partialIso_bijective :
+    {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → Option B} {from : B → Option A}
+    → Bijective c
+    → ((a : A) (b : B) → (to a ≡ some b) ↔ (from b ≡ some a))
+    → Bijective (partialIso c to from)
+unfolding partialIso
+partialIso_bijective {c = c} {to = to} {from = from} hc htf w b = (fwd, bwd)
+  where
+    fwd :
+        elim (c.dec w) [ none ↦ none | some a ↦ to a ] ≡ some b
+        → elim (from b) [ none ↦ none | some a ↦ c.enc a ] ≡ some w
+    fwd h =
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some a ↦ to a ] ≡ some b
+            → o ≡ c.dec w
+            → elim (from b) [ none ↦ none | some a ↦ c.enc a ] ≡ some w}
+          (c.dec w) (λ _ h' _. absurd (cc h'))
+          (λ a _ h' heq.
+            let hfr : from b ≡ some a = (htf a b).0 h' in rw hfr ((hc w a).0 (sym heq)))
+          h refl
+
+    bwd :
+        elim (from b) [ none ↦ none | some a ↦ c.enc a ] ≡ some w
+        → elim (c.dec w) [ none ↦ none | some a ↦ to a ] ≡ some b
+    bwd h =
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some a ↦ c.enc a ] ≡ some w
+            → o ≡ from b
+            → elim (c.dec w) [ none ↦ none | some a ↦ to a ] ≡ some b}
+          (from b) (λ _ h' _. absurd (cc h'))
+          (λ a _ h' heq.
+            let hd : c.dec w ≡ some a = (hc w a).1 h' in
+            let hto : to a ≡ some b = (htf a b).1 (sym heq) in rw hd hto)
+          h refl
+
+pub partialIso_dec_raw :
+    {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → Option B} {from : B → Option A} {w : Bits n}
+    {b : B}
+    → (partialIso c to from).dec w ≡ some b
+    → (a : A) × (c.dec w ≡ some a)
+unfolding partialIso
+partialIso_dec_raw {c = c} {to = to} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some a ↦ to a ] ≡ some b
+        → o ≡ c.dec w
+        → (a : _) × (c.dec w ≡ some a)}
+      (c.dec w) (λ _ h' _. absurd (cc h')) (λ a _ _ heq. (a, sym heq)) h refl
+
+pub guard_dec_inner : {n : ℕ} {A : Type 0} {p : A → Bool} {c : BitCodec n A} {w : Bits n} {a : A}
+    → (guard p c).dec w ≡ some a
+    → c.dec w ≡ some a
+unfolding guard
+guard_dec_inner {p = p} {c = c} {w = w} {a = a} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a
+        → o ≡ c.dec w
+        → c.dec w ≡ some a}
+      (c.dec w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases {P = λ b. cond b (some x) none ≡ some a → c.dec w ≡ some a} (p x)
+          (λ _ h''. let eq : x ≡ a = cc h'' in rw (← eq) (sym heq)) (λ _ h''. absurd (cc h'')) h')
+      h refl
+
+-- Reusable tag-extraction lemma: any `pair cHi (ignoreL (constCodec mid tag) cLo)` decoding `w`
+-- guarantees bits `[lo + mid - 1 : lo]` of `w` equal `tag`.
+pub pair_ignoreL_const_tag :
+    {hi mid lo : ℕ} {A B : Type 0} {cHi : BitCodec hi A} {tag : Bits mid} {cLo : BitCodec lo B}
+    {w : Bits (hi + (mid + lo))} {res : A × B}
+    → (pair cHi (ignoreL (constCodec mid tag) cLo)).dec w ≡ some res
+    → ofNat mid (shift_right w.val lo) ≡ tag
+unfolding ignoreL iso constCodec
+pair_ignoreL_const_tag {hi} {mid} {lo} {cHi = cHi} {tag = tag} {cLo = cLo} {w = w} {res = res} h =
+    let d1 = pair_dec_some {hi = cHi} {lo = ignoreL (constCodec mid tag) cLo} h in
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some res.1
+        → o ≡ (pair (constCodec mid tag) cLo).dec (splitLo hi (mid + lo) w)
+        → ofNat mid (shift_right w.val lo) ≡ tag}
+      ((pair (constCodec mid tag) cLo).dec (splitLo hi (mid + lo) w)) (λ _ h' _. absurd (cc h'))
+      (λ p _ _ heq.
+        let d2 = pair_dec_some {hi = constCodec mid tag} {lo = cLo} (sym heq) in
+        let s = splitHi mid lo (splitLo hi (mid + lo) w) in
+        let htag : s ≡ tag =
+          by_cases {P = λ b. cond b (some tt) none ≡ some p.0 → eqb s tag ≡ b → s ≡ tag} (eqb s tag)
+            (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d2.0 refl in
+        sym (bitsAt_of_split hi mid lo w) ∙ htag)
+      d1.1 refl
+
+-- Domain operand codecs (shared across DataProcImm, DataProcReg, and Control).
+unfoldable pub widthCodec : BitCodec 1 Width
+widthCodec = iso boolCodec widthOfBool widthToBool
+
+pub widthCodec_bijective : Bijective widthCodec
+unfolding widthCodec widthOfBool widthToBool
+widthCodec_bijective = iso_bijective boolCodec_bijective toFrom fromTo
+  where
+    toFrom : (b : Bool) → widthToBool (widthOfBool b) ≡ b
+    toFrom false = refl
+    toFrom true = refl
+
+    fromTo : (w : Width) → widthOfBool (widthToBool w) ≡ w
+    fromTo w32 = refl
+    fromTo w64 = refl
+
+unfoldable pub regSpCodec : BitCodec 5 RegOrSp
+regSpCodec = iso (bitsCodec 5) regSp λ r. r.code
+
+pub regSpCodec_bijective : Bijective regSpCodec
+unfolding regSpCodec regSp
+regSpCodec_bijective = iso_bijective (bitsCodec_bijective 5) (λ _. refl) λ _. refl
+
+unfoldable pub regZrCodec : BitCodec 5 RegOrZr
+regZrCodec = iso (bitsCodec 5) regZr λ r. r.code
+
+pub regZrCodec_bijective : Bijective regZrCodec
+unfolding regZrCodec regZr
+regZrCodec_bijective = iso_bijective (bitsCodec_bijective 5) (λ _. refl) λ _. refl
+
+unfoldable pub shiftTypeCodec : BitCodec 2 ShiftType
+shiftTypeCodec = iso (bitsCodec 2) ShiftType-ofBits2 ShiftType-toBits2
+
+pub shiftTypeCodec_bijective : Bijective shiftTypeCodec
+unfolding shiftTypeCodec ShiftType-ofBits2 ShiftType-toBits2 ofNat toNat
+shiftTypeCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → ShiftType-toBits2 (ShiftType-ofBits2 x) ≡ x
+    toFrom x = let hx : x.val < 4 = toNat_lt x in ext (grind hx)
+
+    fromTo : (s : ShiftType) → ShiftType-ofBits2 (ShiftType-toBits2 s) ≡ s
+    fromTo shLsl = refl
+    fromTo shLsr = refl
+    fromTo shAsr = refl
+    fromTo shRor = refl
+
+unfoldable pub extendTypeCodec : BitCodec 3 ExtendType
+extendTypeCodec = iso (bitsCodec 3) ExtendType-ofBits3 ExtendType-toBits3
+
+pub extendTypeCodec_bijective : Bijective extendTypeCodec
+unfolding extendTypeCodec ExtendType-ofBits3 ExtendType-toBits3 ofNat toNat
+extendTypeCodec_bijective = iso_bijective (bitsCodec_bijective 3) toFrom fromTo
+  where
+    toFrom : (x : Bits 3) → ExtendType-toBits3 (ExtendType-ofBits3 x) ≡ x
+    toFrom x = let hx : x.val < 8 = toNat_lt x in ext (grind hx)
+
+    fromTo : (e : ExtendType) → ExtendType-ofBits3 (ExtendType-toBits3 e) ≡ e
+    fromTo extUxtb = refl
+    fromTo extUxth = refl
+    fromTo extUxtw = refl
+    fromTo extUxtx = refl
+    fromTo extSxtb = refl
+    fromTo extSxth = refl
+    fromTo extSxtw = refl
+    fromTo extSxtx = refl

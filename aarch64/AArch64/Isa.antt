@@ -1,0 +1,95 @@
+-- Fixed-width EL0 A64 instruction cycle and ISA entry point (ADR-0001-006).
+
+from AArch64.Base.Bits use Bits, ofNat32, ofNat64
+from AArch64.Config.CpuModel use
+    CpuModel, EntryPoint, exception, instruction as epInstruction, interrupt
+from AArch64.Decode use DecodeResult, decode, ok as decOk, undefined, unmodelled
+from AArch64.Insn.Branch use execBranch
+from AArch64.Insn.DataProcImm use execDataProcImm
+from AArch64.Insn.DataProcReg use execDataProcReg
+from AArch64.Insn.Sem use Sem, ret, stuck, ◌>>◌
+from AArch64.Insn.System use execPrivileged, execSystem
+from AArch64.Machine.Prog use Prog, Prog-map, exit, step
+from AArch64.Machine.Request use
+    fetch, instruction as unmInstruction, raise as Exit_raise, staleCode, stuck as Exit_stuck,
+    system as unmSystem, translate
+from AArch64.State.Exception use instAbort, pcAlignment, unknown
+from AArch64.State.RegFile use zeroView
+from AArch64.State.Regs use Regs
+from AArch64.State.Translation use Access-fetch, el0, fault, ok as trOk
+from AArch64.Syntax.Instr use
+    Instr, branch, dpImm, dpReg, fpSimd, loadStore, lse, privileged, system as instrSystem
+from Prim.Native.Nat use bit_and, ◌+◌
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use none, some
+
+-- ISA transition function signature (`x86-model` parity, EL1-ready via `EntryPoint`).
+abbrev pub Isa : Type 0
+Isa = CpuModel → Regs → EntryPoint → Prog Regs
+
+-- Instruction-subset predicate for `cycleWithin` / `SubsetSuffices`.
+abbrev pub InstrSet : Type 0
+InstrSet = Regs → Bits 32 → DecodeResult → Bool
+
+unfoldable pub allInstrs : InstrSet
+allInstrs _ _ _ = true
+
+-- Execute a decoded instruction with `pc` held at `start.pc`.
+-- Returns `true` iff the instruction explicitly took a branch (suppressing `+ 4` PC auto-advance).
+unfoldable pub execInstr : CpuModel → Bits 32 → Instr → Sem Bool
+execInstr _ _ (dpImm d) = execDataProcImm d >> ret false
+execInstr _ _ (dpReg d) = execDataProcReg d >> ret false
+execInstr _ _ (branch b) = execBranch b
+execInstr cpu w (instrSystem s) = execSystem cpu w s >> ret false
+execInstr _ w (privileged p) = execPrivileged w p >> ret false
+execInstr _ w (loadStore _) = stuck (unmInstruction w)
+execInstr _ w (lse _) = stuck (unmInstruction w)
+execInstr _ w (fpSimd _) = stuck (unmInstruction w)
+
+-- Auto-advance PC by 4 bytes after a non-branching instruction completes, preserving
+-- `views.pc = zeroView` (ADR-0001-006).
+unfoldable pub advancePc : Bits 64 → Bool → Regs → Regs
+advancePc _ true r = r
+advancePc startPc false r = record r {
+  user = record r.user { pc = ofNat64 (startPc.val + 4) };
+  views = record r.views { pc = zeroView };
+}
+
+-- Fixed-width EL0 fetch-decode-execute cycle restricted to `subset`.
+unfoldable pub cycleWithin : InstrSet → CpuModel → Regs → Prog Regs
+cycleWithin subset cpu start =
+    let pc = start.user.pc in
+    cond (nat_eqb (bit_and pc.val 3) 0)
+      (step (translate pc 4 (Access-fetch el0)) λ tr. elim tr [
+        | fault cause ↦ exit (Exit_raise (instAbort pc cause))
+        | trOk loc _ ↦ step (fetch loc) λ mf. elim mf [
+          | none ↦ exit (Exit_stuck staleCode)
+          | some raw ↦
+              let word = ofNat32 raw.val in
+              let decoded = decode cpu.decode word in
+              cond (subset start word decoded)
+                (elim decoded [
+                  | undefined ↦ exit (Exit_raise (unknown word))
+                  | unmodelled ↦ exit (Exit_stuck (unmInstruction word))
+                  | decOk instr ↦
+                      Prog-map (λ p. advancePc pc p.0 p.1) (execInstr cpu word instr start)
+                ])
+                (exit (Exit_stuck (unmInstruction word)))
+        ]
+      ])
+      (exit (Exit_raise (pcAlignment pc)))
+
+-- Full EL0 instruction cycle (accepting all decoded instructions).
+unfoldable pub instructionCycle : CpuModel → Regs → Prog Regs
+instructionCycle = cycleWithin allInstrs
+
+-- EL0 ISA restricted to `subset`; non-instruction EntryPoints exit `stuck Unmodelled.system`.
+unfoldable pub aarch64IsaWithin : InstrSet → Isa
+aarch64IsaWithin subset cpu start epInstruction = cycleWithin subset cpu start
+aarch64IsaWithin _ _ _ (exception _) = exit (Exit_stuck unmSystem)
+aarch64IsaWithin _ _ _ (interrupt _) = exit (Exit_stuck unmSystem)
+
+-- Top-level EL0 A64 ISA entry point.
+unfoldable pub aarch64Isa : Isa
+aarch64Isa = aarch64IsaWithin allInstrs

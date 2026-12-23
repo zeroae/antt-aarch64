@@ -1,0 +1,309 @@
+-- Shallow view-tagged instruction semantics monad `Sem` and `SVal` register helpers (ADR-0001-006).
+
+from AArch64.Base.Address use Bytes, Loc, Loc-Value
+from AArch64.Base.Bits use Bits, ofNat32, zeroBits, zext
+from AArch64.Base.Size use Width, w32, w64
+from AArch64.Config.Choice use Choice
+from AArch64.Machine.Prog use Prog, Prog-bind, Prog-map, done, exit, step
+from AArch64.Machine.Request use
+    Barrier, CacheOp, MemOrder, PlatformReq, Req, Resp, Stop, Unmodelled, any, barrier, branch,
+    cacheOp, choice, clearExcl, fetch, load, platform, raise as Exit_raise, rmw, stop as Exit_stop,
+    store, storeExcl, stuck as Exit_stuck, translate
+from AArch64.State.Exception use Exception
+from AArch64.State.Flags use Flags, condHolds
+from AArch64.State.RegFile use
+    Gpr, Gpr-ofBits5, GprMap-get, GprMap-set, VReg, VecMap-get, VecMap-set, View, joinView, zeroView
+from AArch64.State.Regs use Regs, UserRegs
+from AArch64.State.SystemRegs use HiddenRegs, SystemRegs
+from AArch64.State.Translation use Access, Translation
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond
+from std.Option use Option, none, some
+
+-- Value paired with its Armv8-MCA syntactic Dependency View timestamp.
+abbrev pub SVal : Type 0 → Type 0
+SVal α = α × View
+
+unfoldable pub sval : {α : Type 0} → α → View → SVal α
+sval x v = (x, v)
+
+unfoldable pub pureVal : {α : Type 0} → α → SVal α
+pureVal x = (x, zeroView)
+
+unfoldable pub svalVal : {α : Type 0} → SVal α → α
+svalVal sv = sv.0
+
+unfoldable pub svalView : {α : Type 0} → SVal α → View
+svalView sv = sv.1
+
+unfoldable pub lift1 : {α β : Type 0} → (α → β) → SVal α → SVal β
+lift1 f x = (f x.0, x.1)
+
+unfoldable pub lift2 : {α β γ : Type 0} → (α → β → γ) → SVal α → SVal β → SVal γ
+lift2 f x y = (f x.0 y.0, joinView x.1 y.1)
+
+unfoldable pub lift3 : {α β γ δ : Type 0} → (α → β → γ → δ) → SVal α → SVal β → SVal γ → SVal δ
+lift3 f x y z = (f x.0 y.0 z.0, joinView (joinView x.1 y.1) z.1)
+
+unfoldable pub withView : {α : Type 0} → SVal α → View → SVal α
+withView sv v = (sv.0, joinView sv.1 v)
+
+-- Shallow instruction semantics monad: pure register/view state over Prog.
+abbrev pub Sem : Type 0 → Type 0
+Sem A = Regs → Prog (A × Regs)
+
+unfoldable pub ret : {A : Type 0} → A → Sem A
+ret a r = done (a, r)
+
+unfoldable pub bind : {A B : Type 0} → Sem A → (A → Sem B) → Sem B
+bind m f r = Prog-bind (m r) λ p. f p.0 p.1
+
+infixl 10 ◌>>=◌
+unfoldable pub ◌>>=◌ : {A B : Type 0} → Sem A → (A → Sem B) → Sem B
+m >>= f = bind m f
+
+infixl 10 ◌>>◌
+unfoldable pub ◌>>◌ : {A B : Type 0} → Sem A → Sem B → Sem B
+m₁ >> m₂ = bind m₁ λ _. m₂
+
+unfoldable pub mapSem : {A B : Type 0} → (A → B) → Sem A → Sem B
+mapSem f m = bind m λ a. ret (f a)
+
+unfoldable pub run : {A : Type 0} → Sem A → Regs → Prog (A × Regs)
+run m r = m r
+
+unfoldable pub exec : Sem (Unit {0}) → Regs → Prog Regs
+exec m r = Prog-map (λ p. p.1) (m r)
+
+unfoldable pub liftReq : (req : Req) → Sem (Resp req)
+liftReq req r = step req λ resp. done (resp, r)
+
+unfoldable pub raise : {A : Type 0} → Exception → Sem A
+raise ex _ = exit (Exit_raise ex)
+
+unfoldable pub stop : {A : Type 0} → Stop → Sem A
+stop s _ = exit (Exit_stop s)
+
+unfoldable pub stuck : {A : Type 0} → Unmodelled → Sem A
+stuck u _ = exit (Exit_stuck u)
+
+-- Direct state accessors.
+unfoldable pub getRegs : Sem Regs
+getRegs r = done (r, r)
+
+unfoldable pub getUser : Sem UserRegs
+getUser r = done (r.user, r)
+
+unfoldable pub getSys : Sem SystemRegs
+getSys r = done (r.sys, r)
+
+unfoldable pub getHidden : Sem HiddenRegs
+getHidden r = done (r.hidden, r)
+
+unfoldable pub setHidden : HiddenRegs → Sem (Unit {0})
+setHidden h r = done (tt, record r { hidden = h })
+
+unfoldable pub modifyRegs : (Regs → Regs) → Sem (Unit {0})
+modifyRegs f r = done (tt, f r)
+
+-- GPR helpers: full 64-bit Xn and 32-bit Wn writes both replace the register's Dependency View.
+unfoldable pub readGpr64 : Gpr → Sem (SVal (Bits 64))
+readGpr64 g r = done ((GprMap-get r.user.gpr g, GprMap-get r.views.gpr g), r)
+
+unfoldable pub readGpr32 : Gpr → Sem (SVal (Bits 32))
+readGpr32 g r = done ((ofNat32 (GprMap-get r.user.gpr g).val, GprMap-get r.views.gpr g), r)
+
+unfoldable pub writeGpr64 : Gpr → SVal (Bits 64) → Sem (Unit {0})
+writeGpr64 g sv r = done (tt,
+    record r {
+      user = record r.user { gpr = GprMap-set r.user.gpr g sv.0 };
+      views = record r.views { gpr = GprMap-set r.views.gpr g sv.1 };
+    })
+
+unfoldable pub writeGpr32 : Gpr → SVal (Bits 32) → Sem (Unit {0})
+writeGpr32 g sv r = done (tt,
+    record r {
+      user = record r.user { gpr = GprMap-set r.user.gpr g (zext 64 sv.0) };
+      views = record r.views { gpr = GprMap-set r.views.gpr g sv.1 };
+    })
+
+-- SP and PC helpers (full writes replace views; 32-bit WSP write zero-extends SP and replaces view).
+unfoldable pub readSp : Sem (SVal (Bits 64))
+readSp r = done ((r.user.sp, r.views.sp), r)
+
+unfoldable pub readSp32 : Sem (SVal (Bits 32))
+readSp32 r = done ((ofNat32 r.user.sp.val, r.views.sp), r)
+
+unfoldable pub writeSp : SVal (Bits 64) → Sem (Unit {0})
+writeSp sv r =
+    done (tt, record r { user = record r.user { sp = sv.0 }; views = record r.views { sp = sv.1 } })
+
+unfoldable pub writeSp32 : SVal (Bits 32) → Sem (Unit {0})
+writeSp32 sv r = done (tt,
+    record r { user = record r.user { sp = zext 64 sv.0 }; views = record r.views { sp = sv.1 } })
+
+unfoldable pub readPc : Sem (SVal (Bits 64))
+readPc r = done ((r.user.pc, r.views.pc), r)
+
+unfoldable pub writePc : SVal (Bits 64) → Sem (Unit {0})
+writePc sv r =
+    done (tt, record r { user = record r.user { pc = sv.0 }; views = record r.views { pc = sv.1 } })
+
+-- 5-bit register index helpers (31 = XZR/WZR vs 31 = SP/WSP).
+unfoldable pub readXZr : Bits 5 → Sem (SVal (Bits 64))
+readXZr idx = elim (Gpr-ofBits5 idx) [ some g ↦ readGpr64 g | none ↦ ret (pureVal (zeroBits 64)) ]
+
+unfoldable pub readWZr : Bits 5 → Sem (SVal (Bits 32))
+readWZr idx = elim (Gpr-ofBits5 idx) [ some g ↦ readGpr32 g | none ↦ ret (pureVal (zeroBits 32)) ]
+
+unfoldable pub writeXZr : Bits 5 → SVal (Bits 64) → Sem (Unit {0})
+writeXZr idx sv = elim (Gpr-ofBits5 idx) [ some g ↦ writeGpr64 g sv | none ↦ ret tt ]
+
+unfoldable pub writeWZr : Bits 5 → SVal (Bits 32) → Sem (Unit {0})
+writeWZr idx sv = elim (Gpr-ofBits5 idx) [ some g ↦ writeGpr32 g sv | none ↦ ret tt ]
+
+unfoldable pub readXSp : Bits 5 → Sem (SVal (Bits 64))
+readXSp idx = elim (Gpr-ofBits5 idx) [ some g ↦ readGpr64 g | none ↦ readSp ]
+
+unfoldable pub readWSp : Bits 5 → Sem (SVal (Bits 32))
+readWSp idx = elim (Gpr-ofBits5 idx) [ some g ↦ readGpr32 g | none ↦ readSp32 ]
+
+unfoldable pub writeXSp : Bits 5 → SVal (Bits 64) → Sem (Unit {0})
+writeXSp idx sv = elim (Gpr-ofBits5 idx) [ some g ↦ writeGpr64 g sv | none ↦ writeSp sv ]
+
+unfoldable pub writeWSp : Bits 5 → SVal (Bits 32) → Sem (Unit {0})
+writeWSp idx sv = elim (Gpr-ofBits5 idx) [ some g ↦ writeGpr32 g sv | none ↦ writeSp32 sv ]
+
+-- Width-dispatched GPR helpers returning/accepting 64-bit zero-extended words.
+unfoldable pub readRegZr : Width → Bits 5 → Sem (SVal (Bits 64))
+readRegZr w64 idx = readXZr idx
+readRegZr w32 idx = mapSem (lift1 (zext 64)) (readWZr idx)
+
+unfoldable pub writeRegZr : Width → Bits 5 → SVal (Bits 64) → Sem (Unit {0})
+writeRegZr w64 idx sv = writeXZr idx sv
+writeRegZr w32 idx sv = writeWZr idx (lift1 (λ x. ofNat32 x.val) sv)
+
+unfoldable pub readRegSp : Width → Bits 5 → Sem (SVal (Bits 64))
+readRegSp w64 idx = readXSp idx
+readRegSp w32 idx = mapSem (lift1 (zext 64)) (readWSp idx)
+
+unfoldable pub writeRegSp : Width → Bits 5 → SVal (Bits 64) → Sem (Unit {0})
+writeRegSp w64 idx sv = writeXSp idx sv
+writeRegSp w32 idx sv = writeWSp idx (lift1 (λ x. ofNat32 x.val) sv)
+
+-- PSTATE.NZCV flag helpers.
+unfoldable pub readFlags : Sem (SVal Flags)
+readFlags r = done ((r.user.flags, r.views.flags), r)
+
+unfoldable pub writeFlags : SVal Flags → Sem (Unit {0})
+writeFlags sv r = done (tt,
+    record r { user = record r.user { flags = sv.0 }; views = record r.views { flags = sv.1 } })
+
+unfoldable pub checkCond : Bits 4 → Sem (SVal Bool)
+checkCond code = mapSem (lift1 (condHolds code)) readFlags
+
+-- Vector register helpers: full Q/S/D/H/B writes replace views; partial-lane writes join max.
+unfoldable pub readVec : VReg → Sem (SVal (Bits 128))
+readVec v r = done ((VecMap-get r.user.vec v, VecMap-get r.views.vec v), r)
+
+unfoldable pub writeVec : VReg → SVal (Bits 128) → Sem (Unit {0})
+writeVec v sv r = done (tt,
+    record r {
+      user = record r.user { vec = VecMap-set r.user.vec v sv.0 };
+      views = record r.views { vec = VecMap-set r.views.vec v sv.1 };
+    })
+
+unfoldable pub writeVecScalar : {n : ℕ} → VReg → SVal (Bits n) → Sem (Unit {0})
+writeVecScalar v sv = writeVec v (lift1 (zext 128) sv)
+
+unfoldable pub updateVecLane : VReg → (Bits 128 → Bits 128) → View → Sem (Unit {0})
+updateVecLane v f vw r = done (tt,
+    record r {
+      user = record r.user { vec = VecMap-set r.user.vec v (f (VecMap-get r.user.vec v)) };
+      views = record r.views {
+        vec = VecMap-set r.views.vec v (joinView (VecMap-get r.views.vec v) vw);
+      };
+    })
+
+-- EL0 system register helpers (FPCR, FPSR, TPIDR_EL0).
+unfoldable pub readFpcr : Sem (SVal (Bits 64))
+readFpcr r = done ((r.user.fpcr, r.views.fpcr), r)
+
+unfoldable pub writeFpcr : SVal (Bits 64) → Sem (Unit {0})
+writeFpcr sv r =
+    done (tt,
+      record r { user = record r.user { fpcr = sv.0 }; views = record r.views { fpcr = sv.1 } })
+
+unfoldable pub readFpsr : Sem (SVal (Bits 64))
+readFpsr r = done ((r.user.fpsr, r.views.fpsr), r)
+
+unfoldable pub writeFpsr : SVal (Bits 64) → Sem (Unit {0})
+writeFpsr sv r =
+    done (tt,
+      record r { user = record r.user { fpsr = sv.0 }; views = record r.views { fpsr = sv.1 } })
+
+unfoldable pub readTpidrEl0 : Sem (SVal (Bits 64))
+readTpidrEl0 r = done ((r.user.tpidr_el0, r.views.tpidr_el0), r)
+
+unfoldable pub writeTpidrEl0 : SVal (Bits 64) → Sem (Unit {0})
+writeTpidrEl0 sv r = done (tt,
+    record r {
+      user = record r.user { tpidr_el0 = sv.0 };
+      views = record r.views { tpidr_el0 = sv.1 };
+    })
+
+-- Branch and control-dependency helpers: emit `Req.branch ctrlView` (updating `vcap` in
+-- `UMPromising`) and reset `views.pc` to `zeroView` so branches never leak a false address
+-- dependency onto `pc` for subsequent `ADR`/`LDR`/`BL` instructions (ADR-0001-006).
+unfoldable pub commitBranch : View → Sem (Unit {0})
+commitBranch ctrlView = liftReq (branch ctrlView)
+
+unfoldable pub branchTo : SVal (Bits 64) → Sem (Unit {0})
+branchTo target = bind (commitBranch target.1) λ _. writePc (pureVal target.0)
+
+unfoldable pub condBranch : SVal Bool → Bits 64 → Sem (Unit {0})
+condBranch cv target = bind (commitBranch cv.1) λ _. cond cv.0 (writePc (pureVal target)) (ret tt)
+
+-- Typed Request wrappers.
+unfoldable pub reqAny : (n : ℕ) → Sem (Bits n)
+reqAny n = liftReq (any n)
+
+unfoldable pub reqChoice : Choice → Sem Bool
+reqChoice c = liftReq (choice c)
+
+unfoldable pub reqTranslate : Bits 64 → ℕ → Access → Sem Translation
+reqTranslate va n acc = liftReq (translate va n acc)
+
+unfoldable pub reqFetch : (loc : Loc) → Sem (Option (Loc-Value loc))
+reqFetch loc = liftReq (fetch loc)
+
+unfoldable pub reqLoad : (loc : Loc) → MemOrder → Bool → View → View → Sem (SVal (Loc-Value loc))
+reqLoad loc ord excl addrView ctrlView = liftReq (load loc ord excl addrView ctrlView)
+
+unfoldable pub reqStore : Bytes → MemOrder → View → View → View → Sem (Unit {0})
+reqStore bs ord addrView dataView ctrlView = liftReq (store bs ord addrView dataView ctrlView)
+
+unfoldable pub reqStoreExcl : Bytes → MemOrder → View → View → View → Sem (SVal Bool)
+reqStoreExcl bs ord addrView dataView ctrlView =
+    liftReq (storeExcl bs ord addrView dataView ctrlView)
+
+unfoldable pub reqClearExcl : Sem (Unit {0})
+reqClearExcl = liftReq clearExcl
+
+unfoldable pub reqRmw : (loc : Loc)
+    → MemOrder
+    → View
+    → View
+    → View
+    → (Loc-Value loc → Option (Loc-Value loc))
+    → Sem (SVal (Loc-Value loc))
+reqRmw loc ord addrView dataView ctrlView upd = liftReq (rmw loc ord addrView dataView ctrlView upd)
+
+unfoldable pub reqBarrier : Barrier → Sem (Unit {0})
+reqBarrier b = liftReq (barrier b)
+
+unfoldable pub reqCacheOp : CacheOp → View → Sem (Unit {0})
+reqCacheOp op addrView = liftReq (cacheOp op addrView)
+
+unfoldable pub reqPlatform : PlatformReq → Sem (Bits 64)
+reqPlatform req = liftReq (platform req)
