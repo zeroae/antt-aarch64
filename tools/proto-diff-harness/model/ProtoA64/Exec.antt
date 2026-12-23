@@ -1,0 +1,154 @@
+-- THROWAWAY PROTOTYPE (wayfinder ticket #11): Shallow execution semantics for 8 A64 integer classes.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, shift_left, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from ProtoA64.Bits use
+    addWithCarry, bitNot, sdivW, shiftOp, signBit, trunc, udivW, widthBits, widthMod
+from ProtoA64.Decode use
+    Instr, addSubCarry, addSubImm, addSubShift, condSelect, decode, dp2Src, dp3Src,
+    logicalShift, moveWide, ok, undefined, unmodelled
+from ProtoA64.State use
+    Flags, Regs, UserRegs, initRegs, joinView, readRegOrSp, readRegOrZr, setFlags, snapshot,
+    writeRegOrSp, writeRegOrZr
+
+pub data StepOutcome : Type 0 where
+  stepOk : Regs → StepOutcome
+  stepUndef : StepOutcome
+  stepUnmodelled : StepOutcome
+
+-- Evaluate the 16 A64 condition codes against NZCV.
+-- Note: cond[3:1] == 7 (AL = 14, NV = 15) ALWAYS holds true in Armv8-A!
+unfoldable pub condHolds : ℕ → Flags → Bool
+condHolds c fl =
+    let hi = c / 2 in
+    let inv = eqb (c % 2) 1 in
+    cond (eqb hi 7) true
+      (let base =
+         cond (eqb hi 0) fl.z
+         (cond (eqb hi 1) fl.c
+         (cond (eqb hi 2) fl.n
+         (cond (eqb hi 3) fl.v
+         (cond (eqb hi 4) (fl.c && not fl.z)
+         (cond (eqb hi 5) (beq fl.n fl.v)
+           (beq fl.n fl.v && not fl.z)))))) in
+       cond inv (not base) base)
+
+unfoldable pub execAddSub : Bool → Bool → Bool → Bool → ℕ → ℕ → ℕ → UserRegs → UserRegs
+execAddSub sf isSub setF rdIsSp op1 op2 rd u =
+    let y = cond isSub (bitNot sf op2) op2 in
+    let awc = addWithCarry sf op1 y isSub in
+    let u1 = cond rdIsSp (writeRegOrSp sf u rd awc.val) (writeRegOrZr sf u rd awc.val) in
+    cond setF
+      (setFlags u1 (record { n = awc.flagN; z = awc.flagZ; c = awc.flagC; v = awc.flagV }))
+      u1
+
+unfoldable pub execInstr : Instr → Regs → Regs
+execInstr ins r =
+    let u = r.user in
+    let uNext : UserRegs =
+      elim ins
+        [ addSubImm sf isSub setF sh imm12 rn rd ↦
+            let op1 = readRegOrSp sf u rn in
+            let op2 = cond sh (shift_left imm12 12) imm12 in
+            execAddSub sf isSub setF (not setF) op1 op2 rd u
+        | addSubShift sf isSub setF sh imm6 rm rn rd ↦
+            let op1 = readRegOrZr sf u rn in
+            let op2 = shiftOp sf sh (readRegOrZr sf u rm) imm6 in
+            execAddSub sf isSub setF false op1 op2 rd u
+        | addSubCarry sf isSub setF rm rn rd ↦
+            let op1 = readRegOrZr sf u rn in
+            let raw2 = readRegOrZr sf u rm in
+            let op2 = cond isSub (bitNot sf raw2) raw2 in
+            let awc = addWithCarry sf op1 op2 u.flags.c in
+            let u1 = writeRegOrZr sf u rd awc.val in
+            cond setF
+              (setFlags u1 (record { n = awc.flagN; z = awc.flagZ; c = awc.flagC; v = awc.flagV }))
+              u1
+        | logicalShift sf opc sh nbit imm6 rm rn rd ↦
+            let op1 = readRegOrZr sf u rn in
+            let shifted = shiftOp sf sh (readRegOrZr sf u rm) imm6 in
+            let op2 = cond nbit (bitNot sf shifted) shifted in
+            let res =
+              cond (eqb opc 0) (bit_and op1 op2)
+              (cond (eqb opc 1) (bit_or op1 op2)
+              (cond (eqb opc 2) (bit_xor op1 op2)
+                (bit_and op1 op2))) in
+            let u1 = writeRegOrZr sf u rd res in
+            cond (eqb opc 3)
+              (setFlags u1 (record { n = signBit sf res; z = eqb res 0; c = false; v = false }))
+              u1
+        | moveWide sf opc hw imm16 rd ↦
+            let pos = hw * 16 in
+            let shifted = shift_left imm16 pos in
+            let res =
+              cond (eqb opc 0) (bitNot sf shifted)
+              (cond (eqb opc 2) shifted
+                (let cur = readRegOrZr sf u rd in
+                 let holeMask = bitNot sf (shift_left 65535 pos) in
+                 bit_or (bit_and cur holeMask) shifted)) in
+            writeRegOrZr sf u rd res
+        | condSelect sf op rm cnd op2 rn rd ↦
+            let res =
+              cond (condHolds cnd u.flags) (readRegOrZr sf u rn)
+                (let raw = readRegOrZr sf u rm in
+                 let t1 = cond op (bitNot sf raw) raw in
+                 cond (eqb op2 1) (trunc sf (t1 + 1)) t1) in
+            writeRegOrZr sf u rd res
+        | dp2Src sf opcode rm rn rd ↦
+            let op1 = readRegOrZr sf u rn in
+            let op2 = readRegOrZr sf u rm in
+            let amt = op2 % widthBits sf in
+            let res =
+              cond (eqb opcode 2) (udivW sf op1 op2)
+              (cond (eqb opcode 3) (sdivW sf op1 op2)
+              (cond (eqb opcode 8) (shiftOp sf 0 op1 amt)
+              (cond (eqb opcode 9) (shiftOp sf 1 op1 amt)
+              (cond (eqb opcode 10) (shiftOp sf 2 op1 amt)
+                (shiftOp sf 3 op1 amt))))) in
+            writeRegOrZr sf u rd res
+        | dp3Src sf isSub rm ra rn rd ↦
+            let a = readRegOrZr sf u ra in
+            let n = readRegOrZr sf u rn in
+            let m = readRegOrZr sf u rm in
+            let prod = trunc sf (n * m) in
+            let res =
+              cond isSub (trunc sf (a + widthMod sf - prod))
+                (trunc sf (a + prod)) in
+            writeRegOrZr sf u rd res
+        ] in
+    let uAdv = record uNext { pc = trunc true (uNext.pc + 4) } in
+    record r { user = uAdv; views = record r.views { vflags = joinView r.views.vflags 0 } }
+
+unfoldable pub stepWord : ℕ → Regs → StepOutcome
+stepWord w r =
+    elim (decode w)
+      [ ok ins ↦ stepOk (execInstr ins r)
+      | undefined ↦ stepUndef
+      | unmodelled ↦ stepUnmodelled
+      ]
+
+-- Execute a straight-line sequence of 32-bit A64 words.
+unfoldable pub runWords : List ℕ → Regs → StepOutcome
+runWords [] r = stepOk r
+runWords (w ∷ ws) r =
+    elim (stepWord w r)
+      [ stepOk r' ↦ runWords ws r'
+      | stepUndef ↦ stepUndef
+      | stepUnmodelled ↦ stepUnmodelled
+      ]
+
+-- Project outcome back to purely architectural UserRegs (for Differential Harness comparison).
+pub data SnapOutcome : Type 0 where
+  snapOk : UserRegs → SnapOutcome
+  snapUndef : SnapOutcome
+  snapUnmodelled : SnapOutcome
+
+unfoldable pub runSnap : List ℕ → UserRegs → SnapOutcome
+runSnap ws u =
+    elim (runWords ws (initRegs u))
+      [ stepOk r' ↦ snapOk (snapshot r')
+      | stepUndef ↦ snapUndef
+      | stepUnmodelled ↦ snapUnmodelled
+      ]
