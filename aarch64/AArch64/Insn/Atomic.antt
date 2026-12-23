@@ -1,0 +1,284 @@
+-- ARMv8.2-A EL0 exclusive (LL/SC), ordered (`LDAR`/`STLR`), and `FEAT_LSE` atomic (`CAS`,
+-- `CASP`, `LD*`, `SWP`, `ST*`) execution semantics (ADR-0001-006/007):
+-- mandatory natural alignment checks, SP alignment (`SCTLR_EL1.SA0`), endianness (`SCTLR_EL1.E0E`),
+-- syntactic Dependency View propagation, `CONSTRAINED UNPREDICTABLE` overlap hooks, and single-step
+-- `Req.rmw` with `Option` write-back (failing `CAS`/`CASP` returning `none`).
+
+from AArch64.Base.Address use Loc, Loc-Value, placeAux
+from AArch64.Base.Bits use Bits, ofNat, ofNat32, ofNat64, ◌#◌
+from AArch64.Base.Size use Width, w32, w64
+from AArch64.Config.Choice use constrainedUnpredictableUndefined, overlapExclStatus, overlapLoadVal
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.Mem use checkSpAlign, maybeBswap, pickChipResult
+from AArch64.Insn.Sem use
+    SVal, Sem, getSys, raise, readRegZr, readWZr, readXSp, readXZr, reqChoice, reqLoad, reqRmw,
+    reqStore, reqStoreExcl, reqTranslate, ret, sval, writeRegZr, writeWZr, writeXZr, ◌>>=◌, ◌>>◌
+from AArch64.Machine.Request use MemOrder, acqRel, acquire, plain, release
+from AArch64.State.Exception use dataAbort, unknown
+from AArch64.State.RegFile use joinView, zeroView
+from AArch64.State.SystemRegs use sctlr_e0e
+from AArch64.State.Translation use
+    Access, Access-atomic, Access-load, Access-store, alignment, el0, fault, ok as trOk
+from AArch64.Syntax.Instr use
+    AtomicMemOp, AtomicSize, Lse, amAdd, amClr, amEor, amSMax, amSMin, amSet, amSwp, amUMax, amUMin,
+    as16, as32, as64, as8, atomicMem, cas, casp, ldar, ldxp, ldxr, stlr, stxp, stxr
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, shift_left, shift_right, ℕ, ◌%◌, ◌*◌, ◌+◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use ◌++◌
+from std.Option use Option, none, some
+
+-- =============================================================================
+-- Size, ordering, alignment, register, and ALU helpers
+-- =============================================================================
+
+unfoldable pub atomicSizeBytes : AtomicSize → ℕ
+atomicSizeBytes as8 = 1
+atomicSizeBytes as16 = 2
+atomicSizeBytes as32 = 4
+atomicSizeBytes as64 = 8
+
+unfoldable pub atomicSizeMask : AtomicSize → ℕ
+atomicSizeMask as8 = 255
+atomicSizeMask as16 = 65535
+atomicSizeMask as32 = 4294967295
+atomicSizeMask as64 = 18446744073709551615
+
+unfoldable pub atomicSizeSignBit : AtomicSize → ℕ
+atomicSizeSignBit as8 = 128
+atomicSizeSignBit as16 = 32768
+atomicSizeSignBit as32 = 2147483648
+atomicSizeSignBit as64 = 9223372036854775808
+
+unfoldable pub mkMemOrder : Bool → Bool → MemOrder
+mkMemOrder false false = plain
+mkMemOrder true false = acquire
+mkMemOrder false true = release
+mkMemOrder true true = acqRel
+
+-- Mandatory natural alignment check (independent of `SCTLR_EL1.A`) followed by EL0 translation.
+-- Exclusives, ordered loads/stores, and LSE atomics always fault with `AbortCause.alignment`
+-- if `ea` is not aligned to the full access size `nBytes`.
+unfoldable pub translateStrictAligned : Bits 64 → ℕ → Access → Bool → Sem (Loc × Bool)
+translateStrictAligned ea nBytes acc isWrite =
+    cond (nat_eqb (ea.val % nBytes) 0)
+      (getSys >>= λ sys. reqTranslate ea nBytes acc >>= λ tr. elim tr [
+        | fault cause ↦ raise (dataAbort ea cause isWrite)
+        | trOk loc _ ↦ ret (loc, sctlr_e0e sys)
+      ])
+      (raise (dataAbort ea alignment isWrite))
+
+unfoldable pub readAtomicVal : AtomicSize → RegOrZr → Sem (SVal ℕ)
+readAtomicVal as8 r = readWZr r.code >>= λ v. ret (sval (bit_and v.0.val 255) v.1)
+readAtomicVal as16 r = readWZr r.code >>= λ v. ret (sval (bit_and v.0.val 65535) v.1)
+readAtomicVal as32 r = readWZr r.code >>= λ v. ret (sval v.0.val v.1)
+readAtomicVal as64 r = readXZr r.code >>= λ v. ret (sval v.0.val v.1)
+
+unfoldable pub writeAtomicVal : AtomicSize → RegOrZr → SVal ℕ → Sem (Unit {0})
+writeAtomicVal as8 r v = writeWZr r.code (sval (ofNat32 (bit_and v.0 255)) v.1)
+writeAtomicVal as16 r v = writeWZr r.code (sval (ofNat32 (bit_and v.0 65535)) v.1)
+writeAtomicVal as32 r v = writeWZr r.code (sval (ofNat32 v.0) v.1)
+writeAtomicVal as64 r v = writeXZr r.code (sval (ofNat64 v.0) v.1)
+
+-- Evaluate a `FEAT_LSE` atomic memory RMW operation on masked `oldVal` and `opVal`.
+-- Note `LDCLR` clears bits (`old AND NOT op`), and `LDSMAX`/`LDSMIN` compare signed two's complement.
+unfoldable pub evalAtomicMemOp : AtomicSize → AtomicMemOp → ℕ → ℕ → ℕ
+evalAtomicMemOp sz amAdd oldVal opVal = bit_and (oldVal + opVal) (atomicSizeMask sz)
+evalAtomicMemOp sz amClr oldVal opVal = bit_and oldVal (bit_xor opVal (atomicSizeMask sz))
+evalAtomicMemOp _ amEor oldVal opVal = bit_xor oldVal opVal
+evalAtomicMemOp _ amSet oldVal opVal = bit_or oldVal opVal
+evalAtomicMemOp sz amSMax oldVal opVal =
+    let sb = atomicSizeSignBit sz in
+    cond (nat_ltb (bit_xor oldVal sb) (bit_xor opVal sb)) opVal oldVal
+evalAtomicMemOp sz amSMin oldVal opVal =
+    let sb = atomicSizeSignBit sz in
+    cond (nat_ltb (bit_xor opVal sb) (bit_xor oldVal sb)) opVal oldVal
+evalAtomicMemOp _ amUMax oldVal opVal = cond (nat_ltb oldVal opVal) opVal oldVal
+evalAtomicMemOp _ amUMin oldVal opVal = cond (nat_ltb opVal oldVal) opVal oldVal
+evalAtomicMemOp _ amSwp _ opVal = opVal
+
+-- =============================================================================
+-- Exclusive (LL/SC) and Ordered (`LDAR`/`STLR`) execution
+-- =============================================================================
+
+unfoldable pub execLdxr : AtomicSize → Bool → RegOrSp → RegOrZr → Sem (Unit {0})
+execLdxr sz acq rn rt = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let nBytes = atomicSizeBytes sz in
+      let ord = cond acq acquire plain in
+      translateStrictAligned base.0 nBytes (Access-load el0 acq true true) false >>= λ tr.
+      reqLoad tr.0 ord true base.1 zeroView >>= λ res.
+      writeAtomicVal sz rt (sval (maybeBswap tr.1 nBytes res.0.val) res.1)
+
+unfoldable pub execStxr :
+    CpuModel → Bits 32 → AtomicSize → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execStxr cpu word sz rel rs rn rt =
+    let overlap =
+      not (nat_eqb rs.code.val 31)
+      && (nat_eqb rs.code.val rt.code.val || nat_eqb rs.code.val rn.code.val) in
+    let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0 >> readAtomicVal sz rt >>= λ d.
+    let nBytes = atomicSizeBytes sz in
+    let ord = cond rel release plain in
+    translateStrictAligned base.0 nBytes (Access-store el0 rel true true) true >>= λ tr.
+    let bs = placeAux tr.0 (maybeBswap tr.1 nBytes d.0) in
+    reqStoreExcl bs ord base.1 d.1 zeroView >>= λ res.
+    cond overlap
+      (pickChipResult cpu (overlapExclStatus word) >>= λ cv.
+        writeWZr rs.code (sval (ofNat32 cv.val) res.1))
+      (writeWZr rs.code (sval (cond res.0 (0 # 32) (1 # 32)) res.1)) in
+    cond overlap
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+unfoldable pub execLdxp :
+    CpuModel → Bits 32 → Width → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execLdxp cpu word w acq rt2 rn rt =
+    let overlap = nat_eqb rt.code.val rt2.code.val in
+    let elemBytes : ℕ = elim w [ w32 ↦ 4 | w64 ↦ 8 ] in
+    let elemBits : ℕ = elim w [ w32 ↦ 32 | w64 ↦ 64 ] in
+    let elemMask : ℕ = elim w [ w32 ↦ 4294967295 | w64 ↦ 18446744073709551615 ] in
+    let ord = cond acq acquire plain in
+    let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> translateStrictAligned base.0 (2 * elemBytes) (Access-load el0 acq true true) false
+    >>= λ tr. reqLoad tr.0 ord true base.1 zeroView >>= λ res.
+        let loVal = maybeBswap tr.1 elemBytes (bit_and res.0.val elemMask) in
+        let hiVal = maybeBswap tr.1 elemBytes (bit_and (shift_right res.0.val elemBits) elemMask) in
+        cond overlap
+          (pickChipResult cpu (overlapLoadVal word) >>= λ cv. writeRegZr w rt.code (sval cv res.1))
+          (writeRegZr w rt.code (sval (ofNat64 loVal) res.1)
+            >> writeRegZr w rt2.code (sval (ofNat64 hiVal) res.1)) in
+    cond overlap
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+unfoldable pub execStxp :
+    CpuModel → Bits 32 → Width → Bool → RegOrZr → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execStxp cpu word w rel rs rt2 rn rt =
+    let overlap =
+      not (nat_eqb rs.code.val 31)
+      && (nat_eqb rs.code.val rt.code.val
+          || nat_eqb rs.code.val rt2.code.val
+          || nat_eqb rs.code.val rn.code.val) in
+    let elemBytes : ℕ = elim w [ w32 ↦ 4 | w64 ↦ 8 ] in
+    let ord = cond rel release plain in
+    let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0 >> readRegZr w rt.code >>= λ d1. readRegZr w rt2.code >>= λ d2.
+    translateStrictAligned base.0 (2 * elemBytes) (Access-store el0 rel true true) true >>= λ tr.
+    let loc1 = take elemBytes tr.0 in
+    let loc2 = drop elemBytes tr.0 in
+    let bs =
+      placeAux loc1 (maybeBswap tr.1 elemBytes d1.0.val)
+      ++ placeAux loc2 (maybeBswap tr.1 elemBytes d2.0.val) in
+    reqStoreExcl bs ord base.1 (joinView d1.1 d2.1) zeroView >>= λ res.
+    cond overlap
+      (pickChipResult cpu (overlapExclStatus word) >>= λ cv.
+        writeWZr rs.code (sval (ofNat32 cv.val) res.1))
+      (writeWZr rs.code (sval (cond res.0 (0 # 32) (1 # 32)) res.1)) in
+    cond overlap
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+unfoldable pub execLdar : AtomicSize → RegOrSp → RegOrZr → Sem (Unit {0})
+execLdar sz rn rt = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let nBytes = atomicSizeBytes sz in
+      translateStrictAligned base.0 nBytes (Access-load el0 true false true) false >>= λ tr.
+      reqLoad tr.0 acquire false base.1 zeroView >>= λ res.
+      writeAtomicVal sz rt (sval (maybeBswap tr.1 nBytes res.0.val) res.1)
+
+unfoldable pub execStlr : AtomicSize → RegOrSp → RegOrZr → Sem (Unit {0})
+execStlr sz rn rt = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0 >> readAtomicVal sz rt >>= λ d.
+    let nBytes = atomicSizeBytes sz in
+    translateStrictAligned base.0 nBytes (Access-store el0 true false true) true >>= λ tr.
+    let bs = placeAux tr.0 (maybeBswap tr.1 nBytes d.0) in reqStore bs release base.1 d.1 zeroView
+
+-- =============================================================================
+-- FEAT_LSE single-step RMW execution (`CAS`, `CASP`, `LD*`, `SWP`, `ST*`)
+-- =============================================================================
+
+unfoldable pub execCas : AtomicSize → Bool → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execCas sz acq rel rs rn rt = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0 >> readAtomicVal sz rs >>= λ cmpSv. readAtomicVal sz rt >>= λ newSv.
+    let nBytes = atomicSizeBytes sz in
+    let mask = atomicSizeMask sz in
+    let ord = mkMemOrder acq rel in
+    translateStrictAligned base.0 nBytes (Access-atomic el0 acq rel true) true >>= λ tr.
+    let loc = tr.0 in
+    let bigEnd = tr.1 in
+    let upd : Loc-Value loc → Option (Loc-Value loc) = λ oldRaw.
+      let oldVal = bit_and (maybeBswap bigEnd nBytes oldRaw.val) mask in
+      cond (nat_eqb oldVal cmpSv.0)
+        (some (ofNat (8 * length loc) (maybeBswap bigEnd nBytes newSv.0))) none in
+    reqRmw loc ord base.1 (joinView cmpSv.1 newSv.1) zeroView upd >>= λ res.
+    writeAtomicVal sz rs (sval (bit_and (maybeBswap bigEnd nBytes res.0.val) mask) res.1)
+
+unfoldable pub execCasp : Width → Bool → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execCasp w acq rel rs rn rt =
+    let rs1 = ofNat 5 (rs.code.val + 1) in
+    let rt1 = ofNat 5 (rt.code.val + 1) in
+    let elemBytes : ℕ = elim w [ w32 ↦ 4 | w64 ↦ 8 ] in
+    let elemBits : ℕ = elim w [ w32 ↦ 32 | w64 ↦ 64 ] in
+    let elemMask : ℕ = elim w [ w32 ↦ 4294967295 | w64 ↦ 18446744073709551615 ] in
+    let ord = mkMemOrder acq rel in
+    readXSp rn.code >>= λ base. checkSpAlign rn base.0 >> readRegZr w rs.code >>= λ cmpLo.
+    readRegZr w rs1 >>= λ cmpHi. readRegZr w rt.code >>= λ newLo. readRegZr w rt1 >>= λ newHi.
+    translateStrictAligned base.0 (2 * elemBytes) (Access-atomic el0 acq rel true) true >>= λ tr.
+    let loc = tr.0 in
+    let bigEnd = tr.1 in
+    let dataView = joinView (joinView cmpLo.1 cmpHi.1) (joinView newLo.1 newHi.1) in
+    let newPacked =
+      bit_or (maybeBswap bigEnd elemBytes newLo.0.val)
+        (shift_left (maybeBswap bigEnd elemBytes newHi.0.val) elemBits) in
+    let upd : Loc-Value loc → Option (Loc-Value loc) = λ oldRaw.
+      let oldLo = maybeBswap bigEnd elemBytes (bit_and oldRaw.val elemMask) in
+      let oldHi =
+        maybeBswap bigEnd elemBytes (bit_and (shift_right oldRaw.val elemBits) elemMask) in
+      cond (nat_eqb oldLo cmpLo.0.val && nat_eqb oldHi cmpHi.0.val)
+        (some (ofNat (8 * length loc) newPacked)) none in
+    reqRmw loc ord base.1 dataView zeroView upd >>= λ res.
+    let oldLo = maybeBswap bigEnd elemBytes (bit_and res.0.val elemMask) in
+    let oldHi = maybeBswap bigEnd elemBytes (bit_and (shift_right res.0.val elemBits) elemMask) in
+    writeRegZr w rs.code (sval (ofNat64 oldLo) res.1)
+    >> writeRegZr w rs1 (sval (ofNat64 oldHi) res.1)
+
+-- ARMv8.1-A FEAT_LSE `LD*`/`SWP`/`ST*`: Acquire ordering is suppressed when `Rt = XZR/WZR` (`31`).
+unfoldable pub execAtomicMem :
+    AtomicSize → AtomicMemOp → Bool → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execAtomicMem sz op acq rel rs rn rt =
+    let effAcq = acq && not (nat_eqb rt.code.val 31) in
+    let ord = mkMemOrder effAcq rel in
+    let nBytes = atomicSizeBytes sz in
+    let mask = atomicSizeMask sz in
+    readXSp rn.code >>= λ base. checkSpAlign rn base.0 >> readAtomicVal sz rs >>= λ opSv.
+    translateStrictAligned base.0 nBytes (Access-atomic el0 effAcq rel true) true >>= λ tr.
+    let loc = tr.0 in
+    let bigEnd = tr.1 in
+    let upd : Loc-Value loc → Option (Loc-Value loc) = λ oldRaw.
+      let oldVal = bit_and (maybeBswap bigEnd nBytes oldRaw.val) mask in
+      let newVal = evalAtomicMemOp sz op oldVal opSv.0 in
+      some (ofNat (8 * length loc) (maybeBswap bigEnd nBytes newVal)) in
+    reqRmw loc ord base.1 opSv.1 zeroView upd >>= λ res.
+    writeAtomicVal sz rt (sval (bit_and (maybeBswap bigEnd nBytes res.0.val) mask) res.1)
+
+-- =============================================================================
+-- Top-level EL0 Exclusive, Ordered, and FEAT_LSE dispatcher
+-- =============================================================================
+
+unfoldable pub execLse : CpuModel → Bits 32 → Lse → Sem (Unit {0})
+execLse _ _ (ldxr sz acq rn rt) = execLdxr sz acq rn rt
+execLse cpu word (stxr sz rel rs rn rt) = execStxr cpu word sz rel rs rn rt
+execLse cpu word (ldxp w acq rt2 rn rt) = execLdxp cpu word w acq rt2 rn rt
+execLse cpu word (stxp w rel rs rt2 rn rt) = execStxp cpu word w rel rs rt2 rn rt
+execLse _ _ (ldar sz rn rt) = execLdar sz rn rt
+execLse _ _ (stlr sz rn rt) = execStlr sz rn rt
+execLse _ _ (cas sz acq rel rs rn rt) = execCas sz acq rel rs rn rt
+execLse _ _ (casp w acq rel rs rn rt) = execCasp w acq rel rs rn rt
+execLse _ _ (atomicMem sz op acq rel rs rn rt) = execAtomicMem sz op acq rel rs rn rt
