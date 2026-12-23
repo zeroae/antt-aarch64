@@ -50,6 +50,10 @@ _Avoid_: CPU preset, hardware config
 A named point of architectural underspecification or microarchitectural variation parameterized by a **Profile**.
 _Avoid_: Feature flag, quirk switch
 
+**Chip Result**:
+A named `IMPLEMENTATION DEFINED` or `CONSTRAINED UNPREDICTABLE` bit-pattern value computed deterministically by a specific processor model unless freed to arbitrary bits by a **Choice**.
+_Avoid_: Undefined oracle, chip quirk value
+
 ### User-Space Linux Model
 
 **User Machine**:
