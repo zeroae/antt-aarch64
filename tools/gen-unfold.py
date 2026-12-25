@@ -370,7 +370,7 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
             "FpSimd",
             "fpsimd",
             "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics.",
-            [("AArch64.Proofs.Unfold.Base", "base")],
+            [("AArch64.Proofs.Unfold.Mem", "mem")],
         ),
     ]:
         if by_sub[sub]:
