@@ -196,10 +196,11 @@ mapWithin A cause room hint prot usual =
     ]
 
 -- A refusal leaves what was there, unless it may come `late`, as for `shmat` and `mremap`. The old
--- pages may show until their files are let go.
+-- pages may show until their files are let go. Drains Promises/`xclb` before restricting or
+-- unmapping pages.
 unfoldable pub mapFixed :
     (A : Allocator) (cause : SyscallArgs) (p : PageRange) (prot : U64) (late : Bool) → M U64
-mapFixed A cause p prot late = getModifyMm (restrictProt p PROT_NONE) >>= λ old.
+mapFixed A cause p prot late = drainSpace >> getModifyMm (restrictProt p PROT_NONE) >>= λ old.
     let held = cond (any old.files (MmState-endsIn old p)) p nowhere in
     let closed : MmState → MmState = λ x. restrictProt held PROT_NONE (mapFresh p prot x) in
     allocateAt A (λ _. allocMap cause nowhere p p none) closed >>= elim [
@@ -207,7 +208,7 @@ mapFixed A cause p prot late = getModifyMm (restrictProt p PROT_NONE) >>= λ old
           drainSpace >> modifyMm (restoreProt held (mapFresh held prot old)) >> pure (PR.address p)
       | refused x error ↦
           modifyMm (restoreProt p old)
-          >> when (late && not (MmState-sealedIn x p)) (unmapPrefix p >> drainSpace)
+          >> when (late && not (MmState-sealedIn x p)) (drainSpace >> unmapPrefix p)
           >> failRefused (MmState-changeError x p) (ENOMEM ∷ MmState-mapErrors x cause) error
     ]
 
@@ -234,7 +235,7 @@ mapAnonymous A cause flags a size prot = getState >>= λ x.
     let noPlace = cond (has flags MAP_FIXED_NOREPLACE) [ ENOMEM, EEXIST ] [ ENOMEM ] in
     when (bits_eqb size (0 # 64)) (failAmong EINVAL mapDenied)
     >> when
-        (cond fixed (leb (State-spacePages x) (PR.stop p))
+        (cond fixed (ltb (State-spacePages x) (PR.stop p))
           (not (State-isHigh x p) && tooLarge size))
         (failAmong ENOMEM mapDenied)
     >> when (fixed && misaligned a) (failAmong EINVAL (ENOMEM ∷ mapDenied))
@@ -273,8 +274,8 @@ mayUnmapOld A cause flags a size late =
             demand (not (bits_eqb a (0 # 64)) || bits_eqb size (0 # 64))
             >> when (State-isPageRange x a size) (
                 spareVdso p
-                >> void (allocateAt A (λ _. AllocRequest.unmap cause p) (unmap p))
-                >> drainSpace)))
+                >> drainSpace
+                >> void (allocateAt A (λ _. AllocRequest.unmap cause p) (unmap p)))))
 
 -- The world names the file. It must refuse huge pages, and need not reply in a dying process.
 -- `MAP_ANONYMOUS` ignores the descriptor and offset.
@@ -339,16 +340,16 @@ unfoldable pub munmap : (A : Allocator) (cause : SyscallArgs) (a size : U64) →
 munmap A cause a size =
     let skipped = flagIf (bits_eqb a (0 # 64)) (ofNat64 pageBytes) in
     getState >>= λ st.
-    failIf (bits_eqb size (0 # 64) || leb (State-spacePages st) (PR.stop (PR.of a size))) EINVAL
+    failIf (bits_eqb size (0 # 64) || ltb (State-spacePages st) (PR.stop (PR.of a size))) EINVAL
     >> when (ult skipped size) (
         onPages (bits_add a skipped) (bits_sub size skipped) λ p. spareVdso p >> getMm >>= λ x.
         let unseen =
           any (PR.toList p)
             λ page. optIsNone (get x.pages page) && not (MmState-surelyUnmapped x page) in
         when (not (all (PR.toList p) (MmState-surelyUnmapped x))) (
-          grantOrFail A (AllocRequest.unmap cause p) (MmState-changeError x p)
-            (cond unseen [ ENOMEM, EPERM ] [ ENOMEM ]) (unmap p)
-          >> drainSpace))
+          drainSpace
+          >> grantOrFail A (AllocRequest.unmap cause p) (MmState-changeError x p)
+              (cond unseen [ ENOMEM, EPERM ] [ ENOMEM ]) (unmap p)))
 
 unfoldable pub askSegment : (id flags : U64) → M (Option (OrError (U64 × U64)))
 askSegment id flags =
@@ -397,15 +398,16 @@ shmdt A cause i a = getMm >>= λ x.
         (find? (λ v. bits_eqb (PR.address v.pages) a && MmState-wholeSegment x v) x.files)
     >>= λ v.
         inDoubt i (λ _. v.pages)
+        >> drainSpace
         >> allocateAt A (λ _. AllocRequest.unmap cause v.pages) (unmap v.pages)
         >>= elim [
-          | granted y _ ↦ drainSpace >> demand (MmState-wholeSegment y v)
-          | refused _ _ ↦ unmapPrefix v.pages >> drainSpace
+          | granted y _ ↦ demand (MmState-wholeSegment y v)
+          | refused _ _ ↦ drainSpace >> unmapPrefix v.pages
         ]
 
 -- The result is the new end of the heap, or the old one. A heap grows only if a page stays free
 -- above it. Shrinking across page boundaries enforces empty Promises and clears `xclb` via
--- `drainSpace`.
+-- `drainSpace` BEFORE unmapping shrunk pages.
 unfoldable pub brk : (A : Allocator) (cause : SyscallArgs) (to : U64) → M U64
 brk A cause to = getMm >>= λ x.
     let toNatVal = toNat to in
@@ -416,10 +418,9 @@ brk A cause to = getMm >>= λ x.
     cond
       (ltb toNatVal x.startBrk || nat_eqb toNatVal x.brk || (ltb (pagesFor x.brk) above && taken))
       (pure (ofNat64 x.brk))
-      (allocateAt A want (setBrk toNatVal) >>= elim [
-        | granted y gained ↦
-            when (ltb 0 (PR.between toNatVal y.brk).count) drainSpace
-            >> demandCopiesStay gained
-            >> pure to
-        | refused y _ ↦ pure (ofNat64 y.brk)
-      ])
+      (when (ltb 0 (PR.between toNatVal x.brk).count) drainSpace
+        >> allocateAt A want (setBrk toNatVal)
+        >>= elim [
+          | granted _ gained ↦ demandCopiesStay gained >> pure to
+          | refused y _ ↦ pure (ofNat64 y.brk)
+        ])

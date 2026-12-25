@@ -1221,6 +1221,8 @@ int main(int argc, char **argv) {
   CHECK_STRUCT(sizeof(struct stat), 128, "sizeof(struct stat)");
   CHECK_STRUCT(sizeof(struct epoll_event), 16, "sizeof(struct epoll_event)");
   CHECK_STRUCT(offsetof(struct epoll_event, data), 8, "offsetof(struct epoll_event, data)");
+  check_const_eq("EP_MAX_EVENTS", (uint64_t)(INT_MAX / sizeof(struct epoll_event)),
+                 "INT_MAX / sizeof(struct epoll_event)");
   CHECK_STRUCT(sizeof(struct semid64_ds), 88, "sizeof(struct semid64_ds)");
   CHECK_STRUCT(sizeof(struct sigcontext), 4384, "sizeof(struct sigcontext)");
   CHECK_STRUCT(sizeof(struct fpsimd_context), 528, "sizeof(struct fpsimd_context)");

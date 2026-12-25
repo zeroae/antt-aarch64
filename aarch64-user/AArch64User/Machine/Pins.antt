@@ -7,13 +7,15 @@
 -- A change of the frames under a pinned buffer is outside the model too.
 
 from AArch64.Base.Address use
-    Bytes, Contents, Contents-holds, Contents-read, Contents-write, Loc, PAddr, overlap, pageBytes
+    Bytes, Contents, Contents-holds, Contents-read, Contents-write, Loc, Loc-Value, PAddr, overlap,
+    pageBytes
 from AArch64.Base.Bits use Byte, eqb as bits_eqb, ◌#◌
 from AArch64.Base.List use contains, filterBool, range, rangeFrom
 from AArch64.Base.Table use get
-from AArch64.Machine.Memory use locEq
+from AArch64.Machine.Memory use Memory, cohMax, isAcquire, locEq, read_from
 from AArch64.Machine.Prog use step
-from AArch64.Machine.Request use fetch, rmw as reqRmw
+from AArch64.Machine.Request use MemOrder, fetch, rmw as reqRmw
+from AArch64.State.RegFile use View, zeroView
 from AArch64.State.Regs use RegViews, UserRegs, zeroViews
 from AArch64.State.Translation use AccessKind, atomic, execute, read, write
 from AArch64User.Machine.AddressSpace use
@@ -24,9 +26,9 @@ from AArch64User.Machine.KernelProg use
     KernelProg, KernelReq, ask, exec, pin, pinLoose, pinRead, ranges, receive, rmw, unpin
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pin, Pins, Thread, Thread-isAbsent, Threads-get, UserMachine, absent, inKernel,
-    loc as machineLoc, memAvoids, memContents, memView, reach as machineReach, running, seenBy,
+    loc as machineLoc, memAvoids, memContents, memViewAt, reach as machineReach, running, seenBy,
     setThread, space as machineSpace
-from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌-◌, ◌/◌
 from native.Bool use eqb as nat_eqb
 from native.Decide use ℕ_discrete
 from native.List use length
@@ -112,12 +114,13 @@ UserMachine-Unknown K s a =
     Memᴰ a (UserMachine-pinnedForWrite s)
     ⊎ (Unreachable (machineSpace K s) a × (K.forgets s.kernel (a / pageBytes) ≡ true))
 
--- The thread sees more than zeros in the frame, outside bytes pinned for writing.
+-- The thread sees more than zeros in the frame at timestamp view `ts`, outside bytes pinned for
+-- writing.
 unfoldable pub UserMachine-nonzero :
-    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i frame : ℕ) → Bool
-UserMachine-nonzero s i frame =
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (ts : PAddr → View) (frame : ℕ) → Bool
+UserMachine-nonzero s ts frame =
     let seen =
-      filterBool (λ a. not (bits_eqb (get (memView s i) a) (0 # 8)))
+      filterBool (λ a. not (bits_eqb (get (memViewAt s.mem ts) a) (0 # 8)))
         (rangeFrom (frame * pageBytes) pageBytes) in
     not (listIsEmpty seen)
     && not (
@@ -125,15 +128,17 @@ UserMachine-nonzero s i frame =
           contains ⦃d = ℕ_discrete⦄
             (filterBool (λ a. nat_eqb (a / pageBytes) frame) (UserMachine-pinnedForWrite s))))
 
--- What the thread sees in a buffer that is within reach and not pinned for writing.
+-- What the thread sees at timestamp view `ts` in a buffer that is within reach and not pinned for
+-- writing.
 unfoldable pub UserMachine-peek :
-    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (x : Buffer)
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (ts : PAddr → View)
+    (x : Buffer)
     → Option (List Byte)
-UserMachine-peek K s i x =
+UserMachine-peek K s ts x =
     cond
       (Buffer-accessible x (machineReach K s)
         && not (overlap (machineLoc K s x) (UserMachine-pinnedForWrite s)))
-      (some (map (get (memView s i)) (machineLoc K s x))) none
+      (some (map (get (memViewAt s.mem ts)) (machineLoc K s x))) none
 
 unfoldable pub dropLoc : (loc : Loc) (bytes : Bytes) → Bytes
 dropLoc loc bytes = filterBool (λ x. not (contains ⦃d = ℕ_discrete⦄ loc x.0)) bytes
@@ -183,27 +188,54 @@ Thread-accesses space (inKernel pins _ rest) kind =
     flat_map (λ x. x.loc) (filterBool (λ x. AccessKind-eqb x.buffer.kind kind) allPins)
 Thread-accesses _ _ _ = []
 
--- The bytes of an atomic update that is next, unless user code keeps what it has `seen`.
+-- Whether an RMW update function `upd` writes a different value when reading `old`.
+unfoldable pub rmwModifies :
+    {loc : Loc} (upd : Loc-Value loc → Option (Loc-Value loc)) (old : Loc-Value loc) → Bool
+rmwModifies upd old = elim (upd old) [ none ↦ false | some newVal ↦ not (bits_eqb newVal old) ]
+
+-- Whether thread `j` executing `reqRmw` on `loc` can observe any UMPromising view-admissible
+-- timestamp in `m` whose read value causes `upd` to modify `loc`.
+unfoldable pub rmwMayWriteInMem :
+    (m : Memory ℕ) (j : ℕ) (loc : Loc) (ord : MemOrder) (av : View)
+    (upd : Loc-Value loc → Option (Loc-Value loc))
+    → Bool
+rmwMayWriteInMem m j loc ord av upd =
+    let tv = get m.local (Agent-thread j) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let minT = max vpreRead (cohMax tv.coh loc) in
+    any (rangeFrom minT (suc (length m.log) - minT))
+      λ tread. rmwModifies upd (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0
+
+-- The bytes of an atomic update that is next, checking either `junk` (when racing with a write
+-- pin) or every UMPromising view-admissible timestamp for thread `j` in `m`.
 unfoldable pub Thread-updates :
-    {I : Interface} {κ : Type 0} (space : AddressSpace) (seen : Contents) → Thread I κ → Loc
-Thread-updates _ seen (running _ _ (step (reqRmw loc _ _ _ _ _ upd) _)) =
-    let old = Contents-read seen loc in
-    elim (upd old) [ none ↦ [] | some newVal ↦ cond (bits_eqb newVal old) [] loc ]
-Thread-updates space _ (inKernel _ _ (ask (rmw a _) _)) = Buffer-loc (Buffer-word32 a write) space
-Thread-updates _ _ _ = []
+    {I : Interface} {κ : Type 0} (space : AddressSpace) (m : Memory ℕ) (j : ℕ)
+    (junk : Option Contents)
+    → Thread I κ
+    → Loc
+Thread-updates _ m j junk (running _ _ (step (reqRmw loc ord _ av _ _ upd) _)) =
+    let writes : Bool = elim junk [
+      | some seen ↦ rmwModifies upd (Contents-read seen loc)
+      | none ↦ rmwMayWriteInMem m j loc ord av upd
+    ] in
+    cond writes loc []
+Thread-updates space _ _ _ (inKernel _ _ (ask (rmw a _) _)) =
+    Buffer-loc (Buffer-word32 a write) space
+Thread-updates _ _ _ _ _ = []
 
 -- Thread `j` has a pending Promise to a pin that does not yield, writes one that is not loose, or
 -- reads one that the kernel may be filling. An atomic update reads and writes, and may find `junk`
--- in such bytes.
+-- in such bytes (or any view-admissible timestamp in `s.mem` on read pins).
 unfoldable pub UserMachine-racesWith :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (junk : Contents)
     (x : Pin)
     → Bool
 UserMachine-racesWith K s j junk x =
-    let seen = cond (AccessKind-eqb x.buffer.kind write) junk (memView s j) in
+    let maybeJunk = cond (AccessKind-eqb x.buffer.kind write) (some junk) none in
     let sp = machineReach K (seenBy K s j) in
     let uses : AccessKind → Bool = λ kind. overlap x.loc (
-      Thread-updates sp seen (Threads-get s.threads j)
+      Thread-updates sp s.mem j maybeJunk (Threads-get s.threads j)
       ++ Thread-accesses sp (Threads-get s.threads j) kind) in
     (not (UserMachine-yields s x) && not (memAvoids s.mem (Agent-thread j) x.loc))
     || (not x.loose && uses write)
@@ -219,7 +251,7 @@ unfoldable pub UserMachine-contests :
 UserMachine-contests K s j a x =
     let t = Threads-get s.threads j in
     let writes =
-      Thread-updates (machineReach K (seenBy K s j)) (memView s j) t ++ Thread-pinnedForWrite t in
+      Thread-updates (machineReach K (seenBy K s j)) s.mem j none t ++ Thread-pinnedForWrite t in
     x.loose
     && contains ⦃d = ℕ_discrete⦄ x.loc a
     && (not (memAvoids s.mem (Agent-thread j) [ a ])
@@ -240,16 +272,18 @@ unfoldable pub Thread-contested : {I : Interface} {κ : Type 0} → Thread I κ 
 Thread-contested (inKernel pins _ _) = underLoose pins pins.contested
 Thread-contested _ = []
 
--- The input among these pins of thread `i`, with `junk` where others may be filling it.
+-- The input among these pins of thread `i` at timestamp view `ts`, with `junk` where others may be
+-- filling it.
 unfoldable pub UserMachine-input :
-    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (junk : Bytes) (pins : List Pin)
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (ts : PAddr → View) (junk : Bytes)
+    (pins : List Pin)
     → List Byte
-UserMachine-input s i junk pins =
+UserMachine-input s i ts junk pins =
     let filled =
       filterBool
         (λ x. contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite (setThread s i absent)) x.0)
         junk in
-    map (get (Contents-write (memView s i) filled))
+    map (get (Contents-write (memViewAt s.mem ts) filled))
       (flat_map (λ x. x.loc) (filterBool Pin-isLooseInput pins))
 
 -- The request whose reply the thread waits for, with contested bytes.

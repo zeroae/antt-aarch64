@@ -8,7 +8,7 @@ from AArch64.Base.Address use
     Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter,
     pageBytes
 from AArch64.Base.Bits use Bits, Byte, eqb as bits_eqb, ofNat, ofNat32
-from AArch64.Base.List use contains, filterBool
+from AArch64.Base.List use contains, filterBool, range
 from AArch64.Base.Table use const, get, ofFn, set
 from AArch64.Config.Choice use Choice
 from AArch64.Config.CpuModel use instruction as epInstruction
@@ -50,13 +50,14 @@ from AArch64User.Machine.KernelProg use
 from AArch64User.Machine.Pins use
     KernelReq-pinsAfter, KernelReq-viewsAfter, Thread-contest, Thread-contested, Thread-pinned,
     Thread-pinnedForWrite, UserMachine-Unknown, UserMachine-accepts, UserMachine-contests,
-    UserMachine-disturbed, UserMachine-holdsUnpinned, UserMachine-input, UserMachine-nonzero,
-    UserMachine-peek, UserMachine-pinnedForWrite
+    UserMachine-disturbed, UserMachine-input, UserMachine-nonzero, UserMachine-peek,
+    UserMachine-pinnedForWrite
 from AArch64User.Machine.UserConfig use UserConfig, UserMode, admitsSysReg
 from AArch64User.Machine.UserMachine use
     Agent-thread, CanStart, Pins, Pins-empty, Serves, Thread, Thread-born, Thread-entering,
-    Thread-isRunning, Threads-get, UserMachine, inKernel, loc as machineLoc, memContents, memView,
-    reach as machineReach, ready, running, seenBy, setThread, space as machineSpace
+    Thread-isRunning, Threads-get, UserMachine, ViewConsistent, inKernel, loc as machineLoc,
+    memContents, memViewAt, promEmpty, reach as machineReach, ready, running, seenBy, setThread,
+    space as machineSpace
 from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from native.Bool use leb as nat_leb, ltb as nat_ltb
 from native.Decide use ℕ_discrete
@@ -230,21 +231,22 @@ pub data UserAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I
       → UserAnswer h K s i r (Req.storeExcl bs ord av dv cv) (ok, pv) r m
   clearExcl : {m : Memory ℕ} (served : Serves h s i evClearExcl m)
       → UserAnswer h K s i r Req.clearExcl tt r m
-  -- Failing LSE RMW (`upd old ≡ none`); answer may vary in bytes pinned for writing.
+  -- Failing LSE RMW (`upd old ≡ none`); answer agrees with `old` outside `Unknown` bytes.
   rmwReadOnly :
       {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
       {upd : Loc-Value loc → Option (Loc-Value loc)} {old v : Loc-Value loc} {pv : View}
-      {m : Memory ℕ} (noUpd : upd old ≡ none)
-      (served : Serves h s i (evRmw loc ord rdd av dv cv old none pv) m)
-      (known : UserMachine-holdsUnpinned s (Loc-place loc v) ≡ true)
+      {m : Memory ℕ} (free : Loc) (anyFree : (a : PAddr) → Memᴰ a free → UserMachine-Unknown K s a)
+      (noUpd : upd old ≡ none) (served : Serves h s i (evRmw loc ord rdd av dv cv old none pv) m)
+      (agrees : bytesAgreeOutside free (Loc-place loc old) (Loc-place loc v) ≡ true)
       → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (v, pv) r m
-  -- Succeeding LSE RMW (`upd old ≡ some new`); answer may vary in bytes pinned for writing.
+  -- Succeeding LSE RMW (`upd old ≡ some new`); answer agrees with `old` outside `Unknown` bytes.
   rmwUpdate :
       {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
       {upd : Loc-Value loc → Option (Loc-Value loc)} {old new v : Loc-Value loc} {pv : View}
-      {m : Memory ℕ} (doesUpd : upd old ≡ some new)
+      {m : Memory ℕ} (free : Loc) (anyFree : (a : PAddr) → Memᴰ a free → UserMachine-Unknown K s a)
+      (doesUpd : upd old ≡ some new)
       (served : Serves h s i (evRmw loc ord rdd av dv cv old (some new) pv) m)
-      (known : UserMachine-holdsUnpinned s (Loc-place loc v) ≡ true)
+      (agrees : bytesAgreeOutside free (Loc-place loc old) (Loc-place loc v) ≡ true)
       → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (v, pv) r m
   barrier : {b : Barrier} {m : Memory ℕ} (served : Serves h s i (evBarrier b) m)
       → UserAnswer h K s i r (Req.barrier b) tt r m
@@ -421,7 +423,6 @@ userStepAnswer _ _ i (reqCacheOp op av) m actCacheOp =
     ]
 userStepAnswer h _ _ (platform (prReadSysReg sr)) m (actPlatform v) =
     cond (admitsSysReg h sr v) (some (v, m)) none
-userStepAnswer _ _ _ (platform _) m (actPlatform v) = some (v, m)
 userStepAnswer _ _ _ _ _ _ = none
 
 unfoldable pub userStepCert : {I : Interface} {κ : Type 0}
@@ -519,28 +520,30 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
           (KernelReq.getModify f)
           s.kernel none
           (record s { kernel = f s.kernel })
-  scanNonzero : {f : (ℕ → Bool) → κ → κ}
+  scanNonzero :
+      {f : (ℕ → Bool) → κ → κ} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
       → KernelAnswer h K s i
           (KernelReq.scanNonzero f)
           tt none
-          (record s { kernel = f (UserMachine-nonzero s i) s.kernel })
-  pinRead : {buffer : Buffer}
+          (record s { kernel = f (UserMachine-nonzero s ts) s.kernel })
+  pinRead : {buffer : Buffer} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
       → KernelAnswer h K s i
           (KernelReq.pinRead buffer)
-          (map (get (memView s i)) (machineLoc K s buffer))
+          (map (get (memViewAt s.mem ts)) (machineLoc K s buffer))
           none s
   pin : {buffer : Buffer} → KernelAnswer h K s i (KernelReq.pin buffer) tt none s
-  pinLoose : {buffer : Buffer} (junk : Bytes)
+  pinLoose :
+      {buffer : Buffer} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts) (junk : Bytes)
       → KernelAnswer h K s i
           (KernelReq.pinLoose buffer)
-          (UserMachine-input s i junk
+          (UserMachine-input s i ts junk
             [ record { buffer = buffer; loc = machineLoc K s buffer; loose = true } ])
           none s
   unpin : {kept : Buffer → Bool} → KernelAnswer h K s i (KernelReq.unpin kept) tt none s
-  peek : {buffer : Buffer}
+  peek : {buffer : Buffer} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
       → KernelAnswer h K s i
           (KernelReq.peek buffer)
-          (UserMachine-peek K s i buffer, s.kernel)
+          (UserMachine-peek K s ts buffer, s.kernel)
           none s
   load :
       {a : U64} {f : Bits 32 → κ → κ} {val : Loc-Value (machineLoc K s (Buffer-word32 a read))}
@@ -673,7 +676,7 @@ unfoldable pub UserMachine-copyingTo :
 UserMachine-copyingTo s i loc whole parts =
     let held = Thread-pinnedForWrite (Threads-get s.threads i) in
     all (Bytes-loc whole ++ Bytes-loc parts) λ a.
-      let old = get (memView s i) a in
+      let old = get (memContents s.mem) a in
       contains ⦃d = ℕ_discrete⦄ held a
       && contains ⦃d = ℕ_discrete⦄ loc a
       && (bits_eqb (byteValueAfter a old parts) (byteValueAfter a old whole)
@@ -697,8 +700,10 @@ pub data KernelStep {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I
             kernel = (last s.kernel).state;
             mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
           })
+  -- Terminating the process group requires every live thread to have empty pending Promises.
   endAll :
       {last : κ → ThreadEnd I κ} {status : I.Status} (over : (last s.kernel).status ≡ some status)
+      (clean : all (range (length s.threads)) (λ j. promEmpty s.mem j) ≡ true)
       → KernelStep h K s i pins views
           (kExit (KernelExit.thread last))
           (optMap (notice i) (last s.kernel).notice)
@@ -738,6 +743,8 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
   user :
       {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
       (now : Threads-get s.threads i ≡ old) (st : UserStep isa h K (seenBy K s i) i old l new m)
+      (cert : List CertAction)
+      (certified : UserCertify isa h (machineSpace K (seenBy K s i)) i new m cert)
       → Step isa h K s l (record (setThread s i new) { mem = m })
   kernel :
       {i : ℕ} {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
@@ -770,14 +777,18 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
       → Step isa h K s
           (background, none)
           (setThread s i (Thread-contest [ a ] (Threads-get s.threads i)))
-  -- The world hears what the call now finds, any number of times.
-  reread : {q : I.Request} (i : ℕ) (junk : Bytes) (disturbed : UserMachine-disturbed s i ≡ some q)
+  -- The world hears what the call now finds at a view-consistent timestamp map, any number of
+  -- times.
+  reread :
+      {q : I.Request} (i : ℕ) (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
+      (junk : Bytes) (disturbed : UserMachine-disturbed s i ≡ some q)
       → Step isa h K s
           (background,
             some (
               request i (
                 I.changed q (
-                  UserMachine-input s i junk (reverse (Thread-pinned (Threads-get s.threads i)))))))
+                  UserMachine-input s i ts junk
+                    (reverse (Thread-pinned (Threads-get s.threads i)))))))
           s
   -- Asynchronous certified `UMPromising` Promise step: appends write to log and requires a
   -- constructive `List CertAction` Certification witness reaching `(local (processor i)).prom ≡ []`.

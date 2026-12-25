@@ -110,21 +110,23 @@ demandMovable p x = demand (MmState-movable x p)
 unfoldable pub resizeAnonymous :
     (A : Allocator) (cause : SyscallArgs) (room : Option PageRange) (p stay : PageRange) → M U64
 resizeAnonymous A cause room p stay =
-    getMm >>= demandMovable p >> allocateIn A cause p stay room (movePages p) >>= elim [
-      | granted x q ↦
-          demandMovable p x
-          >> when (not (nat_eqb q.first p.first) || ltb q.count p.count) drainSpace
-          >> pure (PR.address q)
+    getMm
+    >>= demandMovable p
+    >> when (optIsSome room || ltb stay.count p.count) drainSpace
+    >> allocateIn A cause p stay room (movePages p)
+    >>= elim [
+      | granted x q ↦ demandMovable p x >> pure (PR.address q)
       | refused _ error ↦ failRefused ENOMEM remapErrors error
     ]
 
 -- Linux may let go of the files at the target first. A failure may come half way, but `p` stays if
--- it was to grow, as only one mapping can.
+-- it was to grow, as only one mapping can. Drains Promises/`xclb` before restricting/moving pages.
 unfoldable pub moveFixed :
     (A : Allocator) (cause : SyscallArgs) (keeps : Bool) (p q : PageRange) → M U64
 moveFixed A cause keeps p q =
     failIf (not (PR.disjoint p q) || (keeps && not (nat_eqb p.count q.count))) EINVAL
     >> spareVdso q
+    >> drainSpace
     >> getModifyMm (restrictProt q PROT_NONE)
     >>= λ old. demandMovable p old >> chance Chance.targetFirst >>= λ tf.
         let first = tf && not (MmState-sealedIn old q) in
@@ -136,19 +138,18 @@ moveFixed A cause keeps p q =
         >>= elim [
           | granted x _ ↦
               demandMovable p x
-              >> drainSpace
               >> when keeps (modifyMm (setPageState p [ inTransition ] normal))
               >> pure (PR.address q)
           | refused _ error ↦
               let gone = cond first q nowhere in
-              getModifyMm (λ y. liftStack (PR.contains gone) (
-                unmap gone (
-                  cond (ltb p.count q.count) (restoreProt q old y)
-                    let z = unmap p y in record z { maybeMapped = p ∷ q ∷ y.maybeMapped })))
+              drainSpace
+              >> getModifyMm (λ y. liftStack (PR.contains gone) (
+                  unmap gone (
+                    cond (ltb p.count q.count) (restoreProt q old y)
+                      let z = unmap p y in record z { maybeMapped = p ∷ q ∷ y.maybeMapped })))
               >>= λ x.
-                  drainSpace
-                  >> when first (releaseFileMaps x q)
-                  >> when (not first) (unmapPrefix q >> drainSpace)
+                  when first (releaseFileMaps x q)
+                  >> when (not first) (drainSpace >> unmapPrefix q)
                   >> failRefused ENOMEM remapErrors error
         ]
 
@@ -158,11 +159,11 @@ moveAndKeep A cause p hint room =
     failIf (not (nat_eqb p.count hint.count) || not (PR.disjoint p hint)) EINVAL
     >> getMm
     >>= demandMovable p
+    >> drainSpace
     >> allocateIn A cause nowhere hint (some room) (moveContents p)
     >>= elim [
       | granted x q ↦
           demandMovable p x
-          >> drainSpace
           >> modifyMm (setPageState p [ inTransition ] normal)
           >> pure (PR.address q)
       | refused _ error ↦ failRefused ENOMEM remapErrors error
@@ -171,8 +172,8 @@ moveAndKeep A cause p hint room =
 unfoldable pub shrinkFile : (A : Allocator) (cause : SyscallArgs) (stay tail : PageRange) → M U64
 shrinkFile A cause stay tail =
     spareVdso tail
-    >> grantOrFail A (AllocRequest.unmap cause tail) ENOMEM remapErrors (unmap tail)
     >> drainSpace
+    >> grantOrFail A (AllocRequest.unmap cause tail) ENOMEM remapErrors (unmap tail)
     >> pure (PR.address stay)
 
 -- What is gained is a new mapping, which goes on from the one at the last page.
@@ -186,17 +187,14 @@ growFile A cause room p stay =
       demand (MmState-wholeFiles y p && MmState-stillMaps y v last && get y.rightsExact last) in
     whole x
     >> notify (growing v.number (PR.address p) (inBytes p.count) gained)
+    >> when (optIsSome room) drainSpace
     >> allocateIn A cause p stay room (moveFiles p)
     >>= elim [
-      | granted y q ↦
-          whole y
-          >> when (not (nat_eqb q.first p.first)) drainSpace
-          >> orUnmodelled (get y.pages last)
-          >>= λ lastPage.
-              let prot = UserPage-rights lastPage in
-              populateFromFile (inBytes (q.first + p.count)) gained prot v.file
-                (inBytes (FM.filePage v (last + 1))) v.shared false false
-              >> pure (PR.address q)
+      | granted y q ↦ whole y >> orUnmodelled (get y.pages last) >>= λ lastPage.
+          let prot = UserPage-rights lastPage in
+          populateFromFile (inBytes (q.first + p.count)) gained prot v.file
+            (inBytes (FM.filePage v (last + 1))) v.shared false false
+          >> pure (PR.address q)
       | refused _ error ↦ notify (mapped none) >> failRefused ENOMEM remapErrors error
     ]
 
