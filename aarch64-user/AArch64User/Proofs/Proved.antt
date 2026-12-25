@@ -21,7 +21,8 @@ from AArch64.Machine.Step use
 from AArch64.Proofs.Unfold.Mem use mem
 from AArch64.State.Exception use svc as excSvc, trappedWfx, unknown as excUnknown
 from AArch64.State.RegFile use
-    GprMap-get, GprMap-set, View, x0, x1, x19, x2, x3, x4, x5, x8, zeroView
+    GprMap-get, GprMap-set, VecMap-get, VecMap-set, View, v0, v15, v31, x0, x1, x19, x2, x29, x3,
+    x30, x4, x5, x8, zeroView
 from AArch64.State.Regs use RegViews, Regs, UserRegs, initRegs, zeroUserRegs, zeroViews
 from AArch64.State.Translation use
     Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, normal, ok, permission,
@@ -33,6 +34,7 @@ use AArch64User.Abi.ElfNumbers as ElfNum
 use AArch64User.Abi.Errno as Errno
 use AArch64User.Abi.Flags as Flags
 use AArch64User.Abi.Limits as Limits
+use AArch64User.Abi.Sigframe as Sigframe
 use AArch64User.Abi.Signal as Sig
 use AArch64User.Abi.Sysno as Sysno
 use AArch64User.Abi.Vdso as Vdso
@@ -53,25 +55,30 @@ use AArch64User.Linux.Mm.PageRange as MmPR
 use AArch64User.Linux.Mm.Pages as MmPages
 use AArch64User.Linux.Mm.Remapping as MmRemap
 use AArch64User.Linux.Monad as Monad
+use AArch64User.Linux.Return as Return
 use AArch64User.Linux.Seccomp as Seccomp
 use AArch64User.Linux.Settings as Settings
+use AArch64User.Linux.Signal.Frame as SigFrame
+use AArch64User.Linux.Signal.Pending as SigPending
 use AArch64User.Linux.State as LinuxState
+use AArch64User.Linux.Syscalls as Syscalls
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate, translateByte
 from AArch64User.Machine.Entry use svcContext, svcViews
 from AArch64User.Machine.Interface use Interface
 from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
 from AArch64User.Machine.KernelProg use
-    KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode, ret,
-    store
+    KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode,
+    resetViews as reqResetViews, ret, store
 from AArch64User.Machine.Pins use KernelReq-viewsAfter, Thread-updates, UserMachine-contests
 from AArch64User.Machine.Step use
     Activity, KernelAnswer, KernelStep, NoDanglingPromises, Step, UserAnswer, UserCertify, UserStep,
     act as stepAct, appendImmediateWrite, applyCopyOut, bytesAgreeOutside, copyOut,
     drain as ansDrain, drainMem, drainOther as ansDrainOther, flushCode as ansFlushCode,
-    flushCodeMem, interrupt as stepInterrupt, promise as stepUserPromise, resume as kResume,
-    rmwReadOnly, rmwUpdate, signal as stepSignal, start as userStart, svc as stepSvc,
-    userCertifyOfRun, userCertifyPrefix, userStepAnswer, wfe as stepWfe
+    flushCodeMem, interrupt as stepInterrupt, promise as stepUserPromise,
+    resetViews as ansResetViews, resume as kResume, rmwReadOnly, rmwUpdate, signal as stepSignal,
+    start as userStart, svc as stepSvc, userCertifyOfRun, userCertifyPrefix, userStepAnswer,
+    wfe as stepWfe
 from AArch64User.Machine.UserConfig use
     UserConfig, UserMode, Valid as UserConfig-Valid, admitsSysReg
 from AArch64User.Machine.UserMachine use
@@ -1012,7 +1019,7 @@ defaultChoiceAnswer (LinuxIface.KernelChoice.growth _) = []
 defaultChoiceAnswer LinuxIface.KernelChoice.uid = 0 # 32
 defaultChoiceAnswer (LinuxIface.KernelChoice.faultCode _) = 0 # 64
 defaultChoiceAnswer (LinuxIface.KernelChoice.bits w) = AArch64.Base.Bits.zeroBits w
-defaultChoiceAnswer (LinuxIface.KernelChoice.bytes _) = []
+defaultChoiceAnswer (LinuxIface.KernelChoice.bytes n) = native.List.replicate n (0 # 8)
 
 pub runMmProg : {α : Type 0}
     → ℕ
@@ -1517,6 +1524,7 @@ runKernelProg (suc fuel) st mem sent (ask q k) =
             | KernelReq.drain ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
             | KernelReq.drainOther _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
             | KernelReq.flushCode _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
             | KernelReq.notify _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
             | KernelReq.send req g ↦
                 λ cont. runKernelProg fuel (g st) mem (sent ++ [ req ]) (cont tt)
@@ -3121,6 +3129,698 @@ pub seccomp_x0_errno_guard_check :
 unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
     bpfInsn mockWorldReply runKernelProg defaultChoiceAnswer
 seccomp_x0_errno_guard_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #79: AArch64 rt_sigframe ABI, KernelReq.resetViews, signal delivery/syscalls,
+-- and full Return ERESTART* syscall restart
+-- ---------------------------------------------------------------------------
+
+-- Baseline AArch64 Linux 6.18 `rt_sigframe` offsets, sizes, and magic constants check.
+pub sigframe_abi_check :
+    (eqb Sigframe.info 0
+      && eqb Sigframe.infoSize 128
+      && eqb Sigframe.uc 128
+      && eqb Sigframe.ucontextSize 4560
+      && eqb Sigframe.ucFlags 128
+      && eqb Sigframe.link 136
+      && eqb Sigframe.stack 144
+      && eqb Sigframe.sigmask 168
+      && eqb Sigframe.mcontext 304
+      && eqb Sigframe.sigcontextSize 4384
+      && eqb Sigframe.faultAddress 304
+      && eqb Sigframe.regs 312
+      && eqb Sigframe.sp 560
+      && eqb Sigframe.pc 568
+      && eqb Sigframe.pstate 576
+      && eqb Sigframe.reserved 592
+      && eqb Sigframe.reservedSize 4096
+      && eqb Sigframe.rtSigframeSize 4688
+      && eqb Sigframe.frameRecord 4688
+      && eqb Sigframe.frameRecordSize 16
+      && eqb Sigframe.sigframeBytes 4704
+      && bits_eqb Sigframe.redZone (0 # 64)
+      && eqb Sigframe.fpsimdSize 528
+      && eqb Sigframe.fpsimdFpsr 8
+      && eqb Sigframe.fpsimdFpcr 12
+      && eqb Sigframe.fpsimdVregs 16
+      && eqb Sigframe.esrSize 16
+      && eqb Sigframe.esrValue 8
+      && eqb Sigframe.terminatorSize 16
+      && bits_eqb Sig.MINSIGSTKSZ (5120 # 64)
+      && bits_eqb Sig.FPSIMD_MAGIC (0x46508001 # 32)
+      && bits_eqb Sig.ESR_MAGIC (0x45535201 # 32))
+    ≡ true
+unfolding all
+sigframe_abi_check = refl
+
+-- Machine-level `KernelReq.resetViews`: zeroes `RegViews` via `KernelReq-viewsAfter`, uses zero
+-- buffer ranges, and transitions `KernelStep.answer KernelAnswer.resetViews` with zero memory or
+-- kernel-state side effects (preserving empty Promises and cleared `xclb`).
+pub kernel_reset_views_check :
+    let vDirty : RegViews = record zeroViews {
+      flags = 3;
+      pc = 5;
+      sp = 7;
+      gpr = GprMap-set zeroViews.gpr x1 11;
+      vec = VecMap-set zeroViews.vec v0 13;
+      fpcr = 17;
+      fpsr = 19;
+    } in
+    let m0 = Memory-init (const (0 # 8)) in
+    let prog = ask reqResetViews λ _. ret zeroUserRegs in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ inKernel Pins-empty vDirty prog ];
+      kernel = false;
+      mem = m0;
+      status = none;
+    } in
+    (KernelReq-viewsAfter {I = testInterface} {κ = Bool} vDirty reqResetViews ≡ zeroViews)
+    × (AArch64User.Machine.KernelProg.KernelReq-ranges {I = testInterface} {κ = Bool} reqResetViews
+        ≡ [])
+    × KernelAnswer sampleConfig48 testKernel s0 0 reqResetViews tt none s0
+    × KernelStep sampleConfig48 testKernel s0 0 Pins-empty vDirty prog none
+        (setThread s0 0 (inKernel Pins-empty zeroViews (ret zeroUserRegs)))
+unfolding all sampleConfig48 testSpace testInterface testKernel
+kernel_reset_views_check = (refl, refl, ansResetViews, KernelStep.answer ansResetViews)
+
+-- Slice-backed byte memory for fast O(1) 4704-byte `rt_sigframe` reads/writes in `refl` checks.
+pub data SigOutcome (α : Type 0) : Type 0 where
+  sigOk : (val : α) (st : LinuxState.State) (views : RegViews) (bufs : List (ℕ × List Byte))
+      → SigOutcome α
+  sigExited : (status : Option LinuxIface.ExitStatus) (st : LinuxState.State) → SigOutcome α
+  sigUnmod : SigOutcome α
+  sigStuck : SigOutcome α
+
+pub readSlice : List (ℕ × List Byte) → ℕ → ℕ → Option (List Byte)
+readSlice [] _ _ = none
+readSlice ((base, bs) ∷ rest) addr sz =
+    cond (leb base addr && leb (addr + sz) (base + length bs))
+      (some (native.List.take sz (native.List.drop (addr - base) bs))) (readSlice rest addr sz)
+
+pub readSliceOrZero : List (ℕ × List Byte) → ℕ → ℕ → List Byte
+readSliceOrZero bufs addr sz = elim (readSlice bufs addr sz) [
+  | some bs ↦ bs
+  | none ↦ native.List.replicate sz (0 # 8)
+]
+
+-- View-tracking runner over `KernelProg`: updates `views` via `KernelReq-viewsAfter`, records
+-- every `store` slice at its exact virtual address, and checks `pinRead` against exact slices.
+pub runSigProg : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runSigProg zero _ _ _ _ = SigOutcome.sigStuck
+runSigProg (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runSigProg (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runSigProg (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runSigProg (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runSigProg {α = α} (suc fuel) st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦
+                λ cont. runSigProg fuel st views' bufs (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont. runSigProg fuel (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runSigProg fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦
+                λ cont. runSigProg fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runSigProg fuel st views' bufs (cont tt)) SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
+-- Sample state with 3 RW pages at `0x200000..0x202FFF` (pages 512..514) and vDSO
+-- `__kernel_rt_sigreturn` mapped at `0x7FFF0800`.
+pub sampleSigState : LinuxState.State
+sampleSigState =
+    let rwPage : ℕ → LinuxState.UserPage = λ f. record {
+      frame = f;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let base = sampleKernelState in
+    let pages1 = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 513 (some (rwPage 513)) in
+    let pages2 = set ⦃d = ℕ_discrete⦄ pages1 514 (some (rwPage 514)) in
+    let re1 = set ⦃d = ℕ_discrete⦄ base.mm.vm.rightsExact 513 true in
+    let re2 = set ⦃d = ℕ_discrete⦄ re1 514 true in
+    record base {
+      mm = record base.mm { vm = record base.mm.vm { pages = pages2; rightsExact = re2 } };
+      vdsoMap = record base.vdsoMap {
+        vdsoEntries = [ (0x7FFF0800 # 64, Sysno.Sysno.rt_sigreturn) ];
+      };
+    }
+
+-- End-to-end `setupSigframe` -> `rt_sigreturn` (`Kernel.dispatch` -> `sigreturn` ->
+-- `restoreSigframe`) round-trip check:
+-- 1. 0-byte red zone + 16-byte alignment down from unaligned `sp = 0x202F08` -> `0x201CA0`.
+-- 2. Unset `SA_RESTORER` defaults `x30` to vDSO `__kernel_rt_sigreturn` (`0x7FFF0800`).
+-- 3. `x29` points to 16-byte `{fp, lr}` frame record at `frame + 4688`.
+-- 4. `fpsimd_context` (`FPSIMD_MAGIC`, `v0..v31`, `fpcr`, `fpsr`) and `esr_context` (`ESR_MAGIC`)
+--    are serialized directly in `__reserved` followed by `{0, 0}` terminator.
+-- 5. `KernelReq.resetViews` zeroes dirty `RegViews` on both `setupSigframe` and `restoreSigframe`.
+-- 6. `rt_sigreturn` reads directly at `sp` (NOT `sp - 8`) and restores every register (`flags`,
+--    `pc`, `sp`, `x0..x30`, `v0..v31`, `fpcr`, `fpsr`) while preserving `tpidr_el0`, and rejects
+--    corrupted non-EL0t `pstate` or non-user `pc`.
+pub sigframe_roundtrip_and_vdso_restorer_check :
+    let vDirty : RegViews = record zeroViews {
+      flags = 9;
+      pc = 11;
+      sp = 13;
+      gpr = GprMap-set zeroViews.gpr x0 21;
+      vec = VecMap-set zeroViews.vec v15 31;
+      fpcr = 41;
+      fpsr = 43;
+    } in
+    let origGpr =
+      GprMap-set
+        (GprMap-set
+          (GprMap-set
+            (GprMap-set
+              (GprMap-set
+                (GprMap-set zeroUserRegs.gpr x0 (0x1122334455667788 # 64))
+                x1
+                (0x99AABBCCDDEEFF00 # 64))
+              x8
+              (0x42 # 64))
+            x19
+            (0xCAFEBABE12345678 # 64))
+          x29
+          (0x202F80 # 64))
+        x30
+        (0x401000 # 64) in
+    let origVec =
+      VecMap-set
+        (VecMap-set
+          (VecMap-set zeroUserRegs.vec v0 (0x0102030405060708090A0B0C0D0E0F10 # 128))
+          v15
+          (0x112233445566778899AABBCCDDEEFF00 # 128))
+        v31
+        (0xFEDCBA98765432100123456789ABCDEF # 128) in
+    let uOrig : UserRegs = record zeroUserRegs {
+      flags = record { n = true; z = false; c = true; v = false };
+      pc = 0x401234 # 64;
+      sp = 0x202F08 # 64;
+      gpr = origGpr;
+      vec = origVec;
+      fpcr = 0x03C00000 # 64;
+      fpsr = 0x0000001F # 64;
+      tpidr_el0 = 0xDEADBEEF12345678 # 64;
+    } in
+    let act : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = Sig.SA_SIGINFO;
+      restorer = 0 # 64;
+      mask = SigPending.sigset [ 10 ];
+    } in
+    let info : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = Sig.SIGSEGV;
+      code = some Sig.SEGV_MAPERR;
+      fields = AArch64.Base.Bits.zext 256 (0x404040 # 64);
+      queued = none;
+    } in
+    let trap : SigFrame.FaultFrame = record {
+      faultAddress = 0x404040 # 64;
+      esr = some (0x92000006 # 64);
+    } in
+    let st0 =
+      LinuxState.updateTask 0
+        (λ t. record t {
+          blocked = SigPending.sigset [ 12 ];
+          altStack = record { base = 0x300000 # 64; flags = 0 # 32; size = 8192 # 64 };
+        })
+        sampleSigState in
+    let expectedFrame : ℕ = 0x201CA0 in
+    elim (runSigProg 30 st0 vDirty [] (SigFrame.setupSigframe 0 act info trap uOrig)) [
+      | SigOutcome.sigOk uH st1 v1 bufs1 ↦
+          let frameBytes = readSliceOrZero bufs1 expectedFrame Sigframe.sigframeBytes in
+          let setupOk : Bool =
+            bits_eqb uH.sp (ofNat64 expectedFrame)
+            && bits_eqb uH.pc (0x402000 # 64)
+            && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGSEGV)
+            && bits_eqb (GprMap-get uH.gpr x1) (ofNat64 expectedFrame)
+            && bits_eqb (GprMap-get uH.gpr x2) (ofNat64 (expectedFrame + 128))
+            && bits_eqb (GprMap-get uH.gpr x29) (ofNat64 (expectedFrame + 4688))
+            && bits_eqb (GprMap-get uH.gpr x30) (0x7FFF0800 # 64)
+            && AArch64.State.Flags.Flags-eqb uH.flags AArch64.State.Flags.zeroFlags
+            -- `KernelReq.resetViews` zeroed all Dependency Views
+            && eqb v1.flags 0
+            && eqb v1.pc 0
+            && eqb v1.sp 0
+            && eqb (GprMap-get v1.gpr x0) 0
+            && eqb (VecMap-get v1.vec v15) 0
+            -- Frame layout spot checks: `siginfo`, `fault_address`, `FPSIMD_MAGIC`, `ESR_MAGIC`, `{0,0}`, `{fp,lr}`
+            && eqb
+                (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 frameBytes)))
+                Sig.SIGSEGV
+            && bits_eqb (Monad.u64At frameBytes Sigframe.faultAddress) (0x404040 # 64)
+            && bits_eqb
+                (AArch64.Base.Bits.ofBytes 32
+                  (native.List.take 4 (native.List.drop Sigframe.reserved frameBytes)))
+                Sig.FPSIMD_MAGIC
+            && bits_eqb
+                (AArch64.Base.Bits.ofBytes 32
+                  (native.List.take 4 (native.List.drop (Sigframe.reserved + 528) frameBytes)))
+                Sig.ESR_MAGIC
+            && bits_eqb (Monad.u64At frameBytes (Sigframe.reserved + 536)) (0x92000006 # 64)
+            && bits_eqb (Monad.u64At frameBytes (Sigframe.reserved + 544)) (0 # 64)
+            && bits_eqb (Monad.u64At frameBytes Sigframe.frameRecord) (0x202F80 # 64)
+            && bits_eqb (Monad.u64At frameBytes (Sigframe.frameRecord + 8)) (0x401234 # 64) in
+          -- Clobber all handler registers except `sp = expectedFrame` & `tpidr_el0`; invoke `rt_sigreturn` (139).
+          let uRetCall : UserRegs = record zeroUserRegs {
+            sp = ofNat64 expectedFrame;
+            pc = 0x7FFF0808 # 64;
+            gpr = GprMap-set zeroUserRegs.gpr x8 (ofNat64 (Sysno.number Sysno.Sysno.rt_sigreturn));
+            tpidr_el0 = uOrig.tpidr_el0;
+          } in
+          -- Verify `rt_sigreturn` reads directly at `sp` (exact buffer at `expectedFrame`, NOT `sp - 8`)
+          let retOk : Bool =
+            elim (runSigProg 30 st1 vDirty bufs1
+              (LinuxKernel.dispatch MmAlloc.any LinuxState.Scope-alone 0 uRetCall)) [
+                | SigOutcome.sigOk uBack st2 v2 _ ↦
+                    AArch64.State.Flags.Flags-eqb uBack.flags uOrig.flags
+                    && bits_eqb uBack.pc uOrig.pc
+                    && bits_eqb uBack.sp uOrig.sp
+                    && bits_eqb (GprMap-get uBack.gpr x0) (GprMap-get uOrig.gpr x0)
+                    && bits_eqb (GprMap-get uBack.gpr x1) (GprMap-get uOrig.gpr x1)
+                    && bits_eqb (GprMap-get uBack.gpr x8) (GprMap-get uOrig.gpr x8)
+                    && bits_eqb (GprMap-get uBack.gpr x19) (GprMap-get uOrig.gpr x19)
+                    && bits_eqb (GprMap-get uBack.gpr x29) (GprMap-get uOrig.gpr x29)
+                    && bits_eqb (GprMap-get uBack.gpr x30) (GprMap-get uOrig.gpr x30)
+                    && bits_eqb (VecMap-get uBack.vec v0) (VecMap-get uOrig.vec v0)
+                    && bits_eqb (VecMap-get uBack.vec v15) (VecMap-get uOrig.vec v15)
+                    && bits_eqb (VecMap-get uBack.vec v31) (VecMap-get uOrig.vec v31)
+                    && bits_eqb uBack.fpcr uOrig.fpcr
+                    && bits_eqb uBack.fpsr uOrig.fpsr
+                    && bits_eqb uBack.tpidr_el0 uOrig.tpidr_el0
+                    && bits_eqb (LinuxState.task st2 0).blocked (SigPending.sigset [ 12 ])
+                    && bits_eqb (LinuxState.task st2 0).altStack.size (8192 # 64)
+                    && eqb v2.flags 0
+                    && eqb v2.pc 0
+                    && eqb v2.sp 0
+                    && eqb (GprMap-get v2.gpr x0) 0
+                    && eqb (VecMap-get v2.vec v15) 0
+                    && elim (LinuxState.task st2 0).restartBlock [
+                      | LinuxState.Restart.interrupted ↦ true
+                      | _ ↦ false
+                    ]
+                | _ ↦ false
+              ] in
+          -- Verify `restoreSigframe` rejects corrupted non-EL0t `pstate` (EL1t = 0x4)
+          let badPstateBuf =
+            SigFrame.overlay frameBytes [ (Sigframe.pstate, toBytes (0x4 # 64)) ] in
+          let badPstateUnmod : Bool =
+            elim (runSigProg 30 st1 vDirty
+              [ (expectedFrame, badPstateBuf) ]
+              (SigFrame.restoreSigframe 0 uRetCall)) [ SigOutcome.sigUnmod ↦ true | _ ↦ false ] in
+          -- Verify `restoreSigframe` rejects non-user `pc` (`0xFFFF000000000000`)
+          let badPcBuf =
+            SigFrame.overlay frameBytes [ (Sigframe.pc, toBytes (0xFFFF000000000000 # 64)) ] in
+          let badPcUnmod : Bool =
+            elim (runSigProg 30 st1 vDirty
+              [ (expectedFrame, badPcBuf) ]
+              (SigFrame.restoreSigframe 0 uRetCall)) [ SigOutcome.sigUnmod ↦ true | _ ↦ false ] in
+          -- Verify reading at `sp + 8` misses the frame (no x86 `sp - 8` adjustment)
+          let spPlus8Unmod : Bool =
+            elim (runSigProg 30 st1 vDirty bufs1
+              (SigFrame.restoreSigframe 0 (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
+                | SigOutcome.sigUnmod ↦ true
+                | _ ↦ false
+              ] in
+          setupOk && retOk && badPstateUnmod && badPcUnmod && spPlus8Unmod
+      | _ ↦ false
+    ]
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
+    defaultChoiceAnswer
+sigframe_roundtrip_and_vdso_restorer_check = refl
+
+-- `findsRoom` policy: unset `SA_RESTORER` succeeds when vDSO `__kernel_rt_sigreturn` is mapped,
+-- fails when neither `SA_RESTORER` nor vDSO `__kernel_rt_sigreturn` is present, and explicit
+-- `SA_RESTORER` succeeds even without vDSO.
+pub finds_room_restorer_policy_check :
+    let stWithVdso = sampleSigState in
+    let stNoVdso = record sampleSigState {
+      vdsoMap = record sampleSigState.vdsoMap { vdsoEntries = [] };
+    } in
+    let actNoRestorer : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = 0 # 64;
+      restorer = 0 # 64;
+      mask = 0 # 64;
+    } in
+    let actWithRestorer : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = Sig.SA_RESTORER;
+      restorer = 0x403000 # 64;
+      mask = 0 # 64;
+    } in
+    let spOk : AArch64.Base.Bits.Bits 64 = 0x202F00 # 64 in
+    let spBad : AArch64.Base.Bits.Bits 64 = 0x500000 # 64 in
+    let check : LinuxState.State → LinuxState.Sigaction → AArch64.Base.Bits.Bits 64 → Bool → Bool =
+      λ st a sp expect. elim (runSigProg 20 st zeroViews [] (SigFrame.findsRoom 0 a sp)) [
+        | SigOutcome.sigOk b _ _ _ ↦ std.Bool.beq b expect
+        | _ ↦ false
+      ] in
+    (check stWithVdso actNoRestorer spOk true
+      && check stNoVdso actNoRestorer spOk false
+      && check stNoVdso actWithRestorer spOk true
+      && check stWithVdso actNoRestorer spBad false)
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
+    defaultChoiceAnswer
+finds_room_restorer_policy_check = refl
+
+-- `Return` `ERESTART*` syscall restart (`pc -= 4`, `x0 := orig_x0`, `x8 := 128` only on
+-- `ERESTART_RESTARTBLOCK`, `timedWait = [nanosleep, futex, clock_nanosleep]`), `restartSyscall`
+-- `x3` futex timeout validation, and job-control `SIGSTOP`/`SIGCONT`.
+pub return_erestart_and_stop_check :
+    let uFutex =
+      record (mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ 0x200100 # 64, 0 # 64, 1 # 64, 0x200200 # 64 ]) {
+          pc = 0x400104 # 64;
+          sp = 0x202F00 # 64;
+        } in
+    let uNano = mkSvcRegs (Sysno.number Sysno.Sysno.nanosleep) [ 0x200200 # 64 ] in
+    let uClkNano = mkSvcRegs (Sysno.number Sysno.Sysno.clock_nanosleep) [ 0 # 64 ] in
+    let uPpoll = mkSvcRegs (Sysno.number Sysno.Sysno.ppoll) [ 0 # 64 ] in
+    let uRead = mkSvcRegs (Sysno.number Sysno.Sysno.read) [ 0 # 64 ] in
+    let timedOk : Bool =
+      Return.timedWait uFutex
+      && Return.timedWait uNano
+      && Return.timedWait uClkNano
+      && not (Return.timedWait uPpoll)
+      && not (Return.timedWait uRead) in
+    -- 1. `ERESTART_RESTARTBLOCK` on `futex` with no pending signal -> rewinds `pc -= 4`, restores
+    --    `x0 = orig_x0 (0x200100)`, sets `x8 = 128` (`restart_syscall`), saves `Restart.again`.
+    let stPend = LinuxState.updateTask 0 (λ t. record t { sigpending = true }) sampleSigState in
+    let rbOk : Bool =
+      elim (runSigProg 40 stPend zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTART_RESTARTBLOCK))) [
+          | SigOutcome.sigOk u' st' _ _ ↦
+              bits_eqb u'.pc (0x400100 # 64)
+              && bits_eqb (GprMap-get u'.gpr x0) (0x200100 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) 128
+              && bits_eqb (LinuxState.task st' 0).origX0 (0x200100 # 64)
+              && elim (LinuxState.task st' 0).restartBlock [
+                | LinuxState.Restart.again nr _ ↦ eqb (toNat nr) (Sysno.number Sysno.Sysno.futex)
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ] in
+    -- 2. `ERESTARTSYS` with handler + `SA_RESTART`: saved `pc = 0x400100`, `x0 = orig_x0`, `x8` kept.
+    --    `ERESTARTSYS` with handler WITHOUT `SA_RESTART`: saved `pc = 0x400104`, `x0 = -EINTR`.
+    let sigUsr1 : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let mkHandlerState : AArch64.Base.Bits.Bits 64 → LinuxState.State = λ flags.
+      let act : LinuxState.Sigaction = record {
+        handler = 0x402000 # 64;
+        flags = flags;
+        restorer = 0 # 64;
+        mask = 0 # 64;
+      } in
+      let st1 = record stPend {
+        current = record stPend.current {
+          signals = record stPend.current.signals {
+            actions = set ⦃d = ℕ_discrete⦄ stPend.current.signals.actions 10 act;
+            pending = [ sigUsr1 ];
+          };
+        };
+      } in
+      st1 in
+    let sysRestartOk : Bool =
+      elim (runSigProg 60
+        (mkHandlerState Sig.SA_RESTART)
+        zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTARTSYS))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402000 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.pc) (0x400100 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.regs) (0x200100 # 64)
+              && eqb (toNat (Monad.u64At fb (Sigframe.regs + 64))) (Sysno.number Sysno.Sysno.futex)
+          | _ ↦ false
+        ] in
+    let sysEintrOk : Bool =
+      elim (runSigProg 60
+        (mkHandlerState (0 # 64))
+        zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTARTSYS))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402000 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.pc) (0x400104 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.regs) (Monad.negErrno Errno.EINTR)
+          | _ ↦ false
+        ] in
+    -- 3. `ERESTARTNOINTR` with handler WITHOUT `SA_RESTART`: still rewinds `pc -= 4`, `x0 = orig_x0`.
+    let nointrOk : Bool =
+      elim (runSigProg 60
+        (mkHandlerState (0 # 64))
+        zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTARTNOINTR))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb (Monad.u64At fb Sigframe.pc) (0x400100 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.regs) (0x200100 # 64)
+          | _ ↦ false
+        ] in
+    -- 4. `ERESTARTNOHAND` with handler -> `-EINTR`; with no pending signal -> rewinds `pc -= 4`.
+    let nohandWithHandlerOk : Bool =
+      elim (runSigProg 60
+        (mkHandlerState Sig.SA_RESTART)
+        zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTARTNOHAND))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb (Monad.u64At fb Sigframe.pc) (0x400104 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.regs) (Monad.negErrno Errno.EINTR)
+          | _ ↦ false
+        ] in
+    let nohandNoSigOk : Bool =
+      elim (runSigProg 40 stPend zeroViews []
+        (Return.syscallReturn 0 uFutex (Monad.negErrno Errno.ERESTARTNOHAND))) [
+          | SigOutcome.sigOk u' _ _ _ ↦
+              bits_eqb u'.pc (0x400100 # 64)
+              && bits_eqb (GprMap-get u'.gpr x0) (0x200100 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) (Sysno.number Sysno.Sysno.futex)
+          | _ ↦ false
+        ] in
+    -- 5. `restartSyscall` validates futex `timespec` at `x3`: invalid `tv_nsec = 10^9` -> `unmod`.
+    let stRb =
+      Return.setRestart 0
+        (LinuxState.Restart.again
+          (ofNat64 (Sysno.number Sysno.Sysno.futex))
+          (Monad.syscallArgs uFutex))
+        sampleSigState in
+    let uRestart = record uFutex {
+      gpr = GprMap-set uFutex.gpr x8 (ofNat64 (Sysno.number Sysno.Sysno.restart_syscall));
+    } in
+    let badTsBuf = [ (0x200200, toBytes (1 # 64) ++ toBytes (1000000000 # 64)) ] in
+    let badTsUnmod : Bool =
+      elim (runSigProg 20 stRb zeroViews badTsBuf
+        (LinuxKernel.restartSyscall MmAlloc.any LinuxState.Scope-alone 0 uRestart)) [
+          | SigOutcome.sigUnmod ↦ true
+          | _ ↦ false
+        ] in
+    -- 6. Job-control stop & continue: `SIGSTOP` stops process (`stopped = true`), `SIGCONT` clears it.
+    let stopInfo : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = true;
+      signo = Sig.SIGSTOP;
+      code = some Sig.SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let contInfo : LinuxIface.SigInfo = record stopInfo { signo = Sig.SIGCONT } in
+    let stQueuedStop = SigPending.postExternal stopInfo false sampleSigState in
+    let stDeqStop = Return.dequeueForDelivery 0 true stQueuedStop in
+    let stAfterCont = SigPending.postExternal contInfo false stDeqStop in
+    let jobCtrlOk : Bool =
+      stDeqStop.stopped && not stAfterCont.stopped && eqb (length stAfterCont.halting) 0 in
+    (timedOk && rbOk && sysRestartOk && sysEintrOk && nointrOk && nohandWithHandlerOk
+      && nohandNoSigOk && badTsUnmod && jobCtrlOk)
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+return_erestart_and_stop_check = refl
+
+-- Signal syscall dispatch check covering `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+-- `sigaltstack` (reading `u.sp`), `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`,
+-- `rt_tgsigqueueinfo`, `rt_sigtimedwait`, and `rt_sigsuspend`.
+pub signal_syscalls_dispatch_check :
+    let st0 = sampleSigState in
+    let runCall : LinuxState.State
+        → List (ℕ × List Byte)
+        → UserRegs
+        → SigOutcome (AArch64.Base.Bits.Bits 64) =
+      λ st bufs u. runSigProg 60 st zeroViews bufs (
+        Monad.toWord (elim (Sysno.decode (Monad.callNumber u)) [
+          | some call ↦ Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 u call
+          | none ↦ Monad.unmodelled
+        ])) in
+    -- 1. `rt_sigaction`: install handler for signal 10 (`SIGUSR1`), reject `SIGKILL` (`EINVAL`).
+    let newActBytes =
+      toBytes (0x402000 # 64) ++ toBytes Sig.SA_SIGINFO ++ toBytes (0 # 64) ++ toBytes (0 # 64) in
+    let bufsAct = [ (0x200000, newActBytes) ] in
+    let uAct =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rt_sigaction)
+        [ 10 # 64, 0x200000 # 64, 0x200040 # 64, 8 # 64 ] in
+    let uActKill =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rt_sigaction)
+        [ ofNat64 Sig.SIGKILL, 0x200000 # 64, 0 # 64, 8 # 64 ] in
+    let actOk : Bool = elim (runCall st0 bufsAct uAct) [
+      | SigOutcome.sigOk res st1 _ _ ↦
+          bits_eqb res (0 # 64)
+          && bits_eqb (get st1.actions 10).handler (0x402000 # 64)
+          && elim (runCall st1 bufsAct uActKill) [
+            | SigOutcome.sigOk res2 _ _ _ ↦ bits_eqb res2 (Monad.negErrno Errno.EINVAL)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    -- 2. `rt_sigprocmask` (`SIG_BLOCK` with signal 10 + `SIGKILL`; `SIGKILL` is masked out),
+    --    then `kill` self (signal 10), then `rt_sigpending` sees bit 9 set, then `rt_sigtimedwait`
+    --    dequeues signal 10 and writes 128-byte `siginfo_t`.
+    let maskBytes = toBytes (SigPending.sigset [ 10, Sig.SIGKILL ]) in
+    let bufsMask = [ (0x200100, maskBytes) ] in
+    let uMask =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rt_sigprocmask)
+        [ ofNat64 Sig.SIG_BLOCK, 0x200100 # 64, 0x200120 # 64, 8 # 64 ] in
+    let maskKillPendWaitOk : Bool = elim (runCall st0 bufsMask uMask) [
+      | SigOutcome.sigOk r1 st1 _ _ ↦
+          let blocked1 = (LinuxState.task st1 0).blocked in
+          bits_eqb r1 (0 # 64)
+          && SigPending.sigismember blocked1 10
+          && not (SigPending.sigismember blocked1 Sig.SIGKILL)
+          && let uKill = mkSvcRegs (Sysno.number Sysno.Sysno.kill) [ 100 # 64, 10 # 64 ] in
+            elim (runCall st1 bufsMask uKill) [
+              | SigOutcome.sigOk r2 st2 _ _ ↦
+                  bits_eqb r2 (0 # 64)
+                  && let uPend =
+                      mkSvcRegs
+                        (Sysno.number Sysno.Sysno.rt_sigpending)
+                        [ 0x200140 # 64, 8 # 64 ] in
+                    elim (runCall st2 bufsMask uPend) [
+                      | SigOutcome.sigOk r3 st3 _ bufs3 ↦
+                          let pendWord = Monad.u64At (readSliceOrZero bufs3 0x200140 8) 0 in
+                          bits_eqb r3 (0 # 64)
+                          && SigPending.sigismember pendWord 10
+                          && let uWait =
+                              mkSvcRegs
+                                (Sysno.number Sysno.Sysno.rt_sigtimedwait)
+                                [ 0x200100 # 64, 0x200200 # 64, 0 # 64, 8 # 64 ] in
+                            elim (runCall st3 bufs3 uWait) [
+                              | SigOutcome.sigOk r4 st4 _ bufs4 ↦
+                                  let si = readSliceOrZero bufs4 0x200200 128 in
+                                  bits_eqb r4 (10 # 64)
+                                  && eqb (length st4.pending) 0
+                                  && eqb
+                                      (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 si)))
+                                      10
+                              | _ ↦ false
+                            ]
+                      | _ ↦ false
+                    ]
+              | _ ↦ false
+            ]
+      | _ ↦ false
+    ] in
+    -- 3. `sigaltstack` reads `u.sp`: rejects size < `MINSIGSTKSZ` (5120) with `ENOMEM`, accepts
+    --    size = 8192 and writes old `stack_t`.
+    let smallStack = toBytes (0x300000 # 64) ++ toBytes (0 # 64) ++ toBytes (2048 # 64) in
+    let bigStack = toBytes (0x300000 # 64) ++ toBytes (0 # 64) ++ toBytes (8192 # 64) in
+    let bufsStk = [ (0x200000, smallStack), (0x200040, bigStack) ] in
+    let uAltSmall =
+      record (mkSvcRegs (Sysno.number Sysno.Sysno.sigaltstack) [ 0x200000 # 64, 0 # 64 ]) {
+        sp = 0x202F00 # 64;
+      } in
+    let uAltBig =
+      record (mkSvcRegs (Sysno.number Sysno.Sysno.sigaltstack) [ 0x200040 # 64, 0x200080 # 64 ]) {
+        sp = 0x202F00 # 64;
+      } in
+    let altOk : Bool = elim (runCall st0 bufsStk uAltSmall) [
+      | SigOutcome.sigOk rSmall _ _ _ ↦
+          bits_eqb rSmall (Monad.negErrno Errno.ENOMEM) && elim (runCall st0 bufsStk uAltBig) [
+            | SigOutcome.sigOk rBig stBig _ _ ↦
+                bits_eqb rBig (0 # 64)
+                && bits_eqb (LinuxState.task stBig 0).altStack.size (8192 # 64)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    -- 4. `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, and `rt_sigsuspend`.
+    let stBlocked =
+      LinuxState.updateTask 0 (λ t. record t { blocked = SigPending.sigset [ 10, 12 ] }) st0 in
+    let uTkill = mkSvcRegs (Sysno.number Sysno.Sysno.tkill) [ 100 # 64, 10 # 64 ] in
+    let uTgkill = mkSvcRegs (Sysno.number Sysno.Sysno.tgkill) [ 100 # 64, 100 # 64, 12 # 64 ] in
+    let qInfoBytes =
+      toBytes (10 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes Sig.SI_QUEUE
+      ++ toBytes (0 # 32)
+      ++ native.List.replicate 32 (0 # 8) in
+    let bufsQ = [ (0x200300, qInfoBytes), (0x200380, toBytes (0 # 64)) ] in
+    let uQueue =
+      mkSvcRegs (Sysno.number Sysno.Sysno.rt_sigqueueinfo) [ 100 # 64, 10 # 64, 0x200300 # 64 ] in
+    let uTgQueue =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rt_tgsigqueueinfo)
+        [ 100 # 64, 100 # 64, 10 # 64, 0x200300 # 64 ] in
+    let uSusp = mkSvcRegs (Sysno.number Sysno.Sysno.rt_sigsuspend) [ 0x200380 # 64, 8 # 64 ] in
+    let sendAndSuspendOk : Bool = elim (runCall stBlocked bufsQ uTkill) [
+      | SigOutcome.sigOk r1 st1 _ _ ↦ bits_eqb r1 (0 # 64) && elim (runCall st1 bufsQ uTgkill) [
+        | SigOutcome.sigOk r2 st2 _ _ ↦
+            bits_eqb r2 (0 # 64) && eqb (length st2.pending) 2 && elim (runCall st2 bufsQ uQueue) [
+              | SigOutcome.sigOk r3 st3 _ _ ↦
+                  bits_eqb r3 (0 # 64) && elim (runCall st3 bufsQ uTgQueue) [
+                    | SigOutcome.sigOk r4 st4 _ _ ↦
+                        bits_eqb r4 (0 # 64) && elim (runCall st4 bufsQ uSusp) [
+                          | SigOutcome.sigOk r5 st5 _ _ ↦
+                              bits_eqb r5 (Monad.negErrno Errno.ERESTARTNOHAND)
+                              && (LinuxState.task st5 0).sigpending
+                          | _ ↦ false
+                        ]
+                    | _ ↦ false
+                  ]
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    (actOk && maskKillPendWaitOk && altOk && sendAndSuspendOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+signal_syscalls_dispatch_check = refl
 
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists
