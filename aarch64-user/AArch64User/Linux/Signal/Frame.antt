@@ -1,0 +1,460 @@
+-- Baseline AArch64 Linux 6.18 signal handler frame (`rt_sigframe`) serialization and
+-- deserialization directly on the user stack: 0-byte red zone, 16-byte stack alignment, 528-byte
+-- `fpsimd_context` (`FPSIMD_MAGIC`), optional 16-byte `esr_context` (`ESR_MAGIC`), 16-byte `{0, 0}`
+-- terminator, 16-byte `{fp, lr}` frame record, optional `SA_RESTORER` defaulting `X30` to vDSO
+-- `__kernel_rt_sigreturn`, direct `sp` read on `rt_sigreturn` (no `sp - 8`), and unconditional
+-- `KernelReq.resetViews` on both signal entry and `rt_sigreturn`.
+
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, eqb as bits_eqb, ofBytes, ofNat, ofNat64, slice, sub as bits_sub,
+    toBytes, toNat, ule, ult, zext, ~~~◌, ◌#◌, ◌&&&◌, ◌|||◌
+from AArch64.Base.List use filterBool, find?
+from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV, zeroFlags
+from AArch64.State.RegFile use Gpr, GprFile, GprMap-get, GprMap-set, VecFile, x0, x1, x2, x29, x30
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Elf use optIsNone
+from AArch64User.Abi.Errno use EINVAL, ENOMEM, EPERM, Errno
+from AArch64User.Abi.Flags use has
+use AArch64User.Abi.Sigframe as Sigframe
+from AArch64User.Abi.Signal use
+    ESR_MAGIC, FPSIMD_MAGIC, MINSIGSTKSZ, SA_NODEFER, SA_ONSTACK, SA_RESTORER, SA_SIGINFO,
+    SS_AUTODISARM, SS_DISABLE, Signo
+from AArch64User.Abi.Sysno use eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use rt_sigreturn
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use KernelChoice, SigInfo
+from AArch64User.Linux.Mm.Pages use MmState-bufferMustFault, State-isUserAddress
+from AArch64User.Linux.Mm.Stack use growToRefused
+from AArch64User.Linux.Mm.UserCopy use splitByPage
+from AArch64User.Linux.Monad use
+    M, copyOutAny, demand, forM, modifyState, orUnmodelled, pin, pinRead, resetViews, u64At
+from AArch64User.Linux.Signal.Pending use KernelTask-setBlocked, changeMask, siginfoBytes, sigset
+from AArch64User.Linux.State use
+    AltStack, AltStack-disabled, KernelTask, Restart, Sigaction, State, task, updateTask
+from AArch64User.Machine.AddressSpace use Buffer, optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState, store
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, flat_map, foldl, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, map as optMap, none, some
+
+-- ## Alternate signal stack (`sigaltstack`, zero x86 `tileGrant`)
+
+unfoldable pub AltStack-contains : (s : AltStack) (sp : U64) → Bool
+AltStack-contains s sp = ult s.base sp && ule (bits_sub sp s.base) s.size
+
+-- It is given up while a handler runs.
+unfoldable pub AltStack-autoDisarm : (s : AltStack) → Bool
+AltStack-autoDisarm s = not (bits_eqb (s.flags &&& SS_AUTODISARM) (0 # 32))
+
+unfoldable pub AltStack-mode : (s : AltStack) → Bits 32
+AltStack-mode s = s.flags &&& ~~~ SS_AUTODISARM
+
+unfoldable pub AltStack-inUse : (s : AltStack) (sp : U64) → Bool
+AltStack-inUse s sp = not (AltStack-autoDisarm s) && AltStack-contains s sp
+
+unfoldable pub AltStack-read : (bytes : List Byte) → AltStack
+AltStack-read bytes = record {
+  base = u64At bytes 0;
+  flags = slice 0 32 (u64At bytes 8);
+  size = u64At bytes 16;
+}
+
+unfoldable pub AltStack-errno : (old new : AltStack) (sp : U64) → Option Errno
+AltStack-errno old new sp =
+    let same =
+      bits_eqb old.base new.base && bits_eqb old.flags new.flags && bits_eqb old.size new.size in
+    let small = ult new.size MINSIGSTKSZ in
+    cond (AltStack-inUse old sp) (some EPERM) (
+      cond (ult SS_DISABLE (AltStack-mode new)) (some EINVAL) (
+        cond (not (bits_eqb (AltStack-mode new) SS_DISABLE) && not same && small) (some ENOMEM)
+          none))
+
+-- Nothing changes if the new stack is refused.
+unfoldable pub setAltStack : (i : ℕ) (new : AltStack) (sp : U64) (x : State) → State
+setAltStack i new sp x =
+    let next : AltStack =
+      cond (bits_eqb (AltStack-mode new) SS_DISABLE)
+        (record { base = 0 # 64; flags = new.flags; size = 0 # 64 }) new in
+    let refused = λ (t : KernelTask). optIsSome (AltStack-errno t.altStack new sp) in
+    updateTask i (λ t. cond (refused t) t (record t { altStack = next })) x
+
+-- ## Fault metadata recorded in `sigcontext` (`fault_address` + optional `esr_context`)
+
+pub record FaultFrame : Type 0 where
+  pub faultAddress : U64
+  pub esr : Option U64
+
+unfoldable pub FaultFrame-none : FaultFrame
+FaultFrame-none = record { faultAddress = 0 # 64; esr = none }
+
+-- ## Register and `fpsimd_context` / `esr_context` serialization
+
+-- Bytes by offset.
+abbrev pub Overlay : Type 0
+Overlay = List (ℕ × List Byte)
+
+unfoldable pub overlay : (bytes : List Byte) (parts : Overlay) → List Byte
+overlay bytes parts =
+    foldl (λ allBytes x. take x.0 allBytes ++ x.1 ++ drop (x.0 + length x.1) allBytes) bytes parts
+
+unfoldable pub gprToBytes : (g : GprFile) → List Byte
+gprToBytes g = flat_map toBytes [ g.x0, g.x1, g.x2, g.x3, g.x4, g.x5, g.x6, g.x7, g.x8, g.x9, g.x10,
+    g.x11, g.x12, g.x13, g.x14, g.x15, g.x16, g.x17, g.x18, g.x19, g.x20, g.x21, g.x22, g.x23,
+    g.x24, g.x25, g.x26, g.x27, g.x28, g.x29, g.x30 ]
+
+unfoldable pub vecToBytes : (v : VecFile) → List Byte
+vecToBytes v = flat_map toBytes [ v.v0, v.v1, v.v2, v.v3, v.v4, v.v5, v.v6, v.v7, v.v8, v.v9, v.v10,
+    v.v11, v.v12, v.v13, v.v14, v.v15, v.v16, v.v17, v.v18, v.v19, v.v20, v.v21, v.v22, v.v23,
+    v.v24, v.v25, v.v26, v.v27, v.v28, v.v29, v.v30, v.v31 ]
+
+unfoldable pub peelU64 : List Byte → U64 × List Byte
+peelU64 bs = (ofBytes 64 (take 8 bs), drop 8 bs)
+
+unfoldable pub peelU128 : List Byte → Bits 128 × List Byte
+peelU128 bs = (ofBytes 128 (take 16 bs), drop 16 bs)
+
+unfoldable pub gprOfBytes : List Byte → GprFile
+gprOfBytes b0 =
+    let p0 = peelU64 b0 in
+    let p1 = peelU64 p0.1 in
+    let p2 = peelU64 p1.1 in
+    let p3 = peelU64 p2.1 in
+    let p4 = peelU64 p3.1 in
+    let p5 = peelU64 p4.1 in
+    let p6 = peelU64 p5.1 in
+    let p7 = peelU64 p6.1 in
+    let p8 = peelU64 p7.1 in
+    let p9 = peelU64 p8.1 in
+    let p10 = peelU64 p9.1 in
+    let p11 = peelU64 p10.1 in
+    let p12 = peelU64 p11.1 in
+    let p13 = peelU64 p12.1 in
+    let p14 = peelU64 p13.1 in
+    let p15 = peelU64 p14.1 in
+    let p16 = peelU64 p15.1 in
+    let p17 = peelU64 p16.1 in
+    let p18 = peelU64 p17.1 in
+    let p19 = peelU64 p18.1 in
+    let p20 = peelU64 p19.1 in
+    let p21 = peelU64 p20.1 in
+    let p22 = peelU64 p21.1 in
+    let p23 = peelU64 p22.1 in
+    let p24 = peelU64 p23.1 in
+    let p25 = peelU64 p24.1 in
+    let p26 = peelU64 p25.1 in
+    let p27 = peelU64 p26.1 in
+    let p28 = peelU64 p27.1 in
+    let p29 = peelU64 p28.1 in
+    let p30 = peelU64 p29.1 in
+    record {
+      x0 = p0.0;
+      x1 = p1.0;
+      x2 = p2.0;
+      x3 = p3.0;
+      x4 = p4.0;
+      x5 = p5.0;
+      x6 = p6.0;
+      x7 = p7.0;
+      x8 = p8.0;
+      x9 = p9.0;
+      x10 = p10.0;
+      x11 = p11.0;
+      x12 = p12.0;
+      x13 = p13.0;
+      x14 = p14.0;
+      x15 = p15.0;
+      x16 = p16.0;
+      x17 = p17.0;
+      x18 = p18.0;
+      x19 = p19.0;
+      x20 = p20.0;
+      x21 = p21.0;
+      x22 = p22.0;
+      x23 = p23.0;
+      x24 = p24.0;
+      x25 = p25.0;
+      x26 = p26.0;
+      x27 = p27.0;
+      x28 = p28.0;
+      x29 = p29.0;
+      x30 = p30.0;
+    }
+
+unfoldable pub vecOfBytes : List Byte → VecFile
+vecOfBytes b0 =
+    let p0 = peelU128 b0 in
+    let p1 = peelU128 p0.1 in
+    let p2 = peelU128 p1.1 in
+    let p3 = peelU128 p2.1 in
+    let p4 = peelU128 p3.1 in
+    let p5 = peelU128 p4.1 in
+    let p6 = peelU128 p5.1 in
+    let p7 = peelU128 p6.1 in
+    let p8 = peelU128 p7.1 in
+    let p9 = peelU128 p8.1 in
+    let p10 = peelU128 p9.1 in
+    let p11 = peelU128 p10.1 in
+    let p12 = peelU128 p11.1 in
+    let p13 = peelU128 p12.1 in
+    let p14 = peelU128 p13.1 in
+    let p15 = peelU128 p14.1 in
+    let p16 = peelU128 p15.1 in
+    let p17 = peelU128 p16.1 in
+    let p18 = peelU128 p17.1 in
+    let p19 = peelU128 p18.1 in
+    let p20 = peelU128 p19.1 in
+    let p21 = peelU128 p20.1 in
+    let p22 = peelU128 p21.1 in
+    let p23 = peelU128 p22.1 in
+    let p24 = peelU128 p23.1 in
+    let p25 = peelU128 p24.1 in
+    let p26 = peelU128 p25.1 in
+    let p27 = peelU128 p26.1 in
+    let p28 = peelU128 p27.1 in
+    let p29 = peelU128 p28.1 in
+    let p30 = peelU128 p29.1 in
+    let p31 = peelU128 p30.1 in
+    record {
+      v0 = p0.0;
+      v1 = p1.0;
+      v2 = p2.0;
+      v3 = p3.0;
+      v4 = p4.0;
+      v5 = p5.0;
+      v6 = p6.0;
+      v7 = p7.0;
+      v8 = p8.0;
+      v9 = p9.0;
+      v10 = p10.0;
+      v11 = p11.0;
+      v12 = p12.0;
+      v13 = p13.0;
+      v14 = p14.0;
+      v15 = p15.0;
+      v16 = p16.0;
+      v17 = p17.0;
+      v18 = p18.0;
+      v19 = p19.0;
+      v20 = p20.0;
+      v21 = p21.0;
+      v22 = p22.0;
+      v23 = p23.0;
+      v24 = p24.0;
+      v25 = p25.0;
+      v26 = p26.0;
+      v27 = p27.0;
+      v28 = p28.0;
+      v29 = p29.0;
+      v30 = p30.0;
+      v31 = p31.0;
+    }
+
+-- 528-byte `fpsimd_context` (`FPSIMD_MAGIC`, size 528, `fpsr`, `fpcr`, `vregs[32]`).
+unfoldable pub fpsimdBytes : (u : UserRegs) → List Byte
+fpsimdBytes u =
+    toBytes FPSIMD_MAGIC
+    ++ toBytes (ofNat 32 Sigframe.fpsimdSize)
+    ++ toBytes (slice 0 32 u.fpsr)
+    ++ toBytes (slice 0 32 u.fpcr)
+    ++ vecToBytes u.vec
+
+-- Optional 16-byte `esr_context` (`ESR_MAGIC`, size 16, 64-bit `esr`).
+unfoldable pub esrBytes : Option U64 → List Byte
+esrBytes none = []
+esrBytes (some esr) = toBytes ESR_MAGIC ++ toBytes (ofNat 32 Sigframe.esrSize) ++ toBytes esr
+
+-- 16-byte `{0, 0}` record list terminator slot.
+unfoldable pub terminatorBytes : List Byte
+terminatorBytes = toBytes (0 # 64) ++ toBytes (0 # 64)
+
+unfoldable pub reservedBytes : (u : UserRegs) (esr : Option U64) → List Byte
+reservedBytes u esr = fpsimdBytes u ++ esrBytes esr ++ terminatorBytes
+
+-- Walk `__reserved[4096]` for the single valid 528-byte `fpsimd_context`, skipping optional
+-- 16-byte `esr_context` records until the `{0, 0}` terminator.
+unfoldable pub parseFpsimdAux :
+    (rem : List Byte) (avail : ℕ) (found : Option (List Byte)) (fuel : ℕ) → Option (List Byte)
+parseFpsimdAux _ _ _ zero = none
+parseFpsimdAux rem avail found (suc fuel) =
+    cond (ltb avail Sigframe.ctxHeaderSize) none
+      let magic = ofBytes 32 (take 4 rem) in
+        let sz = toNat (ofBytes 32 (take 4 (drop 4 rem))) in
+        cond (bits_eqb magic (0 # 32) && nat_eqb sz 0) found (
+          cond
+            (bits_eqb magic FPSIMD_MAGIC
+              && nat_eqb sz Sigframe.fpsimdSize
+              && leb Sigframe.fpsimdSize avail
+              && optIsNone found)
+            (parseFpsimdAux (drop Sigframe.fpsimdSize rem) (avail - Sigframe.fpsimdSize)
+              (some (take Sigframe.fpsimdSize rem)) fuel)
+            (cond
+              (bits_eqb magic ESR_MAGIC
+                && nat_eqb sz Sigframe.esrSize
+                && leb Sigframe.esrSize avail)
+              (parseFpsimdAux (drop Sigframe.esrSize rem) (avail - Sigframe.esrSize) found fuel)
+              none))
+
+unfoldable pub parseFpsimd : (reserved : List Byte) → Option (List Byte)
+parseFpsimd reserved = parseFpsimdAux reserved Sigframe.reservedSize none 16
+
+-- ## The AArch64 `rt_sigframe`
+
+-- Contiguous described fields of `rt_sigframe` + `{fp, lr}` frame record, by byte offset.
+unfoldable pub sigframeImage :
+    (t : KernelTask) (a : Sigaction) (g : SigInfo) (u : UserRegs) (trap : FaultFrame) → Overlay
+sigframeImage t a g u trap =
+    let mask = optGetOr t.savedMask t.blocked in
+    [
+      (Sigframe.info, cond (has a.flags SA_SIGINFO) (siginfoBytes g) []),
+      (Sigframe.ucFlags,
+          toBytes (0 # 64)
+            ++ toBytes (0 # 64)
+            ++ toBytes t.altStack.base
+            ++ toBytes t.altStack.flags),
+      (Sigframe.stack + 16, toBytes t.altStack.size ++ toBytes mask),
+      (Sigframe.faultAddress,
+          toBytes trap.faultAddress
+            ++ gprToBytes u.gpr
+            ++ toBytes u.sp
+            ++ toBytes u.pc
+            ++ toBytes (Flags-toNZCV u.flags)),
+      (Sigframe.reserved, reservedBytes u trap.esr),
+      (Sigframe.frameRecord, toBytes (GprMap-get u.gpr x29) ++ toBytes u.pc),
+    ]
+
+-- Look up the vDSO `__kernel_rt_sigreturn` trampoline address, if mapped.
+unfoldable pub vdsoSigreturn : (x : State) → Option U64
+vdsoSigreturn x = optMap (λ p. p.0) (find? (λ p. sysno_eqb p.1 rt_sigreturn) x.vdsoEntries)
+
+-- Use `SA_RESTORER` when set; otherwise default `X30` to vDSO `__kernel_rt_sigreturn`.
+unfoldable pub restorerAddress : (x : State) (a : Sigaction) → Option U64
+restorerAddress x a = cond (has a.flags SA_RESTORER) (some a.restorer) (vdsoSigreturn x)
+
+-- The handler moves to the alternate stack (0-byte red zone on AArch64).
+unfoldable pub usesAltStack : (t : KernelTask) (a : Sigaction) (sp : U64) → Bool
+usesAltStack t a sp =
+    has a.flags SA_ONSTACK
+    && not (bits_eqb t.altStack.size (0 # 64))
+    && not (AltStack-inUse t.altStack (bits_sub sp Sigframe.redZone))
+
+-- 16-byte aligned base address of `rt_sigframe` (0-byte red zone).
+unfoldable pub sigframeAddress : (t : KernelTask) (a : Sigaction) (sp : U64) → U64
+sigframeAddress t a sp =
+    let top =
+      cond (usesAltStack t a sp) (bits_add t.altStack.base t.altStack.size)
+        (bits_sub sp Sigframe.redZone) in
+    bits_sub top (ofNat64 Sigframe.sigframeBytes) &&& ~~~ (15 # 64)
+
+unfoldable pub State-sigframeRoom : (x : State) (i : ℕ) (a : Sigaction) (sp : U64) → Buffer
+State-sigframeRoom x i a sp = record {
+  start = sigframeAddress (task x i) a sp;
+  size = Sigframe.sigframeBytes;
+  kind = AccessKind.write;
+}
+
+-- Registers with which the AArch64 signal handler begins (`setup_return` in `arch/arm64/kernel/signal.c`).
+unfoldable pub handlerRegs :
+    (a : Sigaction) (g : SigInfo) (frame lr : U64) (u : UserRegs) → UserRegs
+handlerRegs a g frame lr u =
+    let args : List (Gpr × U64) = [
+      (x0, ofNat64 g.signo),
+      (x1, bits_add frame (ofNat64 Sigframe.info)),
+      (x2, bits_add frame (ofNat64 Sigframe.uc)),
+      (x29, bits_add frame (ofNat64 Sigframe.frameRecord)),
+      (x30, lr),
+    ] in
+    record u {
+      flags = zeroFlags;
+      pc = a.handler;
+      sp = frame;
+      gpr = foldl (λ t p. GprMap-set t p.0 p.1) u.gpr args;
+    }
+
+unfoldable pub KernelTask-enterHandler :
+    (t : KernelTask) (a : Sigaction) (signo : Signo) → KernelTask
+KernelTask-enterHandler t a signo = record t {
+  blocked = t.blocked ||| a.mask ||| sigset (cond (has a.flags SA_NODEFER) [] [ signo ]);
+  savedMask = none;
+  altStack = cond (AltStack-autoDisarm t.altStack) AltStack-disabled t.altStack;
+  retries = [];
+}
+
+-- Write `rt_sigframe` + `{fp, lr}` frame record directly on the user stack, update signal mask and
+-- altstack state, unconditionally zero Dependency Views via `KernelReq.resetViews`, and return the
+-- handler entry registers.
+unfoldable pub setupSigframe :
+    (i : ℕ) (a : Sigaction) (g : SigInfo) (trap : FaultFrame) (u : UserRegs) → M UserRegs
+setupSigframe i a g trap u = get >>= λ x.
+    let t = task x i in
+    let frame = State-sigframeRoom x i a u.sp in
+    orUnmodelled (restorerAddress x a) >>= λ lr.
+    demand (State-isUserAddress x a.handler)
+    >> pin frame.start frame.size
+    >> choose (KernelChoice.bytes Sigframe.sigframeBytes)
+    >>= λ base.
+        let bytes = overlay base (sigframeImage t a g u trap) in
+        store frame.start bytes
+        >> modifyState (updateTask i λ tk. KernelTask-enterHandler tk a g.signo)
+        >> resetViews
+        >> pure (handlerRegs a g frame.start lr u)
+
+-- False if neither `SA_RESTORER` nor vDSO `__kernel_rt_sigreturn` is available, or the frame
+-- leaves the alternate stack or meets a page that refuses.
+unfoldable pub findsRoom : (i : ℕ) (a : Sigaction) (sp : U64) → M Bool
+findsRoom i a sp = get >>= λ x.
+    let t = task x i in
+    let room = State-sigframeRoom x i a sp in
+    let frame = room.start in
+    let parts = splitByPage room in
+    let written = filterBool (λ y. not (MmState-bufferMustFault x.mm y)) parts in
+    let leaves =
+      (usesAltStack t a sp || AltStack-inUse t.altStack sp)
+      && not (AltStack-contains t.altStack frame) in
+    cond (optIsNone (restorerAddress x a) || leaves) (pure false) (
+      cond (nat_eqb (length written) (length parts)) (pure true) (
+        growToRefused x.mm parts >> forM (λ r. copyOutAny r.start r.size) written >> get >>= λ y.
+        demand
+          (all (filterBool (MmState-bufferMustFault x.mm) parts) (MmState-bufferMustFault y.mm))
+        >> pure false))
+
+-- Baseline EL0t `pstate` validation: mode must be `PSR_MODE_EL0t` (0), with only NZCV settable.
+unfoldable pub validUserPstate : (pstate : U64) → Bool
+validUserPstate pstate = bits_eqb (pstate &&& ~~~ Sigframe.PSR_NZCV_MASK) Sigframe.PSR_MODE_EL0t
+
+-- Restore `x0`..`x30`, `sp`, `pc`, `pstate` (NZCV), `v0`..`v31`, `fpsr`, and `fpcr` from
+-- `rt_sigframe` and its parsed `fpsimd_context` (preserving `tpidr_el0` from `u`).
+unfoldable pub restoreSigcontext : (frame fpsimd : List Byte) (u : UserRegs) → UserRegs
+restoreSigcontext frame fpsimd u = record u {
+  flags = Flags-ofNZCV (u64At frame Sigframe.pstate);
+  pc = u64At frame Sigframe.pc;
+  sp = u64At frame Sigframe.sp;
+  gpr = gprOfBytes (take 248 (drop Sigframe.regs frame));
+  vec = vecOfBytes (take 512 (drop Sigframe.fpsimdVregs fpsimd));
+  fpsr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpsr fpsimd)));
+  fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd)));
+}
+
+-- `rt_sigreturn`: reads `rt_sigframe` directly at `sp` (without subtracting 8), restores mask,
+-- alternate stack, GPRs, `sp`, `pc`, `pstate` (validating EL0t mode and user address), and
+-- `fpsimd_context`, and unconditionally zeroes Dependency Views via `KernelReq.resetViews`.
+unfoldable pub restoreSigframe : (i : ℕ) (u : UserRegs) → M UserRegs
+restoreSigframe i u =
+    let sp = u.sp in
+    pinRead sp Sigframe.rtSigframeSize >>= λ frame.
+    let mask = u64At frame Sigframe.sigmask in
+    let back : KernelTask → KernelTask =
+      λ t. record (KernelTask-setBlocked t mask) { restartBlock = Restart.interrupted } in
+    getModifyState (λ y.
+      setAltStack i (AltStack-read (take 24 (drop Sigframe.stack frame))) sp (changeMask i back y))
+    >>= λ x.
+        let pstate = u64At frame Sigframe.pstate in
+        let pc = u64At frame Sigframe.pc in
+        demand (validUserPstate pstate && State-isUserAddress x pc)
+        >> orUnmodelled (parseFpsimd (drop Sigframe.reserved frame))
+        >>= λ fpsimd. resetViews >> pure (restoreSigcontext frame fpsimd u)

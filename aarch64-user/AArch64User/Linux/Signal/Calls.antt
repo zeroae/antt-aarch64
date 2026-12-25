@@ -1,0 +1,356 @@
+-- Linux 6.18 AArch64 signal system calls (`rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+-- `rt_sigsuspend`, `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`,
+-- `sigaltstack`, `kill`, `tkill`, `tgkill`, and `rt_sigreturn`). Zero x86 `hasTiles`/`tileGrant`.
+
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, bit, discrete as Bits_discrete, eqb as bits_eqb, ofBytes, ofNat,
+    ofNat64, splice, toBytes, toNat, zext, ~~~◌, ◌#◌, ◌&&&◌, ◌|||◌
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Table use get as tableGet, set as tableSet
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Elf use optAny
+from AArch64User.Abi.Errno use EAGAIN, EFAULT, EINTR, EINVAL, EPERM, ERESTARTNOHAND, ESRCH
+from AArch64User.Abi.Flags use flagIf, has
+from AArch64User.Abi.Signal use
+    FPE_FLTINV, SA_EXPOSE_TAGBITS, SA_IMMUTABLE, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER, SA_ONSTACK,
+    SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIGBUS, SIGCHLD, SIGFPE, SIGRTMAX, SIGSYS,
+    SIG_BLOCK, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SI_ASYNCIO, SI_ASYNCNL, SI_DETHREAD, SI_KERNEL,
+    SI_MESGQ, SI_QUEUE, SI_SIGIO, SI_TKILL, SI_USER, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK, Signo,
+    validSigno
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.Attr use Attr, IdKind, lookupAttr
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.External.Marshal use pinTimespec, waitWithTimeout
+from AArch64User.Linux.Interface use KernelChoice, Notice, SigInfo
+from AArch64User.Linux.Interface.Chance use fails, spuriousWake, zombieFound
+from AArch64User.Linux.Mm.Allocator use Allocator
+from AArch64User.Linux.Mm.Touch use probeReadable
+from AArch64User.Linux.Mm.UserCopy use copyFromUser, copyToUser
+from AArch64User.Linux.Monad use
+    M, block, boundedChance, chance, demand, drain, fail, failIf, failIfSome, modifyState, notify,
+    onFail, peek, pinRead, returnZero, u64At, unpinReads, void, when
+from AArch64User.Linux.Return use exitOrDeliver, restoreSavedMask
+from AArch64User.Linux.Signal.Frame use
+    AltStack-autoDisarm, AltStack-errno, AltStack-inUse, AltStack-read, restoreSigframe, setAltStack
+from AArch64User.Linux.Signal.Pending use
+    Disposition, Disposition-eqb, KernelTask-setBlocked, State-checked, State-disposition,
+    State-hasTarget, State-hasTid, State-keepsSignal, State-nextSignal, State-nextWaited,
+    State-signalPending, blockable, changeMask, checkTimer, dequeueSignal, failInterrupted,
+    flushSignals, isFor, isQueueable, optBits32Eqb, postInternal, selfSigInfo, setSigpending,
+    siginfoBytes, sigismember, sigset, takeAtOnce, unblockable, wakesSpuriously
+from AArch64User.Linux.State use KernelTask, KnownChild, Sigaction, State, task, updateTask
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, flat_map, foldr, map, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, none, some
+
+-- Null stands for no buffer.
+unfoldable pub putUnlessNull : (a : U64) (bytes : List Byte) → M (Unit {0})
+putUnlessNull a bytes = when (not (bits_eqb a (0 # 64))) (copyToUser a bytes)
+
+unfoldable pub readSigset : (a size : U64) → M U64
+readSigset a size = failIf (not (bits_eqb size (8 # 64))) EINVAL >> copyFromUser a 8 >>= λ set.
+    unpinReads >> pure (u64At set 0)
+
+unfoldable pub knownFlags : U64
+knownFlags =
+    SA_NOCLDSTOP ||| SA_NOCLDWAIT ||| SA_SIGINFO ||| SA_EXPOSE_TAGBITS ||| SA_RESTORER
+    ||| SA_ONSTACK ||| SA_RESTART ||| SA_NODEFER ||| SA_RESETHAND
+
+-- Drop known children of the current process when `SIGCHLD` is ignored or has `SA_NOCLDWAIT`.
+unfoldable pub forgetDeclinedChildren : (x : State) → State
+forgetDeclinedChildren x =
+    let a = tableGet x.actions SIGCHLD in
+    let declined = bits_eqb a.handler SIG_IGN || has a.flags SA_NOCLDWAIT in
+    record x {
+      family = record x.family {
+        children =
+            filterBool (λ (c : KnownChild). not (bits_eqb c.parent x.pid) || not declined)
+              x.family.children;
+      };
+    }
+
+-- Unknown flags are dropped. So are pending signals now ignored, and declined children.
+unfoldable pub setAction : (signo : Signo) (bytes : List Byte) (x : State) → State
+setAction signo bytes x =
+    let a : Sigaction = record {
+      handler = u64At bytes 0;
+      flags = u64At bytes 8 &&& knownFlags;
+      restorer = u64At bytes 16;
+      mask = blockable (u64At bytes 24);
+    } in
+    let y =
+      forgetDeclinedChildren (record x { actions = tableSet ⦃d = ℕ_discrete⦄ x.actions signo a }) in
+    cond (Disposition-eqb (State-disposition y signo) Disposition.ignore) (flushSignals [ signo ] y)
+      y
+
+-- The result is the old state. An action that a filter froze can be neither changed nor read.
+unfoldable pub changeAction : (signo : Signo) (f : State → State) → M State
+changeAction signo f =
+    let frozen : State → Bool = λ x. has (tableGet x.actions signo).flags SA_IMMUTABLE in
+    getModifyState (λ y. cond (frozen y) y (f y)) >>= λ x. failIf (frozen x) EINVAL >> pure x
+
+unfoldable pub copyOutSigaction : (signo : Signo) (old : U64) (x : State) → M (Unit {0})
+copyOutSigaction signo old x =
+    let a = tableGet x.actions signo in
+    putUnlessNull old (flat_map toBytes [ a.handler, a.flags, a.restorer, a.mask ])
+
+unfoldable pub sigaction : (signo : Signo) (new old size : U64) → M (Unit {0})
+sigaction signo new old size =
+    let valid = validSigno signo in
+    failIf (not (bits_eqb size (8 # 64))) EINVAL
+    >> cond (bits_eqb new (0 # 64))
+        (failIf (not valid) EINVAL >> changeAction signo (λ x. x) >>= copyOutSigaction signo old)
+        (copyFromUser new 32 >>= λ bytes.
+          failIf (not valid || contains ⦃d = ℕ_discrete⦄ unblockable signo) EINVAL
+          >> drain
+          >> changeAction signo (setAction signo bytes)
+          >>= λ x. notify (Notice.sigaction signo bytes) >> copyOutSigaction signo old x)
+
+unfoldable pub newMask : (how : ℕ) (mask set : U64) → U64
+newMask how mask set =
+    cond (nat_eqb how SIG_BLOCK) (mask ||| set)
+      (cond (nat_eqb how SIG_UNBLOCK) (mask &&& ~~~ set) set)
+
+-- Linux reads the set before it looks at `how`, so a bad one probes the address.
+unfoldable pub sigprocmask : (A : Allocator) (i how : ℕ) (new old size : U64) → M (Unit {0})
+sigprocmask A i how new old size = get >>= λ st.
+    let mask = (task st i).blocked in
+    failIf (not (bits_eqb size (8 # 64))) EINVAL
+    >> when (not (bits_eqb new (0 # 64))) (
+        when (ltb SIG_SETMASK how) (probeReadable A new >> fail EINVAL)
+        >> copyFromUser new 8
+        >>= λ bs.
+            let set = u64At bs 0 in
+            modifyState (changeMask i λ t. KernelTask-setBlocked t (newMask how mask set))
+            >> notify (Notice.sigprocmask how set))
+    >> putUnlessNull old (toBytes mask)
+
+unfoldable pub sigpending : (i : ℕ) (set size : U64) → M (Unit {0})
+sigpending i set size = get >>= λ x.
+    let held =
+      sigset (map (λ g. g.signo) (filterBool (isFor (task x i).tid) x.pending))
+      &&& (task x i).blocked in
+    failIf (ltb 8 (toNat size)) EINVAL
+    >> notify Notice.sigpending
+    >> copyToUser set (take (toNat size) (toBytes held))
+
+unfoldable pub sigaltstack : (i : ℕ) (sp new old : U64) → M (Unit {0})
+sigaltstack i sp new old = get >>= λ st.
+    let s = (task st i).altStack in
+    let flags =
+      flagIf (AltStack-inUse s sp) SS_ONSTACK
+      ||| flagIf (bits_eqb s.size (0 # 64)) SS_DISABLE
+      ||| flagIf (AltStack-autoDisarm s) SS_AUTODISARM in
+    when (not (bits_eqb new (0 # 64))) (
+      copyFromUser new 24 >>= λ bs.
+      let wanted = AltStack-read bs in
+      getModifyState (setAltStack i wanted sp) >>= λ _. failIfSome (AltStack-errno s wanted sp))
+    >> putUnlessNull old (flat_map toBytes [ s.base, zext 64 flags, s.size ])
+
+unfoldable pub sigreturn : (i : ℕ) (u : UserRegs) → M UserRegs
+sigreturn i u = restoreSigframe i u >>= λ v. get >>= exitOrDeliver i v false
+
+-- ## Sending
+
+-- Only a thread that has ended may still be found.
+unfoldable pub targetExited : (x : State) (id : U64) → M (Unit {0})
+targetExited x id =
+    chance zombieFound >>= λ z. failIf (not (z && any x.lastMasks λ y. bits_eqb y.0 id)) ESRCH
+
+-- The caller is woken for a signal that names it and that it does not block.
+unfoldable pub postAndReport : (i : ℕ) (g : SigInfo) → M (Unit {0})
+postAndReport i g =
+    let wakes : State → Bool = λ x.
+      bits_eqb g.target (task x i).tid
+      && State-keepsSignal x g
+      && not (sigismember (task x i).blocked g.signo)
+      && not (x.unkillable && contains ⦃d = ℕ_discrete⦄ unblockable g.signo) in
+    postInternal i g >>= λ x.
+    when (wakes x) (modifyState (setSigpending i))
+    >> when (not (State-hasTarget x g)) (targetExited x g.target)
+    >> failIf (ltb SIGRTMAX g.signo) EINVAL
+
+-- Number zero sends nothing. If the queue is full, the call fails or the details are lost.
+unfoldable pub sendSignal : (i : ℕ) (g : SigInfo) → M (Unit {0})
+sendSignal i g = get >>= λ x. cond (not (validSigno g.signo)) (postAndReport i g) (
+    when (State-hasTarget x g) drain >> chance fails >>= λ full.
+    cond full
+      (notify Notice.queueFull
+        >> failIf (isQueueable g && not (optBits32Eqb g.code (some SI_USER))) EAGAIN
+        >> postAndReport i (record g { code = none; fields = 0 # 256; queued = none }))
+      (postAndReport i g))
+
+-- The sender is the real user of thread `i`, if that is known.
+unfoldable pub State-signed : (x : State) (i : ℕ) (g : SigInfo) → SigInfo
+State-signed x i g =
+    foldr (λ id (h : SigInfo). record h { fields = splice 32 h.fields (ofNat 32 id) }) g
+      (optGetOr (lookupAttr (Attr.realId IdKind.user) (task x i).attrs) [])
+
+-- The world delivers to other processes and to groups.
+unfoldable pub kill : (i : ℕ) (target : U64) (signo : Signo) (world : M U64) → M U64
+kill i target signo world = get >>= λ x.
+    cond (bits_eqb target x.pid || State-hasTid x target)
+      (selfSigInfo target true signo SI_USER >>= λ g.
+        returnZero (sendSignal i (State-signed x i g)))
+      world
+
+-- Calls that send to one thread refuse numbers below one.
+unfoldable pub checkThreadIds : (process thread : U64) → M (Unit {0})
+checkThreadIds process thread =
+    failIf (any [ process, thread ] λ id. bits_eqb id (0 # 64) || bit id 31) EINVAL
+
+-- `tkill` or `tgkill`. The world sends it unless the call names the `own` process.
+unfoldable pub tkill :
+    (i : ℕ) (own : State → Bool) (process thread : U64) (signo : Signo) (world : M U64) → M U64
+tkill i own process thread signo world = checkThreadIds process thread >> get >>= λ x.
+    cond (own x)
+      (selfSigInfo thread false signo SI_TKILL >>= λ g.
+        returnZero (sendSignal i (State-signed x i g)))
+      world
+
+unfoldable pub queueCodes : List (Bits 32)
+queueCodes = [ SI_QUEUE, SI_MESGQ, SI_ASYNCIO, SI_SIGIO, SI_DETHREAD, SI_ASYNCNL ]
+
+unfoldable pub lookupSignoNat : Signo → List (Signo × ℕ) → Option ℕ
+lookupSignoNat _ [] = none
+lookupSignoNat k ((a, v) ∷ rest) = cond (nat_eqb a k) (some v) (lookupSignoNat k rest)
+
+-- Codes that a thread may send only to itself. Linux knows positive ones at least up to `last`.
+unfoldable pub isOwnCode : (signo : Signo) (code : Bits 32) → Bool
+isOwnCode signo code =
+    let last : ℕ =
+      optGetOr (lookupSignoNat signo [ (SIGSYS, 2), (SIGBUS, 5), (SIGFPE, toNat FPE_FLTINV) ]) 6 in
+    leb (toNat code) last
+    || bits_eqb code SI_TKILL
+    || (bits_eqb code SI_KERNEL && not (contains ⦃d = ℕ_discrete⦄ unblockable signo))
+
+-- The caller gives the details. The code must be one of those above.
+unfoldable pub sigqueue :
+    (i : ℕ) (process thread : U64) (shared : Bool) (signo : Signo) (a : U64) (world : M U64) → M U64
+sigqueue i process thread shared signo a world = copyFromUser a 48 >>= λ bytes.
+    let word : ℕ → Bits 32 = λ n. ofBytes 32 (take 4 (drop (4 * n) bytes)) in
+    let g : SigInfo = record {
+      target = thread;
+      processDirected = shared;
+      signo = signo;
+      code = some (word 2);
+      fields = ofBytes 256 (take 32 (drop 16 bytes));
+      queued = some (word 1, word 3);
+    } in
+    get >>= λ x.
+    let own = bits_eqb process x.pid || (shared && State-hasTid x process) in
+    demand (contains ⦃d = Bits_discrete⦄ queueCodes (word 2) || isOwnCode signo (word 2))
+    >> when (not shared) (checkThreadIds process thread)
+    >> failIf (isOwnCode signo (word 2) && not (bits_eqb thread (task x i).tid)) EPERM
+    >> cond own (returnZero (sendSignal i g)) world
+
+-- The details at `a`, if any, must have one of `queueCodes`.
+unfoldable pub pidfdSendSignal : (a : U64) (world : M U64) → M U64
+pidfdSendSignal a world =
+    when (not (bits_eqb a (0 # 64))) (
+      pinRead (bits_add a (8 # 64)) 4 >>= λ bs.
+      demand (contains ⦃d = Bits_discrete⦄ queueCodes (ofBytes 32 bs)))
+    >> world
+
+-- ## Waiting
+
+-- Wait for a signal (used by `rt_sigsuspend`). If it is gone, the call starts again.
+unfoldable pub pause : (i : ℕ) → M U64
+pause i = wakesSpuriously i >>= λ woke.
+    when (not woke) (block λ x. State-signalPending x i) >> failInterrupted i ERESTARTNOHAND
+
+-- A signal that the mask lets in is noticed at once. The mask outlasts a call that is cut short,
+-- until its signal is taken. A bad argument may be found before the mask is set.
+unfoldable pub withTemporaryMask : (i : ℕ) (set : U64) (c : M U64) → M U64
+withTemporaryMask i set c =
+    let swap : State → KernelTask → KernelTask = λ x t.
+      let due = optIsSome (State-nextSignal x i (t.blocked &&& ~~~ set)) in
+      record t {
+        blocked = blockable set;
+        savedMask = some t.blocked;
+        sigpending = due;
+        recounted = due;
+      } in
+    let back = changeMask i λ t. record (KernelTask-setBlocked t (optGetOr t.savedMask (0 # 64))) {
+      savedMask = none;
+      recounted = optAny (λ m. not (bits_eqb m t.blocked)) t.savedMask;
+    } in
+    modifyState (λ x. changeMask i (swap x) x)
+    >> onFail c (λ error. modifyState (
+        cond (contains ⦃d = ℕ_discrete⦄ [ EINTR, ERESTARTNOHAND ] error) (setSigpending i)
+          (cond (contains ⦃d = ℕ_discrete⦄ [ EINVAL, EFAULT ] error) (restoreSavedMask i) back)))
+    >>= λ result. modifyState back >> pure result
+
+-- A wait under the mask at `set`, unless that is null. Linux reads the time limit first. A bad
+-- pointer to the mask is undefined.
+unfoldable pub withMaskAt : (i : ℕ) (limit set size : U64) (wait : M U64) → M U64
+withMaskAt i limit set size wait = cond (bits_eqb set (0 # 64)) wait (
+    when (not (bits_eqb limit (0 # 64)))
+      (void (peek (record { start = limit; size = 16; kind = AccessKind.read })))
+    >> when (not (bits_eqb size (8 # 64)) && not (bits_eqb limit (0 # 64)))
+        (void (pinRead limit 16))
+    >> when (bits_eqb size (8 # 64)) (void (pinRead set 8))
+    >> readSigset set size
+    >>= λ mask. withTemporaryMask i mask wait)
+
+-- `pair` is null, or holds the address and the size of the mask.
+unfoldable pub pselect : (i : ℕ) (limit pair : U64) (wait : M U64) → M U64
+pselect i limit pair wait =
+    cond (bits_eqb pair (0 # 64)) wait
+      (copyFromUser pair 16 >>= λ bytes. withMaskAt i limit (u64At bytes 0) (u64At bytes 8) wait)
+
+-- Take a signal in `set`, or else wait for those in `awaited`. An earlier wake no longer ends the
+-- wait.
+unfoldable pub takeWaited : (i : ℕ) (set awaited : U64) (x : State) → State
+takeWaited i set awaited x =
+    let waits = cond (optIsSome (State-nextSignal x i set)) (0 # 64) awaited in
+    updateTask i (λ t. record t { sigwaitSet = waits; sigpending = false })
+      (dequeueSignal i (State-nextWaited x i set) x)
+
+-- Take signals until one is not stale. The last turn is one step.
+unfoldable pub takeLive : (i : ℕ) (set awaited : U64) (left : ℕ) → M (Option SigInfo)
+takeLive i set awaited zero =
+    takeAtOnce i (λ y. State-nextWaited y i set) (takeWaited i set awaited) >>= λ x.
+    pure (optBind (State-nextSignal x i (State-nextWaited x i set)) (State-checked x))
+takeLive i set awaited (suc left) = getModifyState (takeWaited i set awaited) >>= λ x.
+    elim (State-nextSignal x i (State-nextWaited x i set)) [
+      | none ↦ pure none
+      | some g ↦
+          checkTimer g >>= λ info. cond (optIsSome info) (pure info) (takeLive i set awaited left)
+    ]
+
+-- Report a signal in `set` that is not stale, or run `otherwise`.
+unfoldable pub dequeueWaited : (i : ℕ) (set awaited a : U64) (otherwise : M U64) → M U64
+dequeueWaited i set awaited a otherwise = get >>= λ x. choose KernelChoice.retries >>= λ extra.
+    let turns = length x.pending + 1 + extra in
+    takeLive i set awaited turns >>= elim [
+      | none ↦ otherwise
+      | some g ↦ putUnlessNull a (siginfoBytes g) >> pure (ofNat64 g.signo)
+    ]
+
+-- The wait may end for no reason, but not every time.
+unfoldable pub sigtimedwait : (i : ℕ) (a limit wanted : U64) → M U64
+sigtimedwait i a limit wanted =
+    let set = blockable wanted in
+    let ready : State → Bool =
+      λ x. State-signalPending x i || optIsSome (State-nextSignal x i set) in
+    let last : Bool → M U64 =
+      λ late. dequeueWaited i set (0 # 64) a (fail (cond late EAGAIN EINTR)) in
+    let early = boundedChance i Sysno.rt_sigtimedwait spuriousWake in
+    notify (Notice.sigtimedwait set)
+    >> cond (bits_eqb limit (0 # 64))
+        (dequeueWaited i set set a (early >>= λ e. when (not e) (block ready) >> last false))
+        (pinTimespec limit >>= λ time. cond (all time (bits_eqb (0 # 8))) (last true) (
+          dequeueWaited i set set a (
+            early >>= λ e. cond e (last false) (
+              waitWithTimeout (record { realtime = false; absolute = false; timespec = time }) ready
+              >>= last))))

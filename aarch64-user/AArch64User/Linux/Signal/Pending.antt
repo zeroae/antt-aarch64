@@ -1,0 +1,559 @@
+-- Signals on their way: which are kept, who may take them, and in what order.
+
+from AArch64.Base.Bits use
+    Bits, Byte, bit, eqb as bits_eqb, ofNat, setBit, slice, slt, splice, toBytes, zext, ~~~◌, ◌#◌,
+    ◌&&&◌, ◌+++◌, ◌|||◌
+from AArch64.Base.List use contains, filterBool, find?
+from AArch64.Base.Table use get as tableGet, isYes, set as tableSet
+from AArch64User.Abi.Elf use optAll, optAny, optFilter, optIsNone
+from AArch64User.Abi.Errno use Errno
+from AArch64User.Abi.Flags use has
+from AArch64User.Abi.Signal use
+    SA_NOCLDSTOP, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGILL, SIGKILL, SIGQUIT, SIGRTMIN,
+    SIGSEGV, SIGSTOP, SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SIGXCPU,
+    SIGXFSZ, SIG_DFL, SIG_IGN, SI_TIMER, SI_USER, Signo, validSigno
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use
+    Chance, ExitStatus, ExitStatus-nextProgram, KernelChoice, SigInfo, SigInfo-discrete, TimerState
+from AArch64User.Linux.Monad use M, chance, fail, modifyState, void, when
+from AArch64User.Linux.State use
+    KernelTask, State, ThreadGroup-dying, eraseFirst, processes, setGroupExit, task, updateTask
+from AArch64User.Machine.AddressSpace use optIsSome, optOr
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use
+    List, Option-to_list, [], all, any, flat_map, foldl, foldr, map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, map as optMap, none, some
+
+-- Local `siginfo_t` `SIGCHLD` child status codes (`asm-generic/siginfo.h`; shared with `Abi.Wait`).
+unfoldable pub cldTrapped : Bits 32
+cldTrapped = 4 # 32
+
+unfoldable pub cldStopped : Bits 32
+cldStopped = 5 # 32
+
+unfoldable pub cldContinued : Bits 32
+cldContinued = 6 # 32
+
+unfoldable pub optBits32Eqb : Option (Bits 32) → Option (Bits 32) → Bool
+optBits32Eqb none none = true
+optBits32Eqb (some a) (some b) = bits_eqb a b
+optBits32Eqb _ _ = false
+
+unfoldable pub sigInfoEqb : SigInfo → SigInfo → Bool
+sigInfoEqb a b = isYes (SigInfo-discrete a b)
+
+unfoldable pub optSigInfoEqb : Option SigInfo → Option SigInfo → Bool
+optSigInfoEqb none none = true
+optSigInfoEqb (some a) (some b) = sigInfoEqb a b
+optSigInfoEqb _ _ = false
+
+unfoldable pub pairSignoNatEqb : Signo × ℕ → Signo × ℕ → Bool
+pairSignoNatEqb a b = nat_eqb a.0 b.0 && nat_eqb a.1 b.1
+
+unfoldable pub containsPairSignoNat : List (Signo × ℕ) → Signo × ℕ → Bool
+containsPairSignoNat xs p = any xs (pairSignoNatEqb p)
+
+unfoldable pub lookupLastMask : U64 → List (U64 × Option U64) → Option (Option U64)
+lookupLastMask _ [] = none
+lookupLastMask k ((a, v) ∷ rest) = cond (bits_eqb a k) (some v) (lookupLastMask k rest)
+
+-- Signal `n` is bit `n - 1` of a 64-bit set.
+unfoldable pub sigset : (signos : List Signo) → U64
+sigset signos = foldr (λ s acc. setBit acc (s - 1) true) (0 # 64) signos
+
+unfoldable pub sigismember : (set : U64) (signo : Signo) → Bool
+sigismember set signo = bit set (signo - 1)
+
+unfoldable pub unblockable : List Signo
+unblockable = [ SIGKILL, SIGSTOP ]
+
+unfoldable pub blockable : (set : U64) → U64
+blockable set = set &&& ~~~ sigset unblockable
+
+unfoldable pub KernelTask-setBlocked : (t : KernelTask) (set : U64) → KernelTask
+KernelTask-setBlocked t set = record t {
+  blocked = blockable set;
+  sigpending = t.sigpending || not (bits_eqb (blockable set) t.blocked);
+}
+
+unfoldable pub stopSignals : List Signo
+stopSignals = [ SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU ]
+
+pub data Disposition : Type 0 where
+  ignore : Disposition
+  stop : Disposition
+  kill : Disposition
+  handle : Disposition
+
+instance abbrev pub Disposition-discrete : Discrete Disposition
+Disposition-discrete = hlevel
+
+unfoldable pub Disposition-eqb : Disposition → Disposition → Bool
+Disposition-eqb Disposition.ignore Disposition.ignore = true
+Disposition-eqb Disposition.stop Disposition.stop = true
+Disposition-eqb Disposition.kill Disposition.kill = true
+Disposition-eqb Disposition.handle Disposition.handle = true
+Disposition-eqb _ _ = false
+
+unfoldable pub State-disposition : (x : State) (signo : Signo) → Disposition
+State-disposition x signo =
+    let handler = (tableGet x.actions signo).handler in
+    cond (bits_eqb handler SIG_IGN) Disposition.ignore (
+      cond (not (bits_eqb handler SIG_DFL)) Disposition.handle (
+        cond (contains ⦃d = ℕ_discrete⦄ [ SIGCHLD, SIGCONT, SIGURG, SIGWINCH ] signo)
+          Disposition.ignore
+          (cond (contains ⦃d = ℕ_discrete⦄ stopSignals signo) Disposition.stop Disposition.kill)))
+
+-- The effect when the signal is sent or taken. Process 1 ignores default actions, except KILL and
+-- STOP.
+unfoldable pub State-effectiveDisposition : (x : State) (signo : Signo) → Disposition
+State-effectiveDisposition x signo =
+    let spared =
+      x.unkillable
+      && not (Disposition-eqb (State-disposition x signo) Disposition.handle)
+      && not (contains ⦃d = ℕ_discrete⦄ unblockable signo) in
+    cond spared Disposition.ignore (State-disposition x signo)
+
+unfoldable pub setHandler : (signo : Signo) (handler : U64) (x : State) → State
+setHandler signo handler x = record x {
+  actions =
+      tableSet ⦃d = ℕ_discrete⦄ x.actions signo
+        (record (tableGet x.actions signo) { handler = handler });
+}
+
+-- The number of the timer that sent it.
+unfoldable pub timerOf : (g : SigInfo) → Option (Bits 32)
+timerOf g =
+    cond (optBits32Eqb g.code (some SI_TIMER) && optIsNone g.queued) (some (slice 0 32 g.fields))
+      none
+
+-- The 128 bytes that describe it (`siginfo_t`).
+unfoldable pub siginfoBytes : (g : SigInfo) → List Byte
+siginfoBytes g =
+    let words = optGetOr g.queued (0 # 32, 0 # 32) in
+    toBytes (
+      zext 1024 (g.fields +++ words.1 +++ optGetOr g.code SI_USER +++ words.0 +++ ofNat 32 g.signo))
+
+unfoldable pub State-hasTid : (x : State) (id : U64) → Bool
+State-hasTid x id = any x.tasks λ t. bits_eqb t.tid id
+
+-- One of its threads has made a process that is not yet born.
+unfoldable pub State-forking : (x : State) → Bool
+State-forking x =
+    any (processes x) λ y. State-hasTid x y.madeBy && any y.unborn λ p. bits_eqb p y.pid
+
+unfoldable pub State-hasTarget : (x : State) (g : SigInfo) → Bool
+State-hasTarget x g = g.processDirected || State-hasTid x g.target
+
+unfoldable pub isFor : (id : U64) (g : SigInfo) → Bool
+isFor id g = g.processDirected || bits_eqb g.target id
+
+-- Both are for the process, or for the same thread.
+unfoldable pub sameQueue : (g other : SigInfo) → Bool
+sameQueue g other = beq g.processDirected other.processDirected && isFor g.target other
+
+unfoldable pub KernelTask-accepts : (t : KernelTask) (g : SigInfo) → Bool
+KernelTask-accepts t g = isFor t.tid g && not (sigismember t.blocked g.signo)
+
+-- Real-time signals with details, and those of timers. Others are kept once.
+unfoldable pub isQueueable : (g : SigInfo) → Bool
+isQueueable g = (leb SIGRTMIN g.signo && optIsSome g.code) || optIsSome (timerOf g)
+
+-- An ignored signal is kept only if the thread it names blocks it or is not there.
+unfoldable pub State-keepsSignal : (x : State) (g : SigInfo) → Bool
+State-keepsSignal x g =
+    let named = find? (λ t. bits_eqb t.tid g.target) x.tasks in
+    let repeats = any x.pending λ other. sameQueue g other && nat_eqb other.signo g.signo in
+    validSigno g.signo
+    && (g.processDirected || optIsSome named)
+    && (not (Disposition-eqb (State-effectiveDisposition x g.signo) Disposition.ignore)
+        || optAll (λ t. sigismember t.blocked g.signo) named)
+    && (isQueueable g || not repeats)
+
+unfoldable pub State-unblocked : (x : State) (i : ℕ) → U64
+State-unblocked x i = ~~~ (task x i).blocked
+
+-- ## Who is woken
+--
+-- A signal for the process may be `picked` for the thread that it names. Others then need not see
+-- it.
+
+-- The signal was picked for another thread, and this one has no cause to look for it.
+unfoldable pub State-hides : (x : State) (t : KernelTask) (g : SigInfo) → Bool
+State-hides x t g =
+    optSigInfoEqb x.picked (some g)
+    && not (bits_eqb t.tid g.target)
+    && t.settled
+    && not (contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken t.thread)
+
+unfoldable pub State-recipients : (x : State) (g : SigInfo) → List ℕ
+State-recipients x g =
+    map (λ t. t.thread)
+      (filterBool (λ t. KernelTask-accepts t g && not (State-hides x t g)) x.tasks)
+
+-- The thread has cause to look: it is to end or stop, was marked, or sees a signal that it does not
+-- block.
+unfoldable pub State-signalPending : (x : State) (i : ℕ) → Bool
+State-signalPending x i =
+    let t = task x i in
+    ThreadGroup-dying x.group
+    || x.stopped
+    || t.sigpending
+    || any x.pending
+        λ g. isFor t.tid g && sigismember (State-unblocked x i) g.signo && not (State-hides x t g)
+
+-- It does not block the signal, or waits for it.
+unfoldable pub KernelTask-canTake : (t : KernelTask) (g : SigInfo) → Bool
+KernelTask-canTake t g = sigismember (~~~ t.blocked ||| t.sigwaitSet) g.signo
+
+-- A stop is due, or a signal that woke the thread or that no other can take.
+unfoldable pub State-mustDeliver : (x : State) (i : ℕ) → Bool
+State-mustDeliver x i =
+    let others = filterBool (λ t. not (nat_eqb t.thread i)) x.tasks in
+    x.stopped
+    || any x.pending λ g.
+      isFor (task x i).tid g
+      && sigismember (State-unblocked x i) g.signo
+      && ((optSigInfoEqb x.picked (some g) && bits_eqb g.target (task x i).tid)
+          || containsPairSignoNat x.wokenFor (g.signo, i)
+          || not (g.processDirected && any others λ t. KernelTask-canTake t g))
+
+-- Keep the wakes for signals that are pending in `old`.
+unfoldable pub forgetWoken : (old x : State) → State
+forgetWoken old x = record x {
+  wokenFor =
+      filterBool (λ y. any old.pending λ g. g.processDirected && nat_eqb g.signo y.0) x.wokenFor;
+}
+
+-- If no thread of `old` was woken or waits for it, a new signal wakes only the thread that it
+-- names, if that one neither blocks it nor waits for others. Otherwise a pick with that number
+-- ends.
+unfoldable pub pick : (g : SigInfo) (old x : State) → State
+pick g old x =
+    let quiet = all old.tasks λ t.
+      not (State-signalPending old t.thread)
+      && not (contains ⦃d = ℕ_discrete⦄ old.spuriouslyWoken t.thread)
+      && not (sigismember t.sigwaitSet g.signo) in
+    let wanted = any old.tasks λ t.
+      bits_eqb t.tid g.target
+      && not (sigismember t.blocked g.signo)
+      && bits_eqb t.sigwaitSet (0 # 64) in
+    let y = forgetWoken old x in
+    cond (not g.processDirected || (not (State-keepsSignal old g) && ltb g.signo SIGRTMIN)) x (
+      cond (quiet && wanted) (record y { picked = some g })
+        (record y { picked = optFilter (λ p. not (nat_eqb p.signo g.signo)) x.picked }))
+
+-- Any thread may now be woken.
+unfoldable pub unpick : (x : State) → State
+unpick x = record x { picked = none }
+
+-- A change of mask ends the pick.
+unfoldable pub changeMask : (i : ℕ) (f : KernelTask → KernelTask) (x : State) → State
+changeMask i f x = unpick (updateTask i f x)
+
+-- Some thread that can take the signal, such as `i`, was woken for it. Choice zero is the usual
+-- one.
+unfoldable pub nameWoken : (i : ℕ) (x : State) (g : SigInfo) → M (Unit {0})
+nameWoken i x g =
+    let able = filterBool (λ t. KernelTask-canTake t g && not (State-hides x t g)) x.tasks in
+    let takers =
+      map (λ (t : KernelTask). t.thread)
+        (filterBool (λ (t : KernelTask). bits_eqb t.tid g.target) able ++ reverse able) in
+    choose (KernelChoice.upTo (length takers - 1)) >>= λ idx.
+    let woken : Signo × ℕ = (g.signo, get_or takers idx i) in
+    modifyState λ y. record y {
+      wokenFor = woken ∷ filterBool (λ p. not (pairSignoNatEqb p woken)) y.wokenFor;
+    }
+
+-- ## Sending
+
+unfoldable pub flushSignals : (signos : List Signo) (x : State) → State
+flushSignals signos x =
+    let gone = flat_map (λ signo. filterBool (λ g. nat_eqb g.signo signo) x.pending) signos in
+    record x {
+      pending = filterBool (λ g. not (contains ⦃d = ℕ_discrete⦄ signos g.signo)) x.pending;
+      spuriouslyWoken = flat_map (State-recipients x) gone ++ x.spuriouslyWoken;
+    }
+
+unfoldable pub queueSignal : (g : SigInfo) (x : State) → State
+queueSignal g x =
+    let same : SigInfo → Bool = λ other.
+      isQueueable g
+      && State-keepsSignal x g
+      && optIsNone other.code
+      && sameQueue g other
+      && nat_eqb other.signo g.signo in
+    cond (any x.pending same)
+      (record x { pending = map (λ other. cond (same other) g other) x.pending })
+      (cond (State-keepsSignal x g) (record x { pending = x.pending ++ [ g ] }) x)
+
+unfoldable pub setTimer : (timer : Bits 32) (state : TimerState) (x : State) → State
+setTimer timer state x = record x {
+  timers = tableSet ⦃d = AArch64.Base.Bits.discrete⦄ x.timers timer state;
+}
+
+-- What a thread gets of a signal that it has taken. The count of overruns follows the number of the
+-- timer.
+unfoldable pub State-checked : (x : State) (g : SigInfo) → Option SigInfo
+State-checked x g = elim (optGetOr (optMap (tableGet x.timers) (timerOf g)) TimerState.once) [
+  | TimerState.stale ↦ none
+  | TimerState.once ↦ some g
+  | TimerState.repeats overrun ↦ some (record g { fields = splice 32 g.fields overrun })
+]
+
+-- Linux checks the timer after it has taken the signal.
+unfoldable pub checkTimer : (g : SigInfo) → M (Option SigInfo)
+checkTimer g = cond (optIsSome (timerOf g)) (get >>= λ x. pure (State-checked x g)) (pure (some g))
+
+-- A signal without details is judged as if `kill` had sent it.
+unfoldable pub State-isFatal : (x : State) (g : SigInfo) → Bool
+State-isFatal x g =
+    State-keepsSignal x (record g { code = optOr g.code (some SI_USER) })
+    && Disposition-eqb (State-disposition x g.signo) Disposition.kill
+    && any x.tasks λ t. KernelTask-accepts t g
+
+unfoldable pub endStop : (x : State) → State
+endStop x = record x {
+  halting = [];
+  stopped = false;
+  spuriouslyWoken = cond x.stopped (map (λ t. t.thread) x.tasks) x.spuriouslyWoken;
+}
+
+-- Stopping and continuing cancel each other, perhaps even if sent to a thread that has ended. A
+-- signal that kills stays pending. One for the process may name such a thread, whose last mask then
+-- counts if it is known.
+unfoldable pub postSignal : (g : SigInfo) (atOnce : Bool) (x : State) → State
+postSignal g atOnce x =
+    let resumes = cond (contains ⦃d = ℕ_discrete⦄ stopSignals g.signo) [ SIGCONT ] [] in
+    let cancelled = cond (nat_eqb g.signo SIGCONT) stopSignals resumes in
+    let found = State-hasTarget x g || (atOnce && any x.lastMasks λ y. bits_eqb y.0 g.target) in
+    let cleared =
+      flushSignals (filterBool (λ _. found) cancelled)
+        (cond (nat_eqb g.signo SIGCONT && found) (endStop x) x) in
+    let mask = optGetOr (lookupLastMask g.target x.lastMasks) none in
+    let unblocked = optGetOr (optMap (λ y. not (sigismember y g.signo)) mask) atOnce in
+    cond (State-isFatal x g && (atOnce || nat_eqb g.signo SIGKILL))
+      (setGroupExit (ExitStatus.killed g.signo) (queueSignal g x))
+      (cond
+        (g.processDirected
+          && not (State-hasTid x g.target)
+          && Disposition-eqb (State-effectiveDisposition x g.signo) Disposition.ignore
+          && unblocked)
+        cleared (queueSignal g cleared))
+
+-- These dump core, so they wait for a thread to take them.
+unfoldable pub dumpsCore : (signo : Signo) → Bool
+dumpsCore signo =
+    contains ⦃d = ℕ_discrete⦄
+      [ SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS ] signo
+
+unfoldable pub State-dumping : (x : State) → Bool
+State-dumping x = elim x.groupExit [ some (ExitStatus.killed signo) ↦ dumpsCore signo | _ ↦ false ]
+
+-- KILL may replace the status while the process dumps core, so the old one is dropped.
+unfoldable pub killDuringDump : (g : SigInfo) (atOnce : Bool) (x : State) → State
+killDuringDump g atOnce x =
+    cond (nat_eqb g.signo SIGKILL && atOnce && State-dumping x && State-isFatal x g)
+      (record x { groupExit = none }) x
+
+-- A fault that is blocked or ignored gets the default action.
+unfoldable pub forceInfo :
+    (i : ℕ) (signo : Signo) (code : Bits 32) (detail : Bits 256) (more : Option (Bits 32 × Bits 32))
+    (x : State)
+    → State
+forceInfo i signo code detail more x =
+    let t = task x i in
+    let g : SigInfo = record {
+      target = t.tid;
+      processDirected = false;
+      signo = signo;
+      code = some code;
+      fields = detail;
+      queued = more;
+    } in
+    let bared = record x { unkillable = false } in
+    cond
+      (sigismember t.blocked signo
+        || Disposition-eqb (State-disposition x signo) Disposition.ignore)
+      (queueSignal g (
+        updateTask i (λ tk. KernelTask-setBlocked tk (t.blocked &&& ~~~ sigset [ signo ]))
+          (setHandler signo SIG_DFL bared)))
+      (queueSignal g
+        (cond (Disposition-eqb (State-disposition x signo) Disposition.handle) x bared))
+
+unfoldable pub forceSignal :
+    (i : ℕ) (signo : Signo) (code : Bits 32) (detail : Bits 256) → State → State
+forceSignal i signo code detail = forceInfo i signo code detail none
+
+-- If the signal kills, it does so as it arrives: a thread that has nothing else to take is ready
+-- for it, and none waits for it.
+unfoldable pub State-fatalOnArrival : (x : State) (g : SigInfo) → Bool
+State-fatalOnArrival x g =
+    let waits : KernelTask → Bool =
+      λ t. isFor t.tid g && sigismember (t.blocked &&& t.sigwaitSet) g.signo in
+    let isReady : ℕ → Bool = λ j.
+      not (State-signalPending x j)
+      && not (contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken j)
+      && bits_eqb (task x j).sigwaitSet (0 # 64) in
+    Disposition-eqb (State-disposition x g.signo) Disposition.kill
+    && not x.unkillable
+    && not (any x.tasks waits)
+    && any (State-recipients (unpick x) g) isReady
+
+-- KILL or STOP that process 1 ignores. STOP still cancels a pending CONT.
+unfoldable pub ignoreForInit : (g : SigInfo) → State → State
+ignoreForInit g = flushSignals (cond (nat_eqb g.signo SIGSTOP) [ SIGCONT ] [])
+
+-- It is dying, other than for `execve`.
+unfoldable pub State-exiting : (x : State) → Bool
+State-exiting x = optAny (λ y. optIsNone (ExitStatus-nextProgram y)) x.groupExit
+
+-- The signal reaches the process. `now` says that it takes effect as it is sent, and `atOnce` that
+-- KILL ends a core dump, and that a process that is still exiting drops the signal.
+unfoldable pub arrive : (g : SigInfo) (atOnce now : Bool) (x : State) → State
+arrive g atOnce now x =
+    let y = killDuringDump g atOnce x in
+    cond (atOnce && State-exiting y) x (pick g x (postSignal g now y))
+
+-- The process has asked not to be told when a child stops or continues.
+unfoldable pub State-declines : (x : State) (g : SigInfo) → Bool
+State-declines x g =
+    nat_eqb g.signo SIGCHLD
+    && optAny (λ c. any [ cldTrapped, cldStopped, cldContinued ] (bits_eqb c)) g.code
+    && has (tableGet x.actions SIGCHLD).flags SA_NOCLDSTOP
+
+-- The world sends a signal. Nothing comes if the process `declines` it or its timer's signal is
+-- still pending. Process 1 may ignore STOP.
+unfoldable pub postExternal : (g : SigInfo) (atOnce : Bool) (x : State) → State
+postExternal g atOnce x =
+    cond
+      (State-declines x g
+        || (optIsSome (timerOf g) && any x.pending λ y. optBits32Eqb (timerOf y) (timerOf g)))
+      x
+      (cond (x.unkillable && nat_eqb g.signo SIGSTOP && State-hasTarget x g && not atOnce)
+        (ignoreForInit g x)
+        (arrive g atOnce
+          ((atOnce || State-fatalOnArrival x g) && not (dumpsCore g.signo && State-isFatal x g)) x))
+
+-- From this process, with any user number.
+unfoldable pub selfSigInfo :
+    (target : U64) (shared : Bool) (signo : Signo) (code : Bits 32) → M SigInfo
+selfSigInfo target shared signo code = get >>= λ x. choose KernelChoice.uid >>= λ uid.
+    let sender = splice 32 x.pid uid in
+    pure (record {
+      target = target;
+      processDirected = shared;
+      signo = signo;
+      code = some code;
+      fields = zext 256 sender;
+      queued = none;
+    })
+
+-- If signal `g` from thread `i` kills and dumps no core, it does so as it is sent: the sender can
+-- take it and, if it is for the process, no thread waits for it.
+unfoldable pub State-fatalAtOnce : (x : State) (i : ℕ) (g : SigInfo) → Bool
+State-fatalAtOnce x i g =
+    KernelTask-accepts (task x i) g
+    && (not g.processDirected
+        || (Disposition-eqb (State-disposition x g.signo) Disposition.kill
+            && not x.unkillable
+            && not (any x.tasks λ t. sigismember t.sigwaitSet g.signo)))
+
+-- Thread `i` sends a signal. The result is the old state.
+unfoldable pub postInternal : (i : ℕ) (g : SigInfo) → M State
+postInternal i g = chance (Chance.immediate g) >>= λ atOnce. getModifyState λ x.
+    cond
+      (contains ⦃d = ℕ_discrete⦄ unblockable g.signo
+        && x.unkillable
+        && State-hasTarget x g
+        && not (State-exiting x))
+      (ignoreForInit g x)
+      (arrive g atOnce
+        ((atOnce || State-fatalAtOnce x i g || State-fatalOnArrival x g) && not (dumpsCore g.signo))
+        x)
+
+-- A thread brings a signal on itself, or on its process by `pidfd_send_signal` or by `kill` of a
+-- group or ended thread.
+unfoldable pub raiseOnSelf : (i : ℕ) (killed : Option U64) (signo : Signo) → M (Unit {0})
+raiseOnSelf i killed signo = get >>= λ x.
+    let named = optMap (λ a. cond (bits_eqb a (0 # 64) || bit a 31) x.pid a) killed in
+    selfSigInfo (optGetOr named (task x i).tid) (optIsSome killed) signo SI_USER >>= λ g.
+    void (postInternal i g)
+
+-- ## Taking
+
+-- A thread's own signals come first. Among them faults with a positive code come first, then
+-- signals with the number of a fault, then the rest by number.
+unfoldable pub dequeueRank : (g : SigInfo) → ℕ
+dequeueRank g =
+    let isFault : Bool =
+      contains ⦃d = ℕ_discrete⦄ [ SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS ] g.signo in
+    cond g.processDirected 200 0
+    + cond (not isFault) (100 + g.signo)
+        (cond (not g.processDirected && optAny (slt (0 # 32)) g.code) 0 g.signo)
+
+unfoldable pub State-nextSignal : (x : State) (i : ℕ) (set : U64) → Option SigInfo
+State-nextSignal x i set =
+    let offered = filterBool (λ g. isFor (task x i).tid g && sigismember set g.signo) x.pending in
+    find? (λ g. all offered λ other. leb (dequeueRank g) (dequeueRank other)) offered
+
+-- The thread counts as woken for all that is pending for the process.
+unfoldable pub dequeueSignal : (i : ℕ) (set : U64) (x : State) → State
+dequeueSignal i set x =
+    let next = State-nextSignal x i set in
+    let woken = flat_map (State-recipients x) (Option-to_list next) in
+    let seen : List (Signo × ℕ) =
+      map (λ (g : SigInfo). (g.signo, i)) (filterBool (λ g. g.processDirected) x.pending) in
+    record x {
+      pending = eraseFirst (λ y. optSigInfoEqb next (some y)) x.pending;
+      picked = none;
+      spuriouslyWoken =
+          woken ++ filterBool (λ y. not (contains ⦃d = ℕ_discrete⦄ woken y)) x.spuriouslyWoken;
+      wokenFor = seen ++ filterBool (λ y. not (containsPairSignoNat seen y)) x.wokenFor;
+    }
+
+-- Take stale signals until the next one is not.
+unfoldable pub dropStale : (i : ℕ) (set : State → U64) (x : State) → State
+dropStale i set x =
+    let step : State → SigInfo → State = λ y _.
+      cond (optAny (λ g. optIsNone (State-checked y g)) (State-nextSignal y i (set y)))
+        (dequeueSignal i (set y) y) y in
+    foldl step x x.pending
+
+-- Drop and `take` in one step. The result is the state before `take`.
+unfoldable pub takeAtOnce : (i : ℕ) (set : State → U64) (take : State → State) → M State
+takeAtOnce i set take =
+    getModifyState (λ x. take (dropStale i set x)) >>= λ x. pure (dropStale i set x)
+
+-- The signal that a wait takes, as a set. Unlike in delivery, codes do not affect the order.
+unfoldable pub State-nextWaited : (x : State) (i : ℕ) (set : U64) → U64
+State-nextWaited x i set =
+    let bare = record x { pending = map (λ (g : SigInfo). record g { code = none }) x.pending } in
+    sigset (map (λ (g : SigInfo). g.signo) (Option-to_list (State-nextSignal bare i set)))
+
+-- ## Calls that are cut short
+
+unfoldable pub setSigpending : (i : ℕ) → State → State
+setSigpending i = updateTask i λ t. record t { sigpending = true }
+
+unfoldable pub failInterrupted : {α : Type 0} (i : ℕ) (code : Errno) → M α
+failInterrupted i code = modifyState (setSigpending i) >> fail code
+
+-- A call may be cut short when a signal is due in the state that it `sees`. `clone` sees none as
+-- picked for another thread.
+unfoldable pub mayBeInterrupted : (i : ℕ) (sees : State → State) (code : Errno) → M (Unit {0})
+mayBeInterrupted i sees code = get >>= λ x.
+    when (State-signalPending (sees x) i)
+      (chance Chance.signalUnnoticed >>= λ unnoticed. when (not unnoticed) (failInterrupted i code))
+
+-- A thread that was woken for a signal that is gone may wake spuriously.
+unfoldable pub wakesSpuriously : (i : ℕ) → M Bool
+wakesSpuriously i = get >>= λ x.
+    cond (contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken i) (chance Chance.spuriousWake) (pure false)
