@@ -1,0 +1,484 @@
+-- The table of descriptors. A new one is the lowest free number (`give`), and a close frees it.
+-- That is all for calls that do not overlap. The table changes with requests and replies, but Linux
+-- acts at moments in between, so calls that overlap leave some numbers in doubt.
+
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, slice, toNat
+from AArch64.Base.List use contains, filterBool, find?, range, sumNat, zipIdx
+from AArch64.Base.Table use Table, const, get, map as tableMap, ofFn, set
+from AArch64User.Abi.Commands use O_PATH, SCM_PIDFD, SCM_RIGHTS, SOL_SOCKET
+from AArch64User.Abi.Elf use optAll, optAny, optFilter
+from AArch64User.Abi.Errno use EFAULT, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
+from AArch64User.Linux.Interface use Request, SyscallReply, interface
+from AArch64User.Linux.Monad use M, errnoOf, isErrno, negErrno, u64At
+from AArch64User.Linux.State use
+    FdCall, FdFiles-of, FdInfo, FdInfo-unknown, FdSlots, FdState, FdState-eqb, FdTable, FdTable-of,
+    FdWork, NewFds, OpenFiles-lose, State, listIsEmpty
+from AArch64User.Linux.State.FdState use free, live, unknown
+from AArch64User.Linux.State.FdWork use closes, copied, copies, marks, replaces, returns
+from AArch64User.Machine.AddressSpace use optOr
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf, get as getState, request
+from AArch64User.Machine.KernelProg use KernelReq, KernelReq-Ans, ask, interpret, ◌>>=◌
+from AArch64User.Machine.KernelProg.KernelReq use receive, send
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, foldr, map, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, map as optMap, none, some
+
+-- Functional range overwrite `[first, first + count)` on a `Table ℕ V`.
+unfoldable pub coverFn : {V : Type 0} → Table ℕ V → ℕ → ℕ → (ℕ → V) → Table ℕ V
+coverFn t first count f = ofFn λ n. cond (leb first n && ltb n (first + count)) (f n) (get t n)
+
+unfoldable pub boolToNat : Bool → ℕ
+boolToNat b = cond b 1 0
+
+unfoldable pub optNatEqb : Option ℕ → Option ℕ → Bool
+optNatEqb none none = true
+optNatEqb (some a) (some b) = nat_eqb a b
+optNatEqb _ _ = false
+
+-- The same state, but unknown if it is `lost`.
+unfoldable pub FdState-unless : (s lost : FdState) → FdState
+FdState-unless s lost = cond (FdState-eqb s lost) unknown s
+
+unfoldable pub FdCall-closes : (c : FdCall) (n : ℕ) → Bool
+FdCall-closes c n = elim c.work [
+  | closes first count ↦ leb first n && ltb n (first + count)
+  | _ ↦ false
+]
+
+-- What it holds may be open before the reply.
+unfoldable pub FdCall-installsEarly : (c : FdCall) → Bool
+FdCall-installsEarly c = elim c.work [
+  | returns ↦ false
+  | copies ↦ false
+  | _ ↦ not (nat_eqb c.holds 0)
+]
+
+unfoldable pub FdWork-firstSeen : (slots : FdSlots) → FdWork → FdSlots
+FdWork-firstSeen _ (closes _ _) = const free
+FdWork-firstSeen slots _ = slots
+
+-- The call may install a descriptor at a number in this state.
+unfoldable pub FdWork-mayInstall : (s : FdState) → FdWork → Bool
+FdWork-mayInstall _ (replaces _) = true
+FdWork-mayInstall s _ = not (FdState-eqb s live)
+
+-- It may change the file or mark at the number, which it does not free.
+unfoldable pub FdWork-alters : (n : ℕ) → FdWork → Bool
+FdWork-alters n (replaces number) = nat_eqb n number
+FdWork-alters n (marks first count) = leb first n && ltb n (first + count)
+FdWork-alters _ _ = false
+
+-- It does not name the number at which it installs.
+unfoldable pub FdWork-fillsAny : FdWork → Bool
+FdWork-fillsAny (replaces _) = false
+FdWork-fillsAny _ = true
+
+unfoldable pub FdCall-lost : (c : FdCall) (n : ℕ) → Bool
+FdCall-lost c n = not (nat_eqb (get c.overtaken n) 0)
+
+-- A call that was overtaken `times` at the number shows it as new. That uses up the oldest of those
+-- times, for each call that `fillsAny` and counted them all.
+unfoldable pub FdCall-excuse : (n times : ℕ) (c : FdCall) → FdCall
+FdCall-excuse n times c =
+    cond (FdWork-fillsAny c.work && leb times (get c.overtaken n))
+      (record c { overtaken = set ⦃d = ℕ_discrete⦄ c.overtaken n (get c.overtaken n - 1) }) c
+
+-- At most `spare` of these numbers are free.
+unfoldable pub passesOver : (slots : FdSlots) (spare first count : ℕ) → Bool
+passesOver _ _ _ zero = true
+passesOver slots spare first (suc count) =
+    cond (not (FdState-eqb (get slots first) free)) (passesOver slots spare (first + 1) count)
+      (not (nat_eqb spare 0) && passesOver slots (spare - 1) (first + 1) count)
+
+-- ## New numbers
+
+unfoldable pub FdTable-call : (i : ℕ) (t : FdTable) → Option FdCall
+FdTable-call i t = find? (λ c. nat_eqb c.thread i) t.calls
+
+unfoldable pub FdTable-finish : (i : ℕ) (t : FdTable) → FdTable
+FdTable-finish i t = record t { calls = filterBool (λ c. not (nat_eqb c.thread i)) t.calls }
+
+unfoldable pub FdTable-changeAll : (f : FdSlots → FdSlots) (t : FdTable) → FdTable
+FdTable-changeAll f t = record t {
+  slots = f t.slots;
+  calls = map (λ (c : FdCall). record c { seen = f c.seen }) t.calls;
+}
+
+-- The number has been in use.
+unfoldable pub FdTable-touch : (n : ℕ) → FdTable → FdTable
+FdTable-touch n = FdTable-changeAll λ s. set ⦃d = ℕ_discrete⦄ s n (FdState-unless (get s n) free)
+
+unfoldable pub FdTable-install : (n : ℕ) (t : FdTable) → FdTable
+FdTable-install n t = record (FdTable-touch n t) { slots = set ⦃d = ℕ_discrete⦄ t.slots n live }
+
+-- Numbers have been given unseen.
+unfoldable pub FdTable-forget : FdTable → FdTable
+FdTable-forget = FdTable-changeAll λ s. tableMap (λ y. FdState-unless y free) s
+
+unfoldable pub FdTable-closers : (t : FdTable) (n : ℕ) → List ℕ
+FdTable-closers t n = map (λ c. c.thread) (filterBool (λ c. FdCall-closes c n) t.calls)
+
+-- More calls are closing the number than its reuses account for. Each frees it at most once.
+unfoldable pub FdTable-mayBeClosed : (t : FdTable) (n : ℕ) → Bool
+FdTable-mayBeClosed t n =
+    ltb (length (filterBool (λ r. nat_eqb r.0 n) t.reused)) (length (FdTable-closers t n))
+
+-- The call gets `n`, if it may. From `first` on, `n` skips no more numbers that stayed free during
+-- the call than other calls held. It is not live, unless it has changed hands since or a close may
+-- have freed it.
+unfoldable pub FdTable-give : (i first n : ℕ) (t : FdTable) → Option FdTable
+FdTable-give i first n t = optBind (FdTable-call i t) λ c.
+    cond (not (passesOver c.seen c.othersHeld first (n - first))) none (
+      cond (FdCall-lost c n)
+        (some (
+          FdTable-touch n (record t { calls = map (FdCall-excuse n (get c.overtaken n)) t.calls })))
+        (cond (not (FdState-eqb (get t.slots n) live)) (some (FdTable-install n t)) (
+          cond (FdTable-mayBeClosed t n)
+            (some
+              (record (FdTable-touch n t) { reused = t.reused ++ [ (n, FdTable-closers t n) ] }))
+            none)))
+
+unfoldable pub FdTable-giveAll : (i first : ℕ) → List ℕ → FdTable → Option FdTable
+FdTable-giveAll i _ [] t = some (FdTable-finish i t)
+FdTable-giveAll i first (n ∷ rest) t =
+    optBind (FdTable-give i first n t) (FdTable-giveAll i first rest)
+
+-- ## Closing and replacing
+
+-- Calls under way may have installed a file at a number that is now closed or replaced.
+unfoldable pub FdTable-overtake : (first count : ℕ) (gone : ℕ → Bool) (t : FdTable) → FdTable
+FdTable-overtake first count gone t =
+    let times : FdCall → ℕ → ℕ =
+      λ c n. get c.overtaken n + boolToNat (gone n && FdWork-mayInstall (get t.slots n) c.work) in
+    record t {
+      calls =
+          map
+            (λ (c : FdCall).
+              cond (FdCall-installsEarly c)
+                (record c { overtaken = coverFn c.overtaken first count (times c) }) c)
+            t.calls;
+    }
+
+unfoldable pub FdTable-replace : (i n : ℕ) (t : FdTable) → FdTable
+FdTable-replace i n t =
+    cond (optAny (λ c. FdCall-lost c n) (FdTable-call i t)) (FdTable-touch n t)
+      (FdTable-install n (FdTable-overtake n 1 (λ _. true) t))
+
+-- The close by thread `i` accounts for the oldest reuse of each number that names it.
+unfoldable pub FdTable-settle : (i : ℕ) (done : List ℕ) → List (ℕ × List ℕ) → List (ℕ × List ℕ)
+FdTable-settle _ _ [] = []
+FdTable-settle i done (r ∷ rest) =
+    cond (contains ⦃d = ℕ_discrete⦄ r.1 i && not (contains ⦃d = ℕ_discrete⦄ done r.0))
+      (FdTable-settle i (r.0 ∷ done) rest)
+      ((r.0, filterBool (λ j. not (nat_eqb j i)) r.1) ∷ FdTable-settle i done rest)
+
+-- A reused number stays. Another is free if the call is `done` and it was not given meanwhile.
+unfoldable pub FdTable-close :
+    (i first count : ℕ) (done : Bool) (t : FdTable) (c : FdCall) → FdTable
+FdTable-close i first count done t c =
+    let spared = map (λ r. r.0) (filterBool (λ r. contains ⦃d = ℕ_discrete⦄ r.1 i) t.reused) in
+    let after : ℕ → FdState = λ n.
+      cond (contains ⦃d = ℕ_discrete⦄ spared n) (get t.slots n) (
+        cond (done && FdState-eqb (get c.seen n) free) free
+          (FdState-unless (get t.slots n) live)) in
+    record (FdTable-overtake first count (λ n. not (contains ⦃d = ℕ_discrete⦄ spared n)) t) {
+      slots = coverFn t.slots first count after;
+      reused = FdTable-settle i [] t.reused;
+    }
+
+-- ## Requests, and copies for a child
+
+-- What a copy for a child can no longer be sure of, given the call `other`.
+unfoldable pub FdTable-doubt : (t : FdTable) (other c : FdCall) → FdCall
+FdTable-doubt t other c = elim c.work [
+  | copies ↦ elim other.work [
+    | closes first count ↦ record c {
+      seen =
+          coverFn c.seen first count
+            λ n. cond (FdTable-mayBeClosed t n) (FdState-unless (get c.seen n) live) (get c.seen n);
+    }
+    | _ ↦
+        cond (FdCall-installsEarly other)
+          (record c { seen = tableMap (λ y. FdState-unless y free) c.seen }) c
+  ]
+  | _ ↦ c
+]
+
+unfoldable pub FdTable-begin : (i : ℕ) (work : FdWork) (holds : ℕ) (t : FdTable) → FdTable
+FdTable-begin i work holds t =
+    let new : FdCall = record {
+      thread = i;
+      work = work;
+      holds = holds;
+      othersHeld = 0;
+      seen = FdWork-firstSeen t.slots work;
+      overtaken = const 0;
+    } in
+    let u = record t { calls = new ∷ t.calls } in
+    let total = sumNat (map (λ c. c.holds) u.calls) in
+    record t {
+      calls =
+          map (λ (c : FdCall). record c { othersHeld = max c.othersHeld (total - c.holds) })
+            (foldr (FdTable-doubt u) new t.calls ∷ map (FdTable-doubt u new) t.calls);
+    }
+
+-- The copy is complete. The descriptor for the child is still to come.
+unfoldable pub FdTable-copy : (i : ℕ) (t : FdTable) (c : FdCall) → FdTable
+FdTable-copy i t c = FdTable-begin i (copied c.seen) c.holds (FdTable-finish i t)
+
+unfoldable pub FdTable-forChild : (i : ℕ) (t : FdTable) → FdSlots
+FdTable-forChild i t = elim (optMap (λ c. c.work) (FdTable-call i t)) [
+  | some (copied slots) ↦ slots
+  | _ ↦ const unknown
+]
+
+-- ## Files and marks
+
+-- Unknown unless state, file and mark are sure, whatever the calls under way have done.
+unfoldable pub FdTable-steady : (t : FdTable) (n : ℕ) → FdState
+FdTable-steady t n = cond (any t.calls λ c. FdWork-alters n c.work) unknown (
+    cond (FdState-eqb (get t.slots n) live) (cond (FdTable-mayBeClosed t n) unknown live)
+      (cond (any t.calls λ c. FdCall-installsEarly c) unknown (get t.slots n)))
+
+-- What has held since `old`, as thread `i` sees it.
+unfoldable pub FdTable-since : (i : ℕ) (old t : FdTable) → FdTable
+FdTable-since i old t =
+    let same : ℕ → Bool = λ n.
+      nat_eqb (get old.files.gives n) (get t.files.gives n)
+      && nat_eqb (get old.files.marks n) (get t.files.marks n)
+      && FdState-eqb (FdTable-steady old n) (FdTable-steady (FdTable-finish i t) n) in
+    FdTable-of (ofFn λ n. cond (same n) (FdTable-steady old n) unknown) t.files
+
+-- Another file may have taken the place of the one that the call installed.
+unfoldable pub FdTable-displaced : (i n : ℕ) (old t : FdTable) → Bool
+FdTable-displaced i n old t =
+    let regiven =
+      not (nat_eqb (get old.files.gives n) (get t.files.gives n))
+      && not (FdState-eqb (get t.slots n) free) in
+    optAll (λ c. FdCall-lost c n || (FdCall-installsEarly c && regiven)) (FdTable-call i t)
+
+-- A call under way may have put another file at the number.
+unfoldable pub FdTable-contested : (t : FdTable) (n : ℕ) → Bool
+FdTable-contested t n = any t.calls λ c.
+    FdCall-installsEarly c
+    && (FdWork-alters n c.work
+        || (FdWork-fillsAny c.work
+            && (not (FdState-eqb (get t.slots n) live) || FdTable-mayBeClosed t n)))
+
+-- What is sure of the file that the call installed. Linux marks numbers whether or not they are
+-- open.
+unfoldable pub FdTable-installed : (i n : ℕ) (file : FdInfo) (old t : FdTable) → FdInfo
+FdTable-installed i n file old t =
+    let unmarked = nat_eqb (get old.files.marks n) (get t.files.marks n) in
+    cond (FdTable-displaced i n old t) FdInfo-unknown
+      (record file { cloexec = optFilter (λ _. unmarked) file.cloexec })
+
+unfoldable pub FdTable-note : (new : ℕ × FdInfo) (t : FdTable) → FdTable
+FdTable-note new t = record t {
+  files = record t.files {
+    info = set ⦃d = ℕ_discrete⦄ t.files.info new.0 new.1;
+    gives = set ⦃d = ℕ_discrete⦄ t.files.gives new.0 (get t.files.gives new.0 + 1);
+    top = max t.files.top (new.0 + 1);
+  };
+}
+
+unfoldable pub FdTable-noteUnseen : (t : FdTable) → FdTable
+FdTable-noteUnseen t = record t {
+  files = record t.files { gives = tableMap (λ y. y + 1) t.files.gives };
+}
+
+unfoldable pub FdTable-mark : (first count : ℕ) (cloexec : ℕ → Option Bool) (t : FdTable) → FdTable
+FdTable-mark first count cloexec t = record t {
+  files = record t.files {
+    info =
+        coverFn t.files.info first (min count (t.files.top - first))
+          λ n. record (get t.files.info n) { cloexec = cloexec n };
+    marks = coverFn t.files.marks first count λ n. get t.files.marks n + 1;
+  };
+}
+
+-- ## The table of the current process
+
+unfoldable pub onFds : (f : FdTable → FdTable) (x : State) → State
+onFds f x = record x { fds = optMap f x.fds }
+
+unfoldable pub tryOnFds : (f : FdTable → Option FdTable) (x : State) → Option State
+tryOnFds f x = elim x.fds [ none ↦ some x | some t ↦ optMap (λ u. record x { fds = some u }) (f t) ]
+
+unfoldable pub loseFiles : (x : State) → State
+loseFiles x = record x { openFiles = OpenFiles-lose x.openFiles }
+
+-- No other process shares the table any more.
+unfoldable pub ownFds : (x : State) → State
+ownFds x = record x {
+  fds = optOr x.fds (some (FdTable-of (const unknown) (FdFiles-of (const FdInfo-unknown) 0)));
+}
+
+-- With the table as it has held since thread `i` began its call, with `old`.
+unfoldable pub State-since : (x : State) (i : ℕ) (old : Option FdTable) → State
+State-since x i old = record x { fds = optBind old λ t. optMap (FdTable-since i t) x.fds }
+
+-- No negative number is open.
+unfoldable pub State-fdState : (x : State) (n : ℕ) → FdState
+State-fdState x n =
+    let s = optGetOr (optMap (λ t. get t.slots n) x.fds) unknown in
+    cond (leb (2 ^ 31) n) free (cond x.lowestFds s (FdState-unless s free))
+
+unfoldable pub State-fdInfo : (x : State) (n : ℕ) → FdInfo
+State-fdInfo x n =
+    cond (FdState-eqb (State-fdState x n) live)
+      (optGetOr (optMap (λ t. get t.files.info n) x.fds) FdInfo-unknown) FdInfo-unknown
+
+unfoldable pub State-fdTop : (x : State) → ℕ
+State-fdTop x = optGetOr (optMap (λ t. t.files.top) x.fds) 0
+
+unfoldable pub State-installed :
+    (x : State) (i : ℕ) (old : Option FdTable) (n : ℕ) (file : FdInfo) → ℕ × FdInfo
+State-installed x i old n file =
+    (n, optGetOr (optBind old λ t. optMap (FdTable-installed i n file t) x.fds) FdInfo-unknown)
+
+-- The number is closed, or only names a path where the call needs more.
+unfoldable pub State-notFound : (x : State) (n : ℕ) (takesPath : Bool) → Bool
+State-notFound x n takesPath =
+    FdState-eqb (State-fdState x n) free
+    || (not takesPath && optNatEqb (State-fdInfo x n).access (some O_PATH))
+
+-- New numbers are below 2 ^ 31 and any known limit. Without `lowestFds` they may skip any.
+unfoldable pub giveFds : (i first : ℕ) (shown : NewFds) (x : State) → Option State
+giveFds i first shown x =
+    cond (any shown λ y. leb (2 ^ 31) y.0 || optAny (λ n. leb n y.0) x.fdLimit) none (
+      tryOnFds
+        (λ t.
+          FdTable-giveAll i (cond x.lowestFds first (2 ^ 31)) (map (λ y. y.0) shown)
+            (foldr FdTable-note t shown))
+        x)
+
+-- ## Around a call
+
+-- The first request also has this effect.
+unfoldable pub atRequest : (f : State → State) → M SyscallReply → M SyscallReply
+atRequest f (ask (send q g) k) = ask (send q λ x. f (g x)) k
+atRequest f (ask q k) = ask q λ a. atRequest f (k a)
+atRequest _ done = done
+
+-- An error from `refusals` that does not ask to start again.
+unfoldable pub isRefusal : (refusals : List Errno) (result : U64) → Bool
+isRefusal refusals result =
+    let error = errnoOf result in
+    isErrno result
+    && contains ⦃d = ℕ_discrete⦄ refusals error
+    && (ltb error ERESTARTSYS || ltb ERESTART_RESTARTBLOCK error)
+
+unfoldable pub State-refuses : (x : State) (result : U64) → Bool
+State-refuses x result = isRefusal x.refusals result
+
+unfoldable pub orRefusal :
+    (f : SyscallReply → State → Option State) (a : SyscallReply) (x : State) → Option State
+orRefusal f a x = optOr (f a x) (
+    admitIf (λ (b : SyscallReply). State-refuses x b.result && all b.outputs λ y. listIsEmpty y) a
+      x)
+
+-- A reply to a system call must also pass `f`, which may change the state, or be a refusal with no
+-- output.
+unfoldable pub onReply :
+    (f : SyscallReply → State → Option State) (q : KernelReq interface State) → M (KernelReq-Ans q)
+onReply f (receive (Request.syscall call args cut) admit ready) =
+    request {I = interface}
+      (receive (Request.syscall call args cut) (λ a x. optBind (admit a x) (orRefusal f a)) ready)
+onReply _ q = request q
+
+-- The call joins `FdTable.calls` at its request, and `ends` judges the reply. With no reply it
+-- stays.
+unfoldable pub onTable :
+    (i : ℕ) (work : FdWork) (holds : ℕ) (ends : SyscallReply → State → Option State)
+    (c : M SyscallReply)
+    → M SyscallReply
+onTable i work holds ends c =
+    atRequest (onFds (FdTable-begin i work holds)) (interpret (onReply ends) c)
+
+-- The reply shows the new numbers, or `none` if it may hide some.
+unfoldable pub givingFds :
+    (i : ℕ) (work : FdWork) (holds first : ℕ) (old : Option FdTable)
+    (new : State → (place : ℕ) → FdInfo) (shown : SyscallReply → Option (List ℕ))
+    → M SyscallReply
+    → M SyscallReply
+givingFds i work holds first old new shown = onTable i work holds λ a x. elim (shown a) [
+  | none ↦ some (onFds (λ t. FdTable-finish i (FdTable-forget (FdTable-noteUnseen t))) x)
+  | some numbers ↦
+      let files =
+        map (λ y. State-installed x i old y.0 (new (State-since x i old) y.1)) (zipIdx numbers) in
+      giveFds i first files x
+]
+
+unfoldable pub replacingFd :
+    (i n : ℕ) (old : Option FdTable) (new : State → FdInfo) → M SyscallReply → M SyscallReply
+replacingFd i n old new = onTable i (replaces n) 1 λ a x.
+    let file = State-installed x i old n (new (State-since x i old)) in
+    cond (isErrno a.result) (some (onFds (FdTable-finish i) x)) (
+      admitIf (λ y. ltb y (2 ^ 31)) n
+        (onFds (λ t. FdTable-finish i (FdTable-replace i n (FdTable-note file t))) x))
+
+unfoldable pub markingFds :
+    (i first count : ℕ) (cloexec : Bool) (old : Option FdTable) → M SyscallReply → M SyscallReply
+markingFds i first count cloexec old = onTable i (marks first count) 0 λ a x.
+    let mark =
+      FdTable-mark first count
+        λ n. cond (FdState-eqb (State-fdState (State-since x i old) n) live) (some cloexec) none in
+    some (onFds (λ t. FdTable-finish i (cond (isErrno a.result) t (mark t))) x)
+
+-- `close` frees its number `evenOnError`, unless it may have been refused. `close_range` does
+-- not.
+unfoldable pub closingFds :
+    (i first count : ℕ) (evenOnError : Bool) → M SyscallReply → M SyscallReply
+closingFds i first count evenOnError = onTable i (closes first count) 0 λ a x.
+    let surely = (evenOnError && not (State-refuses x a.result)) || not (isErrno a.result) in
+    let close = FdTable-close i first count surely in
+    some (onFds (λ t. FdTable-finish i (optGetOr (optMap (close t) (FdTable-call i t)) t)) x)
+
+unfoldable pub gettingFdLimit :
+    (written : SyscallReply → List Byte) (c : M SyscallReply) → M SyscallReply
+gettingFdLimit written c =
+    interpret
+      (onReply λ a x.
+        admitIf
+          (λ bytes.
+            isErrno a.result
+            || listIsEmpty bytes
+            || optAll (λ y. nat_eqb y (toNat (u64At bytes 0))) x.fdLimit)
+          (written a) x)
+      c
+
+-- Calls of other threads may have read the old limit, so beside them it is lost. A fault may follow
+-- the change, and `forgetFds` may come meanwhile. An unknown limit stays unknown.
+unfoldable pub settingFdLimit : (new : ℕ) (c : M SyscallReply) → M SyscallReply
+settingFdLimit new c = getState >>= λ x.
+    let learn : SyscallReply → State → State = λ a y.
+      let limit = optMap (λ old. cond (isErrno a.result) old new) x.fdLimit in
+      let known =
+        nat_eqb (length x.tasks) 1 && not (bits_eqb a.result (negErrno EFAULT)) && y.lowestFds in
+      record y { fdLimit = optFilter (λ _. known) limit } in
+    atRequest (λ y. record y { fdLimit = none }) (interpret (onReply λ a y. some (learn a y)) c)
+
+-- ## Descriptors in buffers
+
+-- Four bytes each.
+unfoldable pub fdsIn : (bytes : List Byte) → List ℕ
+fdsIn bytes = map (λ k. toNat (slice 0 32 (u64At bytes (4 * k)))) (range (length bytes / 4))
+
+-- Those in at most `left` control messages. Each starts with its length, level and type, and is
+-- padded to a multiple of 8. Negative numbers are errors.
+unfoldable pub fdsInControl : (bytes : List Byte) (left : ℕ) → List ℕ
+fdsInControl _ zero = []
+fdsInControl bytes (suc left) =
+    let size = toNat (u64At bytes 0) in
+    let kind = u64At bytes 8 in
+    let gives =
+      nat_eqb (toNat (slice 0 32 kind)) SOL_SOCKET
+      && contains ⦃d = ℕ_discrete⦄ [ SCM_RIGHTS, SCM_PIDFD ] (toNat (slice 32 32 kind)) in
+    (cond gives (filterBool (λ n. ltb n (2 ^ 31)) (fdsIn (drop 16 (take size bytes)))) [])
+    ++ fdsInControl (drop (max 16 ((size + 7) / 8 * 8)) bytes) left

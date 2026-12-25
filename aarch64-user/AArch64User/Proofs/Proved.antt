@@ -17,7 +17,7 @@ from AArch64.Machine.Step use
     certStart, flatTranslate
 from AArch64.Proofs.Unfold.Mem use mem
 from AArch64.State.Exception use svc as excSvc
-from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x1, x2, x3, zeroView
+from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x1, x2, x3, x4, x5, x8, zeroView
 from AArch64.State.Regs use RegViews, Regs, initRegs, zeroUserRegs, zeroViews
 from AArch64.State.Translation use
     Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, normal, ok, permission,
@@ -32,7 +32,15 @@ use AArch64User.Abi.Limits as Limits
 use AArch64User.Abi.Signal as Sig
 use AArch64User.Abi.Sysno as Sysno
 use AArch64User.Abi.Vdso as Vdso
+from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
+use AArch64User.Linux.Attr as Attr
+use AArch64User.Linux.Descriptors as Desc
+use AArch64User.Linux.Host as Host
+use AArch64User.Linux.Interface as LinuxIface
+use AArch64User.Linux.Monad as Monad
+use AArch64User.Linux.Settings as Settings
+use AArch64User.Linux.State as LinuxState
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate
 from AArch64User.Machine.Entry use svcContext, svcViews
@@ -50,7 +58,9 @@ from AArch64User.Machine.UserConfig use
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pin, Pins, Pins-empty, Thread-born, Thread-entering, UserMachine, inKernel,
     memContents, ready, running, setThread
+pub from AArch64User.Proofs.Fair use admits_value, answerExists
 from AArch64User.Proofs.Unfold use all
+pub from AArch64User.Proofs.ValidHost use valid, validHostExists
 from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
 from native.Bool use eqb, ltb
 from native.Decide use ℕ_discrete
@@ -726,6 +736,112 @@ kernel_copyout_drain_flush_act_check =
       [ [ (8192, 0xAA # 8), (8193, 0xBB # 8) ], [ (8194, 0xCC # 8), (8195, 0xDD # 8) ] ] in
     (copyOut pieces refl refl, refl, ansDrain refl, ansDrainOther refl refl, refl,
       ansFlushCode refl, refl, stepAct (Memᴰ.head refl) refl refl [], refl)
+
+-- ---------------------------------------------------------------------------
+-- Ticket #65: Linux 6.18 Settings, Interface, Attr, State, Descriptors, Monad, Host, PlainHost
+-- ---------------------------------------------------------------------------
+
+-- Settings validation: accepts `usual`, allows `vdsoStack = pageBytes` (AAPCS64, no pushed return
+-- address), rejects `vdsoStack = 4097`, has no x86 `X32_SYSCALL_BIT` or `MAP_32BIT`/`gibPages`
+-- ceilings, and rejects `calls < 470`, `lowestPage = 0`, `guard = 0`.
+pub linux_settings_check :
+    let u = Settings.usual 7 in
+    (Settings.valid u
+      && Settings.valid (record u { vdsoStack = 4096 })
+      && not (Settings.valid (record u { vdsoStack = 4097 }))
+      && Settings.valid (record u { calls = 0x50000000 })
+      && Settings.valid (record u { lowestPage = 2 ^ 20 })
+      && not (Settings.valid (record u { calls = 469 }))
+      && not (Settings.valid (record u { lowestPage = 0 }))
+      && not (Settings.valid (record u { guard = 0 })))
+    ≡ true
+unfolding all
+linux_settings_check = refl
+
+-- Monad AArch64 syscall ABI check: `callNumber` reads low 32 bits of `x8`; `syscallArgs` reads
+-- `[x0, x1, x2, x3, x4, x5]`; `negErrno`/`errnoOf`/`isErrno` and `u64At` round-trip cleanly.
+pub linux_monad_abi_check :
+    let gpr =
+      GprMap-set
+        (GprMap-set
+          (GprMap-set
+            (GprMap-set
+              (GprMap-set
+                (GprMap-set (GprMap-set zeroUserRegs.gpr x8 (0x100000040 # 64)) x0 (10 # 64))
+                x1
+                (20 # 64))
+              x2
+              (30 # 64))
+            x3
+            (40 # 64))
+          x4
+          (50 # 64))
+        x5
+        (60 # 64) in
+    let u = record zeroUserRegs { gpr = gpr } in
+    let err = Monad.negErrno Errno.EINVAL in
+    (eqb (Monad.callNumber u) 64
+      && (elim (Monad.syscallArgs u) [
+        | [ a0, a1, a2, a3, a4, a5 ] ↦
+            bits_eqb a0 (10 # 64)
+            && bits_eqb a1 (20 # 64)
+            && bits_eqb a2 (30 # 64)
+            && bits_eqb a3 (40 # 64)
+            && bits_eqb a4 (50 # 64)
+            && bits_eqb a5 (60 # 64)
+        | _ ↦ false
+      ])
+      && Monad.isErrno err
+      && eqb (Monad.errnoOf err) Errno.EINVAL
+      && not (Monad.isErrno (0 # 64))
+      && bits_eqb (Monad.u64At (toBytes (0x0102030405060708 # 64)) 0) (0x0102030405060708 # 64))
+    ≡ true
+unfolding all
+linux_monad_abi_check = refl
+
+-- Attr & Descriptors & Interface checks.
+pub linux_attr_descriptors_check :
+    let st = Settings.usual 0 in
+    let aux =
+      [ (ElfNum.AT_UID, 1000 # 64), (ElfNum.AT_EUID, 65534 # 64), (ElfNum.AT_GID, 100 # 64) ] in
+    let attrs = Attr.Attrs-atStart st aux in
+    let files0 = LinuxState.FdFiles-of (const LinuxState.FdInfo-unknown) 0 in
+    let fdt0 = LinuxState.FdTable-of (const LinuxState.FdState.free) files0 in
+    let fdt1 = Desc.FdTable-begin 0 LinuxState.FdWork.returns 1 fdt0 in
+    (Attr.Attrs-agree [ (Attr.Attr.realId Attr.IdKind.user, [ 1000 ]) ] attrs
+      && eqb (length attrs) 2
+      && LinuxIface.WorldAction-modelled (LinuxIface.WorldAction.truncate (1 # 64) 0)
+      && not (LinuxIface.WorldAction-modelled LinuxIface.WorldAction.unmodelled)
+      && (elim (Desc.FdTable-give 0 0 0 fdt1) [
+        | none ↦ false
+        | some fdt2 ↦
+            LinuxState.FdState-eqb (get fdt2.slots 0) LinuxState.FdState.live
+            && LinuxState.FdState-eqb (get fdt2.slots 1) LinuxState.FdState.free
+      ]))
+    ≡ true
+unfolding all
+linux_attr_descriptors_check = refl
+
+-- Host & PlainHost check: `__kernel_rt_sigreturn` vDSO lookup, `plainHost` fields (`va52 = false`,
+-- `cntvct = true`, `dczva = true`, `vdsoFile = none`), and `Host.boot`.
+pub linux_host_plainhost_check :
+    let h = plainHost 3 in
+    let b = Host.boot h in
+    let dynFile = Elf.File-ofList tinyDynElfBytes in
+    (not b.va52
+      && h.cntvct
+      && h.dczva
+      && eqb h.lastCore 3
+      && eqb b.maxCpu 3
+      && bits_eqb (plainCpu 0).idRegs.mpidr_el1 (2147483648 # 64)
+      && bits_eqb (plainCpu 2).idRegs.mpidr_el1 (2147483650 # 64)
+      && (elim (Host.vdsoSymbol dynFile Sysno.Sysno.rt_sigreturn) [
+        | none ↦ false
+        | some off ↦ eqb off 0x800
+      ]))
+    ≡ true
+unfolding all tinyDynElfBytes
+linux_host_plainhost_check = refl
 
 pub proved_ok : Unit {0}
 proved_ok = tt

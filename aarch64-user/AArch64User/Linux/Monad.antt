@@ -1,0 +1,247 @@
+-- The monad in which Linux 6.18 AArch64 is written.
+-- Reads syscall number from `x8` (`callNumber`) and arguments from `[x0, x1, x2, x3, x4, x5]`
+-- (`syscallArgs`).
+
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, ofBytes, ofNat64, slice, sub as bits_sub, toBytes, toNat, zeroBits,
+    ◌#◌
+from AArch64.Base.List use filterBool
+from AArch64.Base.Table use isYes
+from AArch64.State.RegFile use GprMap-get, x0, x1, x2, x3, x4, x5, x8
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind-discrete, read, write
+from AArch64User.Abi.Errno use Errno, MAX_ERRNO, validErrno
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use Chance, KernelChoice, Notice, Request, Request-Reply, interface
+from AArch64User.Linux.State use MmState, State, onMm, task, updateTask
+from AArch64User.Machine.AddressSpace use Buffer
+from AArch64User.Machine.Interface use OrError, U64
+from AArch64User.Machine.KernelOps use admitIf, get, getModifyState, request, store
+from AArch64User.Machine.KernelProg use
+    KernelExit, KernelProg, KernelReq, attempt, exit, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, none, some
+
+abbrev pub M : (α : Type 0) → Type 0
+M α = KernelProg interface State α
+
+unfoldable pub lookupSysnoNat : Sysno → List (Sysno × ℕ) → Option ℕ
+lookupSysnoNat _ [] = none
+lookupSysnoNat k ((a, v) ∷ rest) = cond (sysno_eqb a k) (some v) (lookupSysnoNat k rest)
+
+unfoldable pub chance : (c : Chance) → M Bool
+chance c = choose (KernelChoice.chance c)
+
+unfoldable pub anyBits : (width : ℕ) → M (Bits width)
+anyBits width = choose (KernelChoice.bits width)
+
+unfoldable pub modifyState : (f : State → State) → M (Unit {0})
+modifyState f = getModifyState f >>= λ _. pure tt
+
+-- The result is the old memory.
+unfoldable pub getModifyMm : (f : MmState → MmState) → M MmState
+getModifyMm f = getModifyState (onMm f) >>= λ x. pure x.mm
+
+unfoldable pub getMm : M MmState
+getMm = get >>= λ x. pure x.mm
+
+unfoldable pub modifyMm : (f : MmState → MmState) → M (Unit {0})
+modifyMm f = modifyState (onMm f)
+
+unfoldable pub pinRead : (a : U64) (size : ℕ) → M (List Byte)
+pinRead a size = request (KernelReq.pinRead (record { start = a; size = size; kind = read }))
+
+unfoldable pub pin : (a : U64) (size : ℕ) → M (Unit {0})
+pin a size = request (KernelReq.pin (record { start = a; size = size; kind = write }))
+
+-- Linux has copied what it read, so those buffers are unpinned.
+unfoldable pub unpinReads : M (Unit {0})
+unpinReads = request (KernelReq.unpin λ x. isYes (AccessKind-discrete x.kind write))
+
+unfoldable pub peek : (x : Buffer) → M (Option (List Byte) × State)
+peek x = request (KernelReq.peek x)
+
+unfoldable pub load32 : (a : U64) (f : Bits 32 → State → State) → M (Bits 32)
+load32 a f = request (KernelReq.load a f)
+
+unfoldable pub update32 : (a : U64) (f : Bits 32 × State → Bits 32 × State) → M (Bits 32 × State)
+update32 a f = request (KernelReq.rmw a f)
+
+unfoldable pub change32 : (a : U64) (f : Bits 32 → Bits 32) → M (Bits 32)
+change32 a f = update32 a (λ y. (f y.0, y.1)) >>= λ r. pure r.0
+
+unfoldable pub drain : M (Unit {0})
+drain = request KernelReq.drain
+
+unfoldable pub block : (ready : State → Bool) → M (Unit {0})
+block ready = request (KernelReq.block ready)
+
+unfoldable pub notify : (what : Notice) → M (Unit {0})
+notify what = request (KernelReq.notify what)
+
+unfoldable pub awaitReply : (q : Request) (fits : Request-Reply q → Bool) (ready : State → Bool)
+    → M (Option (Request-Reply q))
+awaitReply q fits ready = request {I = interface} (KernelReq.receive q (admitIf fits) ready)
+
+-- Send a request and wait for a reply that `fits`. Once the state is `ready`, none need come.
+unfoldable pub askWorld : (q : Request) (fits : Request-Reply q → Bool) (ready : State → Bool)
+    → M (Option (Request-Reply q))
+askWorld q fits ready = request (KernelReq.send q λ x. x) >> awaitReply q fits ready
+
+unfoldable pub unmodelled : {α : Type 0} → M α
+unmodelled = exit KernelExit.unmodelled
+
+-- Nothing is claimed unless `ok`. Comments on calls say "must" for this.
+unfoldable pub demand : (ok : Bool) → M (Unit {0})
+demand ok = cond ok (pure tt) unmodelled
+
+unfoldable pub orUnmodelled : {α : Type 0} → Option α → M α
+orUnmodelled none = unmodelled
+orUnmodelled (some a) = pure a
+
+unfoldable pub when : (b : Bool) (m : M (Unit {0})) → M (Unit {0})
+when b m = cond b m (pure tt)
+
+unfoldable pub void : {α : Type 0} (m : M α) → M (Unit {0})
+void m = m >>= λ _. pure tt
+
+unfoldable pub askEvenIfDying : (q : Request) → M (Unit {0})
+askEvenIfDying q = void (askWorld q (λ _. true) λ _. false)
+
+unfoldable pub scanMm : (f : (used : ℕ → Bool) → MmState → MmState) → M (Unit {0})
+scanMm f = request (KernelReq.scanNonzero λ used. onMm (f used))
+
+unfoldable pub forM : {α : Type 0} (f : α → M (Unit {0})) → List α → M (Unit {0})
+forM _ [] = pure tt
+forM f (a ∷ rest) = f a >> forM f rest
+
+-- Visit each in any order.
+unfoldable pub inAnyOrder : (visit : ℕ → M (Unit {0})) (threads : List ℕ) (left : ℕ) → M (Unit {0})
+inAnyOrder _ _ zero = pure tt
+inAnyOrder visit threads (suc left) = choose (KernelChoice.index (length threads - 1)) >>= λ idx.
+    let j = get_or threads idx 0 in
+    visit j >> inAnyOrder visit (filterBool (λ k. not (nat_eqb k j)) threads) left
+
+unfoldable pub mapM : {α β : Type 0} (f : α → M β) → List α → M (List β)
+mapM _ [] = pure []
+mapM f (a ∷ rest) = f a >>= λ b. mapM f rest >>= λ bs. pure (b ∷ bs)
+
+-- ## Arguments and results of calls (AArch64 Linux ABI: `x8` = syscall number, `x0..x5` = args)
+
+unfoldable pub callNumber : (u : UserRegs) → ℕ
+callNumber u = toNat (slice 0 32 (GprMap-get u.gpr x8))
+
+unfoldable pub syscallArgs : (u : UserRegs) → List U64
+syscallArgs u = map (GprMap-get u.gpr) [ x0, x1, x2, x3, x4, x5 ]
+
+unfoldable pub negErrno : (error : Errno) → U64
+negErrno error = bits_sub (zeroBits 64) (ofNat64 error)
+
+unfoldable pub errnoOf : (result : U64) → Errno
+errnoOf result = toNat (bits_sub (zeroBits 64) result)
+
+-- The result is an error number, from -4095 to -1.
+unfoldable pub isErrno : (result : U64) → Bool
+isErrno result = leb (2 ^ 64 - MAX_ERRNO) (toNat result)
+
+unfoldable pub validError : {α : Type 0} → OrError α → Bool
+validError (OrError.error number) = validErrno number
+validError (OrError.ok _) = true
+
+unfoldable pub isFailure : {α : Type 0} → OrError α → Bool
+isFailure (OrError.error number) = validErrno number
+isFailure (OrError.ok _) = false
+
+-- End the call with an error.
+unfoldable pub fail : {α : Type 0} (error : Errno) → M α
+fail error = exit (KernelExit.fail error)
+
+unfoldable pub failIf : (b : Bool) (error : Errno) → M (Unit {0})
+failIf b error = when b (fail error)
+
+unfoldable pub failIfSome : Option Errno → M (Unit {0})
+failIfSome none = pure tt
+failIfSome (some error) = fail error
+
+unfoldable pub failAny : {α : Type 0} → M α
+failAny = choose KernelChoice.anyErrno >>= fail
+
+unfoldable pub failAmong : {α : Type 0} (usual : Errno) (others : List Errno) → M α
+failAmong usual others = choose (KernelChoice.errno usual others) >>= fail
+
+unfoldable pub orFail : {α : Type 0} → OrError α → M α
+orFail (OrError.error error) = fail error
+orFail (OrError.ok a) = pure a
+
+-- If `c` fails, run `cleanup` before passing the failure on.
+unfoldable pub onFail : {α : Type 0} (c : M α) (cleanup : Errno → M (Unit {0})) → M α
+onFail c cleanup =
+    attempt c >>= elim [ OrError.error error ↦ cleanup error >> fail error | OrError.ok a ↦ pure a ]
+
+-- Run `cleanup` after `c`, even if it fails.
+unfoldable pub ensuring : {α : Type 0} (c : M α) (cleanup : M (Unit {0})) → M α
+ensuring c cleanup = attempt c >>= λ result. cleanup >> orFail result
+
+-- Fail if the word is an error.
+unfoldable pub ofWord : (result : U64) → M U64
+ofWord result = cond (isErrno result) (fail (errnoOf result)) (pure result)
+
+-- The word that the program gets: the result, or the negated error if `c` fails.
+unfoldable pub toWord : (c : M U64) → M U64
+toWord c =
+    attempt c >>= elim [ OrError.error error ↦ pure (negErrno error) | OrError.ok v ↦ pure v ]
+
+unfoldable pub returnZero : (m : M (Unit {0})) → M U64
+returnZero m = m >> pure (0 # 64)
+
+unfoldable pub mayFail : (failure : M (Unit {0})) → M (Unit {0})
+mayFail failure = chance Chance.fails >>= λ b. when b failure
+
+-- A chance that comes only finitely often in a row.
+unfoldable pub boundedChance : (i : ℕ) (call : Sysno) (c : Chance) → M Bool
+boundedChance i call c = get >>= λ st. choose KernelChoice.retries >>= λ fallback.
+    let left = optGetOr (lookupSysnoNat call (task st i).retries) fallback in
+    chance c >>= λ roll.
+    let comes = roll && not (nat_eqb left 0) in
+    let count = cond comes [ (call, left - 1) ] [] in
+    modifyState (
+      updateTask i
+        λ t. record t { retries = count ++ filterBool (λ x. not (sysno_eqb x.0 call)) t.retries })
+    >> pure comes
+
+-- ## Buffers
+
+-- The word at an offset in pinned bytes.
+unfoldable pub u64At : (bytes : List Byte) (offset : ℕ) → U64
+u64At bytes offset = ofBytes 64 (take 8 (drop offset bytes))
+
+-- Pin and read a 32-bit number.
+unfoldable pub pinReadU32 : (a : U64) → M ℕ
+pinReadU32 a = pinRead a 4 >>= λ bs. pure (toNat (ofBytes 32 bs))
+
+unfoldable pub copyOut : (a : U64) (bytes : List Byte) → M (Unit {0})
+copyOut a bytes = pin a (length bytes) >> store a bytes
+
+unfoldable pub store32 : (a : U64) (v : Bits 32) → M (Unit {0})
+store32 a v = demand (nat_eqb (toNat (slice 0 2 a)) 0) >> store a (toBytes v)
+
+-- Store bytes one by one, from the last.
+unfoldable pub storeEach : (byte : M Byte) (a : U64) (size : ℕ) → M (Unit {0})
+storeEach _ _ zero = pure tt
+storeEach byte a (suc size) =
+    byte >>= λ b. store (bits_add a (ofNat64 size)) [ b ] >> storeEach byte a size
+
+-- Store any bytes.
+unfoldable pub havoc : (a : U64) (size : ℕ) → M (Unit {0})
+havoc a size = storeEach (anyBits 8) a size
+
+unfoldable pub havocAll : (ranges : List Buffer) → M (Unit {0})
+havocAll ranges = forM (λ x. havoc x.start x.size) ranges
+
+unfoldable pub copyOutAny : (a : U64) (size : ℕ) → M (Unit {0})
+copyOutAny a size = pin a size >> havoc a size

@@ -122,7 +122,7 @@ def is_type_sort_signature(sig: str) -> bool:
         elif ch == "→" and depth == 0:
             last_arrow = idx
     ret = after_colon[last_arrow + 1 :].strip() if last_arrow != -1 else after_colon
-    return ret.startswith("Type")
+    return ret.startswith("Type") or ret == "Interface"
 
 
 def module_name_for(path: Path, src_root: Path = AARCH64_SRC, pkg_name: str = "AArch64") -> str:

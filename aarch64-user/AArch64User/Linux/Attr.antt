@@ -1,0 +1,107 @@
+-- Attributes of a thread that only it can change, such as its user. The model knows a value
+-- once a call has set or shown it.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Table use isYes
+from AArch64User.Abi.Elf use optAll
+from AArch64User.Abi.ElfNumbers use AT_EGID, AT_EUID, AT_GID, AT_UID
+from AArch64User.Linux.Settings use Settings
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], all, filter_map, flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, map as optMap, none, some
+
+pub data IdKind : Type 0 where
+  user : IdKind
+  group : IdKind
+
+instance abbrev pub IdKind-discrete : Discrete IdKind
+IdKind-discrete = hlevel
+
+pub data Attr : Type 0 where
+  realId : (kind : IdKind) → Attr
+  effectiveId : (kind : IdKind) → Attr
+  savedId : (kind : IdKind) → Attr
+  fileId : (kind : IdKind) → Attr
+  groupCount : Attr
+
+instance abbrev pub Attr-discrete : Discrete Attr
+Attr-discrete = hlevel
+
+-- A number, or the 32-bit words of a buffer.
+abbrev pub AttrValue : Type 0
+AttrValue = List ℕ
+
+-- The known values. The first entry counts.
+abbrev pub Attrs : Type 0
+Attrs = List (Attr × AttrValue)
+
+unfoldable pub natListEqb : List ℕ → List ℕ → Bool
+natListEqb [] [] = true
+natListEqb (a ∷ xs) (b ∷ ys) = nat_eqb a b && natListEqb xs ys
+natListEqb _ _ = false
+
+unfoldable pub lookupU64 : U64 → List (U64 × U64) → Option U64
+lookupU64 _ [] = none
+lookupU64 k ((a, v) ∷ rest) = cond (bits_eqb a k) (some v) (lookupU64 k rest)
+
+unfoldable pub lookupAttr : Attr → Attrs → Option AttrValue
+lookupAttr _ [] = none
+lookupAttr k ((a, v) ∷ rest) = cond (isYes (Attr-discrete a k)) (some v) (lookupAttr k rest)
+
+-- What a new user namespace changes.
+unfoldable pub creds : List Attr
+creds = flat_map (λ k. [ realId k, effectiveId k, savedId k, fileId k ]) [ user, group ]
+
+unfoldable pub overflow : (c : Settings) → IdKind → ℕ
+overflow c user = c.overflowUid
+overflow c group = c.overflowGid
+
+-- Whether a shown value stays. An identity may get a number in its namespace later.
+unfoldable pub lasts : (c : Settings) (v : AttrValue) → Attr → Bool
+lasts c v (realId k) = not (natListEqb v [ overflow c k ])
+lasts c v (effectiveId k) = not (natListEqb v [ overflow c k ])
+lasts c v (savedId k) = not (natListEqb v [ overflow c k ])
+lasts c v (fileId k) = not (natListEqb v [ overflow c k ])
+lasts _ _ _ = true
+
+-- The program may change identity.
+unfoldable pub keptByExec : Attr → Bool
+keptByExec (effectiveId _) = false
+keptByExec (savedId _) = false
+keptByExec (fileId _) = false
+keptByExec _ = true
+
+unfoldable pub Attrs-without : (gone : List Attr) (t : Attrs) → Attrs
+Attrs-without gone t = filterBool (λ y. not (contains ⦃d = Attr-discrete⦄ gone y.0)) t
+
+unfoldable pub Attrs-over : (new t : Attrs) → Attrs
+Attrs-over new t = new ++ Attrs-without (map (λ y. y.0) new) t
+
+unfoldable pub Attrs-afterExec : (t : Attrs) → Attrs
+Attrs-afterExec t = filterBool (λ y. keptByExec y.0) t
+
+unfoldable pub Attrs-inAuxv : (auxv : List (U64 × U64)) → Attrs
+Attrs-inAuxv auxv =
+    filter_map
+      (λ (y : Attr × U64). optMap (λ id. (y.0, [ toNat (slice 0 32 id) ])) (lookupU64 y.1 auxv))
+      [
+        (realId user, AT_UID),
+        (effectiveId user, AT_EUID),
+        (savedId user, AT_EUID),
+        (fileId user, AT_EUID),
+        (realId group, AT_GID),
+        (effectiveId group, AT_EGID),
+        (savedId group, AT_EGID),
+        (fileId group, AT_EGID),
+      ]
+
+-- For the thread of a new program.
+unfoldable pub Attrs-atStart : (c : Settings) (auxv : List (U64 × U64)) → Attrs
+Attrs-atStart c auxv = filterBool (λ y. lasts c y.1 y.0) (Attrs-inAuxv auxv)
+
+unfoldable pub Attrs-agree : (t u : Attrs) → Bool
+Attrs-agree t u = all t λ y. optAll (λ w. natListEqb w y.1) (lookupAttr y.0 u)

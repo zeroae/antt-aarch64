@@ -1,0 +1,75 @@
+-- A vendor-free AArch64 machine that runs Linux 6.18, as the process finds it.
+-- Drops x86 `Evidence` and `notFamily15h`, and guards vDSO clock entries on `h.cntvct`
+-- (`CNTKCTL_EL1.EL0VCTEN`) so only `getrandom` and `rt_sigreturn` are permitted when
+-- `cntvct ≡ false`.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use Byte
+from AArch64User.Abi.Elf use File, findSymbol, optAll
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use getrandom, rt_sigreturn
+from AArch64User.Abi.Vdso use vdsoNames, vdsoPrefix
+from AArch64User.Linux.Settings use Settings, valid as Settings-valid
+from AArch64User.Linux.State use Boot, Vdso, Vdso-image
+from AArch64User.Machine.UserConfig use UserConfig, Valid as UserConfig-Valid
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Memᴰ, [], all, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, bind as optBind, none, some
+from std.Path use ◌≡◌
+
+pub record Host : Type 0 where
+  pub config : UserConfig
+  pub open config use *
+  pub settings : Settings
+  -- The vDSO, if Linux maps one.
+  pub vdsoFile : Option Vdso
+
+unfoldable pub boot : (h : Host) → Boot
+boot h = record { settings = h.settings; va52 = h.va52; vdsoFile = h.vdsoFile }
+
+unfoldable pub lookupSysnoBytes : Sysno → List (Sysno × List Byte) → Option (List Byte)
+lookupSysnoBytes _ [] = none
+lookupSysnoBytes k ((a, v) ∷ rest) = cond (sysno_eqb a k) (some v) (lookupSysnoBytes k rest)
+
+unfoldable pub lookupNatSysno : ℕ → List (ℕ × Sysno) → Option Sysno
+lookupNatSysno _ [] = none
+lookupNatSysno k ((a, v) ∷ rest) = cond (nat_eqb a k) (some v) (lookupNatSysno k rest)
+
+unfoldable pub optNatEqb : Option ℕ → Option ℕ → Bool
+optNatEqb none none = true
+optNatEqb (some a) (some b) = nat_eqb a b
+optNatEqb _ _ = false
+
+unfoldable pub optSysnoEqb : Option Sysno → Option Sysno → Bool
+optSysnoEqb none none = true
+optSysnoEqb (some a) (some b) = sysno_eqb a b
+optSysnoEqb _ _ = false
+
+unfoldable pub vdsoSymbol : (image : File) (call : Sysno) → Option ℕ
+vdsoSymbol image call =
+    optBind (lookupSysnoBytes call vdsoNames) λ name. findSymbol image (vdsoPrefix ++ name)
+
+-- The first symbol of its name gives each entry, inside the image. No two calls share one.
+unfoldable pub Vdso-valid : (v : Vdso) → Bool
+Vdso-valid v =
+    leb pageBytes (Vdso-image v).size
+    && all v.entries λ y.
+      optNatEqb (vdsoSymbol (Vdso-image v) y.1) (some y.0)
+      && ltb y.0 (Vdso-image v).size
+      && optSysnoEqb (lookupNatSysno y.0 v.entries) (some y.1)
+
+-- A valid vendor-free AArch64 Linux 6.18 host.
+pub record Valid (h : Host) : Type 0 where
+  pub config : UserConfig-Valid h.config
+  pub settings : Settings-valid h.settings ≡ true
+  pub vdso : optAll Vdso-valid h.vdsoFile ≡ true
+  -- Without EL0 virtual counter access (`CNTVCT_EL0`), no clock of the vDSO is listed:
+  -- only `getrandom` and `rt_sigreturn` are permitted.
+  pub clocks :
+      h.cntvct ≡ false
+      → (v : Vdso) (y : ℕ × Sysno) → h.vdsoFile ≡ some v
+      → Memᴰ y v.entries
+      → (y.1 ≡ getrandom) ⊎ (y.1 ≡ rt_sigreturn)
