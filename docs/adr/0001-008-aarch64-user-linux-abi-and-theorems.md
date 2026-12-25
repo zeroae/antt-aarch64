@@ -1,6 +1,6 @@
 # AArch64User Linux 6.18 ABI, UMPromising machine, and theorem surface
 
-Status: Proposed
+Status: Accepted
 
 `AArch64User` models 4 KiB-page Linux 6.18 user-space processes on ARMv8.2-A + LSE + FP/AdvSIMD with a 48-bit default virtual address space plus optional 52-bit LPA2 (`va52 : Bool`), integrating directly with `AArch64`'s `UMPromising` memory model and unified `Exit.raise (Exception.svc _)` transitions instead of `X86User`'s TSO store buffers and `SYSCALL` commit path. Baseline `rt_sigframe` state serializes `fpsimd_context` directly on the user stack (eliminating `savedXsave`/`xsaveSize`/`tileGrant`), `SA_RESTORER` defaults `X30` to a lightweight `__kernel_rt_sigreturn` vDSO entry, the 284-call AArch64 syscall table preserves `RattleCallTable` parity while leaving ARM64 extension `prctl`s and `PROT_BTI`/`PROT_MTE` `unmodelled` for ARMv9.2-A monotonicity, and `AArch64User/Theorems.antt` exports the full 6-theorem bundle (`ValidHostExists`, `FairRunExists`, `AnswerExists`, `UserInterpreterExact`, `StartExists`, `SubsetSuffices`) backed by a CI C UAPI-header verification check.
 
