@@ -6,7 +6,7 @@ from AArch64.Base.Table use const, get, set
 from AArch64.Config.CpuModel use CpuModel-baseline, IdRegs-baseline
 from AArch64.Config.DecodeConfig use DecodeConfig-full
 from AArch64.Config.Profile use Profile-permissive
-from AArch64.Isa use aarch64Isa
+from AArch64.Isa use Isa, aarch64Isa
 from AArch64.Machine.Memory use
     Memory-clearExcl, Memory-init, Prefetched, ThreadView, WriteMode, XclItem, byteFetchFresh,
     fulfillAt, initThreadView, serveRmwReadOnly, serveRmwUpdate, stepPromise, stepRmwReadOnly,
@@ -766,7 +766,7 @@ kernel_copyout_drain_flush_act_check =
     let pieces : List Bytes =
       [ [ (8192, 0xAA # 8), (8193, 0xBB # 8) ], [ (8194, 0xCC # 8), (8195, 0xDD # 8) ] ] in
     (copyOut pieces refl refl, refl, ansDrain refl, ansDrainOther refl refl, refl,
-      ansFlushCode refl, refl, stepAct (Memᴰ.head refl) refl refl [], refl)
+      ansFlushCode refl, refl, stepAct (Memᴰ.head refl) refl refl [] λ _ _. inl λ _ _ _ h. h, refl)
 
 -- ---------------------------------------------------------------------------
 -- Ticket #65: Linux 6.18 Settings, Interface, Attr, State, Descriptors, Monad, Host, PlainHost
@@ -1473,6 +1473,7 @@ mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.close _ _) =
     some (record { result = 0 # 64; outputs = []; signal = none })
 mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.seccomp _ _) =
     some (record { result = 0 # 64; outputs = []; signal = none })
+mockWorldReply (LinuxIface.Request.releaseMappings _) = some tt
 mockWorldReply _ = none
 
 pub runKernelProg :
@@ -1867,6 +1868,47 @@ getModify_noDangling :
     → NoDanglingPromises K s (f s.kernel)
 getModify_noDangling (KernelAnswer.getModify nd) = nd
 
+mem_singleton : {A : Type 0} {x y : A} → Memᴰ x [ y ] → x ≡ y
+mem_singleton (Memᴰ.head p) = p
+mem_singleton (Memᴰ.tail m) = elim m [ ]
+
+userStep_not_background :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {i : ℕ} {old new : AArch64User.Machine.UserMachine.Thread I κ}
+    {l : AArch64User.Machine.Step.StepLabel I} {m : AArch64.Machine.Memory.Memory ℕ}
+    → UserStep isa h K s i old l new m
+    → l.0 ≡ Activity.background
+    → ⊥
+userStep_not_background (UserStep.start _ _ _) h = cc h
+userStep_not_background (UserStep.answer _) h = cc h
+userStep_not_background (UserStep.sample _) h = cc h
+userStep_not_background (UserStep.pageFault _) h = cc h
+userStep_not_background UserStep.commit h = cc h
+userStep_not_background UserStep.wfe h = cc h
+userStep_not_background (UserStep.svc _) h = cc h
+userStep_not_background (UserStep.fault _ _) h = cc h
+userStep_not_background (UserStep.delayedFault _ _) h = cc h
+userStep_not_background (UserStep.interrupt _) h = cc h
+userStep_not_background (UserStep.signal _ _) h = cc h
+
+stepAct_noDangling :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {a : I.Act} {s' : UserMachine I κ}
+    → Step isa h K s (Activity.background, some (AArch64User.Machine.Interface.Event.act a)) s'
+    → (x : κ) × Memᴰ x (K.effectOf s.kernel a).next × NoDanglingPromises K s x
+stepAct_noDangling (Step.user _ st _ _) = absurd (userStep_not_background st refl)
+stepAct_noDangling (Step.act next _ _ _ nd) = (_, next, nd)
+
+endThread_noDangling :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {pins : Pins} {views : RegViews} {last : κ → AArch64User.Machine.KernelProg.ThreadEnd I κ}
+    {ev : Option (AArch64User.Machine.Interface.Event I)} {s' : UserMachine I κ}
+    → (last s.kernel).status ≡ none
+    → KernelStep h K s i pins views (kProgExit (KernelExit.thread last)) ev s'
+    → NoDanglingPromises K s (last s.kernel).state
+endThread_noDangling _ (KernelStep.endThread _ _ nd) = nd
+endThread_noDangling hNone (KernelStep.endAll over _) = absurd (cc (sym hNone ∙ over))
+
 endAll_impossible :
     {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
     {pins : Pins} {views : RegViews} {last : κ → AArch64User.Machine.KernelProg.ThreadEnd I κ}
@@ -1875,7 +1917,7 @@ endAll_impossible :
     → list_all (AArch64.Base.List.range (length s.threads)) (λ j. promEmpty s.mem j) ≡ false
     → KernelStep h K s i pins views (kProgExit (KernelExit.thread last)) ev s'
     → ⊥
-endAll_impossible hSt _ (KernelStep.endThread goesOn _) = cc (sym hSt ∙ goesOn)
+endAll_impossible hSt _ (KernelStep.endThread goesOn _ _) = cc (sym hSt ∙ goesOn)
 endAll_impossible _ hDirty (KernelStep.endAll _ clean) = cc (sym hDirty ∙ clean)
 
 userCertify_stuckExit_absurd :
@@ -1898,7 +1940,7 @@ userCertify_stuckExit_absurd {h = h} {sp = sp} {i = i} {r = r} {d = d} {e = e} {
             ≡ some (t', m')
           → ⊥) [ certStart ↦ λ p. cc p | certDone ↦ λ p. cc p | certAnswer _ ↦ λ p. cc p ]
       ok'
-userCertify_stuckExit_absurd ht _ (UserCertify.sample _) = cc ht
+userCertify_stuckExit_absurd ht _ (UserCertify.sample _ _) = cc ht
 
 -- `userStepAnswer` refuses `prCounter` / `prRandom` and checks `admitsSysReg`, `UserCertify`
 -- rejects an unfulfillable pending promise (both `exit` and diverging `B #0` loop after `commit`),
@@ -2039,6 +2081,86 @@ atomic_shrink_guard_interleaved_check =
           refl),
       noShrink)
 
+-- Atomic `NoDanglingPromises` guard on `Step.act` (real `LinuxKernel.linux` + `WorldAction.truncate`
+-- on a shared writable file mapping) and `KernelStep.endThread` (space-shrinking `last` while a
+-- sibling holds pending promise `[ 1 ]`).
+pub act_truncate_and_endThread_noDangling_check :
+    let base = sampleMmState false in
+    let fm : LinuxState.FileMap = record {
+      pages = record { first = 512; count = 1 };
+      file = 1 # 64;
+      offset = 0;
+      frame = 512;
+      shared = true;
+      neverWritable = false;
+      segment = false;
+      number = 1;
+    } in
+    let filePage : LinuxState.UserPage = record {
+      frame = 512;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let sFile : LinuxState.State = record base {
+      pages = set ⦃d = ℕ_discrete⦄ base.pages 512 (some filePage);
+      lastMapping = set ⦃d = ℕ_discrete⦄ base.lastMapping 512 1;
+      files = [ fm ];
+      pageCache = [ fm ];
+      shared = set ⦃d = ℕ_discrete⦄ base.shared 512 true;
+    } in
+    let m0 = Memory-init (const (0 # 8)) in
+    let mDirty1 =
+      stepPromise ⦃d = ℕ_discrete⦄ m0 (Agent-thread 1) (Loc-place [ 2097152 ] (1 # 8)) in
+    let sActDirty : UserMachine LinuxIface.interface LinuxState.State = record {
+      threads = [ ready zeroUserRegs zeroViews, ready zeroUserRegs zeroViews ];
+      kernel = sFile;
+      mem = mDirty1;
+      status = none;
+    } in
+    let lastShrink : Bool → AArch64User.Machine.KernelProg.ThreadEnd testInterface Bool =
+      λ _. record { state = false; notice = none; status = none } in
+    let sEndShrink : UserMachine testInterface Bool = record {
+      threads = [ inKernel Pins-empty zeroViews (kProgExit (KernelExit.thread lastShrink)),
+          ready zeroUserRegs zeroViews ];
+      kernel = true;
+      mem = stepPromise ⦃d = ℕ_discrete⦄ m0 (Agent-thread 1) (Loc-place [ 8200 ] (1 # 8));
+      status = none;
+    } in
+    -- 1. In real `LinuxKernel.linux`, `WorldAction.truncate (1 # 64) 0` cannot step while thread 1
+    --    holds a pending promise `[ 1 ]` on the truncated shared file page.
+    ((s' : UserMachine LinuxIface.interface LinuxState.State)
+      → Step aarch64Isa sampleConfig48 LinuxKernel.linux sActDirty
+          (Activity.background,
+            some (AArch64User.Machine.Interface.Event.act
+                (LinuxIface.WorldAction.truncate (1 # 64) 0)))
+          s'
+      → ⊥)
+    -- 2. `KernelStep.endThread` cannot step when `last` shrinks sibling thread 1's address space
+    --    while thread 1 holds pending promise `[ 1 ]` (even though exiting thread 0 has `prom = []`).
+    × ((ev : Option (AArch64User.Machine.Interface.Event testInterface))
+          (s' : UserMachine testInterface Bool)
+        → KernelStep sampleConfig48 shrinkKernel sEndShrink 0 Pins-empty zeroViews
+            (kProgExit (KernelExit.thread lastShrink))
+            ev s'
+        → ⊥)
+unfolding all sampleMmState sampleConfig48 testSpace testSpaceNoPage2 testInterface testKernel
+    shrinkKernel
+act_truncate_and_endThread_noDangling_check =
+    let noTruncate : _ → _ → ⊥ = λ _ st.
+      let res = stepAct_noDangling st in
+      let hX = mem_singleton res.1 in
+      let nd = rw hX at res.2 in
+      elim (nd 1 refl) [
+        | inl hPres ↦ cc (hPres trWrite 2097152 2097152 refl)
+        | inr hEmpty ↦ cc hEmpty
+      ] in
+    let noEndShrink : _ → _ → _ → ⊥ = λ _ _ ks.
+      let nd = endThread_noDangling refl ks in
+      elim (nd 1 refl) [ inl hPres ↦ cc (hPres trWrite 8200 8200 refl) | inr hEmpty ↦ cc hEmpty ] in
+    (noTruncate, noEndShrink)
+
 -- Soundness helper for universal sample certification: when a thread executes
 -- `MRS X1, CNTVCT_EL0; STR X1, [y]` with pending promise `y := 42`, instantiating `allSamples` at
 -- `99 # 64` refutes `UserCertify`.
@@ -2120,7 +2242,7 @@ sample_dep_store_99_absurd {r = r} {d = d} hm ht
                     ]
           ]
       ok'
-sample_dep_store_99_absurd _ ht (UserCertify.sample _) = cc ht
+sample_dep_store_99_absurd _ ht (UserCertify.sample _ _) = cc ht
 
 projSample99 : {I : Interface} {κ : Type 0}
     → AArch64User.Machine.UserMachine.Thread I κ
@@ -2177,7 +2299,8 @@ sample_dep_absurd {r = r} {d = d} hm ht
                     → ⊥) [ actPlatform _ ↦ λ p. cc p | _ ↦ λ p. cc p ]
           ]
       ok'
-sample_dep_absurd {r = r} {d = d} hm ht (UserCertify.sample {r = r'} {d = d'} {k = k'} allSamples) =
+sample_dep_absurd {r = r} {d = d} hm ht
+      (UserCertify.sample {r = r'} {d = d'} {k = k'} _ allSamples) =
     let hSome = std.Path.ap projSample99 ht in
     let h99 : running r' d' (k' (99 # 64))
         ≡ running r d (
@@ -2232,7 +2355,8 @@ pub sample_universal_cert_check :
           (reqStore (Loc-place locY v) plain zeroView zeroView zeroView)
           λ _. exit (Exit.raise (excUnknown (0 # 32)))) in
     -- Confirm `aarch64Isa` decodes `MRS X1, CNTVCT_EL0` (0xD53BE041) to `platform prCounter`
-    -- writing `x1 := v`, and `STR X1, [X4]` (0xF9000081) with `x1 = 99` to `reqStore (99 # 64)`.
+    -- writing `x1 := 99`, and `STR X1, [X4]` (0xF9000081) with `x1 = 99, x4 = 8200` to
+    -- `reqStore (Loc-place locY (99 # 64))`.
     let rMrs =
       initRegs (record zeroUserRegs { pc = 4096 # 64 }) (UserConfig-systemRegs sampleConfig48) in
     let mrsDecodes : Bool =
@@ -2252,10 +2376,36 @@ pub sample_universal_cert_check :
           ]
           | _ ↦ false
         ] in
+    let rStr =
+      initRegs
+        (record zeroUserRegs {
+          pc = 4100 # 64;
+          gpr = GprMap-set (GprMap-set zeroUserRegs.gpr x1 (99 # 64)) x4 (8200 # 64);
+        })
+        (UserConfig-systemRegs sampleConfig48) in
+    let strDecodes : Bool =
+      elim (aarch64Isa
+        (sampleConfig48.cfg.cpu sampleCore0)
+        rStr AArch64.Config.CpuModel.instruction) [
+          | step (reqTranslate _ _ _) k1 ↦ elim (k1 (ok [ 4100, 4101, 4102, 4103 ] normal)) [
+            | step (reqFetch loc) k2 ↦
+                elim (k2 (some (AArch64.Base.Bits.ofNat (8 * length loc) 4177526913))) [
+                  | step (reqTranslate _ _ _) k3 ↦ elim (k3 (ok locY normal)) [
+                    | step (reqStore bs _ _ _ _) _ ↦
+                        bytesAgreeOutside [] bs (Loc-place locY (99 # 64))
+                    | _ ↦ false
+                  ]
+                  | _ ↦ false
+                ]
+            | _ ↦ false
+          ]
+          | _ ↦ false
+        ] in
     Step aarch64Isa sampleConfig48 testKernel s0
       (Activity.background, none)
       (record s0 { mem = stepPromise ⦃d = ℕ_discrete⦄ s0.mem (Agent-thread 0) promY })
     × (mrsDecodes ≡ true)
+    × (strDecodes ≡ true)
     × ((cert : List CertAction)
         → UserCertify aarch64Isa sampleConfig48 testSpace 0 tSampleDep mDirty42 cert
         → ⊥)
@@ -2264,10 +2414,11 @@ unfolding mem sampleConfig48 sampleCore0 testSpace testInterface testKernel User
     AArch64User.Machine.AddressSpace.translateByte AArch64User.Machine.AddressSpace.lookup
     AArch64User.Machine.AddressSpace.Mapping-allows AArch64User.Machine.AddressSpace.optFilter
     AArch64User.Machine.AddressSpace.optIsSome AArch64User.Machine.AddressSpace.isRead
-    AArch64User.Machine.Step.SampleSource-req AArch64User.Machine.Step.userRunCert
-    AArch64User.Machine.Step.userStepCert AArch64User.Machine.Step.userStepAnswer
-    AArch64User.Machine.UserMachine.Agent-thread AArch64User.Machine.UserMachine.Threads-get
-    AArch64User.Machine.UserMachine.seenBy AArch64User.Machine.UserMachine.space
+    AArch64User.Machine.Step.SampleSource-req AArch64User.Machine.Step.bytesAgreeOutside
+    AArch64User.Machine.Step.userRunCert AArch64User.Machine.Step.userStepCert
+    AArch64User.Machine.Step.userStepAnswer AArch64User.Machine.UserMachine.Agent-thread
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.UserMachine.seenBy
+    AArch64User.Machine.UserMachine.space
 sample_universal_cert_check =
     let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
     let promY = Loc-place locY (1 # 64) in
@@ -2281,17 +2432,242 @@ sample_universal_cert_check =
     (stepUserPromise 0 promY cert (
         userCertifyPrefix sampleCore0 sys user_mode_48 prefix
           (certAnswer (actPlatform (0 # 64)) ∷ suffix) refl
-          (UserCertify.sample {x = AArch64User.Machine.Interface.SampleSource.counter}
+          (UserCertify.sample {x = AArch64User.Machine.Interface.SampleSource.counter} (λ _. suffix)
             λ _. userCertifyOfRun sampleCore0 sys user_mode_48 suffix refl refl)),
-      refl, λ _ wit. sample_dep_absurd refl refl wit)
+      refl, refl, λ _ wit. sample_dep_absurd refl refl wit)
+
+-- Lift a `Bool` check on `userRunCert` (with no implicit post-state args) into `UserCertify`.
+promEmpty_nil : {xs : List ℕ} → (elim xs [ [] ↦ true | _ ∷ _ ↦ false ]) ≡ true → xs ≡ []
+promEmpty_nil {xs = []} _ = refl
+promEmpty_nil {xs = _ ∷ _} h = absurd (cc h)
+
+userCertifyOfRunBool :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} (j : Idx (suc h.lastCore))
+    (sys : AArch64.State.SystemRegs.SystemRegs) (mode : UserMode h sys) {sp : AddressSpace} {i : ℕ}
+    {t : AArch64User.Machine.UserMachine.Thread I κ} {m : AArch64.Machine.Memory.Memory ℕ}
+    (cert : List CertAction)
+    → elim (AArch64User.Machine.Step.userRunCert isa h j sys sp i t m cert) [
+      | none ↦ false
+      | some tm ↦ promEmpty tm.1 i
+    ]
+      ≡ true
+    → UserCertify isa h sp i t m cert
+unfolding promEmpty
+userCertifyOfRunBool {I = I} {κ = κ} {isa = isa} {h = h} j sys mode {sp = sp} {i = i} {t = t}
+      {m = m} cert hOk =
+    go (AArch64User.Machine.Step.userRunCert isa h j sys sp i t m cert) refl hOk
+  where
+    go : (o : Option (AArch64User.Machine.UserMachine.Thread I κ × AArch64.Machine.Memory.Memory ℕ))
+        → AArch64User.Machine.Step.userRunCert isa h j sys sp i t m cert ≡ o
+        → (elim o [
+          | none ↦ false
+          | some tm ↦ elim (get tm.1.local (Agent-thread i)).prom [ [] ↦ true | _ ∷ _ ↦ false ]
+        ])
+          ≡ true
+        → UserCertify isa h sp i t m cert
+    go none _ h = absurd (cc h)
+    go (some (t', m')) hRun hProm = userCertifyOfRun j sys mode cert hRun (promEmpty_nil hProm)
+
+certifyByBool :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} (j : Idx (suc h.lastCore))
+    (sys : AArch64.State.SystemRegs.SystemRegs) (mode : UserMode h sys) {sp : AddressSpace} {i : ℕ}
+    {t : AArch64User.Machine.UserMachine.Thread I κ} {m : AArch64.Machine.Memory.Memory ℕ}
+    (b : Bool) (cTrue cFalse : List CertAction)
+    → (b ≡ true
+        → elim (AArch64User.Machine.Step.userRunCert isa h j sys sp i t m cTrue) [
+          | none ↦ false
+          | some tm ↦ promEmpty tm.1 i
+        ]
+          ≡ true)
+    → (b ≡ false
+        → elim (AArch64User.Machine.Step.userRunCert isa h j sys sp i t m cFalse) [
+          | none ↦ false
+          | some tm ↦ promEmpty tm.1 i
+        ]
+          ≡ true)
+    → UserCertify isa h sp i t m (cond b cTrue cFalse)
+certifyByBool j sys mode true cTrue _ hT _ = userCertifyOfRunBool j sys mode cTrue (hT refl)
+certifyByBool j sys mode false _ cFalse _ hF = userCertifyOfRunBool j sys mode cFalse (hF refl)
+
+-- Per-sample branching certification (`UserCertify.sample` with `certs : Bits 64 → List CertAction`):
+-- `MRS X2, CNTVCT_EL0; CBNZ X2, +8; NOP; STR X3, [X4]` certifies a pending promise to `[X4]`
+-- across all `v : Bits 64` even though the `v = 0` arm executes `NOP` (15 actions) and the `v ≠ 0`
+-- arm skips `NOP` (11 actions).
+pub sample_branching_cert_check :
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    -- 4096: `MRS X2, CNTVCT_EL0`  (0xD53BE042 = 3577471042)
+    -- 4100: `CBNZ X2, +8`         (0xB5000042 = 3036676162)
+    -- 4104: `NOP`                 (0xD503201F = 3573751839)
+    -- 4108: `STR X3, [X4]`        (0xF9000083 = 4177526915)
+    let initMem =
+      Contents-write
+        (Contents-write
+          (Contents-write
+            (Contents-write
+              (const (0 # 8))
+              (Loc-place [ 4096, 4097, 4098, 4099 ] (3577471042 # 32)))
+            (Loc-place [ 4100, 4101, 4102, 4103 ] (3036676162 # 32)))
+          (Loc-place [ 4104, 4105, 4106, 4107 ] (3573751839 # 32)))
+        (Loc-place [ 4108, 4109, 4110, 4111 ] (4177526915 # 32)) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr = GprMap-set (GprMap-set zeroUserRegs.gpr x4 (8200 # 64)) x3 (1 # 64);
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 zeroViews ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let promY = Loc-place locY (1 # 64) in
+    let suffixZero : List CertAction = [ certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actBranch, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let suffixNonZero : List CertAction = [ certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actBranch, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let certs : AArch64.Base.Bits.Bits 64 → List CertAction =
+      λ v. cond (eqb v.val 0) suffixZero suffixNonZero in
+    Step aarch64Isa sampleConfig48 testKernel s0
+      (Activity.background, none)
+      (record s0 { mem = stepPromise ⦃d = ℕ_discrete⦄ s0.mem (Agent-thread 0) promY })
+    × (eqb (length (certs (0 # 64))) (length (certs (1 # 64))) ≡ false)
+unfolding mem sampleConfig48 sampleCore0 testSpace testInterface testKernel UserConfig-systemRegs
+    AArch64User.Machine.AddressSpace.translate AArch64User.Machine.AddressSpace.translateBytes
+    AArch64User.Machine.AddressSpace.translateByte AArch64User.Machine.AddressSpace.lookup
+    AArch64User.Machine.AddressSpace.Mapping-allows AArch64User.Machine.AddressSpace.optFilter
+    AArch64User.Machine.AddressSpace.optIsSome AArch64User.Machine.AddressSpace.isRead
+    AArch64User.Machine.Step.SampleSource-req AArch64User.Machine.Step.userRunCert
+    AArch64User.Machine.Step.userStepCert AArch64User.Machine.Step.userStepAnswer
+    AArch64User.Machine.UserMachine.Agent-thread AArch64User.Machine.UserMachine.Threads-get
+    AArch64User.Machine.UserMachine.promEmpty AArch64User.Machine.UserMachine.seenBy
+    AArch64User.Machine.UserMachine.space
+sample_branching_cert_check =
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let promY = Loc-place locY (1 # 64) in
+    let sys = UserConfig-systemRegs sampleConfig48 in
+    let prefix : List CertAction =
+      [ certStart, certAnswer actTranslate, certAnswer actFetchFresh ] in
+    let suffixZero : List CertAction = [ certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actBranch, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let suffixNonZero : List CertAction = [ certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actBranch, certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let certs : AArch64.Base.Bits.Bits 64 → List CertAction =
+      λ v. cond (eqb v.val 0) suffixZero suffixNonZero in
+    let cert : List CertAction = prefix ++ (certAnswer (actPlatform (0 # 64)) ∷ certs (0 # 64)) in
+    (stepUserPromise 0 promY cert (
+        userCertifyPrefix sampleCore0 sys user_mode_48 prefix
+          (certAnswer (actPlatform (0 # 64)) ∷ certs (0 # 64)) refl
+          (UserCertify.sample {x = AArch64User.Machine.Interface.SampleSource.counter} certs λ v.
+            certifyByBool sampleCore0 sys user_mode_48 (eqb v.val 0) suffixZero suffixNonZero
+              (λ hEq. rw hEq refl) λ hEq. rw hEq refl)),
+      refl)
 
 -- Trace-ordering stepper verifying `drain` + `drainOther` on every sibling thread occur both
--- strictly BEFORE the first `MmState`-shrinking `getModify` AND `drainOther` occurs AFTER it
--- across `mprotect`, `munmap`, `brk` shrink, `mremap` (shrink + fixed move), and `madvise`
--- (`DONTNEED`, `FREE`, `GUARD_INSTALL`).
+-- strictly BEFORE the first `MmState`-shrinking `getModify` AND `drainOther` occurs AFTER every
+-- shrink (`oAfter` resets to `[]` whenever `isShrink` triggers). Optional `hook` injects a
+-- concurrent sibling state transition (and optionally resets pre-drain counters) after `drainOther`
+-- or `flushCode` to test concurrent-interleaving drain paths (`brk`, `mprotectStack`).
 pub data MmTraceOutcome (α : Type 0) : Type 0 where
-  trOk : (val : α) (st : LinuxState.State) (drainedBothSides : Bool) → MmTraceOutcome α
+  trOk : (val : α) (st : LinuxState.State) (drainedBefore drainedAfter : Bool) → MmTraceOutcome α
   trOther : MmTraceOutcome α
+
+pub runMmTraceWith : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → (LinuxState.State → LinuxState.State → Bool)
+    → (ℕ → ℕ → ℕ → LinuxState.State → Option (LinuxState.State × Bool))
+    → ℕ
+    → List ℕ
+    → List ℕ
+    → ℕ
+    → Bool
+    → Bool
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → MmTraceOutcome α
+runMmTraceWith zero _ _ _ _ _ _ _ _ _ _ = MmTraceOutcome.trOther
+runMmTraceWith (suc _) st _ _ _ _ oAfter _ seenShrink okBefore (ret a) =
+    MmTraceOutcome.trOk a st (seenShrink && okBefore)
+      (seenShrink && hasNat oAfter 0 && hasNat oAfter 1)
+runMmTraceWith (suc _) _ _ _ _ _ _ _ _ _ (kProgExit _) = MmTraceOutcome.trOther
+runMmTraceWith (suc fuel) st isShrink hook d o oAfter flushes seenShrink okBefore (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State _)
+          → MmTraceOutcome _) [
+            | KernelReq.choose c ↦ λ cont.
+                runMmTraceWith fuel st isShrink hook d o oAfter flushes seenShrink okBefore
+                  (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont.
+                let st' = g st in
+                let sh = isShrink st st' in
+                let allDrained = leb 1 d && hasNat o 0 && hasNat o 1 in
+                let ok' = cond (sh && not seenShrink) allDrained okBefore in
+                let seen' = seenShrink || sh in
+                let oAfter' = cond sh [] oAfter in
+                runMmTraceWith fuel st' isShrink hook d o oAfter' flushes seen' ok' (cont st)
+            | KernelReq.scanNonzero g ↦ λ cont.
+                runMmTraceWith fuel (g (λ _. true) st) isShrink hook d o oAfter flushes seenShrink
+                  okBefore (cont tt)
+            | KernelReq.drain ↦ λ cont.
+                runMmTraceWith fuel st isShrink hook (suc d) o oAfter flushes seenShrink okBefore
+                  (cont tt)
+            | KernelReq.drainOther j ↦ λ cont.
+                let o' = j ∷ o in
+                let oAfter' = cond seenShrink (j ∷ oAfter) oAfter in
+                elim (hook d (length o') flushes st) [
+                  | none ↦
+                      runMmTraceWith fuel st isShrink hook d o' oAfter' flushes seenShrink okBefore
+                        (cont tt)
+                  | some (stNew, resetPre) ↦
+                      runMmTraceWith fuel stNew isShrink hook (cond resetPre 0 d)
+                        (cond resetPre [] o') oAfter' flushes seenShrink okBefore (cont tt)
+                ]
+            | KernelReq.flushCode _ ↦ λ cont.
+                let flushes' = suc flushes in
+                elim (hook d (length o) flushes' st) [
+                  | none ↦
+                      runMmTraceWith fuel st isShrink hook d o oAfter flushes' seenShrink okBefore
+                        (cont tt)
+                  | some (stNew, resetPre) ↦
+                      runMmTraceWith fuel stNew isShrink hook (cond resetPre 0 d)
+                        (cond resetPre [] o) oAfter flushes' seenShrink okBefore (cont tt)
+                ]
+            | KernelReq.notify _ ↦ λ cont.
+                runMmTraceWith fuel st isShrink hook d o oAfter flushes seenShrink okBefore
+                  (cont tt)
+            | KernelReq.send _ g ↦ λ cont.
+                let st' = g st in
+                let sh = isShrink st st' in
+                let allDrained = leb 1 d && hasNat o 0 && hasNat o 1 in
+                let ok' = cond (sh && not seenShrink) allDrained okBefore in
+                let seen' = seenShrink || sh in
+                let oAfter' = cond sh [] oAfter in
+                runMmTraceWith fuel st' isShrink hook d o oAfter' flushes seen' ok' (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (mockWorldReply req) [
+              | none ↦
+                  runMmTraceWith fuel st isShrink hook d o oAfter flushes seenShrink okBefore
+                    (cont none)
+              | some reply ↦ elim (admit reply st) [
+                | none ↦ MmTraceOutcome.trOther
+                | some st' ↦
+                    let sh = isShrink st st' in
+                    let allDrained = leb 1 d && hasNat o 0 && hasNat o 1 in
+                    let ok' = cond (sh && not seenShrink) allDrained okBefore in
+                    let seen' = seenShrink || sh in
+                    let oAfter' = cond sh [] oAfter in
+                    runMmTraceWith fuel st' isShrink hook d o oAfter' flushes seen' ok'
+                      (cont (some reply))
+              ]
+            ]
+            | _ ↦ λ _. MmTraceOutcome.trOther
+          ]
+      k
 
 pub runMmTrace : {α : Type 0}
     → ℕ
@@ -2304,54 +2680,28 @@ pub runMmTrace : {α : Type 0}
     → Bool
     → KernelProg LinuxIface.interface LinuxState.State α
     → MmTraceOutcome α
-runMmTrace zero _ _ _ _ _ _ _ _ = MmTraceOutcome.trOther
-runMmTrace (suc _) st _ _ _ oAfter seenShrink okBefore (ret a) =
-    MmTraceOutcome.trOk a st (seenShrink && okBefore && hasNat oAfter 0 && hasNat oAfter 1)
-runMmTrace (suc _) _ _ _ _ _ _ _ (kProgExit _) = MmTraceOutcome.trOther
-runMmTrace (suc fuel) st isShrink d o oAfter seenShrink okBefore (ask q k) =
-    elim q
-        as (λ r.
-          (AArch64User.Machine.KernelProg.KernelReq-Ans r
-            → KernelProg LinuxIface.interface LinuxState.State _)
-          → MmTraceOutcome _) [
-            | KernelReq.choose c ↦ λ cont.
-                runMmTrace fuel st isShrink d o oAfter seenShrink okBefore
-                  (cont (defaultChoiceAnswer c))
-            | KernelReq.getModify g ↦ λ cont.
-                let st' = g st in
-                let sh = isShrink st st' in
-                let allDrained = leb 1 d && hasNat o 0 && hasNat o 1 in
-                let ok' = cond (sh && not seenShrink) allDrained okBefore in
-                let seen' = seenShrink || sh in
-                runMmTrace fuel st' isShrink d o oAfter seen' ok' (cont st)
-            | KernelReq.scanNonzero g ↦ λ cont.
-                runMmTrace fuel (g (λ _. true) st) isShrink d o oAfter seenShrink okBefore (cont tt)
-            | KernelReq.drain ↦
-                λ cont. runMmTrace fuel st isShrink (suc d) o oAfter seenShrink okBefore (cont tt)
-            | KernelReq.drainOther j ↦ λ cont.
-                let oAfter' = cond seenShrink (j ∷ oAfter) oAfter in
-                runMmTrace fuel st isShrink d (j ∷ o) oAfter' seenShrink okBefore (cont tt)
-            | KernelReq.flushCode _ ↦
-                λ cont. runMmTrace fuel st isShrink d o oAfter seenShrink okBefore (cont tt)
-            | KernelReq.notify _ ↦
-                λ cont. runMmTrace fuel st isShrink d o oAfter seenShrink okBefore (cont tt)
-            | _ ↦ λ _. MmTraceOutcome.trOther
-          ]
-      k
+runMmTrace fuel st isShrink d o oAfter seenShrink okBefore prog =
+    runMmTraceWith fuel st isShrink (λ _ _ _ _. none) d o oAfter 0 seenShrink okBefore prog
 
 pub mm_drain_before_shrink_check :
     let s0 = sampleMmState false in
     let rw = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_WRITE in
     let sMapped = LinuxState.onMm (MmPages.mapFresh (record { first = 512; count = 2 }) rw) s0 in
-    let isTrOk : (α : Type 0) → MmTraceOutcome α → Bool =
-      λ _. elim [ MmTraceOutcome.trOk _ _ passed ↦ passed | MmTraceOutcome.trOther ↦ false ] in
+    let isTrOk : (α : Type 0) → MmTraceOutcome α → Bool = λ _. elim [
+      | MmTraceOutcome.trOk _ _ before after ↦ before && after
+      | MmTraceOutcome.trOther ↦ false
+    ] in
+    let isTrBeforeOk : (α : Type 0) → MmTraceOutcome α → Bool =
+      λ _. elim [ MmTraceOutcome.trOk _ _ before _ ↦ before | MmTraceOutcome.trOther ↦ false ] in
     -- 1. `mprotect` RW -> R on page 512: shrink predicate is `page 512` losing `writable`.
-    let mprotShrink : LinuxState.State → LinuxState.State → Bool = λ a b.
-      elim (get a.pages 512) [ some p ↦ p.writable | none ↦ false ]
-      && elim (get b.pages 512) [ some p ↦ not p.writable | none ↦ true ] in
+    let mprotShrinkAt : ℕ → LinuxState.State → LinuxState.State → Bool = λ pg a b.
+      elim (get a.pages pg) [ some p ↦ p.writable | none ↦ false ]
+      && elim (get b.pages pg) [ some p ↦ not p.writable | none ↦ true ] in
     let causeMprot : LinuxState.SyscallArgs = record { call = Sysno.Sysno.mprotect; args = [] } in
     let mprotOk = isTrOk _ (
-      runMmTrace 60 sMapped mprotShrink 0 [] [] false false
+      runMmTrace 60 sMapped
+        (mprotShrinkAt 512)
+        0 [] [] false false
         (MmMprotect.mprotect MmAlloc.any causeMprot (0x200000 # 64) (4096 # 64) Flags.PROT_READ)) in
     -- 2. `munmap` page 512: shrink predicate is `page 512` becoming `none`.
     let unmapShrink : ℕ → LinuxState.State → LinuxState.State → Bool = λ pg a b.
@@ -2374,6 +2724,25 @@ pub mm_drain_before_shrink_check :
               (MmMmap.brk MmAlloc.any causeBrk (0x101000 # 64)))
         | _ ↦ false
       ] in
+    -- 3a. `brk` multi-threaded pre-drain on a 2-thread grow (`0x100000` -> `0x102000`).
+    let brkChanged : LinuxState.State → LinuxState.State → Bool = λ a b. not (eqb a.brk b.brk) in
+    let brkGrowPreDrainOk = isTrBeforeOk _ (
+      runMmTrace 60 s0 brkChanged 0 [] [] false false
+        (MmMmap.brk MmAlloc.any causeBrk (0x102000 # 64))) in
+    -- 3b. `brk` concurrent sibling raise before `allocateAt`: starts as grow (`x.brk = 0x100000`,
+    --     `to = 0x101000`), sibling raises `brk` to `0x102000` right after pre-`drainSpace`, so
+    --     allocation-time `y.brk = 0x102000` shrinks page 257 and MUST trigger post-`drainSpace`.
+    let brkConcurrentHook : ℕ → ℕ → ℕ → LinuxState.State → Option (LinuxState.State × Bool) =
+      λ d oLen flushes st.
+        cond
+          (eqb d 1 && eqb oLen 2 && eqb flushes 0 && eqb st.brk 0x100000)
+          (some (LinuxState.onMm (MmMmap.setBrk 0x102000) st, false))
+          none in
+    let brkConcurrentShrinkOk = isTrOk _ (
+      runMmTraceWith 60 s0
+        (unmapShrink 257)
+        brkConcurrentHook 0 [] [] 0 false false
+        (MmMmap.brk MmAlloc.any causeBrk (0x101000 # 64))) in
     -- 4. `mremap` shrink (unmaps page 513) & `mremap` fixed move (unmaps page 512).
     let causeMremap : LinuxState.SyscallArgs = record { call = Sysno.Sysno.mremap; args = [] } in
     let moveFlags = AArch64.Base.Bits.◌|||◌ Flags.MREMAP_MAYMOVE Flags.MREMAP_FIXED in
@@ -2393,39 +2762,100 @@ pub mm_drain_before_shrink_check :
           (4096 # 64)
           moveFlags
           (0x210000 # 64))) in
-    -- 5. `madvise` (`MADV_DONTNEED`, `MADV_FREE`, `MADV_GUARD_INSTALL`): state changes on page 512.
+    -- 5. `madvise` (`MADV_DONTNEED`, `MADV_FREE`, `MADV_GUARD_INSTALL`): every state transition on
+    --    page 512 resets `oAfter`, verifying the final post-drain of multi-step operations too.
     let causeMadv : LinuxState.SyscallArgs = record { call = Sysno.Sysno.madvise; args = [] } in
-    let stateLeavesNormal : LinuxState.State → LinuxState.State → Bool = λ a b.
-      elim (get a.pages 512) [
-        | some p ↦ MmPages.PageState-eqb p.state LinuxState.PageState.normal
-        | none ↦ false
-      ]
-      && elim (get b.pages 512) [
-        | some p ↦ not (MmPages.PageState-eqb p.state LinuxState.PageState.normal)
+    let stateChanges : LinuxState.State → LinuxState.State → Bool = λ a b. elim (get a.pages 512) [
+      | some p1 ↦ elim (get b.pages 512) [
+        | some p2 ↦ not (MmPages.PageState-eqb p1.state p2.state)
         | none ↦ true
-      ] in
+      ]
+      | none ↦ false
+    ] in
     let madvDontneedOk = isTrOk _ (
-      runMmTrace 60 sMapped stateLeavesNormal 0 [] [] false false (
+      runMmTrace 60 sMapped stateChanges 0 [] [] false false (
         MmMadvise.madvise MmAlloc.any causeMadv 0
           (0x200000 # 64)
           (4096 # 64)
           (ofNat64 Flags.MADV_DONTNEED))) in
     let madvFreeOk = isTrOk _ (
-      runMmTrace 60 sMapped stateLeavesNormal 0 [] [] false false (
+      runMmTrace 60 sMapped stateChanges 0 [] [] false false (
         MmMadvise.madvise MmAlloc.any causeMadv 0
           (0x200000 # 64)
           (4096 # 64)
           (ofNat64 Flags.MADV_FREE))) in
     let madvGuardOk = isTrOk _ (
-      runMmTrace 60 sMapped stateLeavesNormal 0 [] [] false false (
+      runMmTrace 60 sMapped stateChanges 0 [] [] false false (
         MmMadvise.madvise MmAlloc.any causeMadv 0
           (0x200000 # 64)
           (4096 # 64)
           (ofNat64 Flags.MADV_GUARD_INSTALL))) in
-    (mprotOk && munmapOk && brkOk && mremapShrinkOk && mremapMoveOk && madvDontneedOk && madvFreeOk
-      && madvGuardOk)
+    -- 6. `mprotectStack` `gained` pre- and post-drains: start with stack page `0x100000` mapped RW,
+    --    inject concurrent stack growth to `0xFFFFF` (RW) after `changeProtection`'s `flushCode`s
+    --    (resetting pre-drain counters `d`/`o`), and verify `gained` runs BOTH pre- and post-drains
+    --    around `setProt` on `0xFFFFF`.
+    let stackPage : LinuxState.UserPage = record {
+      frame = 1;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let sStack : LinuxState.State = record s0 {
+      pages = set ⦃d = ℕ_discrete⦄ s0.pages 0x100000 (some stackPage);
+    } in
+    let growGainedPage : LinuxState.State → LinuxState.State = LinuxState.onMm λ m.
+      let m1 = MmPages.mapFresh (record { first = 0xFFFFF; count = 1 }) rw m in
+      record m1 { stack = record m1.stack { low = 0xFFFFF } } in
+    let stackGainedHook : ℕ → ℕ → ℕ → LinuxState.State → Option (LinuxState.State × Bool) =
+      λ d oLen flushes st.
+        cond
+          (eqb d 2 && eqb oLen 4 && eqb flushes 2 && eqb st.stack.low 0x100000)
+          (some (growGainedPage st, true))
+          none in
+    let mprotStackGainedOk = isTrOk _ (
+      runMmTraceWith 80 sStack (mprotShrinkAt 0xFFFFF) stackGainedHook 0 [] [] 0 false false (
+        MmMprotect.mprotect MmAlloc.any causeMprot
+          (ofNat64 (0x100000 * 4096))
+          (4096 # 64)
+          (AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_GROWSDOWN))) in
+    -- 7. `shmdt` granted path: pre- and post-drains around unmapping a whole SysV segment at 512.
+    let shmSeg : LinuxState.FileMap = record {
+      pages = record { first = 512; count = 1 };
+      file = 2 # 64;
+      offset = 0;
+      frame = 512;
+      shared = true;
+      neverWritable = false;
+      segment = true;
+      number = 1;
+    } in
+    let shmPage : LinuxState.UserPage = record {
+      frame = 512;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let sShm : LinuxState.State = record s0 {
+      pages = set ⦃d = ℕ_discrete⦄ s0.pages 512 (some shmPage);
+      lastMapping = set ⦃d = ℕ_discrete⦄ s0.lastMapping 512 1;
+      files = [ shmSeg ];
+      pageCache = [ shmSeg ];
+      shared = set ⦃d = ℕ_discrete⦄ s0.shared 512 true;
+    } in
+    let causeShmdt : LinuxState.SyscallArgs = record { call = Sysno.Sysno.shmdt; args = [] } in
+    let shmdtOk = isTrOk _ (
+      runMmTrace 60 sShm
+        (unmapShrink 512)
+        0 [] [] false false
+        (MmMmap.shmdt MmAlloc.any causeShmdt 0 (0x200000 # 64))) in
+    (mprotOk && munmapOk && brkOk && brkGrowPreDrainOk && brkConcurrentShrinkOk && mremapShrinkOk
+      && mremapMoveOk && madvDontneedOk && madvFreeOk && madvGuardOk && mprotStackGainedOk
+      && shmdtOk)
     ≡ true
-unfolding all sampleMmState runMmProg runMmTrace defaultChoiceAnswer hasNat
+unfolding all sampleMmState runMmProg runMmTraceWith runMmTrace defaultChoiceAnswer mockWorldReply
+    hasNat
 mm_drain_before_shrink_check = refl
 
 -- Top 48-bit page (`userPages - 1` = `0xFFFFFFFFF000`) and top 52-bit page (`maxPages - 1`) are
