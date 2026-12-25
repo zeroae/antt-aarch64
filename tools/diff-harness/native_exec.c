@@ -247,6 +247,8 @@ static void install_signal_handlers(void) {
     sigaction(SIGILL, &sa_fatal, NULL);
     sigaction(SIGSEGV, &sa_fatal, NULL);
     sigaction(SIGBUS, &sa_fatal, NULL);
+    sigaction(SIGFPE, &sa_fatal, NULL);
+    sigaction(SIGSYS, &sa_fatal, NULL);
 
     struct sigaction sa_trap;
     memset(&sa_trap, 0, sizeof(sa_trap));
