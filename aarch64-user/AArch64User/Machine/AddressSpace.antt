@@ -1,0 +1,131 @@
+-- An address space: what the kernel has promised a process, which may be less than it has mapped.
+-- A frame names a 4 KiB page of storage. It is the same whether the page is in memory, on disk,
+-- or not yet filled, so paging does not change the space. A kernel may give two pages the same frame.
+
+from AArch64.Base.Address use Loc, PAddr, pageBytes
+from AArch64.Base.Bits use Byte, toNat
+from AArch64.Base.List use rangeFrom
+from AArch64.Base.Table use Table, get
+from AArch64.State.Translation use
+    Access, AccessKind, Translation, atomic, execute, fault, normal, ok, permission, read,
+    translation, write
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Memᴰ, [], all, filter_map, map, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, bind as optBind, map as optMap, none, some
+from std.Path use ◌≡◌
+
+pub record Mapping : Type 0 where
+  pub frame : ℕ
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+  -- An access that is not promised faults, or finds this frame or `frame`.
+  pub lingers : Option ℕ
+
+-- By 4 KiB page number.
+abbrev pub AddressSpace : Type 0
+AddressSpace = Table ℕ (Option Mapping)
+
+unfoldable pub optIsSome {ℓ} : {A : Type ℓ} → Option A → Bool
+optIsSome none = false
+optIsSome (some _) = true
+
+unfoldable pub optFilter {ℓ} : {A : Type ℓ} → (A → Bool) → Option A → Option A
+optFilter _ none = none
+optFilter p (some x) = cond (p x) (some x) none
+
+unfoldable pub optOr {ℓ} : {A : Type ℓ} → Option A → Option A → Option A
+optOr (some x) _ = some x
+optOr none y = y
+
+unfoldable pub Mapping-allows : (m : Mapping) → AccessKind → Bool
+Mapping-allows m read = m.readable
+Mapping-allows m write = m.writable
+Mapping-allows m execute = m.executable
+Mapping-allows m atomic = m.readable && m.writable
+
+unfoldable pub lookup : (space : AddressSpace) (kind : AccessKind) (la : ℕ) → Option PAddr
+lookup space kind la =
+    optMap (λ m. m.frame * pageBytes + la % pageBytes)
+      (optFilter (λ x. Mapping-allows x kind) (get space (la / pageBytes)))
+
+-- A promised access of this kind reaches each of these physical addresses.
+abbrev pub Permits : (space : AddressSpace) (kind : AccessKind) (loc : Loc) → Type 0
+Permits space kind loc = (a : PAddr) → Memᴰ a loc → (la : ℕ) × (lookup space kind la ≡ some a)
+
+-- The frame that lingers at a page.
+unfoldable pub lingering : (space : AddressSpace) (page : ℕ) → Option ℕ
+lingering space page = optBind (get space page) λ x. x.lingers
+
+unfoldable pub isRead : AccessKind → Bool
+isRead read = true
+isRead _ = false
+
+-- Translate a single byte: a load where a frame lingers finds the page's own frame instead of faulting.
+unfoldable pub translateByte : (space : AddressSpace) (kind : AccessKind) (la : ℕ) → Option PAddr
+translateByte space kind la = elim (lookup space kind la) [
+  | some a ↦ some a
+  | none ↦ elim (optFilter (λ x. optIsSome x.lingers && isRead kind) (get space (la / pageBytes))) [
+    | some m ↦ some (m.frame * pageBytes + la % pageBytes)
+    | none ↦ none
+  ]
+]
+
+unfoldable pub translateBytes : (space : AddressSpace) (kind : AccessKind) → List ℕ → Option Loc
+translateBytes _ _ [] = some []
+translateBytes space kind (va ∷ rest) = elim (translateByte space kind va) [
+  | none ↦ none
+  | some pa ↦ elim (translateBytes space kind rest) [ none ↦ none | some pas ↦ some (pa ∷ pas) ]
+]
+
+-- Multi-byte EL0 address translation aligned with `AArch64.Machine.Request.Req.translate`.
+-- Returns `ok loc normal` when every byte translates, `fault (permission 3)` when every touched
+-- page is mapped without the requested rights, and `fault (translation 3)` otherwise.
+unfoldable pub translate : (space : AddressSpace) (la : U64) (sz : ℕ) (acc : Access) → Translation
+translate space la sz acc =
+    let addrs = rangeFrom (toNat la) sz in
+    elim (translateBytes space acc.kind addrs) [
+      | some loc ↦ ok loc normal
+      | none ↦
+          cond (all addrs λ va. optIsSome (get space (va / pageBytes))) (fault (permission 3))
+            (fault (translation 3))
+    ]
+
+-- No promised access reaches the byte.
+abbrev pub Unreachable : (space : AddressSpace) (a : PAddr) → Type 0
+Unreachable space a = (kind : AccessKind) (la : ℕ) → lookup space kind la ≢ some a
+
+-- Where an access that is not promised may lead: to the frame of its page, or out of the space,
+-- and then to the frame that lingers there, if one does.
+pub record MayMap (space : AddressSpace) (kind : AccessKind) (la : ℕ) (a : PAddr) : Type 0 where
+  pub refused : lookup space kind la ≡ none
+  pub offset : a % pageBytes ≡ la % pageBytes
+  pub frame :
+      (optMap (λ x. x.frame) (get space (la / pageBytes)) ≡ some (a / pageBytes))
+      ⊎ (Unreachable space a
+          × ((old : ℕ) → lingering space (la / pageBytes) ≡ some old → old ≡ a / pageBytes))
+
+-- Consecutive bytes, for one kind of access.
+pub record Buffer : Type 0 where
+  pub start : U64
+  pub size : ℕ
+  pub kind : AccessKind
+
+unfoldable pub Buffer-word32 : (a : U64) (kind : AccessKind) → Buffer
+Buffer-word32 a kind = record { start = a; size = 4; kind = kind }
+
+unfoldable pub Buffer-forStore : (a : U64) (bytes : List Byte) → Buffer
+Buffer-forStore a bytes = record { start = a; size = length bytes; kind = write }
+
+unfoldable pub Buffer-addresses : (x : Buffer) (space : AddressSpace) → List (Option PAddr)
+Buffer-addresses x space = map (lookup space x.kind) (rangeFrom (toNat x.start) x.size)
+
+unfoldable pub Buffer-accessible : (x : Buffer) (space : AddressSpace) → Bool
+Buffer-accessible x space = all (Buffer-addresses x space) optIsSome
+
+unfoldable pub Buffer-loc : (x : Buffer) (space : AddressSpace) → Loc
+Buffer-loc x space = filter_map (λ a. a) (Buffer-addresses x space)

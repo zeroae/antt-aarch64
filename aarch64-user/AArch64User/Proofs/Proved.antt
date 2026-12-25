@@ -1,6 +1,27 @@
 -- Concrete verification checks and headline theorem exports for AArch64User.
 
-from AArch64.Base.Bits use Byte, eqb as bits_eqb, toBytes, ◌#◌
+from AArch64.Base.Address use Bytes, Contents-write, Loc, Loc-place
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ofNat64, toBytes, ◌#◌
+from AArch64.Base.Table use const, get, set
+from AArch64.Config.CpuModel use CpuModel-baseline, IdRegs-baseline
+from AArch64.Config.DecodeConfig use DecodeConfig-full
+from AArch64.Config.Profile use Profile-permissive
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use
+    Memory-clearExcl, Memory-init, Prefetched, ThreadView, XclItem, byteFetchFresh, fulfillAt,
+    initThreadView, stepPromise
+from AArch64.Machine.Prog use exit, step
+from AArch64.Machine.Request use Exit, fetch as reqFetch, translate as reqTranslate
+from AArch64.Machine.Step use
+    CertAction, Idx, actFetchFresh, actLoad, actStore, actTranslate, certAnswer, certDone,
+    certStart, flatTranslate
+from AArch64.Proofs.Unfold.Mem use mem
+from AArch64.State.Exception use svc as excSvc
+from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x1, x2, x3, zeroView
+from AArch64.State.Regs use RegViews, Regs, initRegs, zeroUserRegs, zeroViews
+from AArch64.State.Translation use
+    Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, normal, ok, permission,
+    translation
 use AArch64User.Abi.Bpf as Bpf
 use AArch64User.Abi.Commands as Cmd
 use AArch64User.Abi.Elf as Elf
@@ -11,12 +32,31 @@ use AArch64User.Abi.Limits as Limits
 use AArch64User.Abi.Signal as Sig
 use AArch64User.Abi.Sysno as Sysno
 use AArch64User.Abi.Vdso as Vdso
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate
+from AArch64User.Machine.Entry use svcContext, svcViews
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
+from AArch64User.Machine.KernelProg use KernelReq, ask, drain, drainOther, flushCode, ret, store
+from AArch64User.Machine.Pins use KernelReq-viewsAfter
+from AArch64User.Machine.Step use
+    Activity, KernelAnswer, KernelStep, Step, UserStep, act as stepAct, applyCopyOut, copyOut,
+    drain as ansDrain, drainMem, drainOther as ansDrainOther, flushCode as ansFlushCode,
+    flushCodeMem, interrupt as stepInterrupt, promise as stepUserPromise, resume as kResume,
+    signal as stepSignal, start as userStart, svc as stepSvc
+from AArch64User.Machine.UserConfig use
+    UserConfig, UserMode, Valid as UserConfig-Valid, admitsSysReg
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pin, Pins, Pins-empty, Thread-born, Thread-entering, UserMachine, inKernel,
+    memContents, ready, running, setThread
 from AArch64User.Proofs.Unfold use all
-from Prim.Native.Nat use ℕ, ◌*◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
 from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
 from native.List use length
-from std.Bool use false, not, true, ◌&&◌
-from std.List use List, [], all as list_all, ◌++◌, ◌∷◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, Memᴰ, [], all as list_all, ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
@@ -237,6 +277,455 @@ pub elf_dynamic_symbol_check :
     ≡ true
 unfolding all tinyDynElfBytes
 elf_dynamic_symbol_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #62: AddressSpace, UserConfig/UserMode, UMPromising UserStep/KernelStep/Step checks
+-- ---------------------------------------------------------------------------
+
+-- Concrete `AddressSpace` check: multi-byte translation across page boundaries, `atomic` rights,
+-- permission vs translation faults, and lingering frame reads.
+pub address_space_check :
+    (let mRx : Mapping = record {
+      frame = 10;
+      readable = true;
+      writable = false;
+      executable = true;
+      lingers = none;
+    } in
+      let mRw : Mapping = record {
+        frame = 20;
+        readable = true;
+        writable = true;
+        executable = false;
+        lingers = none;
+      } in
+      let mLinger : Mapping = record {
+        frame = 30;
+        readable = false;
+        writable = false;
+        executable = false;
+        lingers = some 31;
+      } in
+      let sp0 : AddressSpace = const none in
+      let sp1 = set ⦃d = ℕ_discrete⦄ sp0 1 (some mRx) in
+      let sp2 = set ⦃d = ℕ_discrete⦄ sp1 2 (some mRw) in
+      let sp = set ⦃d = ℕ_discrete⦄ sp2 3 (some mLinger) in
+      -- 4-byte fetch across page 1 (RX)
+      (elim (spaceTranslate sp (4096 # 64) 4 (Access-fetch el0)) [
+        | ok loc _ ↦ elim loc [
+          | [ a, b, c, d ] ↦ eqb a 40960 && eqb b 40961 && eqb c 40962 && eqb d 40963
+          | _ ↦ false
+        ]
+        | fault _ ↦ false
+      ])
+      -- Cross-page 2-byte read from 8191 (page 1 end -> 45055) to 8192 (page 2 start -> 81920)
+      && (elim (spaceTranslate sp (8191 # 64) 2 (Access-load el0 false false false)) [
+        | ok loc _ ↦ elim loc [ [ a, b ] ↦ eqb a 45055 && eqb b 81920 | _ ↦ false ]
+        | fault _ ↦ false
+      ])
+      -- Atomic access succeeds on RW (page 2), permission-faults on RX (page 1)
+      && (elim (spaceTranslate sp (8192 # 64) 4 (Access-atomic el0 false false true)) [
+        | ok _ _ ↦ true
+        | fault _ ↦ false
+      ])
+      && (elim (spaceTranslate sp (4096 # 64) 4 (Access-atomic el0 false false true)) [
+        | fault (permission _) ↦ true
+        | _ ↦ false
+      ])
+      -- Unmapped page 5 -> translation fault
+      && (elim (spaceTranslate sp (20480 # 64) 4 (Access-load el0 false false true)) [
+        | fault (translation _) ↦ true
+        | _ ↦ false
+      ])
+      -- Lingering frame on page 3: read resolves to frame 30, write faults with permission
+      && (elim (spaceTranslate sp (12288 # 64) 1 (Access-load el0 false false true)) [
+        | ok loc _ ↦ elim loc [ [ a ] ↦ eqb a 122880 | _ ↦ false ]
+        | fault _ ↦ false
+      ])
+      && (elim (spaceTranslate sp (12288 # 64) 1 (Access-store el0 false false true)) [
+        | fault (permission _) ↦ true
+        | _ ↦ false
+      ]))
+    ≡ true
+unfolding all
+address_space_check = refl
+
+-- 2-core 48-bit baseline `UserConfig` (distinct per-core `MPIDR_EL1`, identical EL0-visible IDs).
+pub sampleConfig48 : UserConfig
+sampleConfig48 = record {
+  lastCore = 1;
+  cfg = record {
+    cpu = λ j. record CpuModel-baseline {
+      idRegs = record IdRegs-baseline { mpidr_el1 = ofNat64 (2147483648 + j.val) };
+    };
+    profile = Profile-permissive;
+    translate = flatTranslate;
+  };
+  va52 = false;
+  cntvct = true;
+  dczva = true;
+  fixedSysReg = λ sr.
+      cond (bits_eqb sr (0xD800 # 16)) (some (record { mask = 0xFF # 64; value = 0x5A # 64 })) none;
+}
+
+-- 1-core 52-bit LPA2 `UserConfig` (`va52 = true`, `lpa2` enabled, `vaBits = 52`).
+pub sampleConfig52 : UserConfig
+sampleConfig52 = record {
+  lastCore = 0;
+  cfg = record {
+    cpu = λ _. record CpuModel-baseline { decode = DecodeConfig-full; vaBits = 52 };
+    profile = Profile-permissive;
+    translate = flatTranslate;
+  };
+  va52 = true;
+  cntvct = false;
+  dczva = false;
+  fixedSysReg = λ _. none;
+}
+
+pub user_config_valid_48 : UserConfig-Valid sampleConfig48
+unfolding all sampleConfig48
+user_config_valid_48 = record {
+  features = λ _. refl;
+  va48 = λ _. omega;
+  va52 = λ h. absurd cc;
+  homogeneous = λ _ _. refl;
+  sameDecode = λ _ _. refl;
+  approximations = λ _ _ _. refl;
+}
+
+pub user_config_valid_52 : UserConfig-Valid sampleConfig52
+unfolding all sampleConfig52
+user_config_valid_52 = record {
+  features = λ _. refl;
+  va48 = λ _. omega;
+  va52 = λ _. (λ _. refl, λ _. omega);
+  homogeneous = λ _ _. refl;
+  sameDecode = λ _ _. refl;
+  approximations = λ _ _ _. refl;
+}
+
+pub user_mode_48 : UserMode sampleConfig48 (UserConfig-systemRegs sampleConfig48)
+user_mode_48 = UserConfig-systemRegs_userMode sampleConfig48
+
+pub user_mode_52 : UserMode sampleConfig52 (UserConfig-systemRegs sampleConfig52)
+user_mode_52 = UserConfig-systemRegs_userMode sampleConfig52
+
+pub admits_sysreg_check :
+    (admitsSysReg sampleConfig48 (0xD800 # 16) (0x125A # 64)
+      && not (admitsSysReg sampleConfig48 (0xD800 # 16) (0x125B # 64))
+      && admitsSysReg sampleConfig48 (0xD801 # 16) (0xFFFF # 64))
+    ≡ true
+unfolding all sampleConfig48
+admits_sysreg_check = refl
+
+-- Minimal test Interface & Kernel with page 1 -> frame 1 (RX) and page 2 -> frame 2 (RW).
+pub testSpace : AddressSpace
+testSpace =
+    set ⦃d = ℕ_discrete⦄
+      (set ⦃d = ℕ_discrete⦄ (const none) 1 (
+        some (record {
+          frame = 1;
+          readable = true;
+          writable = false;
+          executable = true;
+          lingers = none;
+        })))
+      2
+      (some (record {
+        frame = 2;
+        readable = true;
+        writable = true;
+        executable = false;
+        lingers = none;
+      }))
+
+pub testInterface : Interface
+testInterface = record {
+  Request = Unit {0};
+  Reply = λ _. Unit {0};
+  changed = λ _ _. tt;
+  Notice = Unit {0};
+  Act = Bytes;
+  modelled = λ _. true;
+  Status = Unit {0};
+  Program = Unit {0};
+  Choice = Unit {0};
+  Answer = λ _. Unit {0};
+  allows = λ _ _. true;
+}
+
+pub testKernel : Kernel testInterface Bool
+unfolding testInterface
+testKernel = record {
+  viewOf = λ _ x. x;
+  space = λ _. testSpace;
+  ahead = λ _. const none;
+  unpromised = λ _ _ _. Unpromised.faults;
+  forgets = λ _ _. false;
+  enter = λ _ u _. ret u;
+  signalPending = λ sig _. sig;
+  effectOf = λ sig ws. record { reads = []; writes = ws; next = [ sig ] };
+  Loads = λ _ _ _ _. ⊥;
+}
+
+pub sampleCore0 : Idx (suc sampleConfig48.lastCore)
+unfolding sampleConfig48
+sampleCore0 = record { val = 0; isLt = tt }
+
+pub testProg : testInterface.Program
+unfolding testInterface
+testProg = tt
+
+pub testNotice : testInterface.Notice
+unfolding testInterface
+testNotice = tt
+
+pub testWorldAct : Bytes → testInterface.Act
+unfolding testInterface
+testWorldAct ws = ws
+
+-- End-to-end `SVC #0x1234` (non-zero `imm16`) check through `aarch64Isa` + `UserStep`:
+-- verifies `returnPc = saved.pc + 4`, `x0`/`pc` Dependency View zeroing, preservation of `x1`/`sp`
+-- views, and clearing of `xclb := none` on Kernel entry.
+pub svc_nonzero_imm16_and_views_check :
+    let u0 = record zeroUserRegs { pc = 4096 # 64 } in
+    let v0 : RegViews = record zeroViews {
+      gpr = GprMap-set (GprMap-set zeroViews.gpr x0 7) x1 11;
+      sp = 13;
+      pc = 5;
+    } in
+    let sys = UserConfig-systemRegs sampleConfig48 in
+    let r0 : Regs = record (initRegs u0 sys) { views = v0 } in
+    -- `SVC #0x1234` = 0xD4024681 = 3556918913
+    let initMem =
+      Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (3556918913 # 32)) in
+    let xcl : XclItem = record { time = 0; loc = [ 8192 ]; view = 0 } in
+    let tvXcl : ThreadView = record initThreadView { xclb = some xcl } in
+    let m0 = record (Memory-init initMem) {
+      local =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄
+            (Memory-init initMem).local
+            (Agent-thread 0)
+            tvXcl;
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 v0 ];
+      kernel = false;
+      mem = m0;
+      status = none;
+    } in
+    let prog0 =
+      aarch64Isa (sampleConfig48.cfg.cpu sampleCore0) r0 AArch64.Config.CpuModel.instruction in
+    let t1 = running r0 false prog0 in
+    let t4 = Thread-entering testKernel 0 (svcContext r0) (svcViews v0) KernelEntry.syscall in
+    let m4 = Memory-clearExcl ⦃d = ℕ_discrete⦄ m0 (Agent-thread 0) in
+    -- Step 1: start, Step 2: svc (after fetch of `SVC #0x1234` reduces directly to `exit (raise (svc 0x1234))`)
+    UserStep aarch64Isa sampleConfig48 testKernel s0 0
+      (ready u0 v0)
+      (Activity.progress 0, none)
+      t1 m0
+    × UserStep aarch64Isa sampleConfig48 testKernel s0 0
+        (running r0 false (exit (Exit.raise (excSvc (0x1234 # 16)))))
+        (Activity.commit 0, none)
+        t4 m4
+    × ((svcContext r0).pc ≡ 4100 # 64)
+    × (GprMap-get (svcViews v0).gpr x0 ≡ zeroView)
+    × ((svcViews v0).pc ≡ zeroView)
+    × (GprMap-get (svcViews v0).gpr x1 ≡ 11)
+    × ((svcViews v0).sp ≡ 13)
+    × ((get m4.local (Agent-thread 0)).xclb ≡ none)
+    -- Also verify `aarch64Isa` actually decodes & executes `SVC #0x1234` to `exit (raise (svc 0x1234))`!
+    × (elim prog0 [
+      | step (reqTranslate _ _ _) k1 ↦ elim (k1 (ok [ 4096, 4097, 4098, 4099 ] normal)) [
+        | step (reqFetch loc) k2 ↦
+            elim (k2 (some (AArch64.Base.Bits.ofNat (8 * length loc) 3556918913))) [
+              | exit (Exit.raise (excSvc imm)) ↦ bits_eqb imm (0x1234 # 16)
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ]
+        ≡ true)
+unfolding all sampleConfig48 sampleCore0 testSpace testInterface testKernel
+svc_nonzero_imm16_and_views_check =
+    (userStart sampleCore0 user_mode_48 tt, stepSvc refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Check `UserStep.interrupt` preserves `RegViews`, `UserStep.signal` & `Thread-born` & `exec` zero
+-- `RegViews`, and `KernelStep.resume` restores `ready u views`.
+pub views_interrupt_signal_exec_check :
+    let u0 = record zeroUserRegs { pc = 4096 # 64 } in
+    let v0 : RegViews = record zeroViews { gpr = GprMap-set zeroViews.gpr x1 9; sp = 4 } in
+    let m0 = Memory-init (const (0 # 8)) in
+    let sSig : UserMachine testInterface Bool = record {
+      threads = [ ready u0 v0 ];
+      kernel = true;
+      mem = m0;
+      status = none;
+    } in
+    let tInt = Thread-entering testKernel 0 u0 v0 KernelEntry.interrupt in
+    let tSig = Thread-entering testKernel 0 u0 zeroViews KernelEntry.signal in
+    UserStep aarch64Isa sampleConfig48 testKernel sSig 0
+      (ready u0 v0)
+      (Activity.delay 0, none)
+      tInt
+      (Memory-clearExcl ⦃d = ℕ_discrete⦄ m0 (Agent-thread 0))
+    × UserStep aarch64Isa sampleConfig48 testKernel sSig 0
+        (ready u0 v0)
+        (Activity.signal 0, none)
+        tSig
+        (Memory-clearExcl ⦃d = ℕ_discrete⦄ m0 (Agent-thread 0))
+    × KernelStep sampleConfig48 testKernel sSig 0 Pins-empty v0
+        (ret u0)
+        none
+        (setThread sSig 0 (ready u0 v0))
+    × (Thread-born {I = testInterface} {κ = Bool} u0 none ≡ ready u0 zeroViews)
+    × (KernelReq-viewsAfter {I = testInterface} {κ = Bool} v0 (KernelReq.exec testProg testNotice)
+        ≡ zeroViews)
+unfolding all sampleConfig48 testSpace testInterface testKernel testProg testNotice
+views_interrupt_signal_exec_check = (stepInterrupt refl, stepSignal refl refl, kResume, refl, refl)
+
+-- Constructive `Step.promise` check with real `aarch64Isa` (`LDR X1, [X0]; STR X3, [X2]`) and
+-- `List CertAction` certification witness fulfilling the promised store against `testSpace`.
+pub user_promise_cert_check :
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    -- Core 0 @ 4096: `LDR X1, [X0]` (0xF9400001 = 4181721089); `STR X3, [X2]` (0xF9000043 = 4177526851)
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+        (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr =
+          GprMap-set
+            (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64))
+            x3
+            (1 # 64);
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 zeroViews ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let promY = Loc-place locY (1 # 64) in
+    Step aarch64Isa sampleConfig48 testKernel s0
+      (Activity.background, none)
+      (record s0 { mem = stepPromise ⦃d = ℕ_discrete⦄ s0.mem (Agent-thread 0) promY })
+unfolding mem sampleConfig48 testSpace testInterface testKernel UserConfig-systemRegs
+    AArch64User.Machine.AddressSpace.translate AArch64User.Machine.AddressSpace.translateBytes
+    AArch64User.Machine.AddressSpace.translateByte AArch64User.Machine.AddressSpace.lookup
+    AArch64User.Machine.AddressSpace.Mapping-allows AArch64User.Machine.AddressSpace.optFilter
+    AArch64User.Machine.AddressSpace.optIsSome AArch64User.Machine.AddressSpace.isRead
+    AArch64User.Machine.Step.userRunCert AArch64User.Machine.Step.userStepCert
+    AArch64User.Machine.Step.userStepAnswer AArch64User.Machine.UserMachine.Agent-thread
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.UserMachine.seenBy
+    AArch64User.Machine.UserMachine.space
+user_promise_cert_check =
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+        (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr =
+          GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64)) x3
+            (1 # 64);
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 zeroViews ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let promY = Loc-place locY (1 # 64) in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    stepUserPromise 0 promY cert0
+      (c0, UserConfig-systemRegs sampleConfig48, user_mode_48, _, _, refl, refl)
+
+-- Multi-piece `KernelStep.copyOut`, `KernelAnswer.{drain,drainOther,flushCode}`, and `Step.act`
+-- (including verifying I-cache staleness after World writes!).
+pub kernel_copyout_drain_flush_act_check :
+    let m0 = Memory-init (const (0 # 8)) in
+    let buf : Buffer = Buffer-forStore (8192 # 64) [ 0xAA # 8, 0xBB # 8, 0xCC # 8, 0xDD # 8 ] in
+    let pin0 : Pin = record { buffer = buf; loc = [ 8192, 8193, 8194, 8195 ]; loose = false } in
+    let pins0 : Pins = record { held = [ pin0 ]; written = []; contested = [] } in
+    let pieces : List Bytes =
+      [ [ (8192, 0xAA # 8), (8193, 0xBB # 8) ], [ (8194, 0xCC # 8), (8195, 0xDD # 8) ] ] in
+    let xcl : XclItem = record { time = 0; loc = [ 8192 ]; view = 0 } in
+    let pf : Prefetched = record { loc = [ 4096 ]; bytes = [ (4096, 0 # 8) ] } in
+    let m1 = record m0 {
+      local =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄ m0.local
+            (Agent-thread 1)
+            (record initThreadView { xclb = some xcl });
+      prefetched =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄ m0.prefetched
+            (Agent-thread 0)
+            [ pf ];
+    } in
+    let sCopy : UserMachine testInterface Bool = record {
+      threads =
+          [ inKernel pins0 zeroViews (
+              ask
+                (store (8192 # 64) [ 0xAA # 8, 0xBB # 8, 0xCC # 8, 0xDD # 8 ])
+                λ _. ret zeroUserRegs),
+            ready zeroUserRegs zeroViews ];
+      kernel = false;
+      mem = m1;
+      status = none;
+    } in
+    let mAfterCopy = applyCopyOut m1 (Agent-thread 0) pieces in
+    let mAfterDrainOther = drainMem m1 1 in
+    let drops : Bool → ℕ → ℕ → Bool = λ _ _ frame. eqb frame 1 in
+    let mAfterFlush = flushCodeMem m1 0 (drops false) in
+    let worldWrites : Bytes = [ (4096, 0x42 # 8) ] in
+    let sAfterAct : UserMachine testInterface Bool = record sCopy {
+      mem = AArch64User.Machine.Step.appendWorldWrites m1 worldWrites;
+    } in
+    -- 1. Multi-piece `KernelStep.copyOut`
+    KernelStep sampleConfig48 testKernel sCopy 0 pins0 zeroViews
+      (ask (store (8192 # 64) [ 0xAA # 8, 0xBB # 8, 0xCC # 8, 0xDD # 8 ]) λ _. ret zeroUserRegs)
+      none
+      (record (setThread sCopy 0 (
+        inKernel
+          (record pins0 { written = [ 8192, 8193, 8194, 8195 ] })
+          zeroViews
+          (ret zeroUserRegs))) { mem = mAfterCopy })
+    -- 2. Resulting memory contents from 2-piece copyOut
+    × (bits_eqb (get (memContents mAfterCopy) 8192) (0xAA # 8)
+          && bits_eqb (get (memContents mAfterCopy) 8195) (0xDD # 8)
+        ≡ true)
+    -- 3. `KernelAnswer.drain`, `drainOther` (clears thread 1's `xclb`), and `flushCode` (drops frame 1 prefetched)
+    × KernelAnswer sampleConfig48 testKernel sCopy 0 drain tt none
+        (record sCopy { mem = drainMem m1 0 })
+    × KernelAnswer sampleConfig48 testKernel sCopy 0
+        (drainOther 1)
+        tt none
+        (record sCopy { mem = mAfterDrainOther })
+    × ((get mAfterDrainOther.local (Agent-thread 1)).xclb ≡ none)
+    × KernelAnswer sampleConfig48 testKernel sCopy 0
+        (flushCode drops)
+        tt none
+        (record sCopy { mem = mAfterFlush })
+    × (get mAfterFlush.prefetched (Agent-thread 0) ≡ [])
+    -- 4. `Step.act` appends world writes to `s.mem.log` and marks I-cache stale (`byteFetchFresh = false`)
+    × Step aarch64Isa sampleConfig48 testKernel sCopy
+        (Activity.background,
+          some (AArch64User.Machine.Interface.Event.act (testWorldAct worldWrites)))
+        sAfterAct
+    × (byteFetchFresh sAfterAct.mem (Agent-thread 0) 4096 ≡ false)
+unfolding all sampleConfig48 testSpace testInterface testKernel testWorldAct
+kernel_copyout_drain_flush_act_check =
+    let pieces : List Bytes =
+      [ [ (8192, 0xAA # 8), (8193, 0xBB # 8) ], [ (8194, 0xCC # 8), (8195, 0xDD # 8) ] ] in
+    (copyOut pieces refl refl, refl, ansDrain refl, ansDrainOther refl refl, refl,
+      ansFlushCode refl, refl, stepAct (Memᴰ.head refl) refl refl [], refl)
 
 pub proved_ok : Unit {0}
 proved_ok = tt

@@ -1,0 +1,807 @@
+-- Every step of the UMPromising User Machine.
+-- Threads execute `AArch64` Instruction Trees over `armMemory`, with `AddressSpace` answering
+-- translations, `UserStep.svc` dispatching `Exit.raise (Exception.svc _)` directly to the Kernel,
+-- `Step.promise` carrying a constructive `List CertAction` Certification witness, and Kernel/World
+-- boundaries enforcing empty Promises and cleared exclusive reservations.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter,
+    pageBytes
+from AArch64.Base.Bits use Bits, Byte, eqb as bits_eqb, ofNat, ofNat32
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Table use const, get, ofFn, set
+from AArch64.Config.Choice use Choice
+from AArch64.Config.CpuModel use instruction as epInstruction
+from AArch64.Config.Profile use Profile-allows
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, Memory, Memory-clearExcl, Msg, ThreadView, device, evBarrier, evBranch,
+    evCacheOp, evClearExcl, evFetch, evLoad, evRmw, evStore, evStoreExcl, processor, read_from,
+    stepBarrier, stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale,
+    stepLoad, stepPrefetch, stepPromise, stepRmwReadOnly, stepRmwUpdate, stepStore,
+    stepStoreExclFail, stepStoreExclOk, updateCoh, updateFwdb
+from AArch64.Machine.Prog use Prog, done, exit, step
+from AArch64.Machine.Request use
+    Barrier, CacheOp, Exit, MemOrder, PlatformReq, Req, Resp, acqRel, barrier as reqBarrier,
+    branch as reqBranch, cacheOp as reqCacheOp, choice as reqChoice, clearExcl as reqClearExcl,
+    counter as prCounter, fetch as reqFetch, load as reqLoad, plain, platform, random as prRandom,
+    readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl,
+    translate as reqTranslate
+from AArch64.Machine.Step use
+    CertAction, Idx, ReqAction, actAny, actBarrier, actBranch, actCacheOp, actChoice, actClearExcl,
+    actFetchFresh, actFetchPrefetched, actFetchStale, actLoad, actPlatform, actRmwReadOnly,
+    actRmwUpdate, actStore, actStoreExclFail, actStoreExclOk, actTranslate, certAnswer, certDone,
+    certStart
+from AArch64.State.Exception use Exception, svc as excSvc
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use RegViews, Regs, UserRegs, zeroViews
+from AArch64.State.SystemRegs use SystemRegs, initHiddenRegs
+from AArch64.State.Translation use
+    AbortCause, Access, Translation, execute, fault as trFault, normal, ok, read, write as trWrite
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-forStore, Buffer-word32, Permits, translate as spaceTranslate
+from AArch64User.Machine.Entry use NothingPending, isSvc, svcContext, svcViews
+from AArch64User.Machine.Interface use
+    Event, Interface, SampleSource, SampleSource-Value, U64, notice, reply, request
+from AArch64User.Machine.Kernel use Kernel, KernelEntry, MayReachLoc, NewImage
+from AArch64User.Machine.KernelProg use
+    ForkChild, ForkChild-join, KernelExit, KernelProg, KernelReq, KernelReq-Ans, ThreadEnd, ask,
+    exit as kExit, ret
+from AArch64User.Machine.Pins use
+    KernelReq-pinsAfter, KernelReq-viewsAfter, Thread-contest, Thread-contested, Thread-pinned,
+    Thread-pinnedForWrite, UserMachine-Unknown, UserMachine-accepts, UserMachine-contests,
+    UserMachine-disturbed, UserMachine-holdsUnpinned, UserMachine-input, UserMachine-nonzero,
+    UserMachine-peek, UserMachine-pinnedForWrite
+from AArch64User.Machine.UserConfig use UserConfig, UserMode, admitsSysReg
+from AArch64User.Machine.UserMachine use
+    Agent-thread, CanStart, Pins, Pins-empty, Serves, Thread, Thread-born, Thread-entering,
+    Thread-isRunning, Threads-get, UserMachine, inKernel, loc as machineLoc, memContents, memView,
+    reach as machineReach, ready, running, seenBy, setThread, space as machineSpace
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use leb as nat_leb, ltb as nat_ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Memᴰ, [], all, any as listAny, flat_map, foldl, map, reverse, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, get_or as optGetOr, map as optMap, none, some
+from std.Path use ◌≡◌
+
+-- What a step does for a thread. Fairness counts `commit` and `signal`.
+pub data Activity : Type 0 where
+  progress : (i : ℕ) → Activity
+  -- The end of an instruction, or of one attempt at it. A fault counts unless it is delayed.
+  commit : (i : ℕ) → Activity
+  -- An interrupt, or a fault of paging (`UserStep.pageFault`).
+  delay : (i : ℕ) → Activity
+  -- Entering the kernel because `Kernel.signalPending` holds.
+  signal : (i : ℕ) → Activity
+  background : Activity
+
+-- What a step counts as, and the event it shows, if any.
+abbrev pub StepLabel : (I : Interface) → Type 0
+StepLabel I = Activity × Option (Event I)
+
+-- ## Memory helpers for UMPromising user/kernel boundaries
+
+-- Pair each physical address in `loc` with its corresponding byte in `bs`.
+unfoldable pub zipLocBytes : Loc → List Byte → Bytes
+zipLocBytes [] _ = []
+zipLocBytes _ [] = []
+zipLocBytes (a ∷ addrs) (b ∷ bs) = (a, b) ∷ zipLocBytes addrs bs
+
+-- Value of byte `a` after applying `bs` on top of `old`.
+unfoldable pub byteValueAfter : PAddr → Byte → Bytes → Byte
+byteValueAfter a old bs = optGetOr (byteAfter bs a) old
+
+-- Whether two byte slices (with matching addresses) agree on every byte outside `free`.
+unfoldable pub bytesAgreeOutside : Loc → Bytes → Bytes → Bool
+bytesAgreeOutside _ [] [] = true
+bytesAgreeOutside free ((a₁, b₁) ∷ r₁) ((a₂, b₂) ∷ r₂) =
+    (contains ⦃d = ℕ_discrete⦄ free a₁ || bits_eqb b₁ b₂) && bytesAgreeOutside free r₁ r₂
+bytesAgreeOutside _ _ _ = false
+
+-- Advance all views in a `ThreadView` to `tip` and clear `xclb`.
+unfoldable pub syncThreadView : ThreadView → View → ThreadView
+syncThreadView tv tip = record tv {
+  coh = ofFn λ a. max (get tv.coh a) tip;
+  vrd = max tv.vrd tip;
+  vwr = max tv.vwr tip;
+  vdmb = max tv.vdmb tip;
+  vdmbst = max tv.vdmbst tip;
+  vdmbRd = max tv.vdmbRd tip;
+  visb = max tv.visb tip;
+  vacq = max tv.vacq tip;
+  vrel = max tv.vrel tip;
+  vcap = max tv.vcap tip;
+  xclb = none;
+}
+
+-- Synchronize thread `i`'s `ThreadView`, clear its `xclb`, and clean PoU (`dcCvau`) to tip.
+unfoldable pub drainMem : Memory ℕ → ℕ → Memory ℕ
+drainMem m i =
+    let tip = length m.log in
+    let ag = Agent-thread i in
+    let tv' = syncThreadView (get m.local ag) tip in
+    record m {
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag tv';
+      dcPending = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.dcPending ag (const zeroView);
+      dcCvau = ofFn λ a. max (get m.dcCvau a) tip;
+    }
+
+-- Clean PoU for thread `i`, advance `icIvau` on dropped `(j, frame)` bytes, and drop matching
+-- entries from `prefetched`.
+unfoldable pub flushCodeMem : Memory ℕ → ℕ → ((thread frame : ℕ) → Bool) → Memory ℕ
+flushCodeMem m i drops =
+    let m1 = drainMem m i in
+    let tip = length m1.log in
+    record m1 {
+      icIvau = ofFn λ ag. elim ag [
+        | processor j ↦
+            let oldIc = get m1.icIvau (processor j) in
+            ofFn λ a. cond (drops j (a / pageBytes)) (max (get oldIc a) tip) (get oldIc a)
+        | device d ↦ get m1.icIvau (device d)
+      ];
+      prefetched = ofFn λ ag. elim ag [
+        | processor j ↦
+            filterBool (λ pf. not (listAny pf.loc λ a. drops j (a / pageBytes)))
+              (get m1.prefetched (processor j))
+        | device d ↦ get m1.prefetched (device d)
+      ];
+    }
+
+-- Clear prefetched code entries for agent `ag`.
+unfoldable pub clearPrefetched : Memory ℕ → Agent ℕ → Memory ℕ
+clearPrefetched m ag = record m {
+  prefetched = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.prefetched ag [];
+}
+
+-- Append one immediate kernel byte-write piece to `m.log` (updating `coh`/`vwr`/`fwdb` for `ag`,
+-- leaving `dcCvau`/`icIvau` untouched so code writes remain I-cache stale until cleaned).
+unfoldable pub appendImmediateWrite : Memory ℕ → Agent ℕ → Bytes → Memory ℕ
+appendImmediateWrite m _ [] = m
+appendImmediateWrite m ag bs =
+    let twrite = suc (length m.log) in
+    let msg : Msg ℕ = record { tid = ag; bytes = bs } in
+    let tv = get m.local ag in
+    let loc = Bytes-loc bs in
+    let tv' : ThreadView = record tv {
+      coh = updateCoh tv.coh loc twrite;
+      vwr = max tv.vwr twrite;
+      fwdb = updateFwdb tv.fwdb bs twrite zeroView none;
+    } in
+    record m { log = msg ∷ m.log; local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag tv' }
+
+-- Apply a finite sequence of immediate `armMemory` byte writes for `KernelStep.copyOut`.
+unfoldable pub applyCopyOut : Memory ℕ → Agent ℕ → List Bytes → Memory ℕ
+applyCopyOut m ag pieces = foldl (λ cur bs. appendImmediateWrite cur ag bs) m pieces
+
+-- Append World writes as a `device 0` log message (leaving `dcCvau`/`icIvau` untouched so modified
+-- code bytes are marked I-cache stale automatically).
+unfoldable pub appendWorldWrites : Memory ℕ → Bytes → Memory ℕ
+appendWorldWrites m [] = m
+appendWorldWrites m bs =
+    let msg : Msg ℕ = record { tid = device 0; bytes = bs } in record m { log = msg ∷ m.log }
+
+-- Copy the first `count` frames of `new` into fresh frames `[first, first + count)` of `m.initial`.
+unfoldable pub fillFrames : Memory ℕ → ℕ → ℕ → Contents → Memory ℕ
+fillFrames m first count new =
+    let old = m.initial in
+    let filled : ℕ → Bool =
+      λ a. nat_leb first (a / pageBytes) && nat_ltb (a / pageBytes) (first + count) in
+    record m { initial = ofFn λ a. cond (filled a) (get new (a - first * pageBytes)) (get old a) }
+
+-- ## In user mode
+
+-- The answer to a request of an AArch64 instruction, with the new saved registers and memory.
+pub data UserAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) (i : ℕ) (r : Regs) : (q : Req) → Resp q → Regs → Memory ℕ → Type 0 where
+  any : {w : ℕ} (v : Bits w) → UserAnswer h K s i r (Req.any w) v r s.mem
+  choice : {d : Choice} {b : Bool} (ok : Profile-allows h.cfg.profile d b ≡ true)
+      → UserAnswer h K s i r (Req.choice d) b r s.mem
+  translate : {la : U64} {sz : ℕ} {acc : Access}
+      → UserAnswer h K s i r
+          (Req.translate la sz acc)
+          (spaceTranslate (machineSpace K s) la sz acc)
+          r s.mem
+  -- An `unspecified` access may succeed.
+  unpromised :
+      {la : U64} {sz : ℕ} {acc : Access} {loc : Loc}
+      (strays : MayReachLoc K s.kernel acc.kind la sz loc)
+      → UserAnswer h K s i r (Req.translate la sz acc) (ok loc normal) r s.mem
+  fetch :
+      {loc : Loc} {b : Option (Loc-Value loc)} {m : Memory ℕ}
+      (served : Serves h s i (evFetch loc b) m)
+      → UserAnswer h K s i r (Req.fetch loc) b r m
+  -- The answer may be anything in bytes that are `Unknown`.
+  load :
+      {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View} {v raw : Loc-Value loc} {pv : View}
+      {m : Memory ℕ} (free : Loc) (anyFree : (a : PAddr) → Memᴰ a free → UserMachine-Unknown K s a)
+      (served : Serves h s i (evLoad loc ord excl av cv raw pv) m)
+      (agrees : bytesAgreeOutside free (Loc-place loc raw) (Loc-place loc v) ≡ true)
+      → UserAnswer h K s i r (Req.load loc ord excl av cv) (v, pv) r m
+  store :
+      {bs : Bytes} {ord : MemOrder} {av dv cv : View} {m : Memory ℕ}
+      (served : Serves h s i (evStore bs ord av dv cv) m)
+      → UserAnswer h K s i r (Req.store bs ord av dv cv) tt r m
+  storeExcl :
+      {bs : Bytes} {ord : MemOrder} {av dv cv : View} {ok : Bool} {pv : View} {m : Memory ℕ}
+      (served : Serves h s i (evStoreExcl bs ord av dv cv ok pv) m)
+      → UserAnswer h K s i r (Req.storeExcl bs ord av dv cv) (ok, pv) r m
+  clearExcl : {m : Memory ℕ} (served : Serves h s i evClearExcl m)
+      → UserAnswer h K s i r Req.clearExcl tt r m
+  -- Failing LSE RMW (`upd old ≡ none`); answer may vary in bytes pinned for writing.
+  rmwReadOnly :
+      {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+      {upd : Loc-Value loc → Option (Loc-Value loc)} {old v : Loc-Value loc} {pv : View}
+      {m : Memory ℕ} (noUpd : upd old ≡ none)
+      (served : Serves h s i (evRmw loc ord rdd av dv cv old none pv) m)
+      (known : UserMachine-holdsUnpinned s (Loc-place loc v) ≡ true)
+      → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (v, pv) r m
+  -- Succeeding LSE RMW (`upd old ≡ some new`); answer may vary in bytes pinned for writing.
+  rmwUpdate :
+      {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+      {upd : Loc-Value loc → Option (Loc-Value loc)} {old new v : Loc-Value loc} {pv : View}
+      {m : Memory ℕ} (doesUpd : upd old ≡ some new)
+      (served : Serves h s i (evRmw loc ord rdd av dv cv old (some new) pv) m)
+      (known : UserMachine-holdsUnpinned s (Loc-place loc v) ≡ true)
+      → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (v, pv) r m
+  barrier : {b : Barrier} {m : Memory ℕ} (served : Serves h s i (evBarrier b) m)
+      → UserAnswer h K s i r (Req.barrier b) tt r m
+  branch : {cv : View} {m : Memory ℕ} (served : Serves h s i (evBranch cv) m)
+      → UserAnswer h K s i r (Req.branch cv) tt r m
+  cacheOp : {op : CacheOp} {av : View} {m : Memory ℕ} (served : Serves h s i (evCacheOp op av) m)
+      → UserAnswer h K s i r (Req.cacheOp op av) tt r m
+  readSysReg : {index : Bits 16} {v : Bits 64} (known : admitsSysReg h index v ≡ true)
+      → UserAnswer h K s i r (Req.platform (prReadSysReg index)) v r s.mem
+
+unfoldable pub SampleSource-req : SampleSource → PlatformReq
+SampleSource-req SampleSource.counter = prCounter
+SampleSource-req SampleSource.random = prRandom
+
+unfoldable pub SampleSource-value : (x : SampleSource) → Bits 64 → SampleSource-Value x
+SampleSource-value SampleSource.counter v = v
+SampleSource-value SampleSource.random v = v
+
+-- One step of thread `i` in user mode, with what the thread becomes and the new memory.
+pub data UserStep {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) (i : ℕ) : Thread I κ → StepLabel I → Thread I κ → Memory ℕ → Type 0 where
+  -- Each instruction may run on another processor.
+  start :
+      {r : Regs} (j : Idx (suc h.lastCore)) (mode : UserMode h r.sys)
+      (settled : NothingPending r.hidden)
+      → UserStep isa h K s i
+          (ready r.user r.views)
+          (progress i, none)
+          (running r false (isa (h.cfg.cpu j) r epInstruction))
+          s.mem
+  answer :
+      {r r' : Regs} {d : Bool} {q : Req} {k : Resp q → Prog Regs} {a : Resp q} {m : Memory ℕ}
+      (ans : UserAnswer h K s i r q a r' m)
+      → UserStep isa h K s i (running r d (step q k)) (progress i, none) (running r' d (k a)) m
+  -- The world answers `CNTVCT_EL0` (`counter`) and `random`.
+  sample : {r : Regs} {d : Bool} {x : SampleSource} {k : Bits 64 → Prog Regs} (a : Bits 64)
+      → UserStep isa h K s i
+          (running r d (step (platform (SampleSource-req x)) k))
+          (progress i, some (Event.sample i x (SampleSource-value x a)))
+          (running r d (k a))
+          s.mem
+  -- Any translation may fault, as when the kernel has paged the memory out.
+  pageFault :
+      {r : Regs} {d : Bool} {la : U64} {sz : ℕ} {acc : Access} {k : Translation → Prog Regs}
+      (cause : AbortCause)
+      → UserStep isa h K s i
+          (running r d (step (reqTranslate la sz acc) k))
+          (delay i, none)
+          (running r true (k (trFault cause)))
+          s.mem
+  -- Normal EL0 instruction completion (persists `r.views`).
+  commit : {saved r : Regs} {d : Bool}
+      → UserStep isa h K s i
+          (running saved d (done r))
+          (Activity.commit i, none)
+          (ready r.user r.views)
+          s.mem
+  -- Unified `SVC #imm16` syscall entry (any `imm16`): enforces empty Promises, clears `xclb`,
+  -- sets `returnPc = saved.pc + 4`, and zeroes `x0`/`pc` Dependency Views while preserving others.
+  svc :
+      {saved : Regs} {d : Bool} {imm16 : Bits 16}
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → UserStep isa h K s i
+          (running saved d (exit (Exit.raise (excSvc imm16))))
+          (Activity.commit i, none)
+          (Thread-entering K i (svcContext saved) (svcViews saved.views) KernelEntry.syscall)
+          (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+  -- Synchronous non-`SVC` exception: enforces empty Promises and clears `xclb`.
+  fault :
+      {r : Regs} {e : Exception} (notSvc : isSvc e ≡ false)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → UserStep isa h K s i
+          (running r false (exit (Exit.raise e)))
+          (Activity.commit i, none)
+          (Thread-entering K i r.user r.views (KernelEntry.fault e))
+          (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+  delayedFault :
+      {r : Regs} {e : Exception} (notSvc : isSvc e ≡ false)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → UserStep isa h K s i
+          (running r true (exit (Exit.raise e)))
+          (delay i, none)
+          (Thread-entering K i r.user r.views (KernelEntry.fault e))
+          (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+  -- Asynchronous interrupt: enforces empty Promises, clears `xclb`, and preserves `v`.
+  interrupt : {u : UserRegs} {v : RegViews} (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → UserStep isa h K s i
+          (ready u v)
+          (delay i, none)
+          (Thread-entering K i u v KernelEntry.interrupt)
+          (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+  -- Pending signal entry: enforces empty Promises, clears `xclb`, and zeroes all views.
+  signal :
+      {u : UserRegs} {v : RegViews} (due : K.signalPending s.kernel i ≡ true)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → UserStep isa h K s i
+          (ready u v)
+          (Activity.signal i, none)
+          (Thread-entering K i u zeroViews KernelEntry.signal)
+          (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+
+-- ## Thread-local Certification for `Step.promise`
+
+unfoldable pub userStepAnswer :
+    UserConfig → AddressSpace → ℕ → (r : Req) → Memory ℕ → ReqAction → Option (Resp r × Memory ℕ)
+userStepAnswer _ _ _ (Req.any w) m (actAny v) = some (ofNat w v, m)
+userStepAnswer h _ _ (reqChoice c) m (actChoice b) =
+    cond (Profile-allows h.cfg.profile c b) (some (b, m)) none
+userStepAnswer _ sp _ (reqTranslate va sz acc) m actTranslate =
+    some (spaceTranslate sp va sz acc, m)
+userStepAnswer h _ i (reqFetch loc) m actFetchFresh =
+    elim (stepFetchFresh ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) loc) [
+      | none ↦ none
+      | some val ↦ some (some val, m)
+    ]
+userStepAnswer h _ i (reqFetch loc) m (actFetchPrefetched idx) =
+    elim (stepFetchPrefetched ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) loc idx) [
+      | none ↦ none
+      | some val ↦ some (some val, m)
+    ]
+userStepAnswer h _ i (reqFetch loc) m actFetchStale =
+    cond (stepFetchStale ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) loc) (some (none, m))
+      none
+userStepAnswer _ _ i (reqLoad loc ord excl av cv) m (actLoad tread) =
+    elim (stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread) [
+      | none ↦ none
+      | some res ↦ some ((res.0, res.1), res.2)
+    ]
+userStepAnswer _ _ i (reqStore bs ord av dv cv) m (actStore mode) =
+    elim (stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread i) bs ord av dv cv mode) [
+      | none ↦ none
+      | some m' ↦ some (tt, m')
+    ]
+userStepAnswer h _ i (reqStoreExcl bs ord av dv cv) m (actStoreExclOk mode) =
+    elim (stepStoreExclOk ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) bs ord av dv cv mode) [
+      | none ↦ none
+      | some res ↦ some ((true, res.0), res.1)
+    ]
+userStepAnswer h _ i (reqStoreExcl bs ord av dv cv) m actStoreExclFail =
+    elim (stepStoreExclFail ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) bs av cv) [
+      | none ↦ none
+      | some res ↦ some ((false, res.0), res.1)
+    ]
+userStepAnswer _ _ i reqClearExcl m actClearExcl =
+    some (tt, Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread i))
+userStepAnswer _ _ i (reqRmw loc ord _ av _ cv upd) m (actRmwReadOnly tread) =
+    elim (stepRmwReadOnly ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord av cv tread) [
+      | none ↦ none
+      | some res ↦ elim (upd res.0) [ none ↦ some ((res.0, res.1), res.2) | some _ ↦ none ]
+    ]
+userStepAnswer _ _ i (reqRmw loc ord rdd av dv cv upd) m (actRmwUpdate tread mode) =
+    let tv = get m.local (Agent-thread i) in
+    let oldVal = (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0 in
+    elim (upd oldVal) [
+      | none ↦ none
+      | some newVal ↦
+          elim (stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord rdd av dv cv newVal tread
+            mode) [ none ↦ none | some res ↦ some ((res.0, res.1), res.2) ]
+    ]
+userStepAnswer _ _ i (reqBarrier b) m actBarrier =
+    elim (stepBarrier ⦃d = ℕ_discrete⦄ m (Agent-thread i) b) [
+      | none ↦ none
+      | some m' ↦ some (tt, m')
+    ]
+userStepAnswer _ _ i (reqBranch cv) m actBranch =
+    elim (stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread i) cv) [
+      | none ↦ none
+      | some m' ↦ some (tt, m')
+    ]
+userStepAnswer _ _ i (reqCacheOp op av) m actCacheOp =
+    elim (stepCacheOp ⦃d = ℕ_discrete⦄ m (Agent-thread i) op av) [
+      | none ↦ none
+      | some m' ↦ some (tt, m')
+    ]
+userStepAnswer h _ _ (platform (prReadSysReg sr)) m (actPlatform v) =
+    cond (admitsSysReg h sr v) (some (v, m)) none
+userStepAnswer _ _ _ (platform _) m (actPlatform v) = some (v, m)
+userStepAnswer _ _ _ _ _ _ = none
+
+unfoldable pub userStepCert : {I : Interface} {κ : Type 0}
+    → Isa
+    → (h : UserConfig) → Idx (suc h.lastCore)
+    → SystemRegs
+    → AddressSpace
+    → ℕ
+    → Thread I κ
+    → Memory ℕ
+    → CertAction
+    → Option (Thread I κ × Memory ℕ)
+userStepCert isa h j sys _ _ t m certStart = elim t [
+  | ready u v ↦
+      let r : Regs = record { user = u; views = v; sys = sys; hidden = initHiddenRegs } in
+      some (running r false (isa (h.cfg.cpu j) r epInstruction), m)
+  | _ ↦ none
+]
+userStepCert _ _ _ _ _ _ t m certDone = elim t [
+  | running _ _ (done r') ↦ some (ready r'.user r'.views, m)
+  | _ ↦ none
+]
+userStepCert _ h _ _ sp i t m (certAnswer act) = elim t [
+  | running saved d (step req k) ↦ elim (userStepAnswer h sp i req m act) [
+    | none ↦ none
+    | some res ↦ some (running saved d (k res.0), res.1)
+  ]
+  | _ ↦ none
+]
+
+unfoldable pub userRunCert : {I : Interface} {κ : Type 0}
+    → Isa
+    → (h : UserConfig) → Idx (suc h.lastCore)
+    → SystemRegs
+    → AddressSpace
+    → ℕ
+    → Thread I κ
+    → Memory ℕ
+    → List CertAction
+    → Option (Thread I κ × Memory ℕ)
+userRunCert _ _ _ _ _ _ t m [] = some (t, m)
+userRunCert isa h j sys sp i t m (a ∷ rest) = elim (userStepCert isa h j sys sp i t m a) [
+  | none ↦ none
+  | some tm ↦ userRunCert isa h j sys sp i tm.0 tm.1 rest
+]
+
+-- Constructive thread-local Certification witness in `Type 0` reaching `(local (processor i)).prom ≡ []`.
+abbrev pub UserCertify : {I : Interface} {κ : Type 0}
+    → Isa
+    → UserConfig
+    → AddressSpace
+    → ℕ
+    → Thread I κ
+    → Memory ℕ
+    → List CertAction
+    → Type 0
+UserCertify {I} {κ} isa h sp i t m cert =
+    (j : Idx (suc h.lastCore)) × (sys : SystemRegs) × UserMode h sys
+    × (t' : Thread I κ) × (m' : Memory ℕ) × (userRunCert isa h j sys sp i t m cert ≡ some (t', m'))
+    × ((get m'.local (Agent-thread i)).prom ≡ [])
+
+-- ## In the kernel
+
+-- The child runs as thread `j` with `zeroViews`, with a copy of `source`.
+unfoldable pub UserMachine-afterFork :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (child : ForkChild I κ)
+    (j : ℕ) (x : κ) (source : Contents)
+    → UserMachine I κ
+UserMachine-afterFork K s child j x source =
+    let count = child.copied s.kernel in
+    record (setThread s j
+      (inKernel Pins-empty zeroViews (K.enter j child.regs KernelEntry.forked))) {
+        kernel = x;
+        mem = clearPrefetched (fillFrames s.mem count count source) (Agent-thread j);
+      }
+
+-- `exec` drains thread `i`, populates the new image's frames, and clears prefetched code.
+unfoldable pub UserMachine-afterExec :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (y : NewImage κ) → UserMachine I κ
+UserMachine-afterExec s i y = record s {
+  kernel = y.state;
+  mem =
+      clearPrefetched (fillFrames (drainMem s.mem i) y.firstFrame y.frames y.contents)
+        (Agent-thread i);
+}
+
+-- The answer to a request of kernel code, with the event shown and the new state.
+pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) (i : ℕ)
+    : (q : KernelReq I κ) → KernelReq-Ans q → Option (Event I) → UserMachine I κ → Type 0 where
+  choose : {x : I.Choice} {a : I.Answer x} (allowed : I.allows x a ≡ true)
+      → KernelAnswer h K s i (KernelReq.choose x) a none s
+  getModify : {f : κ → κ}
+      → KernelAnswer h K s i
+          (KernelReq.getModify f)
+          s.kernel none
+          (record s { kernel = f s.kernel })
+  scanNonzero : {f : (ℕ → Bool) → κ → κ}
+      → KernelAnswer h K s i
+          (KernelReq.scanNonzero f)
+          tt none
+          (record s { kernel = f (UserMachine-nonzero s i) s.kernel })
+  pinRead : {buffer : Buffer}
+      → KernelAnswer h K s i
+          (KernelReq.pinRead buffer)
+          (map (get (memView s i)) (machineLoc K s buffer))
+          none s
+  pin : {buffer : Buffer} → KernelAnswer h K s i (KernelReq.pin buffer) tt none s
+  pinLoose : {buffer : Buffer} (junk : Bytes)
+      → KernelAnswer h K s i
+          (KernelReq.pinLoose buffer)
+          (UserMachine-input s i junk
+            [ record { buffer = buffer; loc = machineLoc K s buffer; loose = true } ])
+          none s
+  unpin : {kept : Buffer → Bool} → KernelAnswer h K s i (KernelReq.unpin kept) tt none s
+  peek : {buffer : Buffer}
+      → KernelAnswer h K s i
+          (KernelReq.peek buffer)
+          (UserMachine-peek K s i buffer, s.kernel)
+          none s
+  load :
+      {a : U64} {f : Bits 32 → κ → κ} {val : Loc-Value (machineLoc K s (Buffer-word32 a read))}
+      {pv : View} {m : Memory ℕ}
+      (served : Serves h s i
+        (evLoad (machineLoc K s (Buffer-word32 a read)) plain false zeroView zeroView val pv)
+        m)
+      → KernelAnswer h K s i
+          (KernelReq.load a f)
+          (ofNat32 val.val)
+          none
+          (record s { kernel = f (ofNat32 val.val) s.kernel; mem = m })
+  store :
+      {a : U64} {bytes : List Byte} {m : Memory ℕ}
+      (served : Serves h s i
+        (evStore
+          (zipLocBytes (machineLoc K s (Buffer-forStore a bytes)) bytes)
+          plain zeroView zeroView zeroView)
+        m)
+      → KernelAnswer h K s i (KernelReq.store a bytes) tt none (record s { mem = m })
+  rmw :
+      {a : U64} {f : Bits 32 × κ → Bits 32 × κ}
+      {old : Loc-Value (machineLoc K s (Buffer-word32 a trWrite))} {pv : View} {m : Memory ℕ}
+      (served : Serves h s i
+        (evRmw
+          (machineLoc K s (Buffer-word32 a trWrite))
+          acqRel true zeroView zeroView zeroView old
+          (some (
+            ofNat
+              (8 * length (machineLoc K s (Buffer-word32 a trWrite)))
+              (f (ofNat32 old.val, s.kernel)).0.val))
+          pv)
+        m)
+      → KernelAnswer h K s i
+          (KernelReq.rmw a f)
+          (ofNat32 old.val, s.kernel)
+          none
+          (record s { kernel = (f (ofNat32 old.val, s.kernel)).1; mem = m })
+  -- Synchronize `ThreadView` and PoU with empty Promises, clearing `xclb`.
+  drain : (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → KernelAnswer h K s i KernelReq.drain tt none (record s { mem = drainMem s.mem i })
+  -- Requires thread `thread` non-running with empty Promises; syncs its `ThreadView` and clears `xclb`.
+  drainOther :
+      {thread : ℕ} (notRunning : Thread-isRunning (Threads-get s.threads thread) ≡ false)
+      (clean : (get s.mem.local (Agent-thread thread)).prom ≡ [])
+      → KernelAnswer h K s i
+          (KernelReq.drainOther thread)
+          tt none
+          (record s { mem = drainMem s.mem thread })
+  -- Clean PoU with empty Promises and drop matching `prefetched` entries.
+  flushCode : {drops : κ → ℕ → ℕ → Bool} (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → KernelAnswer h K s i
+          (KernelReq.flushCode drops)
+          tt none
+          (record s { mem = flushCodeMem s.mem i (drops s.kernel) })
+  wake : {isReady : κ → Bool} (released : isReady s.kernel ≡ true)
+      → KernelAnswer h K s i (KernelReq.block isReady) tt none s
+  -- The first return to user code drops what was fetched early; child starts with `zeroViews`.
+  spawn :
+      {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
+      {j : ℕ} {x : κ} (can : CanStart s admit j x)
+      → KernelAnswer h K s i
+          (KernelReq.spawn n admit child hold)
+          true
+          (some (notice i (n j)))
+          (record (setThread s j (Thread-born child hold)) {
+            kernel = x;
+            mem = clearPrefetched s.mem (Agent-thread j);
+          })
+  noSpawn :
+      {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
+      (cannot : admit (length s.threads) s.kernel ≡ none)
+      → KernelAnswer h K s i (KernelReq.spawn n admit child hold) false none s
+  -- The copy has anything in bytes that a call may be writing.
+  fork :
+      {child : ForkChild I κ} {j : ℕ} {x : κ} (junk : Bytes) (inModel : child.inModel ≡ true)
+      (can : CanStart s (ForkChild-join child) j x)
+      (pinned : all (Bytes-loc junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s))
+        ≡ true)
+      → KernelAnswer h K s i
+          (KernelReq.fork child)
+          true
+          (some (notice i (child.notice (some j) s.kernel)))
+          (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk))
+  noFork :
+      {child : ForkChild I κ} (inModel : child.inModel ≡ true)
+      (cannot : ForkChild-join child (length s.threads) s.kernel ≡ none)
+      → KernelAnswer h K s i (KernelReq.fork child) false none s
+  forkOutside : {child : ForkChild I κ} (outside : child.inModel ≡ false)
+      → KernelAnswer h K s i
+          (KernelReq.fork child)
+          true
+          (some (notice i (child.notice none s.kernel)))
+          s
+  -- Requires empty Promises; fills new image frames, resets views via `KernelReq-viewsAfter`.
+  exec :
+      {g : I.Program} {n : I.Notice} (y : NewImage κ) (loads : K.Loads s.kernel i g y)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → KernelAnswer h K s i
+          (KernelReq.exec g n)
+          y.regs
+          (some (notice i n))
+          (UserMachine-afterExec s i y)
+  notify :
+      {what : I.Notice} → KernelAnswer h K s i (KernelReq.notify what) tt (some (notice i what)) s
+  send : {q : I.Request} {f : κ → κ}
+      → KernelAnswer h K s i
+          (KernelReq.send q f)
+          tt
+          (some (request i q))
+          (record s { kernel = f s.kernel })
+  receive :
+      {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool} {a : I.Reply q}
+      {x : κ} (admitted : admit a s.kernel ≡ some x)
+      → KernelAnswer h K s i
+          (KernelReq.receive q admit isReady)
+          (some a)
+          (some (reply i q a))
+          (record s { kernel = x })
+  noReply :
+      {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool}
+      (released : isReady s.kernel ≡ true)
+      → KernelAnswer h K s i (KernelReq.receive q admit isReady) none none s
+
+-- Both stores are to bytes of `loc` that thread `i` has pinned, and leave the same values, except
+-- that `parts` may leave out contested bytes.
+unfoldable pub UserMachine-copyingTo :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (loc : Loc) (whole parts : Bytes)
+    → Bool
+UserMachine-copyingTo s i loc whole parts =
+    let held = Thread-pinnedForWrite (Threads-get s.threads i) in
+    all (Bytes-loc whole ++ Bytes-loc parts) λ a.
+      let old = get (memView s i) a in
+      contains ⦃d = ℕ_discrete⦄ held a
+      && contains ⦃d = ℕ_discrete⦄ loc a
+      && (bits_eqb (byteValueAfter a old parts) (byteValueAfter a old whole)
+          || (contains ⦃d = ℕ_discrete⦄ (Thread-contested (Threads-get s.threads i)) a
+              && not (contains ⦃d = ℕ_discrete⦄ (Bytes-loc parts) a)))
+
+-- One step of thread `i` in the kernel, given the pins, preserved views, and remaining program.
+pub data KernelStep {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) (i : ℕ) (pins : Pins) (views : RegViews)
+    : KernelProg I κ UserRegs → Option (Event I) → UserMachine I κ → Type 0 where
+  resume :
+      {u : UserRegs} → KernelStep h K s i pins views (ret u) none (setThread s i (ready u views))
+  -- Thread exit requires empty Promises and clears `xclb := none`.
+  endThread :
+      {last : κ → ThreadEnd I κ} (goesOn : (last s.kernel).status ≡ none)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → KernelStep h K s i pins views
+          (kExit (KernelExit.thread last))
+          (optMap (notice i) (last s.kernel).notice)
+          (record (setThread s i Thread.absent) {
+            kernel = (last s.kernel).state;
+            mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
+          })
+  endAll :
+      {last : κ → ThreadEnd I κ} {status : I.Status} (over : (last s.kernel).status ≡ some status)
+      → KernelStep h K s i pins views
+          (kExit (KernelExit.thread last))
+          (optMap (notice i) (last s.kernel).notice)
+          (record s { threads = []; status = some status })
+  answer :
+      {q : KernelReq I κ} {k : KernelReq-Ans q → KernelProg I κ UserRegs} {a : KernelReq-Ans q}
+      {e : Option (Event I)} {t : UserMachine I κ} (ans : KernelAnswer h K s i q a e t)
+      → KernelStep h K s i pins views (ask q k) e (
+          setThread t i (
+            inKernel
+              (KernelReq-pinsAfter (machineReach K s) pins q)
+              (KernelReq-viewsAfter views q)
+              (k a)))
+  -- A store to pinned bytes may be emitted as a finite sequence of immediate `armMemory` byte
+  -- writes honoring `Pins`. Junk may come first, and unchanged or contested bytes may be omitted.
+  copyOut :
+      {a : U64} {bytes : List Byte} {k : Unit {0} → KernelProg I κ UserRegs} {loc : Loc}
+      (pieces : List Bytes) (target : loc ≡ machineLoc K s (Buffer-forStore a bytes))
+      (same : UserMachine-copyingTo s i
+          (loc ++ pins.written)
+          (zipLocBytes loc bytes)
+          (flat_map (λ x. x) pieces)
+        ≡ true)
+      → KernelStep h K s i pins views
+          (ask (KernelReq.store a bytes) k)
+          none
+          (record (setThread s i
+            (inKernel (record pins { written = loc ++ pins.written }) views (k tt))) {
+              mem = applyCopyOut s.mem (Agent-thread i) pieces;
+            })
+
+-- ## Steps
+
+-- One step of the open User Machine. A thread steps in the state that it sees.
+pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) : StepLabel I → UserMachine I κ → Type 0 where
+  user :
+      {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+      (now : Threads-get s.threads i ≡ old) (st : UserStep isa h K (seenBy K s i) i old l new m)
+      → Step isa h K s l (record (setThread s i new) { mem = m })
+  kernel :
+      {i : ℕ} {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
+      {e : Option (Event I)} {t : UserMachine I κ}
+      (inside : Threads-get s.threads i ≡ inKernel pins views rest)
+      (work : KernelStep h K (seenBy K s i) i pins views rest e t)
+      → Step isa h K s (progress i, e) t
+  -- The world acts: appends writes to `s.mem.log` (marking I-cache stale) and contests loose pins.
+  act :
+      {a : I.Act} {x : κ} (next : Memᴰ x (K.effectOf s.kernel a).next) (isRunning : s.status ≡ none)
+      (admits : UserMachine-accepts K s a ≡ true) (hit : Loc)
+      → Step isa h K s
+          (background, some (Event.act a))
+          (record s {
+            threads =
+                map
+                  (Thread-contest (
+                    filterBool
+                      (contains ⦃d = ℕ_discrete⦄ (Bytes-loc (K.effectOf s.kernel a).writes))
+                      hit))
+                  s.threads;
+            kernel = x;
+            mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
+          })
+  -- Thread `j` may write a byte under a loose pin of thread `i`.
+  contest :
+      {i j : ℕ} (a : PAddr) (other : i ≢ j)
+      (race : listAny (Thread-pinned (Threads-get s.threads i)) (UserMachine-contests K s j a)
+        ≡ true)
+      → Step isa h K s
+          (background, none)
+          (setThread s i (Thread-contest [ a ] (Threads-get s.threads i)))
+  -- The world hears what the call now finds, any number of times.
+  reread : {q : I.Request} (i : ℕ) (junk : Bytes) (disturbed : UserMachine-disturbed s i ≡ some q)
+      → Step isa h K s
+          (background,
+            some (
+              request i (
+                I.changed q (
+                  UserMachine-input s i junk (reverse (Thread-pinned (Threads-get s.threads i)))))))
+          s
+  -- Asynchronous certified `UMPromising` Promise step: appends write to log and requires a
+  -- constructive `List CertAction` Certification witness reaching `(local (processor i)).prom ≡ []`.
+  promise :
+      (i : ℕ) (bytes : Bytes) (cert : List CertAction)
+      (certified : UserCertify isa h
+        (machineSpace K (seenBy K s i))
+        i
+        (Threads-get s.threads i)
+        (stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes)
+        cert)
+      → Step isa h K s
+          (background, none)
+          (record s { mem = stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes })
+  -- The processor of a thread prefetches executable code bytes at timestamp `tread`.
+  prefetch :
+      (i : ℕ) (loc : Loc) (tread : View) {m' : Memory ℕ}
+      (code : Permits (machineSpace K (seenBy K s i)) execute loc)
+      (prefetched : stepPrefetch ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc tread
+        ≡ some m')
+      → Step isa h K s (background, none) (record s { mem = m' })
+  -- A thread drops the code fetched early, as when it moves to another processor.
+  forget : (i : ℕ)
+      → Step isa h K s
+          (background, none)
+          (record s { mem = clearPrefetched s.mem (Agent-thread i) })
+  stutter : Step isa h K s (background, none) s

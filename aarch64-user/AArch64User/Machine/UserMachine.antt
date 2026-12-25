@@ -1,0 +1,157 @@
+-- The state of a process and those of its descendants that are in the model, over AArch64's
+-- polymorphic `UMPromising` memory (`Memory ℕ`).
+-- Per-register Dependency Views (`RegViews`) live on `Thread.ready` and `Thread.inKernel`, keeping
+-- `KernelProg I κ UserRegs` free of ghost state while preserving views across interrupts and `SVC`.
+
+from AArch64.Base.Address use Bytes-loc, Contents, Loc, overlap
+from AArch64.Base.Table use get, ofFn
+from AArch64.Machine.Memory use Agent, MemEvent, Memory, Serve, msgAt, processor, readByteLatest
+from AArch64.Machine.Prog use Prog
+from AArch64.State.Regs use RegViews, Regs, UserRegs, zeroViews
+from AArch64User.Machine.AddressSpace use AddressSpace, Buffer, Buffer-loc
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel, KernelEntry, reach as kernelReach
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask, ret
+from AArch64User.Machine.UserConfig use UserConfig
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], all, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- To `armMemory`, a thread is a processor indexed by `ℕ`.
+unfoldable pub Agent-thread : (i : ℕ) → Agent ℕ
+Agent-thread i = processor i
+
+-- A pinned buffer, with the physical addresses it had when it was pinned.
+pub record Pin : Type 0 where
+  pub buffer : Buffer
+  pub loc : Loc
+  -- Others may write it.
+  pub loose : Bool
+
+-- What a thread in the kernel has pinned.
+pub record Pins : Type 0 where
+  pub held : List Pin
+  -- The bytes stored by `KernelStep.copyOut`, which may write them again.
+  pub written : Loc
+  -- The bytes that others may have written. Only those under a loose pin count.
+  pub contested : Loc
+
+unfoldable pub Pins-empty : Pins
+Pins-empty = record { held = []; written = []; contested = [] }
+
+-- A thread is absent, between instructions (carrying `RegViews`), inside one, or in the kernel
+-- (preserving `RegViews` across interrupts and `SVC` while keeping `KernelProg I κ UserRegs`).
+pub data Thread (I : Interface) (κ : Type 0) : Type 0 where
+  absent : Thread I κ
+  ready : (u : UserRegs) (v : RegViews) → Thread I κ
+  -- Inside an instruction, with the registers that a fault restores. It is `delayed` once it
+  -- has met a fault of paging (`UserStep.pageFault`).
+  running : (saved : Regs) (delayed : Bool) (rest : Prog Regs) → Thread I κ
+  inKernel : (pins : Pins) (views : RegViews) (rest : KernelProg I κ UserRegs) → Thread I κ
+
+-- Threads by index. One that has ended keeps its place.
+abbrev pub Threads : (I : Interface) (κ : Type 0) → Type 0
+Threads I κ = List (Thread I κ)
+
+-- `status` is set when the last process ends.
+pub record UserMachine (I : Interface) (κ : Type 0) : Type 0 where
+  pub threads : Threads I κ
+  pub kernel : κ
+  pub mem : Memory ℕ
+  pub status : Option I.Status
+
+-- Past the end of the list, threads are absent.
+unfoldable pub Threads-get : {I : Interface} {κ : Type 0} → Threads I κ → ℕ → Thread I κ
+Threads-get [] _ = absent
+Threads-get (t ∷ _) zero = t
+Threads-get (_ ∷ rest) (suc i) = Threads-get rest i
+
+-- The list grows as needed.
+unfoldable pub Threads-set :
+    {I : Interface} {κ : Type 0} → Threads I κ → ℕ → Thread I κ → Threads I κ
+Threads-set [] zero t = [ t ]
+Threads-set [] (suc i) t = absent ∷ Threads-set [] i t
+Threads-set (_ ∷ rest) zero t = t ∷ rest
+Threads-set (first ∷ rest) (suc i) t = first ∷ Threads-set rest i t
+
+-- A newly spawned thread starts with `zeroViews`.
+unfoldable pub Thread-born :
+    {I : Interface} {κ : Type 0} (child : UserRegs) (hold : Option (κ → Bool)) → Thread I κ
+Thread-born child none = ready child zeroViews
+Thread-born child (some free) =
+    inKernel Pins-empty zeroViews (ask (KernelReq.block free) λ _. ret child)
+
+unfoldable pub Thread-entering :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (i : ℕ) (u : UserRegs) (v : RegViews)
+    (e : KernelEntry)
+    → Thread I κ
+Thread-entering K i u v e = inKernel Pins-empty v (K.enter i u e)
+
+unfoldable pub setThread :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (t : Thread I κ) → UserMachine I κ
+setThread s i t = record s { threads = Threads-set s.threads i t }
+
+unfoldable pub Thread-isAbsent : {I : Interface} {κ : Type 0} → Thread I κ → Bool
+Thread-isAbsent absent = true
+Thread-isAbsent _ = false
+
+unfoldable pub Thread-isRunning : {I : Interface} {κ : Type 0} → Thread I κ → Bool
+Thread-isRunning (running _ _ _) = true
+Thread-isRunning _ = false
+
+-- Latest byte contents of `Memory ℕ` across `initial` and `log`.
+unfoldable pub memContents : Memory ℕ → Contents
+memContents m = ofFn λ a. (readByteLatest m.initial m.log a).0
+
+-- Whether thread `i` has no pending Promises.
+unfoldable pub promEmpty : Memory ℕ → ℕ → Bool
+promEmpty m i = elim (get m.local (Agent-thread i)).prom [ [] ↦ true | _ ∷ _ ↦ false ]
+
+-- Whether agent `i` has no pending Promise writing to `loc`.
+unfoldable pub memAvoids : Memory ℕ → Agent ℕ → Loc → Bool
+memAvoids m i loc =
+    all (get m.local i).prom
+      λ t. elim (msgAt m.log t) [ none ↦ true | some msg ↦ not (overlap (Bytes-loc msg.bytes) loc) ]
+
+-- The thread is not inside an instruction, and has no pending Promises.
+unfoldable pub drained : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (thread : ℕ) → Bool
+drained s thread = promEmpty s.mem thread && not (Thread-isRunning (Threads-get s.threads thread))
+
+-- Thread `j` can start, which leaves the kernel in state `x`. It gets the next index.
+pub record CanStart {I : Interface} {κ : Type 0} (s : UserMachine I κ) (admit : ℕ → κ → Option κ)
+    (j : ℕ) (x : κ) : Type 0 where
+  pub next : j ≡ length s.threads
+  pub admitted : admit j s.kernel ≡ some x
+
+-- Memory contents as thread `i` sees them (tip of the global write log).
+unfoldable pub memView : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) → Contents
+memView s _ = memContents s.mem
+
+-- The state as thread `i` sees it.
+unfoldable pub seenBy :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) → UserMachine I κ
+seenBy K s i = record s { kernel = K.viewOf i s.kernel }
+
+-- The space of the thread that sees this state.
+unfoldable pub space :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) → AddressSpace
+space K s = K.space s.kernel
+
+-- What the kernel may use for that thread.
+unfoldable pub reach :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) → AddressSpace
+reach K s = kernelReach K s.kernel
+
+unfoldable pub loc :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (x : Buffer) → Loc
+loc K s x = Buffer-loc x (reach K s)
+
+abbrev pub Serves : {I : Interface} {κ : Type 0} (h : UserConfig) (s : UserMachine I κ) (i : ℕ)
+    → MemEvent
+    → Memory ℕ
+    → Type 0
+Serves h s i = Serve ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i)

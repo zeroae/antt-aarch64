@@ -1,0 +1,134 @@
+-- The states about which the model makes a claim (EL0-only `CommitsInModel`, no x86 GDT/IDT/SyscallEntry).
+
+from AArch64.Base.Address use Bytes-loc, Contents, overlap
+from AArch64.Base.Bits use Bits, Byte
+from AArch64.Machine.Prog use Prog, done, exit, step
+from AArch64.Machine.Request use
+    Exit, Req, any, barrier, branch, cacheOp, choice, clearExcl, fetch, load, platform, rmw, store,
+    storeExcl, translate
+from AArch64.State.Regs use RegViews, Regs, UserRegs
+from AArch64.State.Translation use El-eqb, atomic, el0, execute, write
+from AArch64User.Machine.AddressSpace use AddressSpace, Buffer-accessible, Permits
+from AArch64User.Machine.Closed use Closed
+from AArch64User.Machine.Entry use NothingPending
+from AArch64User.Machine.Interface use Interface, SampleSource
+from AArch64User.Machine.Kernel use Kernel, NewImage, reach as kernelReach
+from AArch64User.Machine.KernelProg use
+    KernelExit, KernelProg, ask, choose, exec, exit as kExit, ranges, receive
+from AArch64User.Machine.Pins use
+    Thread-pinned, UserMachine-accepts, UserMachine-disturbed, UserMachine-racesWith,
+    UserMachine-yields, intact
+from AArch64User.Machine.Step use SampleSource-req, SampleSource-value
+from AArch64User.Machine.UserMachine use
+    Pins, Thread, Threads-get, UserMachine, absent, inKernel, ready, running, seenBy
+from AArch64User.Machine.World use World
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, all, any as listAny
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What only the kernel sets (`sys` and `hidden`) is preserved across an EL0 instruction.
+pub record PrivilegedUnchanged (saved r : Regs) : Type 0 where
+  pub sys : r.sys ≡ saved.sys
+  pub hidden : NothingPending r.hidden
+
+-- The requests of user code that the model covers. A translation must be EL0, and a fetch/write/RMW
+-- must hold the corresponding permission in `space`.
+abbrev pub Req-Modelled : (space : AddressSpace) (r : Regs) → Req → Type 0
+Req-Modelled _ _ (translate _ _ acc) = El-eqb acc.el el0 ≡ true
+Req-Modelled space _ (fetch loc) = Permits space execute loc
+Req-Modelled space _ (store bs _ _ _ _) = Permits space write (Bytes-loc bs)
+Req-Modelled space _ (storeExcl bs _ _ _ _) = Permits space write (Bytes-loc bs)
+Req-Modelled space _ (rmw loc _ _ _ _ _ _) = Permits space atomic loc
+Req-Modelled _ _ (any _) = Unit {0}
+Req-Modelled _ _ (choice _) = Unit {0}
+Req-Modelled _ _ (load _ _ _ _ _) = Unit {0}
+Req-Modelled _ _ clearExcl = Unit {0}
+Req-Modelled _ _ (barrier _) = Unit {0}
+Req-Modelled _ _ (branch _) = Unit {0}
+Req-Modelled _ _ (cacheOp _ _) = Unit {0}
+Req-Modelled _ _ (platform _) = Unit {0}
+
+-- Every normal EL0 instruction commit preserves privileged system registers (`SVC` exits via
+-- `Exit.raise (Exception.svc _)`, never via `done`).
+abbrev pub CommitsInModel : (saved r : Regs) → Type 0
+CommitsInModel saved r = PrivilegedUnchanged saved r
+
+-- The next step of the thread is defined, the kernel uses only bytes within its reach, and each
+-- pinned buffer still has the physical addresses it was pinned with.
+abbrev pub Thread-Modelled :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (i : ℕ) → Thread I κ → Type 0
+Thread-Modelled _ _ _ absent = Unit {0}
+Thread-Modelled _ _ _ (ready _ _) = Unit {0}
+Thread-Modelled _ _ _ (running _ _ (exit (Exit.raise _))) = Unit {0}
+Thread-Modelled _ _ _ (running _ _ (exit _)) = ⊥
+Thread-Modelled K x _ (running r _ (step q _)) = Req-Modelled (K.space x) r q
+Thread-Modelled _ _ _ (running saved _ (done r)) = CommitsInModel saved r
+Thread-Modelled _ _ _ (inKernel _ _ (kExit (KernelExit.fail _))) = ⊥
+Thread-Modelled _ _ _ (inKernel _ _ (kExit KernelExit.unmodelled)) = ⊥
+Thread-Modelled {I} K x _ (inKernel pins _ (ask (choose c) _)) =
+    ((a : I.Answer c) × (I.allows c a ≡ true)) × (intact pins (kernelReach K x) ≡ true)
+Thread-Modelled {κ = κ} K x i (inKernel pins _ (ask (exec g _) _)) =
+    ((y : NewImage κ) × K.Loads x i g y) × (intact pins (kernelReach K x) ≡ true)
+Thread-Modelled K x _ (inKernel pins _ rest) =
+    (all (ranges rest) (λ y. Buffer-accessible y (kernelReach K x))
+      && intact pins (kernelReach K x))
+    ≡ true
+
+-- Each thread is modelled, and none races with the pinned buffers of another.
+pub record UserMachine-Modelled {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ)
+    : Type 0 where
+  pub threads : (i : ℕ) → Thread-Modelled K (seenBy K s i).kernel i (Threads-get s.threads i)
+  pub raceFree : (i j : ℕ) (junk : Contents)
+      → i ≢ j
+      → listAny (Thread-pinned (Threads-get s.threads i)) (UserMachine-racesWith K s j junk) ≡ false
+
+-- The world can give the replies it calls due, answer instructions, and take the steps it owes.
+pub record Closed-KeepsPromises {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω)
+    (s : Closed I κ ω) : Type 0 where
+  pub replies :
+      (i : ℕ) (pins : Pins) (views : RegViews) (q : I.Request) (admit : I.Reply q → κ → Option κ)
+      (isReady : κ → Bool) (k : Option (I.Reply q) → KernelProg I κ UserRegs)
+      → Threads-get s.threads i ≡ inKernel pins views (ask (receive q admit isReady) k)
+      → isReady (seenBy K s.machine i).kernel ≡ false
+      → W.willReply s.world i q ≡ true
+      → (a : I.Reply q) × (x : κ) × (w : ω) × (admit a (seenBy K s.machine i).kernel ≡ some x)
+        × W.Replies s.world i q a w
+  pub samples : (i : ℕ) (r : Regs) (d : Bool) (x : SampleSource) (k : Bits 64 → Prog Regs)
+      → Threads-get s.threads i ≡ running r d (step (platform (SampleSource-req x)) k)
+      → (a : Bits 64) × (w : ω) × W.Samples s.world i x (SampleSource-value x a) w
+  pub acts : (task : ℕ)
+      → s.status ≡ none
+      → W.willMove s.world task ≡ true
+      → (a : Option I.Act) × (w : ω) × W.Moves s.world task a w
+        × (elim a [ none ↦ true | some act ↦ UserMachine-accepts K s.machine act ] ≡ true)
+
+-- The processes are modelled, and the world keeps to its part.
+pub record Closed-Modelled {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω)
+    (s : Closed I κ ω) : Type 0 where
+  pub machine : UserMachine-Modelled K s.machine
+  -- The world writes pinned bytes only under pins that yield.
+  pub worldRaceFree : (i task : ℕ) (a : I.Act) (w : ω)
+      → W.Moves s.world task (some a) w
+      → UserMachine-accepts K s.machine a ≡ true
+      → listAny (Thread-pinned (Threads-get s.threads i)) (λ x.
+        not (UserMachine-yields s.machine x)
+        && overlap x.loc (Bytes-loc (K.effectOf s.kernel a).writes))
+        ≡ false
+  -- The world cannot leave the model.
+  pub defined : (task : ℕ) (a : I.Act) (w : ω)
+      → s.status ≡ none
+      → W.Moves s.world task (some a) w
+      → I.modelled a ≡ true
+  pub describes :
+      (i : ℕ) (pins : Pins) (views : RegViews) (q : I.Request) (admit : I.Reply q → κ → Option κ)
+      (isReady : κ → Bool) (k : Option (I.Reply q) → KernelProg I κ UserRegs)
+      → Threads-get s.threads i ≡ inKernel pins views (ask (receive q admit isReady) k)
+      → W.describes s.world i q ≡ true
+  -- It also describes whatever a call may find after a race.
+  pub describesChange : (i : ℕ) (q : I.Request) (input : List Byte)
+      → UserMachine-disturbed s.machine i ≡ some q
+      → W.describes s.world i (I.changed q input) ≡ true
+  pub promises : Closed-KeepsPromises K W s
