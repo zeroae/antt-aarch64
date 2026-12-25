@@ -163,9 +163,8 @@ SCALAR_FP_CLASSES: tuple[str, ...] = (
     "floatsel",
 )
 
-# All Encoding Classes currently implemented in AArch64.Decode (45 integer/mem/LSE + 9 scalar FP).
-IMPLEMENTED_CLASSES: frozenset[str] = IMPLEMENTED_45_CLASSES | frozenset(SCALAR_FP_CLASSES)
-
+# All Encoding Classes currently implemented in AArch64.Decode (45 integer/mem/LSE + 9 scalar FP
+# + 6 AdvSIMD vector core arithmetic).
 ADVSIMD_VEC_CORE_CLASSES: tuple[str, ...] = (
     "asimdall",
     "asimdmisc",
@@ -173,6 +172,10 @@ ADVSIMD_VEC_CORE_CLASSES: tuple[str, ...] = (
     "asimdsame",
     "asimdsame2",
     "asimdsamefp16",
+)
+
+IMPLEMENTED_CLASSES: frozenset[str] = (
+    IMPLEMENTED_45_CLASSES | frozenset(SCALAR_FP_CLASSES) | frozenset(ADVSIMD_VEC_CORE_CLASSES)
 )
 
 ADVSIMD_VEC_LANE_CLASSES: tuple[str, ...] = (

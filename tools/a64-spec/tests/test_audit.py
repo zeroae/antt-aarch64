@@ -19,6 +19,7 @@ from audit import (  # noqa: E402
     main as audit_main,
 )
 from manifest import (  # noqa: E402
+    ADVSIMD_VEC_CORE_CLASSES,
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     IMPLEMENTED_45_CLASSES,
@@ -156,6 +157,23 @@ class AuditTests(unittest.TestCase):
             report.unexpected_discrepancies,
             (),
             "Unexpected discrepancies in 9 scalar FP classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
+    def test_live_audit_advsimd_vec_core_6_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        report = audit_classes(
+            spec,
+            classes=sorted(ADVSIMD_VEC_CORE_CLASSES),
+            implemented_classes=IMPLEMENTED_CLASSES,
+        )
+        self.assertEqual(len(report.audited_classes), 6)
+        self.assertGreater(report.total_probes, 500)
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in 6 AdvSIMD vector core classes:\n"
             + "\n".join(str(d) for d in report.unexpected_discrepancies),
         )
         self.assertTrue(report.passed)

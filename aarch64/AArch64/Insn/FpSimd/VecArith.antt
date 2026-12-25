@@ -1,0 +1,589 @@
+-- ARMv8.2-A EL0 view-propagating execution semantics for all 6 AdvSIMD vector core arithmetic,
+-- miscellaneous, FEAT_RDM, and across-lanes Encoding Classes:
+-- `asimdsame`, `asimdsamefp16`, `asimdsame2` (`FEAT_RDM`), `asimdmisc`, `asimdmiscfp16`, `asimdall`
+-- (ADR-0001-010).
+
+from AArch64.Arith.Convert use
+    fcvtas, fcvtau, fcvtms, fcvtmu, fcvtns, fcvtnu, fcvtps, fcvtpu, fcvtzs, fcvtzu, scvtf, ucvtf
+from AArch64.Arith.Estimate use fmulx, frecpe, frecps, frsqrte, frsqrts, urecpe, ursqrte
+from AArch64.Arith.FloatArith use
+    fabd, fabs, fadd, fdiv, fmadd, fmax, fmaxnm, fmin, fminnm, fmsub, fmul, fneg, fsqrt, fsub
+from AArch64.Arith.FloatCompare use facge, facgt, fcmeq, fcmge, fcmgt, fcmleZero, fcmltZero
+from AArch64.Arith.FloatLane use
+    fcvt, fcvtxn, frinta, frinti, frintm, frintn, frintp, frintx, frintz
+from AArch64.Arith.Ieee use FloatBits, FloatFormat, FloatResult, double, fpZeroBits, half, single
+from AArch64.Arith.Lanes use
+    mapLanes, mapLanesCast, mapLanesFpList, mapList, pairwiseLanesFpList, reduceTreeFp,
+    unpackFpLanes, unpackLanes, zip3LanesFpList, zipLanesFpList
+from AArch64.Arith.Packed use
+    vecAbs, vecAdd, vecAddp, vecAddv, vecAnd, vecBic, vecBif, vecBit, vecBsl, vecCls, vecClz,
+    vecCmeq, vecCmge, vecCmgt, vecCmhi, vecCmhs, vecCmtst, vecCnt, vecEor, vecMla, vecMls, vecMul,
+    vecNeg, vecNot, vecOrn, vecOrr, vecPmul, vecRbit, vecSaba, vecSabd, vecSaddlp, vecSaddlv,
+    vecShadd, vecShsub, vecSmax, vecSmaxp, vecSmaxv, vecSmin, vecSminp, vecSminv, vecSqabs,
+    vecSqadd, vecSqdmulh, vecSqneg, vecSqrdmlah, vecSqrdmlsh, vecSqrdmulh, vecSqrshl, vecSqshl,
+    vecSqsub, vecSqxtn, vecSqxtun, vecSrhadd, vecSrshl, vecSshl, vecSub, vecSuqadd, vecUaba,
+    vecUabd, vecUaddlp, vecUaddlv, vecUhadd, vecUhsub, vecUmax, vecUmaxp, vecUmaxv, vecUmin,
+    vecUminp, vecUminv, vecUqadd, vecUqrshl, vecUqshl, vecUqsub, vecUqxtn, vecUrhadd, vecUrshl,
+    vecUshl, vecUsqadd, vecXtn
+from AArch64.Arith.Scalar use cmeq, cmge, cmgt, cmle, cmlt
+from AArch64.Arith.Shuffle use vecRev
+from AArch64.Base.Bits use Bits, mask64, ofNat, zeroBits
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.FpSimd.FloatEnv use
+    accumulateQc, commitScalarFp, commitVectorFp, withFpEnabled, withFpEnv, writeVec64WithQc,
+    writeVecWithQc
+from AArch64.Insn.Sem use
+    SVal, Sem, lift1, mapSem, readVec, sval, updateVecLane, writeVec, writeVecScalar, ◌>>=◌, ◌>>◌
+from AArch64.State.FpControl use Fpcr
+from AArch64.State.RegFile use VReg, View, joinView
+from AArch64.Syntax.Instr use
+    VecArith, vecAll, vecMisc, vecMiscFp16, vecSame, vecSame2Rdm, vecSameFp16
+from Prim.Native.Nat use bit_and, bit_or, shift_left, shift_right, ℕ, ◌*◌, ◌-◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+
+-- =============================================================================
+-- Vector shape, register read/write, and FloatEnv helpers
+-- =============================================================================
+
+unfoldable pub vecElemWidth : Bits 2 → ℕ
+vecElemWidth sz = shift_left 8 sz.val
+
+unfoldable pub readVecLo64 : VReg → Sem (SVal (Bits 64))
+readVecLo64 v = mapSem (lift1 λ x. ofNat 64 x.val) (readVec v)
+
+unfoldable pub readVecHi64 : VReg → Sem (SVal (Bits 64))
+readVecHi64 v = mapSem (lift1 λ x. ofNat 64 (shift_right x.val 64)) (readVec v)
+
+-- Write `Vpart{64}(rd, part)`: `part = false` writes `[63:0]` and zeroes `[127:64]` (replacing
+-- `views.vec[rd]`); `part = true` writes `[127:64]` preserving `[63:0]` (joining `max` view).
+unfoldable pub writeVecPart64 : Bool → VReg → Bits 64 → View → Sem (Unit {0})
+writeVecPart64 false rd res vw = writeVecScalar rd (sval res vw)
+writeVecPart64 true rd res vw =
+    updateVecLane rd (λ old. ofNat 128 (bit_or (bit_and old.val mask64) (shift_left res.val 64))) vw
+
+-- Format-indexed wrapper around `commitVectorFp` matching `FloatBits fmt = Bits (formatWidth fmt)`.
+unfoldable pub commitVecFpFmt : (totalW : ℕ) (fmt : FloatFormat)
+    → CpuModel
+    → Fpcr
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+    → View
+    → (Bits totalW → View → Sem (Unit {0}))
+    → Sem (Unit {0})
+commitVecFpFmt totalW half cpu fpcr oldDst lanes depView writeDst =
+    commitVectorFp totalW 16 cpu fpcr oldDst lanes depView writeDst
+commitVecFpFmt totalW single cpu fpcr oldDst lanes depView writeDst =
+    commitVectorFp totalW 32 cpu fpcr oldDst lanes depView writeDst
+commitVecFpFmt totalW double cpu fpcr oldDst lanes depView writeDst =
+    commitVectorFp totalW 64 cpu fpcr oldDst lanes depView writeDst
+
+unfoldable pub writeScalarFpFmt : (fmt : FloatFormat) → VReg → FloatBits fmt → View → Sem (Unit {0})
+writeScalarFpFmt half rd v vw = writeVecScalar rd (sval v vw)
+writeScalarFpFmt single rd v vw = writeVecScalar rd (sval v vw)
+writeScalarFpFmt double rd v vw = writeVecScalar rd (sval v vw)
+
+-- =============================================================================
+-- Shared FP Three-Same evaluator (`asimdsame` FP and `asimdsamefp16`, 24 ops)
+-- =============================================================================
+
+unfoldable pub evalVecFpSameLanes : (totalW : ℕ) (fmt : FloatFormat)
+    → Fpcr
+    → Bool
+    → Bool
+    → ℕ
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+evalVecFpSameLanes totalW fmt fpcr false false opc3 vd vn vm =
+    cond (nat_eqb opc3 0) (zipLanesFpList totalW fmt (fmaxnm fmt fpcr) vn vm) (
+      cond (nat_eqb opc3 1) (zip3LanesFpList totalW fmt (fmadd fmt fpcr) vd vn vm) (
+        cond (nat_eqb opc3 2) (zipLanesFpList totalW fmt (fadd fmt fpcr) vn vm) (
+          cond (nat_eqb opc3 3) (zipLanesFpList totalW fmt (fmulx fmt fpcr) vn vm) (
+            cond (nat_eqb opc3 4) (zipLanesFpList totalW fmt (fcmeq fmt fpcr) vn vm) (
+              cond (nat_eqb opc3 6) (zipLanesFpList totalW fmt (fmax fmt fpcr) vn vm)
+                (zipLanesFpList totalW fmt (frecps fmt fpcr) vn vm))))))
+evalVecFpSameLanes totalW fmt fpcr false true opc3 vd vn vm =
+    cond (nat_eqb opc3 0) (zipLanesFpList totalW fmt (fminnm fmt fpcr) vn vm) (
+      cond (nat_eqb opc3 1) (zip3LanesFpList totalW fmt (fmsub fmt fpcr) vd vn vm) (
+        cond (nat_eqb opc3 2) (zipLanesFpList totalW fmt (fsub fmt fpcr) vn vm) (
+          cond (nat_eqb opc3 6) (zipLanesFpList totalW fmt (fmin fmt fpcr) vn vm)
+            (zipLanesFpList totalW fmt (frsqrts fmt fpcr) vn vm))))
+evalVecFpSameLanes totalW fmt fpcr true false opc3 _ vn vm =
+    cond (nat_eqb opc3 0) (pairwiseLanesFpList totalW fmt (fmaxnm fmt fpcr) vn vm) (
+      cond (nat_eqb opc3 2) (pairwiseLanesFpList totalW fmt (fadd fmt fpcr) vn vm) (
+        cond (nat_eqb opc3 3) (zipLanesFpList totalW fmt (fmul fmt fpcr) vn vm) (
+          cond (nat_eqb opc3 4) (zipLanesFpList totalW fmt (fcmge fmt fpcr) vn vm) (
+            cond (nat_eqb opc3 5) (zipLanesFpList totalW fmt (facge fmt fpcr) vn vm) (
+              cond (nat_eqb opc3 6) (pairwiseLanesFpList totalW fmt (fmax fmt fpcr) vn vm)
+                (zipLanesFpList totalW fmt (fdiv fmt fpcr) vn vm))))))
+evalVecFpSameLanes totalW fmt fpcr true true opc3 _ vn vm =
+    cond (nat_eqb opc3 0) (pairwiseLanesFpList totalW fmt (fminnm fmt fpcr) vn vm) (
+      cond (nat_eqb opc3 2) (zipLanesFpList totalW fmt (fabd fmt fpcr) vn vm) (
+        cond (nat_eqb opc3 4) (zipLanesFpList totalW fmt (fcmgt fmt fpcr) vn vm) (
+          cond (nat_eqb opc3 5) (zipLanesFpList totalW fmt (facgt fmt fpcr) vn vm)
+            (pairwiseLanesFpList totalW fmt (fmin fmt fpcr) vn vm))))
+
+unfoldable pub execVecSameFp :
+    CpuModel → Bits 32 → Bool → FloatFormat → Bool → Bool → ℕ → VReg → VReg → VReg → Sem (Unit {0})
+execVecSameFp cpu word false fmt u a opc3 rm rn rd =
+    let isAcc = not u && nat_eqb opc3 1 in
+    withFpEnv cpu word λ fpcrSv. readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+    readVecLo64 rd >>= λ vd.
+    let baseView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let depView = cond isAcc (joinView baseView vd.1) baseView in
+    let lanes = evalVecFpSameLanes 64 fmt fpcrSv.0 u a opc3 vd.0 vn.0 vm.0 in
+    commitVecFpFmt 64 fmt cpu fpcrSv.0 vd.0 lanes depView λ r vw. writeVecScalar rd (sval r vw)
+execVecSameFp cpu word true fmt u a opc3 rm rn rd =
+    let isAcc = not u && nat_eqb opc3 1 in
+    withFpEnv cpu word λ fpcrSv. readVec rn >>= λ vn. readVec rm >>= λ vm. readVec rd >>= λ vd.
+    let baseView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let depView = cond isAcc (joinView baseView vd.1) baseView in
+    let lanes = evalVecFpSameLanes 128 fmt fpcrSv.0 u a opc3 vd.0 vn.0 vm.0 in
+    commitVecFpFmt 128 fmt cpu fpcrSv.0 vd.0 lanes depView λ r vw. writeVec rd (sval r vw)
+
+-- =============================================================================
+-- Class 1: `asimdsame` (53 integer/logical + 24 FP32/FP64 ops)
+-- =============================================================================
+
+unfoldable pub evalVecSameIntPlain :
+    (totalW elemW : ℕ) → Bool → Bits 2 → ℕ → Bits totalW → Bits totalW → Bits totalW → Bits totalW
+evalVecSameIntPlain totalW elemW false sz op vd vn vm =
+    cond (nat_eqb op 0) (vecShadd totalW elemW vn vm) (
+      cond (nat_eqb op 2) (vecSrhadd totalW elemW vn vm) (
+        cond (nat_eqb op 3)
+          (cond (nat_eqb sz.val 0) (vecAnd vn vm) (
+            cond (nat_eqb sz.val 1) (vecBic vn vm)
+              (cond (nat_eqb sz.val 2) (vecOrr vn vm) (vecOrn vn vm))))
+          (cond (nat_eqb op 4) (vecShsub totalW elemW vn vm) (
+            cond (nat_eqb op 6) (vecCmgt totalW elemW vn vm) (
+              cond (nat_eqb op 7) (vecCmge totalW elemW vn vm) (
+                cond (nat_eqb op 8) (vecSshl totalW elemW vn vm) (
+                  cond (nat_eqb op 10) (vecSrshl totalW elemW vn vm) (
+                    cond (nat_eqb op 12) (vecSmax totalW elemW vn vm) (
+                      cond (nat_eqb op 13) (vecSmin totalW elemW vn vm) (
+                        cond (nat_eqb op 14) (vecSabd totalW elemW vn vm) (
+                          cond (nat_eqb op 15) (vecSaba totalW elemW vd vn vm) (
+                            cond (nat_eqb op 16) (vecAdd totalW elemW vn vm) (
+                              cond (nat_eqb op 17) (vecCmtst totalW elemW vn vm) (
+                                cond (nat_eqb op 18) (vecMla totalW elemW vd vn vm) (
+                                  cond (nat_eqb op 19) (vecMul totalW elemW vn vm) (
+                                    cond (nat_eqb op 20) (vecSmaxp totalW elemW vn vm) (
+                                      cond (nat_eqb op 21) (vecSminp totalW elemW vn vm)
+                                        (vecAddp totalW elemW vn vm))))))))))))))))))
+evalVecSameIntPlain totalW elemW true sz op vd vn vm =
+    cond (nat_eqb op 0) (vecUhadd totalW elemW vn vm) (
+      cond (nat_eqb op 2) (vecUrhadd totalW elemW vn vm) (
+        cond (nat_eqb op 3)
+          (cond (nat_eqb sz.val 0) (vecEor vn vm) (
+            cond (nat_eqb sz.val 1) (vecBsl vd vn vm)
+              (cond (nat_eqb sz.val 2) (vecBit vd vn vm) (vecBif vd vn vm))))
+          (cond (nat_eqb op 4) (vecUhsub totalW elemW vn vm) (
+            cond (nat_eqb op 6) (vecCmhi totalW elemW vn vm) (
+              cond (nat_eqb op 7) (vecCmhs totalW elemW vn vm) (
+                cond (nat_eqb op 8) (vecUshl totalW elemW vn vm) (
+                  cond (nat_eqb op 10) (vecUrshl totalW elemW vn vm) (
+                    cond (nat_eqb op 12) (vecUmax totalW elemW vn vm) (
+                      cond (nat_eqb op 13) (vecUmin totalW elemW vn vm) (
+                        cond (nat_eqb op 14) (vecUabd totalW elemW vn vm) (
+                          cond (nat_eqb op 15) (vecUaba totalW elemW vd vn vm) (
+                            cond (nat_eqb op 16) (vecSub totalW elemW vn vm) (
+                              cond (nat_eqb op 17) (vecCmeq totalW elemW vn vm) (
+                                cond (nat_eqb op 18) (vecMls totalW elemW vd vn vm) (
+                                  cond (nat_eqb op 19) (vecPmul totalW vn vm) (
+                                    cond (nat_eqb op 20) (vecUmaxp totalW elemW vn vm)
+                                      (vecUminp totalW elemW vn vm)))))))))))))))))
+
+unfoldable pub evalVecSameIntSat :
+    (totalW elemW : ℕ) → Bool → ℕ → Bits totalW → Bits totalW → Bits totalW × Bool
+evalVecSameIntSat totalW elemW false op vn vm = cond (nat_eqb op 1) (vecSqadd totalW elemW vn vm) (
+    cond (nat_eqb op 5) (vecSqsub totalW elemW vn vm) (
+      cond (nat_eqb op 9) (vecSqshl totalW elemW vn vm)
+        (cond (nat_eqb op 11) (vecSqrshl totalW elemW vn vm) (vecSqdmulh totalW elemW vn vm))))
+evalVecSameIntSat totalW elemW true op vn vm = cond (nat_eqb op 1) (vecUqadd totalW elemW vn vm) (
+    cond (nat_eqb op 5) (vecUqsub totalW elemW vn vm) (
+      cond (nat_eqb op 9) (vecUqshl totalW elemW vn vm)
+        (cond (nat_eqb op 11) (vecUqrshl totalW elemW vn vm) (vecSqrdmulh totalW elemW vn vm))))
+
+unfoldable pub vecSameIntIsSat : ℕ → Bool
+vecSameIntIsSat op = nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9 || nat_eqb op 11 || nat_eqb op 22
+
+unfoldable pub vecSameIntReadsVd : Bool → Bits 2 → ℕ → Bool
+vecSameIntReadsVd u sz op =
+    nat_eqb op 15 || nat_eqb op 18 || (nat_eqb op 3 && u && not (nat_eqb sz.val 0))
+
+unfoldable pub execVecSameInt :
+    Bits 32 → Bool → Bool → Bits 2 → ℕ → VReg → VReg → VReg → Sem (Unit {0})
+execVecSameInt word false u sz op rm rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+      cond (vecSameIntIsSat op)
+        (writeVec64WithQc rd (evalVecSameIntSat 64 elemW u op vn.0 vm.0) (joinView vn.1 vm.1))
+        (cond (vecSameIntReadsVd u sz op)
+          (readVecLo64 rd >>= λ vd.
+            let depView = joinView (joinView vd.1 vn.1) vm.1 in
+            writeVecScalar rd (sval (evalVecSameIntPlain 64 elemW u sz op vd.0 vn.0 vm.0) depView))
+          (writeVecScalar rd (
+            sval (evalVecSameIntPlain 64 elemW u sz op (zeroBits 64) vn.0 vm.0)
+              (joinView vn.1 vm.1)))))
+execVecSameInt word true u sz op rm rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVec rn >>= λ vn. readVec rm >>= λ vm.
+      cond (vecSameIntIsSat op)
+        (writeVecWithQc rd (evalVecSameIntSat 128 elemW u op vn.0 vm.0) (joinView vn.1 vm.1))
+        (cond (vecSameIntReadsVd u sz op)
+          (readVec rd >>= λ vd.
+            let depView = joinView (joinView vd.1 vn.1) vm.1 in
+            writeVec rd (sval (evalVecSameIntPlain 128 elemW u sz op vd.0 vn.0 vm.0) depView))
+          (writeVec rd (
+            sval (evalVecSameIntPlain 128 elemW u sz op (zeroBits 128) vn.0 vm.0)
+              (joinView vn.1 vm.1)))))
+
+unfoldable pub execVecSame :
+    CpuModel → Bits 32 → Bool → Bool → Bits 2 → Bits 5 → VReg → VReg → VReg → Sem (Unit {0})
+execVecSame cpu word q u sz opc rm rn rd =
+    let op = opc.val in
+    cond (nat_ltb op 24) (execVecSameInt word q u sz op rm rn rd)
+      let a = nat_eqb (shift_right sz.val 1) 1 in
+        let fmt = cond (nat_eqb (bit_and sz.val 1) 1) double single in
+        execVecSameFp cpu word q fmt u a (op - 24) rm rn rd
+
+-- =============================================================================
+-- Class 2 (`asimdsamefp16`) and Class 3 (`asimdsame2` FEAT_RDM)
+-- =============================================================================
+
+unfoldable pub execVecSameFp16 :
+    CpuModel → Bits 32 → Bool → Bool → Bool → Bits 3 → VReg → VReg → VReg → Sem (Unit {0})
+execVecSameFp16 cpu word q u a opc3 rm rn rd = execVecSameFp cpu word q half u a opc3.val rm rn rd
+
+unfoldable pub execVecSame2Rdm :
+    Bits 32 → Bool → Bool → Bits 2 → VReg → VReg → VReg → Sem (Unit {0})
+execVecSame2Rdm word false sub sz rm rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVecLo64 rd >>= λ vd. readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+      let depView = joinView (joinView vd.1 vn.1) vm.1 in
+      let res =
+        cond sub (vecSqrdmlsh 64 elemW vd.0 vn.0 vm.0) (vecSqrdmlah 64 elemW vd.0 vn.0 vm.0) in
+      writeVec64WithQc rd res depView)
+execVecSame2Rdm word true sub sz rm rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVec rd >>= λ vd. readVec rn >>= λ vn. readVec rm >>= λ vm.
+      let depView = joinView (joinView vd.1 vn.1) vm.1 in
+      let res =
+        cond sub (vecSqrdmlsh 128 elemW vd.0 vn.0 vm.0) (vecSqrdmlah 128 elemW vd.0 vn.0 vm.0) in
+      writeVecWithQc rd res depView)
+
+-- =============================================================================
+-- Shared FP Two-Reg Misc evaluator (`asimdmisc` FP and `asimdmiscfp16`, 29 ops)
+-- =============================================================================
+
+-- Pure bit-level `FABS` / `FNEG` over a packed vector (no FPCR, no FPSR, no NaN quieting).
+unfoldable pub vecFpBitAbs : (totalW : ℕ) (fmt : FloatFormat) → Bits totalW → Bits totalW
+vecFpBitAbs totalW half x = mapLanes totalW 16 (fabs half) x
+vecFpBitAbs totalW single x = mapLanes totalW 32 (fabs single) x
+vecFpBitAbs totalW double x = mapLanes totalW 64 (fabs double) x
+
+unfoldable pub vecFpBitNeg : (totalW : ℕ) (fmt : FloatFormat) → Bits totalW → Bits totalW
+vecFpBitNeg totalW half x = mapLanes totalW 16 (fneg half) x
+vecFpBitNeg totalW single x = mapLanes totalW 32 (fneg single) x
+vecFpBitNeg totalW double x = mapLanes totalW 64 (fneg double) x
+
+-- Format-aligned `SCVTF`/`UCVTF` and `FCVT*` lane mappers returning `List (FloatResult (FloatBits fmt))`.
+unfoldable pub mapVecIntToFp : (totalW : ℕ) (fmt : FloatFormat)
+    → Fpcr
+    → Bool
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+mapVecIntToFp totalW half fpcr uns x =
+    mapList (cond uns (ucvtf half fpcr) (scvtf half fpcr)) (unpackLanes totalW 16 x)
+mapVecIntToFp totalW single fpcr uns x =
+    mapList (cond uns (ucvtf single fpcr) (scvtf single fpcr)) (unpackLanes totalW 32 x)
+mapVecIntToFp totalW double fpcr uns x =
+    mapList (cond uns (ucvtf double fpcr) (scvtf double fpcr)) (unpackLanes totalW 64 x)
+
+unfoldable pub mapVecFpToInt : (totalW : ℕ) (fmt : FloatFormat)
+    → ((w : ℕ) → FloatBits fmt → FloatResult (Bits w))
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+mapVecFpToInt totalW half f x = mapList (f 16) (unpackFpLanes totalW half x)
+mapVecFpToInt totalW single f x = mapList (f 32) (unpackFpLanes totalW single x)
+mapVecFpToInt totalW double f x = mapList (f 64) (unpackFpLanes totalW double x)
+
+unfoldable pub evalVecFpMiscLanes : (totalW : ℕ) (fmt : FloatFormat)
+    → Fpcr
+    → Bool
+    → Bool
+    → ℕ
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+evalVecFpMiscLanes totalW fmt fpcr false false op vn =
+    cond (nat_eqb op 24) (mapLanesFpList totalW fmt (frintn fmt fpcr) vn) (
+      cond (nat_eqb op 25) (mapLanesFpList totalW fmt (frintm fmt fpcr) vn) (
+        cond (nat_eqb op 26) (mapVecFpToInt totalW fmt (λ w. fcvtns fmt w fpcr) vn) (
+          cond (nat_eqb op 27) (mapVecFpToInt totalW fmt (λ w. fcvtms fmt w fpcr) vn) (
+            cond (nat_eqb op 28) (mapVecFpToInt totalW fmt (λ w. fcvtas fmt w fpcr) vn)
+              (mapVecIntToFp totalW fmt fpcr false vn)))))
+evalVecFpMiscLanes totalW fmt fpcr false true op vn =
+    let z = fpZeroBits fmt false in
+    cond (nat_eqb op 12) (mapLanesFpList totalW fmt (λ x. fcmgt fmt fpcr x z) vn) (
+      cond (nat_eqb op 13) (mapLanesFpList totalW fmt (λ x. fcmeq fmt fpcr x z) vn) (
+        cond (nat_eqb op 14) (mapLanesFpList totalW fmt (fcmltZero fmt fpcr) vn) (
+          cond (nat_eqb op 24) (mapLanesFpList totalW fmt (frintp fmt fpcr) vn) (
+            cond (nat_eqb op 25) (mapLanesFpList totalW fmt (frintz fmt fpcr) vn) (
+              cond (nat_eqb op 26) (mapVecFpToInt totalW fmt (λ w. fcvtps fmt w fpcr) vn) (
+                cond (nat_eqb op 27) (mapVecFpToInt totalW fmt (λ w. fcvtzs fmt w fpcr) vn)
+                  (mapLanesFpList totalW fmt (frecpe fmt fpcr) vn)))))))
+evalVecFpMiscLanes totalW fmt fpcr true false op vn =
+    cond (nat_eqb op 24) (mapLanesFpList totalW fmt (frinta fmt fpcr) vn) (
+      cond (nat_eqb op 25) (mapLanesFpList totalW fmt (frintx fmt fpcr) vn) (
+        cond (nat_eqb op 26) (mapVecFpToInt totalW fmt (λ w. fcvtnu fmt w fpcr) vn) (
+          cond (nat_eqb op 27) (mapVecFpToInt totalW fmt (λ w. fcvtmu fmt w fpcr) vn) (
+            cond (nat_eqb op 28) (mapVecFpToInt totalW fmt (λ w. fcvtau fmt w fpcr) vn)
+              (mapVecIntToFp totalW fmt fpcr true vn)))))
+evalVecFpMiscLanes totalW fmt fpcr true true op vn =
+    let z = fpZeroBits fmt false in
+    cond (nat_eqb op 12) (mapLanesFpList totalW fmt (λ x. fcmge fmt fpcr x z) vn) (
+      cond (nat_eqb op 13) (mapLanesFpList totalW fmt (fcmleZero fmt fpcr) vn) (
+        cond (nat_eqb op 25) (mapLanesFpList totalW fmt (frinti fmt fpcr) vn) (
+          cond (nat_eqb op 26) (mapVecFpToInt totalW fmt (λ w. fcvtpu fmt w fpcr) vn) (
+            cond (nat_eqb op 27) (mapVecFpToInt totalW fmt (λ w. fcvtzu fmt w fpcr) vn) (
+              cond (nat_eqb op 29) (mapLanesFpList totalW fmt (frsqrte fmt fpcr) vn)
+                (mapLanesFpList totalW fmt (fsqrt fmt fpcr) vn))))))
+
+unfoldable pub execVecMiscFp :
+    CpuModel → Bits 32 → Bool → FloatFormat → Bool → Bool → ℕ → VReg → VReg → Sem (Unit {0})
+execVecMiscFp cpu word false fmt u a op rn rd =
+    cond (a && nat_eqb op 15)
+      (withFpEnabled word (
+        readVecLo64 rn >>= λ vn.
+        let res = cond u (vecFpBitNeg 64 fmt vn.0) (vecFpBitAbs 64 fmt vn.0) in
+        writeVecScalar rd (sval res vn.1)))
+      (withFpEnv cpu word λ fpcrSv. readVecLo64 rn >>= λ vn. readVecLo64 rd >>= λ vd.
+        let depView = joinView vn.1 fpcrSv.1 in
+        let lanes = evalVecFpMiscLanes 64 fmt fpcrSv.0 u a op vn.0 in
+        commitVecFpFmt 64 fmt cpu fpcrSv.0 vd.0 lanes depView λ r vw. writeVecScalar rd (sval r vw))
+execVecMiscFp cpu word true fmt u a op rn rd =
+    cond (a && nat_eqb op 15)
+      (withFpEnabled word (
+        readVec rn >>= λ vn.
+        let res = cond u (vecFpBitNeg 128 fmt vn.0) (vecFpBitAbs 128 fmt vn.0) in
+        writeVec rd (sval res vn.1)))
+      (withFpEnv cpu word λ fpcrSv. readVec rn >>= λ vn. readVec rd >>= λ vd.
+        let depView = joinView vn.1 fpcrSv.1 in
+        let lanes = evalVecFpMiscLanes 128 fmt fpcrSv.0 u a op vn.0 in
+        commitVecFpFmt 128 fmt cpu fpcrSv.0 vd.0 lanes depView λ r vw. writeVec rd (sval r vw))
+
+-- =============================================================================
+-- Class 4 (`asimdmisc`) and Class 5 (`asimdmiscfp16`)
+-- =============================================================================
+
+unfoldable pub evalVecMiscIntPlain :
+    (totalW elemW : ℕ) → Bool → Bits 2 → ℕ → Bits totalW → Bits totalW → Bits totalW
+evalVecMiscIntPlain totalW elemW false _ op vd vn =
+    let z = zeroBits elemW in
+    cond (nat_eqb op 0) (vecRev totalW 64 elemW vn) (
+      cond (nat_eqb op 1) (vecRev totalW 16 8 vn) (
+        cond (nat_eqb op 2) (vecSaddlp totalW elemW (2 * elemW) vn) (
+          cond (nat_eqb op 4) (vecCls totalW elemW vn) (
+            cond (nat_eqb op 5) (vecCnt totalW vn) (
+              cond (nat_eqb op 6)
+                (vecAdd totalW (2 * elemW) vd (vecSaddlp totalW elemW (2 * elemW) vn))
+                (cond (nat_eqb op 8) (mapLanes totalW elemW (λ x. cmgt x z) vn) (
+                  cond (nat_eqb op 9) (mapLanes totalW elemW (λ x. cmeq x z) vn) (
+                    cond (nat_eqb op 10) (mapLanes totalW elemW (λ x. cmlt x z) vn) (
+                      cond (nat_eqb op 11) (vecAbs totalW elemW vn)
+                        (mapLanes totalW 32 urecpe vn))))))))))
+evalVecMiscIntPlain totalW elemW true sz op vd vn =
+    let z = zeroBits elemW in
+    cond (nat_eqb op 0) (vecRev totalW 32 elemW vn) (
+      cond (nat_eqb op 2) (vecUaddlp totalW elemW (2 * elemW) vn) (
+        cond (nat_eqb op 4) (vecClz totalW elemW vn) (
+          cond (nat_eqb op 5) (cond (nat_eqb sz.val 0) (vecNot vn) (vecRbit totalW vn)) (
+            cond (nat_eqb op 6)
+              (vecAdd totalW (2 * elemW) vd (vecUaddlp totalW elemW (2 * elemW) vn))
+              (cond (nat_eqb op 8) (mapLanes totalW elemW (λ x. cmge x z) vn) (
+                cond (nat_eqb op 9) (mapLanes totalW elemW (λ x. cmle x z) vn) (
+                  cond (nat_eqb op 11) (vecNeg totalW elemW vn)
+                    (mapLanes totalW 32 ursqrte vn))))))))
+
+unfoldable pub execVecMiscInt : Bits 32 → Bool → Bool → Bits 2 → ℕ → VReg → VReg → Sem (Unit {0})
+execVecMiscInt word false u sz op rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVecLo64 rn >>= λ vn.
+      cond (nat_eqb op 3)
+        (readVecLo64 rd >>= λ vd.
+          let res = cond u (vecUsqadd 64 elemW vd.0 vn.0) (vecSuqadd 64 elemW vd.0 vn.0) in
+          writeVec64WithQc rd res (joinView vd.1 vn.1))
+        (cond (nat_eqb op 7)
+          (let res = cond u (vecSqneg 64 elemW vn.0) (vecSqabs 64 elemW vn.0) in
+            writeVec64WithQc rd res vn.1)
+          (cond (nat_eqb op 6)
+            (readVecLo64 rd >>= λ vd.
+              writeVecScalar rd
+                (sval (evalVecMiscIntPlain 64 elemW u sz op vd.0 vn.0) (joinView vd.1 vn.1)))
+            (writeVecScalar rd
+              (sval (evalVecMiscIntPlain 64 elemW u sz op (zeroBits 64) vn.0) vn.1)))))
+execVecMiscInt word true u sz op rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVec rn >>= λ vn.
+      cond (nat_eqb op 3)
+        (readVec rd >>= λ vd.
+          let res = cond u (vecUsqadd 128 elemW vd.0 vn.0) (vecSuqadd 128 elemW vd.0 vn.0) in
+          writeVecWithQc rd res (joinView vd.1 vn.1))
+        (cond (nat_eqb op 7)
+          (let res = cond u (vecSqneg 128 elemW vn.0) (vecSqabs 128 elemW vn.0) in
+            writeVecWithQc rd res vn.1)
+          (cond (nat_eqb op 6)
+            (readVec rd >>= λ vd.
+              writeVec rd
+                (sval (evalVecMiscIntPlain 128 elemW u sz op vd.0 vn.0) (joinView vd.1 vn.1)))
+            (writeVec rd (sval (evalVecMiscIntPlain 128 elemW u sz op (zeroBits 128) vn.0) vn.1)))))
+
+-- Narrowing / widening misc ops (`opc ∈ {18, 19, 20, 22, 23}`):
+-- `XTN`/`SQXTUN`/`SQXTN`/`UQXTN`, `SHLL`, `FCVTN`/`FCVTXN`, `FCVTL`.
+unfoldable pub execVecMiscNarrowWiden :
+    CpuModel → Bits 32 → Bool → Bool → Bits 2 → ℕ → VReg → VReg → Sem (Unit {0})
+execVecMiscNarrowWiden cpu word q u sz op rn rd =
+    let elemW = vecElemWidth sz in
+    let dblW = 2 * elemW in
+    cond (nat_eqb op 18)
+      (withFpEnabled word (
+        readVec rn >>= λ vn.
+        cond u
+          (let res = vecSqxtun dblW elemW vn.0 in
+            writeVecPart64 q rd res.0 vn.1 >> accumulateQc res.1 vn.1)
+          (writeVecPart64 q rd (vecXtn dblW elemW vn.0) vn.1)))
+      (cond (nat_eqb op 19)
+        (withFpEnabled word (
+          (cond q (readVecHi64 rn) (readVecLo64 rn)) >>= λ vn64.
+          let res =
+            mapLanesCast 64 128 elemW dblW (λ a. ofNat dblW (shift_left a.val elemW)) vn64.0 in
+          writeVec rd (sval res vn64.1)))
+        (cond (nat_eqb op 20)
+          (withFpEnabled word (
+            readVec rn >>= λ vn.
+            let res = cond u (vecUqxtn dblW elemW vn.0) (vecSqxtn dblW elemW vn.0) in
+            writeVecPart64 q rd res.0 vn.1 >> accumulateQc res.1 vn.1))
+          (cond (nat_eqb op 22)
+            -- `FCVTN`/`FCVTN2` (`u=0`, `sz=0: S->H`, `sz=1: D->S`) and `FCVTXN`/`FCVTXN2` (`u=1`, `sz=1: D->S` odd).
+            (withFpEnv cpu word λ fpcrSv. readVec rn >>= λ vn.
+              (cond q (readVecHi64 rd) (readVecLo64 rd)) >>= λ oldPart.
+              let depView = joinView vn.1 fpcrSv.1 in
+              cond u
+                (let lanes = mapList (fcvtxn fpcrSv.0) (unpackFpLanes 128 double vn.0) in
+                  commitVecFpFmt 64 single cpu fpcrSv.0 oldPart.0 lanes depView
+                    (writeVecPart64 q rd))
+                (cond (nat_eqb sz.val 0)
+                  (let lanes =
+                      mapList (fcvt single half fpcrSv.0) (unpackFpLanes 128 single vn.0) in
+                    commitVecFpFmt 64 half cpu fpcrSv.0 oldPart.0 lanes depView
+                      (writeVecPart64 q rd))
+                  let lanes =
+                      mapList (fcvt double single fpcrSv.0) (unpackFpLanes 128 double vn.0) in
+                    commitVecFpFmt 64 single cpu fpcrSv.0 oldPart.0 lanes depView
+                      (writeVecPart64 q rd)))
+            -- `FCVTL`/`FCVTL2` (`op = 23`, `sz=0: H->S`, `sz=1: S->D`).
+            (withFpEnv cpu word λ fpcrSv. (cond q (readVecHi64 rn) (readVecLo64 rn)) >>= λ vn64.
+              readVec rd >>= λ vd.
+              let depView = joinView vn64.1 fpcrSv.1 in
+              cond (nat_eqb sz.val 0)
+                (let lanes = mapList (fcvt half single fpcrSv.0) (unpackFpLanes 64 half vn64.0) in
+                  commitVecFpFmt 128 single cpu fpcrSv.0 vd.0 lanes depView
+                    λ r vw. writeVec rd (sval r vw))
+                let lanes =
+                    mapList (fcvt single double fpcrSv.0) (unpackFpLanes 64 single vn64.0) in
+                  commitVecFpFmt 128 double cpu fpcrSv.0 vd.0 lanes depView
+                    λ r vw. writeVec rd (sval r vw)))))
+
+unfoldable pub execVecMisc :
+    CpuModel → Bits 32 → Bool → Bool → Bits 2 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execVecMisc cpu word q u sz opc rn rd =
+    let op = opc.val in
+    let a = nat_eqb (shift_right sz.val 1) 1 in
+    let fmt = cond (nat_eqb (bit_and sz.val 1) 1) double single in
+    cond (nat_ltb op 12 || (nat_eqb op 28 && a)) (execVecMiscInt word q u sz op rn rd) (
+      cond (nat_ltb op 16 || not (nat_ltb op 24)) (execVecMiscFp cpu word q fmt u a op rn rd)
+        (execVecMiscNarrowWiden cpu word q u sz op rn rd))
+
+unfoldable pub execVecMiscFp16 :
+    CpuModel → Bits 32 → Bool → Bool → Bool → Bits 5 → VReg → VReg → Sem (Unit {0})
+execVecMiscFp16 cpu word q u a opc rn rd = execVecMiscFp cpu word q half u a opc.val rn rd
+
+-- =============================================================================
+-- Class 6: `asimdall` (7 integer + 4 FP32 + 4 FP16 across-lanes reductions)
+-- =============================================================================
+
+unfoldable pub execVecAllInt : Bits 32 → Bool → Bool → Bits 2 → ℕ → VReg → VReg → Sem (Unit {0})
+execVecAllInt word false u sz op rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVecLo64 rn >>= λ vn.
+      cond (nat_eqb op 3)
+        (let res =
+            cond u (vecUaddlv 64 elemW (2 * elemW) vn.0) (vecSaddlv 64 elemW (2 * elemW) vn.0) in
+          writeVecScalar rd (sval res vn.1))
+        let res = cond (nat_eqb op 10) (cond u (vecUmaxv 64 elemW vn.0) (vecSmaxv 64 elemW vn.0)) (
+            cond (nat_eqb op 26) (cond u (vecUminv 64 elemW vn.0) (vecSminv 64 elemW vn.0))
+              (vecAddv 64 elemW vn.0)) in
+          writeVecScalar rd (sval res vn.1))
+execVecAllInt word true u sz op rn rd =
+    let elemW = vecElemWidth sz in
+    withFpEnabled word (
+      readVec rn >>= λ vn.
+      cond (nat_eqb op 3)
+        (let res =
+            cond u (vecUaddlv 128 elemW (2 * elemW) vn.0) (vecSaddlv 128 elemW (2 * elemW) vn.0) in
+          writeVecScalar rd (sval res vn.1))
+        let res =
+            cond (nat_eqb op 10) (cond u (vecUmaxv 128 elemW vn.0) (vecSmaxv 128 elemW vn.0)) (
+              cond (nat_eqb op 26) (cond u (vecUminv 128 elemW vn.0) (vecSminv 128 elemW vn.0))
+                (vecAddv 128 elemW vn.0)) in
+          writeVecScalar rd (sval res vn.1))
+
+unfoldable pub execVecAllFp :
+    CpuModel → Bits 32 → Bool → FloatFormat → Bool → Bool → VReg → VReg → Sem (Unit {0})
+execVecAllFp cpu word false fmt isMin isNum rn rd = withFpEnv cpu word λ fpcrSv.
+    readVecLo64 rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let op =
+      cond isNum (cond isMin (fminnm fmt fpcrSv.0) (fmaxnm fmt fpcrSv.0))
+        (cond isMin (fmin fmt fpcrSv.0) (fmax fmt fpcrSv.0)) in
+    let res = reduceTreeFp 64 fmt op vn.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+execVecAllFp cpu word true fmt isMin isNum rn rd = withFpEnv cpu word λ fpcrSv. readVec rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let op =
+      cond isNum (cond isMin (fminnm fmt fpcrSv.0) (fmaxnm fmt fpcrSv.0))
+        (cond isMin (fmin fmt fpcrSv.0) (fmax fmt fpcrSv.0)) in
+    let res = reduceTreeFp 128 fmt op vn.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+
+unfoldable pub execVecAll :
+    CpuModel → Bits 32 → Bool → Bool → Bits 2 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execVecAll cpu word q u sz opc rn rd =
+    let op = opc.val in
+    cond (nat_eqb op 12 || nat_eqb op 15)
+      (let fmt = cond u single half in
+        let isMin = nat_eqb sz.val 2 in
+        let isNum = nat_eqb op 12 in execVecAllFp cpu word q fmt isMin isNum rn rd)
+      (execVecAllInt word q u sz op rn rd)
+
+-- =============================================================================
+-- Top-level AdvSIMD vector core arithmetic EL0 dispatcher
+-- =============================================================================
+
+unfoldable pub execVecArith : CpuModel → Bits 32 → VecArith → Sem (Unit {0})
+execVecArith cpu w (vecSame q u sz opc rm rn rd) = execVecSame cpu w q u sz opc rm rn rd
+execVecArith cpu w (vecSameFp16 q u a opc3 rm rn rd) = execVecSameFp16 cpu w q u a opc3 rm rn rd
+execVecArith _ w (vecSame2Rdm q sub sz rm rn rd) = execVecSame2Rdm w q sub sz rm rn rd
+execVecArith cpu w (vecMisc q u sz opc rn rd) = execVecMisc cpu w q u sz opc rn rd
+execVecArith cpu w (vecMiscFp16 q u a opc rn rd) = execVecMiscFp16 cpu w q u a opc rn rd
+execVecArith cpu w (vecAll q u sz opc rn rd) = execVecAll cpu w q u sz opc rn rd

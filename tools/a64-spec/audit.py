@@ -115,11 +115,18 @@ _FILL_CANDIDATES: tuple[int, ...] = (
     0xFFFF_FFFF,
 )
 
-# Per-class fill overrides for ASL-only bit constraints that conflict with the default fill
-# (e.g., `float2fix` requires `scale[5] = 1` when `sf = 0`, whereas 32-bit `bitfield`/`extract`
-# require `imms[5] = 0`).
+# Per-class and per-entry fill overrides for ASL-only bit constraints that conflict with the
+# default fill (e.g., `float2fix` requires `scale[5] = 1` when `sf = 0`; `SQDMULH`/`SQRDMULH`
+# and `asimdsame2` `SQRDMLAH`/`SQRDMLSH` require `size ∈ {01, 10}`, whereas `PMUL` requires
+# `size = 00`).
 _CLASS_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
     "float2fix": (0x0000_C842, *_FILL_CANDIDATES),
+    "asimdsame2": (0x0040_4842, *_FILL_CANDIDATES),
+}
+
+_ENTRY_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
+    "SQDMULH_asimdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQRDMULH_asimdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
 }
 
 
@@ -271,6 +278,7 @@ def build_audit_probes(
         # 1) Valid-word, feature-gate, and flat `!=` negative-constraint probes
         for entry in baseline_entries:
             # Avoid explicit unallocated/undef rows inside the same class
+            entry_fills = _ENTRY_FILL_CANDIDATES.get(entry.encname, fills)
             w = _synthesize_word(
                 entry.fixed_mask,
                 entry.fixed_value,
@@ -278,7 +286,7 @@ def build_audit_probes(
                 avoid_entries=unalloc_entries,
                 should_be_mask=entry.should_be_mask,
                 should_be_value=entry.should_be_value,
-                fill_candidates=fills,
+                fill_candidates=entry_fills,
             )
             if w is None:
                 continue

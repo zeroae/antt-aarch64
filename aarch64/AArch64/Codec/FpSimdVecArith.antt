@@ -1,0 +1,1125 @@
+-- Single-source 32-bit Codec for all 6 ARMv8.2-A AdvSIMD vector core arithmetic,
+-- miscellaneous, FEAT_RDM, and across-lanes Encoding Classes:
+-- `asimdsame`, `asimdsamefp16`, `asimdsame2` (`FEAT_RDM`), `asimdmisc`, `asimdmiscfp16`, `asimdall`
+-- (`b31 = 0, b28 = 0, b24 = 0`, ADR-0001-005).
+
+from AArch64.Base.Bits use Bits, eqb, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner, ignoreL,
+    ignoreL_bijective, iso, pair, pair_bijective, pair_dec_some, pair_ignoreL_const_tag, partialIso,
+    partialIso_bijective, partialIso_dec_raw, splitHi, splitLo
+from AArch64.Codec.FpSimdScalarFp use vregCodec, vregCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use advsimd as featAdvSimd, fp16 as featFp16, rdm as featRdm
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.State.RegFile use VReg
+from AArch64.Syntax.Instr use
+    VecArith, vecAll, vecMisc, vecMiscFp16, vecSame, vecSame2Rdm, vecSameFp16
+from Prim.Native.Nat use bit_and, shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Feature gates and ARMv8.2-A opcode / shape validity predicates
+-- =============================================================================
+
+-- Feature gate: `asimdsame` / `asimdmisc` require `cfg.advsimd`; `asimdsamefp16` /
+-- `asimdmiscfp16` require `cfg.advsimd && cfg.fp16`; `asimdsame2` requires `cfg.advsimd && cfg.rdm`;
+-- `asimdall` FP16 (`U = 0, opc ∈ {12, 15}`) requires `cfg.advsimd && cfg.fp16`, others `cfg.advsimd`.
+unfoldable pub vecArithEnabled : DecodeConfig → VecArith → Bool
+vecArithEnabled cfg (vecSame _ _ _ _ _ _ _) = cfg.advsimd
+vecArithEnabled cfg (vecSameFp16 _ _ _ _ _ _ _) = cfg.advsimd && cfg.fp16
+vecArithEnabled cfg (vecSame2Rdm _ _ _ _ _ _) = cfg.advsimd && cfg.rdm
+vecArithEnabled cfg (vecMisc _ _ _ _ _ _) = cfg.advsimd
+vecArithEnabled cfg (vecMiscFp16 _ _ _ _ _ _) = cfg.advsimd && cfg.fp16
+vecArithEnabled cfg (vecAll _ u _ opc _ _) =
+    cond (not u && (nat_eqb opc.val 12 || nat_eqb opc.val 15)) (cfg.advsimd && cfg.fp16) cfg.advsimd
+
+-- Shared 24-entry FP three-same opcode table used identically by `asimdsame` (`opc[4:3] = 11`)
+-- and `asimdsamefp16` (`opc[4:3] = 00`).
+unfoldable pub vecFpSameOpValid : Bool → Bool → ℕ → Bool
+vecFpSameOpValid false false opc3 = not (nat_eqb opc3 5)
+vecFpSameOpValid false true opc3 = nat_ltb opc3 3 || nat_eqb opc3 6 || nat_eqb opc3 7
+vecFpSameOpValid true false opc3 = not (nat_eqb opc3 1)
+vecFpSameOpValid true true opc3 =
+    nat_eqb opc3 0 || nat_eqb opc3 2 || nat_eqb opc3 4 || nat_eqb opc3 5 || nat_eqb opc3 6
+
+-- Shared 29-entry FP two-register miscellaneous opcode table used identically by `asimdmisc`
+-- (excluding integer `URECPE`/`URSQRTE` at `opc = 28, a = true`) and `asimdmiscfp16`.
+unfoldable pub vecFpMiscOpValid : Bool → Bool → ℕ → Bool
+vecFpMiscOpValid false false op =
+    nat_eqb op 24
+    || nat_eqb op 25
+    || nat_eqb op 26
+    || nat_eqb op 27
+    || nat_eqb op 28
+    || nat_eqb op 29
+vecFpMiscOpValid false true op =
+    nat_eqb op 12
+    || nat_eqb op 13
+    || nat_eqb op 14
+    || nat_eqb op 15
+    || nat_eqb op 24
+    || nat_eqb op 25
+    || nat_eqb op 26
+    || nat_eqb op 27
+    || nat_eqb op 29
+vecFpMiscOpValid true false op =
+    nat_eqb op 24
+    || nat_eqb op 25
+    || nat_eqb op 26
+    || nat_eqb op 27
+    || nat_eqb op 28
+    || nat_eqb op 29
+vecFpMiscOpValid true true op =
+    nat_eqb op 12
+    || nat_eqb op 13
+    || nat_eqb op 15
+    || nat_eqb op 25
+    || nat_eqb op 26
+    || nat_eqb op 27
+    || nat_eqb op 29
+    || nat_eqb op 31
+
+-- Class 1: `asimdsame` (77 baseline entries + ASL `size`/`Q`/`sz` decode checks).
+unfoldable pub vecSameValid : Bool → Bool → Bits 2 → Bits 5 → Bool
+vecSameValid q u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    let no1D = q || not (nat_eqb sz 3) in
+    let no64 = not (nat_eqb sz 3) in
+    let isHS = nat_eqb sz 1 || nat_eqb sz 2 in
+    cond (nat_ltb op 24)
+      (cond (nat_eqb op 3) true (
+        cond (nat_eqb op 19) (cond u (nat_eqb sz 0) no64) (
+          cond (nat_eqb op 22) isHS (
+            cond (nat_eqb op 23) (not u && no1D) (
+              cond
+                (nat_eqb op 0
+                  || nat_eqb op 2
+                  || nat_eqb op 4
+                  || nat_eqb op 12
+                  || nat_eqb op 13
+                  || nat_eqb op 14
+                  || nat_eqb op 15
+                  || nat_eqb op 18
+                  || nat_eqb op 20
+                  || nat_eqb op 21)
+                no64 no1D)))))
+      let a = nat_eqb (shift_right sz 1) 1 in
+        let szBit = nat_eqb (bit_and sz 1) 1 in (q || not szBit) && vecFpSameOpValid u a (op - 24)
+
+-- Class 2: `asimdsamefp16` (24 baseline entries).
+unfoldable pub vecSameFp16Valid : Bool → Bool → Bits 3 → Bool
+vecSameFp16Valid u a opc3 = vecFpSameOpValid u a opc3.val
+
+-- Class 3: `asimdsame2` (`FEAT_RDM` `SQRDMLAH`/`SQRDMLSH`: `size ∈ {01, 10}`).
+unfoldable pub vecSame2RdmValid : Bits 2 → Bool
+vecSame2RdmValid size = nat_eqb size.val 1 || nat_eqb size.val 2
+
+-- Class 4: `asimdmisc` (62 baseline entries + ASL `size`/`Q`/`sz` decode checks).
+unfoldable pub vecMiscValid : Bool → Bool → Bits 2 → Bits 5 → Bool
+vecMiscValid q u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    let a = nat_eqb (shift_right sz 1) 1 in
+    let szBit = nat_eqb (bit_and sz 1) 1 in
+    let no1D = q || not (nat_eqb sz 3) in
+    let no64 = not (nat_eqb sz 3) in
+    let fpSzQ = q || not szBit in
+    cond (nat_ltb op 12)
+      (cond (nat_eqb op 0) (cond u (nat_ltb sz 2) no64) (
+        cond (nat_eqb op 1) (not u && nat_eqb sz 0) (
+          cond (nat_eqb op 2 || nat_eqb op 4 || nat_eqb op 6) no64 (
+            cond (nat_eqb op 5) (cond u (nat_ltb sz 2) (nat_eqb sz 0))
+              (cond (nat_eqb op 10) (not u && no1D) no1D)))))
+      (cond (nat_ltb op 16) (fpSzQ && vecFpMiscOpValid u a op) (
+        cond (nat_ltb op 24)
+          (cond (nat_eqb op 18 || nat_eqb op 20) no64 (
+            cond (nat_eqb op 19) (u && no64) (
+              cond (nat_eqb op 22) (cond u (nat_eqb sz 1) (not a))
+                (cond (nat_eqb op 23) (not u && not a) false))))
+          (cond (nat_eqb op 28 && a) (not szBit) (fpSzQ && vecFpMiscOpValid u a op))))
+
+-- Class 5: `asimdmiscfp16` (29 baseline entries).
+unfoldable pub vecMiscFp16Valid : Bool → Bool → Bits 5 → Bool
+vecMiscFp16Valid u a opc = vecFpMiscOpValid u a opc.val
+
+-- Class 6: `asimdall` (15 baseline entries: 7 int + 4 FP32 + 4 FP16).
+unfoldable pub vecAllValid : Bool → Bool → Bits 2 → Bits 5 → Bool
+vecAllValid q u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    let intAllSzQ = nat_ltb sz 2 || (nat_eqb sz 2 && q) in
+    cond (nat_eqb op 3 || nat_eqb op 10 || nat_eqb op 26) intAllSzQ (
+      cond (nat_eqb op 27) (not u && intAllSzQ) (
+        cond (nat_eqb op 12 || nat_eqb op 15) ((nat_eqb sz 0 || nat_eqb sz 2) && (not u || q))
+          false))
+
+-- =============================================================================
+-- Single-source 32-bit BitCodecs for all 6 classes
+-- =============================================================================
+
+-- Class 1: `asimdsame`
+-- 0[31] Q[30] U[29] 01110[28:24] size[23:22] 1[21] Rm[20:16] opc[15:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev VecSameRaw : Type 0
+VecSameRaw = (Bool × Bool) × (Bits 2 × (VReg × (Bits 5 × (VReg × VReg))))
+
+unfoldable pub vecSameLayout : BitCodec 32 VecSameRaw
+vecSameLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 1 (1 # 1)) (
+            pair vregCodec
+              (pair (bitsCodec 5) (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec))))))))
+
+unfoldable pub vecSameIsValid : VecArith → Bool
+vecSameIsValid (vecSame q u size opc _ _ _) = vecSameValid q u size opc
+vecSameIsValid _ = false
+
+unfoldable pub vecSameTo : VecSameRaw → Option VecArith
+vecSameTo ((q, u), (size, (rm, (opc, (rn, rd))))) = some (vecSame q u size opc rm rn rd)
+
+unfoldable pub vecSameFrom : VecArith → Option VecSameRaw
+vecSameFrom (vecSame q u size opc rm rn rd) = some ((q, u), (size, (rm, (opc, (rn, rd)))))
+vecSameFrom _ = none
+
+unfoldable pub vecSameCodec : BitCodec 32 VecArith
+vecSameCodec = guard vecSameIsValid (partialIso vecSameLayout vecSameTo vecSameFrom)
+
+pub vecSameLayout_bijective : Bijective vecSameLayout
+unfolding vecSameLayout
+vecSameLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+            pair_bijective vregCodec_bijective (
+              pair_bijective (bitsCodec_bijective 5) (
+                ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                  (pair_bijective vregCodec_bijective vregCodec_bijective))))))))
+
+pub vecSameCodec_bijective : Bijective vecSameCodec
+unfolding vecSameCodec vecSameTo vecSameFrom
+vecSameCodec_bijective = guard_bijective (partialIso_bijective vecSameLayout_bijective tf)
+  where
+    tf : (r : VecSameRaw) (v : VecArith) → (vecSameTo r ≡ some v) ↔ (vecSameFrom v ≡ some r)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 2: `asimdsamefp16`
+-- 0[31] Q[30] U[29] 01110[28:24] a[23] 10[22:21] Rm[20:16] 00[15:14] opc3[13:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev VecSameFp16Raw : Type 0
+VecSameFp16Raw = (Bool × Bool) × (Bool × (VReg × (Bits 3 × (VReg × VReg))))
+
+unfoldable pub vecSameFp16Layout : BitCodec 32 VecSameFp16Raw
+vecSameFp16Layout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair boolCodec (
+          ignoreL (constCodec 2 (2 # 2)) (
+            pair vregCodec (
+              ignoreL (constCodec 2 (0 # 2)) (
+                pair (bitsCodec 3)
+                  (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))))
+
+unfoldable pub vecSameFp16IsValid : VecArith → Bool
+vecSameFp16IsValid (vecSameFp16 _ u a opc3 _ _ _) = vecSameFp16Valid u a opc3
+vecSameFp16IsValid _ = false
+
+unfoldable pub vecSameFp16To : VecSameFp16Raw → Option VecArith
+vecSameFp16To ((q, u), (a, (rm, (opc3, (rn, rd))))) = some (vecSameFp16 q u a opc3 rm rn rd)
+
+unfoldable pub vecSameFp16From : VecArith → Option VecSameFp16Raw
+vecSameFp16From (vecSameFp16 q u a opc3 rm rn rd) = some ((q, u), (a, (rm, (opc3, (rn, rd)))))
+vecSameFp16From _ = none
+
+unfoldable pub vecSameFp16Codec : BitCodec 32 VecArith
+vecSameFp16Codec =
+    guard vecSameFp16IsValid (partialIso vecSameFp16Layout vecSameFp16To vecSameFp16From)
+
+pub vecSameFp16Layout_bijective : Bijective vecSameFp16Layout
+unfolding vecSameFp16Layout
+vecSameFp16Layout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 2 (2 # 2)) (
+            pair_bijective vregCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 2 (0 # 2)) (
+                pair_bijective (bitsCodec_bijective 3) (
+                  ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                    (pair_bijective vregCodec_bijective vregCodec_bijective)))))))))
+
+pub vecSameFp16Codec_bijective : Bijective vecSameFp16Codec
+unfolding vecSameFp16Codec vecSameFp16To vecSameFp16From
+vecSameFp16Codec_bijective = guard_bijective (partialIso_bijective vecSameFp16Layout_bijective tf)
+  where
+    tf : (r : VecSameFp16Raw) (v : VecArith)
+        → (vecSameFp16To r ≡ some v) ↔ (vecSameFp16From v ≡ some r)
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 3: `asimdsame2` (`FEAT_RDM`: `SQRDMLAH` / `SQRDMLSH`)
+-- 0[31] Q[30] 101110[29:24] size[23:22] 0[21] Rm[20:16] 1000[15:12] sub[11] 1[10] Rn[9:5] Rd[4:0]
+abbrev VecSame2RdmRaw : Type 0
+VecSame2RdmRaw = Bool × (Bits 2 × (VReg × (Bool × (VReg × VReg))))
+
+unfoldable pub vecSame2RdmLayout : BitCodec 32 VecSame2RdmRaw
+vecSame2RdmLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 6 (46 # 6)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 1 (0 # 1)) (
+            pair vregCodec (
+              ignoreL (constCodec 4 (8 # 4))
+                (pair boolCodec (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))))
+
+unfoldable pub vecSame2RdmIsValid : VecArith → Bool
+vecSame2RdmIsValid (vecSame2Rdm _ _ size _ _ _) = vecSame2RdmValid size
+vecSame2RdmIsValid _ = false
+
+unfoldable pub vecSame2RdmTo : VecSame2RdmRaw → Option VecArith
+vecSame2RdmTo (q, (size, (rm, (sub, (rn, rd))))) = some (vecSame2Rdm q sub size rm rn rd)
+
+unfoldable pub vecSame2RdmFrom : VecArith → Option VecSame2RdmRaw
+vecSame2RdmFrom (vecSame2Rdm q sub size rm rn rd) = some (q, (size, (rm, (sub, (rn, rd)))))
+vecSame2RdmFrom _ = none
+
+unfoldable pub vecSame2RdmCodec : BitCodec 32 VecArith
+vecSame2RdmCodec =
+    guard vecSame2RdmIsValid (partialIso vecSame2RdmLayout vecSame2RdmTo vecSame2RdmFrom)
+
+pub vecSame2RdmLayout_bijective : Bijective vecSame2RdmLayout
+unfolding vecSame2RdmLayout
+vecSame2RdmLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 6 (46 # 6)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective vregCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 4 (8 # 4)) (
+                pair_bijective boolCodec_bijective (
+                  ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                    (pair_bijective vregCodec_bijective vregCodec_bijective)))))))))
+
+pub vecSame2RdmCodec_bijective : Bijective vecSame2RdmCodec
+unfolding vecSame2RdmCodec vecSame2RdmTo vecSame2RdmFrom
+vecSame2RdmCodec_bijective = guard_bijective (partialIso_bijective vecSame2RdmLayout_bijective tf)
+  where
+    tf : (r : VecSame2RdmRaw) (v : VecArith)
+        → (vecSame2RdmTo r ≡ some v) ↔ (vecSame2RdmFrom v ≡ some r)
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 4: `asimdmisc`
+-- 0[31] Q[30] U[29] 01110[28:24] size[23:22] 10000[21:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev VecMiscRaw : Type 0
+VecMiscRaw = (Bool × Bool) × (Bits 2 × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub vecMiscLayout : BitCodec 32 VecMiscRaw
+vecMiscLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 5 (16 # 5))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub vecMiscIsValid : VecArith → Bool
+vecMiscIsValid (vecMisc q u size opc _ _) = vecMiscValid q u size opc
+vecMiscIsValid _ = false
+
+unfoldable pub vecMiscTo : VecMiscRaw → Option VecArith
+vecMiscTo ((q, u), (size, (opc, (rn, rd)))) = some (vecMisc q u size opc rn rd)
+
+unfoldable pub vecMiscFrom : VecArith → Option VecMiscRaw
+vecMiscFrom (vecMisc q u size opc rn rd) = some ((q, u), (size, (opc, (rn, rd))))
+vecMiscFrom _ = none
+
+unfoldable pub vecMiscCodec : BitCodec 32 VecArith
+vecMiscCodec = guard vecMiscIsValid (partialIso vecMiscLayout vecMiscTo vecMiscFrom)
+
+pub vecMiscLayout_bijective : Bijective vecMiscLayout
+unfolding vecMiscLayout
+vecMiscLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 5 (16 # 5)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub vecMiscCodec_bijective : Bijective vecMiscCodec
+unfolding vecMiscCodec vecMiscTo vecMiscFrom
+vecMiscCodec_bijective = guard_bijective (partialIso_bijective vecMiscLayout_bijective tf)
+  where
+    tf : (r : VecMiscRaw) (v : VecArith) → (vecMiscTo r ≡ some v) ↔ (vecMiscFrom v ≡ some r)
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 5: `asimdmiscfp16`
+-- 0[31] Q[30] U[29] 01110[28:24] a[23] 111100[22:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev VecMiscFp16Raw : Type 0
+VecMiscFp16Raw = (Bool × Bool) × (Bool × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub vecMiscFp16Layout : BitCodec 32 VecMiscFp16Raw
+vecMiscFp16Layout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair boolCodec (
+          ignoreL (constCodec 6 (60 # 6))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub vecMiscFp16IsValid : VecArith → Bool
+vecMiscFp16IsValid (vecMiscFp16 _ u a opc _ _) = vecMiscFp16Valid u a opc
+vecMiscFp16IsValid _ = false
+
+unfoldable pub vecMiscFp16To : VecMiscFp16Raw → Option VecArith
+vecMiscFp16To ((q, u), (a, (opc, (rn, rd)))) = some (vecMiscFp16 q u a opc rn rd)
+
+unfoldable pub vecMiscFp16From : VecArith → Option VecMiscFp16Raw
+vecMiscFp16From (vecMiscFp16 q u a opc rn rd) = some ((q, u), (a, (opc, (rn, rd))))
+vecMiscFp16From _ = none
+
+unfoldable pub vecMiscFp16Codec : BitCodec 32 VecArith
+vecMiscFp16Codec =
+    guard vecMiscFp16IsValid (partialIso vecMiscFp16Layout vecMiscFp16To vecMiscFp16From)
+
+pub vecMiscFp16Layout_bijective : Bijective vecMiscFp16Layout
+unfolding vecMiscFp16Layout
+vecMiscFp16Layout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 6 (60 # 6)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub vecMiscFp16Codec_bijective : Bijective vecMiscFp16Codec
+unfolding vecMiscFp16Codec vecMiscFp16To vecMiscFp16From
+vecMiscFp16Codec_bijective = guard_bijective (partialIso_bijective vecMiscFp16Layout_bijective tf)
+  where
+    tf : (r : VecMiscFp16Raw) (v : VecArith)
+        → (vecMiscFp16To r ≡ some v) ↔ (vecMiscFp16From v ≡ some r)
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 6: `asimdall`
+-- 0[31] Q[30] U[29] 01110[28:24] size[23:22] 11000[21:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev VecAllRaw : Type 0
+VecAllRaw = (Bool × Bool) × (Bits 2 × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub vecAllLayout : BitCodec 32 VecAllRaw
+vecAllLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 5 (24 # 5))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub vecAllIsValid : VecArith → Bool
+vecAllIsValid (vecAll q u size opc _ _) = vecAllValid q u size opc
+vecAllIsValid _ = false
+
+unfoldable pub vecAllTo : VecAllRaw → Option VecArith
+vecAllTo ((q, u), (size, (opc, (rn, rd)))) = some (vecAll q u size opc rn rd)
+
+unfoldable pub vecAllFrom : VecArith → Option VecAllRaw
+vecAllFrom (vecAll q u size opc rn rd) = some ((q, u), (size, (opc, (rn, rd))))
+vecAllFrom _ = none
+
+unfoldable pub vecAllCodec : BitCodec 32 VecArith
+vecAllCodec = guard vecAllIsValid (partialIso vecAllLayout vecAllTo vecAllFrom)
+
+pub vecAllLayout_bijective : Bijective vecAllLayout
+unfolding vecAllLayout
+vecAllLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 5 (24 # 5)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub vecAllCodec_bijective : Bijective vecAllCodec
+unfolding vecAllCodec vecAllTo vecAllFrom
+vecAllCodec_bijective = guard_bijective (partialIso_bijective vecAllLayout_bijective tf)
+  where
+    tf : (r : VecAllRaw) (v : VecArith) → (vecAllTo r ≡ some v) ↔ (vecAllFrom v ≡ some r)
+    tf _ (vecAll _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecSame _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSameFp16 _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecSame2Rdm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMisc _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecMiscFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level dispatch (`decodeVecArith`, `encodeVecArith`)
+-- =============================================================================
+
+-- Compact tag witness proving `w` belongs to one of the 6 AdvSIMD vector core classes in `op0 = 7`.
+abbrev pub VecArithOp7Tag : Bits 32 → Type 0
+VecArithOp7Tag w =
+    ((bitsAt 31 1 w).val ≡ 0)
+    × ((bitsAt 24 1 w).val ≡ 0)
+    × ((((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 10 1 w).val ≡ 1))
+        ⊎ (((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 10 2 w).val ≡ 2) × ((bitsAt 17 4 w).val ≡ 0))
+        ⊎ (((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 10 2 w).val ≡ 2) × ((bitsAt 17 4 w).val ≡ 8))
+        ⊎ (((bitsAt 21 1 w).val ≡ 1)
+            × ((bitsAt 10 2 w).val ≡ 2)
+            × ((bitsAt 17 4 w).val ≡ 12)
+            × ((bitsAt 22 1 w).val ≡ 1))
+        ⊎ (((bitsAt 21 1 w).val ≡ 0) × ((bitsAt 10 1 w).val ≡ 1) × ((bitsAt 15 1 w).val ≡ 1))
+        ⊎ (((bitsAt 21 1 w).val ≡ 0)
+            × ((bitsAt 10 1 w).val ≡ 1)
+            × ((bitsAt 22 1 w).val ≡ 1)
+            × ((bitsAt 14 1 w).val ≡ 0)))
+
+unfoldable pub decodeVecArithRaw : Bits 32 → Option VecArith
+decodeVecArithRaw w =
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    cond (nat_eqb b21 1)
+      (cond (nat_eqb b10 1) (vecSameCodec.dec w) (
+        cond (nat_eqb b20_17 0) (vecMiscCodec.dec w)
+          (cond (nat_eqb b20_17 8) (vecAllCodec.dec w) (vecMiscFp16Codec.dec w))))
+      (cond (nat_eqb b15 1) (vecSame2RdmCodec.dec w) (vecSameFp16Codec.dec w))
+
+unfoldable pub encodeVecArithRaw : VecArith → Option (Bits 32)
+encodeVecArithRaw (vecSame q u sz opc rm rn rd) = vecSameCodec.enc (vecSame q u sz opc rm rn rd)
+encodeVecArithRaw (vecSameFp16 q u a opc3 rm rn rd) =
+    vecSameFp16Codec.enc (vecSameFp16 q u a opc3 rm rn rd)
+encodeVecArithRaw (vecSame2Rdm q sub sz rm rn rd) =
+    vecSame2RdmCodec.enc (vecSame2Rdm q sub sz rm rn rd)
+encodeVecArithRaw (vecMisc q u sz opc rn rd) = vecMiscCodec.enc (vecMisc q u sz opc rn rd)
+encodeVecArithRaw (vecMiscFp16 q u a opc rn rd) = vecMiscFp16Codec.enc (vecMiscFp16 q u a opc rn rd)
+encodeVecArithRaw (vecAll q u sz opc rn rd) = vecAllCodec.enc (vecAll q u sz opc rn rd)
+
+unfoldable pub decodeVecArith : DecodeConfig → Bits 32 → Option VecArith
+decodeVecArith cfg w = elim (decodeVecArithRaw w) [
+  | none ↦ none
+  | some v ↦ cond (vecArithEnabled cfg v) (some v) none
+]
+
+unfoldable pub encodeVecArith : DecodeConfig → VecArith → Option (Bits 32)
+encodeVecArith cfg v = cond (vecArithEnabled cfg v) (encodeVecArithRaw v) none
+
+-- =============================================================================
+-- Zero-axiom bijection and feature-monotonicity proofs
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {lo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) lo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {lo = lo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) lo).dec w
+        → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) lo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let ds = pair_dec_some {hi = constCodec m tag} {lo = lo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ c. cond c (some tt) none ≡ some p.0 → eqb s tag ≡ c → s ≡ tag} (eqb s tag)
+            (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) ds.0 refl in
+        let eqb_p : p.1 ≡ b = cc h' in (htag, rw (← eqb_p) ds.1))
+      h refl
+
+-- Bit-slice extraction helpers for tag lemmas.
+b31_from_hi1 : {w : Bits 32} → splitHi 1 31 w ≡ 0 # 1 → (bitsAt 31 1 w).val ≡ 0
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+b31_from_hi1 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right w.val 31 ≡ 0 = cc h in
+    let hsh : shift_right w.val 31 ≡ w.val / 2147483648 = shift_right-div w.val 31 in
+    rw hsh (grind (h0, hsh, hw))
+
+tag28_24_14 : {w : Bits 32}
+    → ofNat 5 (shift_right (splitLo 1 31 w).val 24) ≡ 14 # 5
+    → ((bitsAt 25 4 w).val ≡ 7) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag28_24_14 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 24 % 32 ≡ 14 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 24 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+tag29_24_46 : {w : Bits 32}
+    → ofNat 6 (shift_right (splitLo 1 31 w).val 24) ≡ 46 # 6
+    → ((bitsAt 25 4 w).val ≡ 7) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag29_24_46 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 24 % 64 ≡ 46 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 24 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b21_from_lo22 : {k : ℕ} {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))) ≡ ofNat 1 k
+    → (bitsAt 21 1 w).val ≡ k % 2
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_from_lo22 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 21 ≡ k % 2 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+b21_from_rdm : {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 6 24 (splitLo 1 30 (splitLo 1 31 w)))) ≡ 0 # 1
+    → (bitsAt 21 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_rdm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 1073741824 % 16777216 % 4194304) 21 ≡ 0 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 1073741824 % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+b10_from_same : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 5 11 (
+          splitLo 5 16
+            (splitLo 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_same {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 2048) 10
+        ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 2048)
+        10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b22_21_from_sameFp16 : {w : Bits 32}
+    → splitHi 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))) ≡ 2 # 2
+    → ((bitsAt 22 1 w).val ≡ 1) × ((bitsAt 21 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b22_21_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 8388608) 21 ≡ 2 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 8388608) 21 in
+    let s2 = shift_right-div w.val 22 in
+    let s3 = shift_right-div w.val 21 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b15_14_from_sameFp16 : {w : Bits 32}
+    → splitHi 2 14
+        (splitLo 5 16 (splitLo 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 0 # 2
+    → ((bitsAt 15 1 w).val ≡ 0) × ((bitsAt 14 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_14_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 2097152 % 65536) 14
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 2097152 % 65536) 14 in
+    let s2 = shift_right-div w.val 15 in
+    let s3 = shift_right-div w.val 14 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b10_from_sameFp16 : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 3 11 (
+          splitLo 2 14 (
+            splitLo 5 16
+              (splitLo 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 2097152 % 65536 % 16384 % 2048) 10
+        ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 2097152 % 65536 % 16384 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b15_from_rdm : {w : Bits 32}
+    → splitHi 4 12
+        (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 6 24 (splitLo 1 30 (splitLo 1 31 w))))))
+      ≡ 8 # 4
+    → (bitsAt 15 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_from_rdm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536) 12
+        ≡ 8 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536) 12 in
+    let s2 = shift_right-div w.val 15 in rw s2 (grind (h0, s1, hw))
+
+b10_from_rdm : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 1 11 (
+          splitLo 4 12 (
+            splitLo 5 16
+              (splitLo 1 21 (splitLo 2 22 (splitLo 6 24 (splitLo 1 30 (splitLo 1 31 w))))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_rdm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536 % 4096 % 2048) 10
+        ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536 % 4096 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b21_17_from_miscAll : {k : ℕ} {w : Bits 32}
+    → splitHi 5 17 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))) ≡ ofNat 5 k
+    → ((bitsAt 21 1 w).val ≡ k % 32 / 16) × ((bitsAt 17 4 w).val ≡ k % 16)
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_17_from_miscAll {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 17 ≡ k % 32 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 17 in
+    let s2 = shift_right-div w.val 21 in
+    let s3 = shift_right-div w.val 17 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b11_10_from_miscAll : {w : Bits 32}
+    → splitHi 2 10
+        (splitLo 5 12 (splitLo 5 17 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 2 # 2
+    → ((bitsAt 11 1 w).val ≡ 1) × ((bitsAt 10 2 w).val ≡ 2) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_miscAll {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 131072 % 4096) 10
+        ≡ 2 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 131072 % 4096) 10 in
+    let s2 = shift_right-div w.val 11 in
+    let s3 = shift_right-div w.val 10 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b22_17_from_miscFp16 : {w : Bits 32}
+    → splitHi 6 17 (splitLo 1 23 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))) ≡ 60 # 6
+    → ((bitsAt 22 1 w).val ≡ 1) × ((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 17 4 w).val ≡ 12)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b22_17_from_miscFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 8388608) 17 ≡ 60 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 8388608) 17 in
+    let s2 = shift_right-div w.val 22 in
+    let s3 = shift_right-div w.val 21 in
+    let s4 = shift_right-div w.val 17 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)))
+
+b11_10_from_miscFp16 : {w : Bits 32}
+    → splitHi 2 10
+        (splitLo 5 12 (splitLo 6 17 (splitLo 1 23 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 2 # 2
+    → ((bitsAt 10 2 w).val ≡ 2) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_miscFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 131072 % 4096) 10
+        ≡ 2 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 8388608 % 131072 % 4096) 10 in
+    let s2 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s2 (grind (h0, s1, hw)))
+
+-- Per-class tag lemmas proving top-level `op0 = 7`, `VecArithOp7Tag w`, and internal dispatch.
+vecSame_tag : {w : Bits 32} {v : VecArith}
+    → vecSameCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 1)
+unfolding vecSameCodec vecSameLayout ◌#◌
+vecSame_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecSameLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24_14 (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = ignoreL_const_dec d6.1 in
+    let hb21 = b21_from_lo22 {k = 1} d4.0 in
+    let hb10 = b10_from_same d7.0 in (tHi.0, (hb31, tHi.1, inl (hb21, hb10)), hb21, hb10)
+
+vecSameFp16_tag : {w : Bits 32} {v : VecArith}
+    → vecSameFp16Codec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 15 1 w).val ≡ 0)
+unfolding vecSameFp16Codec vecSameFp16Layout ◌#◌
+vecSameFp16_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecSameFp16Layout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24_14 (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = ignoreL_const_dec d7.1 in
+    let t22 = b22_21_from_sameFp16 d4.0 in
+    let t15 = b15_14_from_sameFp16 d6.0 in
+    let hb10 = b10_from_sameFp16 d8.0 in
+    (tHi.0, (hb31, tHi.1, inr (inr (inr (inr (inr (t22.1, hb10, t22.0, t15.1)))))), t22.1, t15.0)
+
+vecSame2Rdm_tag : {w : Bits 32} {v : VecArith}
+    → vecSame2RdmCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 15 1 w).val ≡ 1)
+unfolding vecSame2RdmCodec vecSame2RdmLayout ◌#◌
+vecSame2Rdm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecSame2RdmLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag29_24_46 (pair_ignoreL_const_tag {hi = 1} {mid = 6} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = ignoreL_const_dec d7.1 in
+    let hb21 = b21_from_rdm d4.0 in
+    let hb15 = b15_from_rdm d6.0 in
+    let hb10 = b10_from_rdm d8.0 in
+    (tHi.0, (hb31, tHi.1, inr (inr (inr (inr (inl (hb21, hb10, hb15)))))), hb21, hb15)
+
+vecMisc_tag : {w : Bits 32} {v : VecArith}
+    → vecMiscCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 0)
+unfolding vecMiscCodec vecMiscLayout ◌#◌
+vecMisc_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecMiscLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24_14 (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t21 = b21_17_from_miscAll {k = 16} d4.0 in
+    let t10 = b11_10_from_miscAll d6.0 in
+    (tHi.0, (hb31, tHi.1, inr (inl (t21.0, t10.1, t21.1))), t21.0, t10.2, t21.1)
+
+vecMiscFp16_tag : {w : Bits 32} {v : VecArith}
+    → vecMiscFp16Codec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 12)
+unfolding vecMiscFp16Codec vecMiscFp16Layout ◌#◌
+vecMiscFp16_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecMiscFp16Layout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24_14 (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t22 = b22_17_from_miscFp16 d4.0 in
+    let t10 = b11_10_from_miscFp16 d6.0 in
+    (tHi.0, (hb31, tHi.1, inr (inr (inr (inl (t22.1, t10.0, t22.2, t22.0))))), t22.1, t10.1, t22.2)
+
+vecAll_tag : {w : Bits 32} {v : VecArith}
+    → vecAllCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecArithOp7Tag w
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 8)
+unfolding vecAllCodec vecAllLayout ◌#◌
+vecAll_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecAllLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24_14 (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t21 = b21_17_from_miscAll {k = 24} d4.0 in
+    let t10 = b11_10_from_miscAll d6.0 in
+    (tHi.0, (hb31, tHi.1, inr (inr (inl (t21.0, t10.1, t21.1)))), t21.0, t10.2, t21.1)
+
+-- Raw forward bijection lifts.
+liftSame : {w : Bits 32} (v : VecArith) → vecSameCodec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecSameCodec guard vecSameIsValid encodeVecArithRaw
+liftSame (vecSame _ _ _ _ _ _ _) h = h
+liftSame _ h = absurd (cc h)
+
+liftSameFp16 :
+    {w : Bits 32} (v : VecArith) → vecSameFp16Codec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecSameFp16Codec guard vecSameFp16IsValid encodeVecArithRaw
+liftSameFp16 (vecSameFp16 _ _ _ _ _ _ _) h = h
+liftSameFp16 _ h = absurd (cc h)
+
+liftSame2Rdm :
+    {w : Bits 32} (v : VecArith) → vecSame2RdmCodec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecSame2RdmCodec guard vecSame2RdmIsValid encodeVecArithRaw
+liftSame2Rdm (vecSame2Rdm _ _ _ _ _ _) h = h
+liftSame2Rdm _ h = absurd (cc h)
+
+liftMisc : {w : Bits 32} (v : VecArith) → vecMiscCodec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecMiscCodec guard vecMiscIsValid encodeVecArithRaw
+liftMisc (vecMisc _ _ _ _ _ _) h = h
+liftMisc _ h = absurd (cc h)
+
+liftMiscFp16 :
+    {w : Bits 32} (v : VecArith) → vecMiscFp16Codec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecMiscFp16Codec guard vecMiscFp16IsValid encodeVecArithRaw
+liftMiscFp16 (vecMiscFp16 _ _ _ _ _ _) h = h
+liftMiscFp16 _ h = absurd (cc h)
+
+liftAll : {w : Bits 32} (v : VecArith) → vecAllCodec.enc v ≡ some w → encodeVecArithRaw v ≡ some w
+unfolding vecAllCodec guard vecAllIsValid encodeVecArithRaw
+liftAll (vecAll _ _ _ _ _ _) h = h
+liftAll _ h = absurd (cc h)
+
+pub decodeVecArithRaw_encodes :
+    (w : Bits 32) (v : VecArith) → decodeVecArithRaw w ≡ some v → encodeVecArithRaw v ≡ some w
+unfolding decodeVecArithRaw
+decodeVecArithRaw_encodes w v h0 =
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    let finish : (c : BitCodec 32 VecArith)
+        → Bijective c
+        → c.dec w ≡ some v
+        → ((x : VecArith) → c.enc x ≡ some w → encodeVecArithRaw x ≡ some w)
+        → encodeVecArithRaw v ≡ some w =
+      λ c bij hd lift. lift v ((bij w v).0 hd) in
+    by_cases
+      {P = λ c21.
+        cond c21
+            (cond (nat_eqb b10 1) (vecSameCodec.dec w) (
+              cond (nat_eqb b20_17 0) (vecMiscCodec.dec w)
+                (cond (nat_eqb b20_17 8) (vecAllCodec.dec w) (vecMiscFp16Codec.dec w))))
+            (cond (nat_eqb b15 1) (vecSame2RdmCodec.dec w) (vecSameFp16Codec.dec w))
+          ≡ some v
+        → encodeVecArithRaw v ≡ some w}
+      (nat_eqb b21 1)
+      (λ _ h1.
+        by_cases
+          {P = λ c10.
+            cond c10 (vecSameCodec.dec w) (
+                cond (nat_eqb b20_17 0) (vecMiscCodec.dec w)
+                  (cond (nat_eqb b20_17 8) (vecAllCodec.dec w) (vecMiscFp16Codec.dec w)))
+              ≡ some v
+            → encodeVecArithRaw v ≡ some w}
+          (nat_eqb b10 1) (λ _ hd. finish vecSameCodec vecSameCodec_bijective hd liftSame)
+          (λ _ h2.
+            by_cases
+              {P = λ c0.
+                cond c0 (vecMiscCodec.dec w)
+                    (cond (nat_eqb b20_17 8) (vecAllCodec.dec w) (vecMiscFp16Codec.dec w))
+                  ≡ some v
+                → encodeVecArithRaw v ≡ some w}
+              (nat_eqb b20_17 0) (λ _ hd. finish vecMiscCodec vecMiscCodec_bijective hd liftMisc)
+              (λ _ h3.
+                by_cases
+                  {P = λ c8.
+                    cond c8 (vecAllCodec.dec w) (vecMiscFp16Codec.dec w) ≡ some v
+                    → encodeVecArithRaw v ≡ some w}
+                  (nat_eqb b20_17 8) (λ _ hd. finish vecAllCodec vecAllCodec_bijective hd liftAll)
+                  (λ _ hd. finish vecMiscFp16Codec vecMiscFp16Codec_bijective hd liftMiscFp16) h3)
+              h2)
+          h1)
+      (λ _ h1.
+        by_cases
+          {P = λ c15.
+            cond c15 (vecSame2RdmCodec.dec w) (vecSameFp16Codec.dec w) ≡ some v
+            → encodeVecArithRaw v ≡ some w}
+          (nat_eqb b15 1)
+          (λ _ hd. finish vecSame2RdmCodec vecSame2RdmCodec_bijective hd liftSame2Rdm)
+          (λ _ hd. finish vecSameFp16Codec vecSameFp16Codec_bijective hd liftSameFp16) h1)
+      h0
+
+pub encodeVecArithRaw_decodes : (v : VecArith) (w : Bits 32)
+    → encodeVecArithRaw v ≡ some w
+    → (decodeVecArithRaw w ≡ some v) × ((bitsAt 25 4 w).val ≡ 7) × VecArithOp7Tag w
+unfolding decodeVecArithRaw encodeVecArithRaw
+encodeVecArithRaw_decodes (vecSame q u sz opc rm rn rd) w h =
+    let hd = (vecSameCodec_bijective w (vecSame q u sz opc rm rn rd)).1 h in
+    let t = vecSame_tag hd in (rw (t.2, t.3, hd) refl, t.0, t.1)
+encodeVecArithRaw_decodes (vecSameFp16 q u a opc3 rm rn rd) w h =
+    let hd = (vecSameFp16Codec_bijective w (vecSameFp16 q u a opc3 rm rn rd)).1 h in
+    let t = vecSameFp16_tag hd in (rw (t.2, t.3, hd) refl, t.0, t.1)
+encodeVecArithRaw_decodes (vecSame2Rdm q sub sz rm rn rd) w h =
+    let hd = (vecSame2RdmCodec_bijective w (vecSame2Rdm q sub sz rm rn rd)).1 h in
+    let t = vecSame2Rdm_tag hd in (rw (t.2, t.3, hd) refl, t.0, t.1)
+encodeVecArithRaw_decodes (vecMisc q u sz opc rn rd) w h =
+    let hd = (vecMiscCodec_bijective w (vecMisc q u sz opc rn rd)).1 h in
+    let t = vecMisc_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeVecArithRaw_decodes (vecMiscFp16 q u a opc rn rd) w h =
+    let hd = (vecMiscFp16Codec_bijective w (vecMiscFp16 q u a opc rn rd)).1 h in
+    let t = vecMiscFp16_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeVecArithRaw_decodes (vecAll q u sz opc rn rd) w h =
+    let hd = (vecAllCodec_bijective w (vecAll q u sz opc rn rd)).1 h in
+    let t = vecAll_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+
+-- Feature-gated group-level theorems exported to `AArch64.Proofs.Encode`.
+pub decodeVecArith_encodes : (cfg : DecodeConfig) (w : Bits 32) (v : VecArith)
+    → decodeVecArith cfg w ≡ some v
+    → encodeVecArith cfg v ≡ some w
+unfolding decodeVecArith encodeVecArith
+decodeVecArith_encodes cfg w v h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (vecArithEnabled cfg x) (some x) none ] ≡ some v
+        → o ≡ decodeVecArithRaw w
+        → cond (vecArithEnabled cfg v) (encodeVecArithRaw v) none ≡ some w}
+      (decodeVecArithRaw w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases
+          {P = λ b.
+            cond b (some x) none ≡ some v
+            → vecArithEnabled cfg x ≡ b
+            → cond (vecArithEnabled cfg v) (encodeVecArithRaw v) none ≡ some w}
+          (vecArithEnabled cfg x)
+          (λ _ hv hen.
+            let eq : x ≡ v = cc hv in
+            let henV : vecArithEnabled cfg v ≡ true = rw (← eq) hen in
+            let hraw : decodeVecArithRaw w ≡ some v = rw (← eq) (sym heq) in
+            rw henV (decodeVecArithRaw_encodes w v hraw))
+          (λ _ hv _. absurd (cc hv)) h' refl)
+      h refl
+
+pub encodeVecArith_decodes : (cfg : DecodeConfig) (v : VecArith) (w : Bits 32)
+    → encodeVecArith cfg v ≡ some w
+    → (decodeVecArith cfg w ≡ some v) × ((bitsAt 25 4 w).val ≡ 7) × VecArithOp7Tag w
+unfolding decodeVecArith encodeVecArith
+encodeVecArith_decodes cfg v w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeVecArithRaw v) none ≡ some w
+        → vecArithEnabled cfg v ≡ b
+        → (elim (decodeVecArithRaw w) [
+          | none ↦ none
+          | some x ↦ cond (vecArithEnabled cfg x) (some x) none
+        ]
+            ≡ some v)
+          × ((bitsAt 25 4 w).val ≡ 7)
+          × VecArithOp7Tag w}
+      (vecArithEnabled cfg v)
+      (λ _ hraw hen.
+        let res = encodeVecArithRaw_decodes v w hraw in (rw (res.0, hen) refl, res.1, res.2))
+      (λ _ hraw _. absurd (cc hraw)) h refl
+
+vecArithEnabled_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (v : VecArith) → vecArithEnabled c₁ v ≡ true
+    → vecArithEnabled c₂ v ≡ true
+unfolding vecArithEnabled DecodeConfig-has
+vecArithEnabled_extends ext (vecSame _ _ _ _ _ _ _) h = ext featAdvSimd h
+vecArithEnabled_extends {c₁} {c₂} ext (vecSameFp16 _ _ _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hF : c₁.fp16 ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl
+vecArithEnabled_extends {c₁} {c₂} ext (vecSame2Rdm _ _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hR : c₁.rdm ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hR2 : c₂.rdm ≡ true = ext featRdm hR in rw (hA2, hR2) refl
+vecArithEnabled_extends ext (vecMisc _ _ _ _ _ _) h = ext featAdvSimd h
+vecArithEnabled_extends {c₁} {c₂} ext (vecMiscFp16 _ _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hF : c₁.fp16 ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl
+vecArithEnabled_extends {c₁} {c₂} ext (vecAll _ u _ opc _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) c₁.advsimd ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) c₂.advsimd ≡ true}
+      (not u && (nat_eqb opc.val 12 || nat_eqb opc.val 15))
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'. ext featAdvSimd h') h
+
+pub encodeVecArith_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (v : VecArith) (w : Bits 32) → encodeVecArith c₁ v ≡ some w
+    → encodeVecArith c₂ v ≡ some w
+unfolding encodeVecArith
+encodeVecArith_extends {c₁} {c₂} ext v w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeVecArithRaw v) none ≡ some w
+        → vecArithEnabled c₁ v ≡ b
+        → cond (vecArithEnabled c₂ v) (encodeVecArithRaw v) none ≡ some w}
+      (vecArithEnabled c₁ v)
+      (λ _ hraw hen1. let hen2 = vecArithEnabled_extends ext v hen1 in rw hen2 hraw)
+      (λ _ hraw _. absurd (cc hraw)) h refl
