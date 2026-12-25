@@ -1,0 +1,398 @@
+-- The way back to user code on AArch64: syscall results go to `x0` (paired with `UserStep.svc`'s
+-- zeroed `x0` Dependency View), restart hooks preserve `orig_x0` and rewind `pc -= 4`, and x86's
+-- 896-bit `clobberOnReturn` and `hasTiles` are dropped.
+-- Also carries core pure signal-queue helpers shared by `Seccomp`, `Marshal`, `WorldActions`, and
+-- `Kernel` until Spec #22 adds full `Linux.Signal.{Pending,Frame,Calls}`.
+
+from AArch64.Base.Bits use
+    Bits, bit, eqb as bits_eqb, ofNat64, setBit, sub as bits_sub, ~~~◌, ◌#◌, ◌&&&◌
+from AArch64.Base.List use contains, filterBool, find?
+from AArch64.Base.Table use get as tableGet, set as tableSet
+from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x8
+from AArch64.State.Regs use UserRegs
+from AArch64User.Abi.Elf use optAll, optFilter, optIsNone
+from AArch64User.Abi.Errno use
+    ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
+from AArch64User.Abi.Signal use
+    SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGILL, SIGKILL, SIGQUIT, SIGRTMIN, SIGSEGV, SIGSTOP,
+    SIGSYS, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGWINCH, SIGXCPU, SIGXFSZ, SIG_DFL,
+    SIG_IGN, SI_USER, Signo, validSigno
+from AArch64User.Abi.Sysno use among as sysno_among, number as sysno_number
+from AArch64User.Abi.Sysno.Sysno use
+    clock_nanosleep, futex, kill, nanosleep, restart_syscall, rt_sigprocmask, rt_sigqueueinfo
+from AArch64User.Linux.Exit use exitGroup, exitThread
+from AArch64User.Linux.Interface use ExitStatus, SigInfo, SigInfo-discrete, TimerState
+from AArch64User.Linux.Interface.Chance use signalUnnoticed
+from AArch64User.Linux.Monad use
+    M, callNumber, chance, errnoOf, modifyState, syscallArgs, unmodelled
+from AArch64User.Linux.State use
+    KernelTask, Restart, State, ThreadGroup-dying, processes, setGroupExit, task, updateTask
+from AArch64User.Machine.AddressSpace use optIsSome, optOr
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use eqb as nat_eqb, leb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], any, flat_map, foldr, map, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, none, some
+
+-- ## Core signal-set & disposition helpers (shared seam for Spec #22 `Linux.Signal.Pending`)
+
+-- Signal `n` is bit `n - 1` of a 64-bit mask.
+unfoldable pub sigset : (signos : List Signo) → U64
+sigset signos = foldr (λ s acc. setBit acc (s - 1) true) (0 # 64) signos
+
+unfoldable pub sigismember : (set : U64) (signo : Signo) → Bool
+sigismember set signo = bit set (signo - 1)
+
+unfoldable pub unblockable : List Signo
+unblockable = [ SIGKILL, SIGSTOP ]
+
+unfoldable pub blockable : (set : U64) → U64
+blockable set = set &&& ~~~ sigset unblockable
+
+unfoldable pub stopSignals : List Signo
+stopSignals = [ SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU ]
+
+pub data Disposition : Type 0 where
+  ignore : Disposition
+  stop : Disposition
+  kill : Disposition
+  handle : Disposition
+
+instance abbrev pub Disposition-discrete : Discrete Disposition
+Disposition-discrete = hlevel
+
+unfoldable pub Disposition-eqb : Disposition → Disposition → Bool
+Disposition-eqb Disposition.ignore Disposition.ignore = true
+Disposition-eqb Disposition.stop Disposition.stop = true
+Disposition-eqb Disposition.kill Disposition.kill = true
+Disposition-eqb Disposition.handle Disposition.handle = true
+Disposition-eqb _ _ = false
+
+unfoldable pub State-disposition : (x : State) (signo : Signo) → Disposition
+State-disposition x signo =
+    let handler = (tableGet x.actions signo).handler in
+    cond (bits_eqb handler SIG_IGN) Disposition.ignore (
+      cond (not (bits_eqb handler SIG_DFL)) Disposition.handle (
+        cond (contains ⦃d = ℕ_discrete⦄ [ SIGCHLD, SIGCONT, SIGURG, SIGWINCH ] signo)
+          Disposition.ignore
+          (cond (contains ⦃d = ℕ_discrete⦄ stopSignals signo) Disposition.stop Disposition.kill)))
+
+unfoldable pub State-effectiveDisposition : (x : State) (signo : Signo) → Disposition
+State-effectiveDisposition x signo =
+    let spared =
+      x.unkillable
+      && not (Disposition-eqb (State-disposition x signo) Disposition.handle)
+      && not (contains ⦃d = ℕ_discrete⦄ unblockable signo) in
+    cond spared Disposition.ignore (State-disposition x signo)
+
+unfoldable pub setHandler : (signo : Signo) (handler : U64) (x : State) → State
+setHandler signo handler x = record x {
+  actions =
+      tableSet ⦃d = ℕ_discrete⦄ x.actions signo
+        (record (tableGet x.actions signo) { handler = handler });
+}
+
+unfoldable pub KernelTask-setBlocked : (t : KernelTask) (set : U64) → KernelTask
+KernelTask-setBlocked t set = record t {
+  blocked = blockable set;
+  sigpending = t.sigpending || not (bits_eqb (blockable set) t.blocked);
+}
+
+unfoldable pub State-hasTid : (x : State) (id : U64) → Bool
+State-hasTid x id = any x.tasks λ t. bits_eqb t.tid id
+
+unfoldable pub State-forking : (x : State) → Bool
+State-forking x =
+    any (processes x) λ y. State-hasTid x y.madeBy && any y.unborn λ p. bits_eqb p y.pid
+
+unfoldable pub isFor : (id : U64) (g : SigInfo) → Bool
+isFor id g = g.processDirected || bits_eqb g.target id
+
+unfoldable pub sameQueue : (g other : SigInfo) → Bool
+sameQueue g other = beq g.processDirected other.processDirected && isFor g.target other
+
+unfoldable pub KernelTask-accepts : (t : KernelTask) (g : SigInfo) → Bool
+KernelTask-accepts t g = isFor t.tid g && not (sigismember t.blocked g.signo)
+
+unfoldable pub isQueueable : (g : SigInfo) → Bool
+isQueueable g = leb SIGRTMIN g.signo && optIsSome g.code
+
+unfoldable pub State-keepsSignal : (x : State) (g : SigInfo) → Bool
+State-keepsSignal x g =
+    let named = find? (λ t. bits_eqb t.tid g.target) x.tasks in
+    let repeats = any x.pending λ other. sameQueue g other && nat_eqb other.signo g.signo in
+    validSigno g.signo
+    && (g.processDirected || optIsSome named)
+    && (not (Disposition-eqb (State-effectiveDisposition x g.signo) Disposition.ignore)
+        || optAll (λ t. sigismember t.blocked g.signo) named)
+    && (isQueueable g || not repeats)
+
+unfoldable pub State-unblocked : (x : State) (i : ℕ) → U64
+State-unblocked x i = ~~~ (task x i).blocked
+
+unfoldable pub optSigInfoEqb : Option SigInfo → Option SigInfo → Bool
+optSigInfoEqb none none = true
+optSigInfoEqb (some a) (some b) = AArch64.Base.Table.isYes (SigInfo-discrete a b)
+optSigInfoEqb _ _ = false
+
+unfoldable pub State-hides : (x : State) (t : KernelTask) (g : SigInfo) → Bool
+State-hides x t g =
+    optSigInfoEqb x.picked (some g)
+    && not (bits_eqb t.tid g.target)
+    && t.settled
+    && not (contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken t.thread)
+
+unfoldable pub State-recipients : (x : State) (g : SigInfo) → List ℕ
+State-recipients x g =
+    map (λ t. t.thread)
+      (filterBool (λ t. KernelTask-accepts t g && not (State-hides x t g)) x.tasks)
+
+-- The thread has cause to look: it is to end or stop, was marked, or sees a signal that it does not
+-- block.
+unfoldable pub State-signalPending : (x : State) (i : ℕ) → Bool
+State-signalPending x i =
+    let t = task x i in
+    ThreadGroup-dying x.group
+    || x.stopped
+    || t.sigpending
+    || any x.pending
+        λ g. isFor t.tid g && sigismember (State-unblocked x i) g.signo && not (State-hides x t g)
+
+unfoldable pub setSigpending : (i : ℕ) → State → State
+setSigpending i = updateTask i λ t. record t { sigpending = true }
+
+unfoldable pub unpick : (x : State) → State
+unpick x = record x { picked = none }
+
+unfoldable pub changeMask : (i : ℕ) (f : KernelTask → KernelTask) (x : State) → State
+changeMask i f x = unpick (updateTask i f x)
+
+unfoldable pub queueSignal : (g : SigInfo) (x : State) → State
+queueSignal g x =
+    let same : SigInfo → Bool = λ other.
+      isQueueable g
+      && State-keepsSignal x g
+      && optIsNone other.code
+      && sameQueue g other
+      && nat_eqb other.signo g.signo in
+    cond (any x.pending same)
+      (record x { pending = map (λ other. cond (same other) g other) x.pending })
+      (cond (State-keepsSignal x g) (record x { pending = x.pending ++ [ g ] }) x)
+
+unfoldable pub setTimer : (timer : Bits 32) (state : TimerState) (x : State) → State
+setTimer timer state x = record x {
+  timers = tableSet ⦃d = AArch64.Base.Bits.discrete⦄ x.timers timer state;
+}
+
+unfoldable pub dumpsCore : (signo : Signo) → Bool
+dumpsCore signo =
+    contains ⦃d = ℕ_discrete⦄
+      [ SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGXCPU, SIGXFSZ, SIGSYS ] signo
+
+unfoldable pub forceInfo :
+    (i : ℕ) (signo : Signo) (code : Bits 32) (detail : Bits 256) (more : Option (Bits 32 × Bits 32))
+    (x : State)
+    → State
+forceInfo i signo code detail more x =
+    let t = task x i in
+    let g : SigInfo = record {
+      target = t.tid;
+      processDirected = false;
+      signo = signo;
+      code = some code;
+      fields = detail;
+      queued = more;
+    } in
+    let bared = record x { unkillable = false } in
+    cond
+      (sigismember t.blocked signo
+        || Disposition-eqb (State-disposition x signo) Disposition.ignore)
+      (queueSignal g (
+        updateTask i (λ tk. KernelTask-setBlocked tk (t.blocked &&& ~~~ sigset [ signo ]))
+          (setHandler signo SIG_DFL bared)))
+      (queueSignal g
+        (cond (Disposition-eqb (State-disposition x signo) Disposition.handle) x bared))
+
+unfoldable pub forceSignal :
+    (i : ℕ) (signo : Signo) (code : Bits 32) (detail : Bits 256) → State → State
+forceSignal i signo code detail = forceInfo i signo code detail none
+
+unfoldable pub State-isFatal : (x : State) (g : SigInfo) → Bool
+State-isFatal x g =
+    State-keepsSignal x (record g { code = optOr g.code (some SI_USER) })
+    && Disposition-eqb (State-disposition x g.signo) Disposition.kill
+    && any x.tasks λ t. KernelTask-accepts t g
+
+unfoldable pub flushSignals : (signos : List Signo) (x : State) → State
+flushSignals signos x =
+    let gone = flat_map (λ signo. filterBool (λ g. nat_eqb g.signo signo) x.pending) signos in
+    record x {
+      pending = filterBool (λ g. not (contains ⦃d = ℕ_discrete⦄ signos g.signo)) x.pending;
+      spuriouslyWoken = flat_map (State-recipients x) gone ++ x.spuriouslyWoken;
+    }
+
+unfoldable pub endStop : (x : State) → State
+endStop x = record x {
+  halting = [];
+  stopped = false;
+  spuriouslyWoken = cond x.stopped (map (λ t. t.thread) x.tasks) x.spuriouslyWoken;
+}
+
+unfoldable pub postExternal : (g : SigInfo) (atOnce : Bool) (x : State) → State
+postExternal g atOnce x =
+    let resumes = cond (contains ⦃d = ℕ_discrete⦄ stopSignals g.signo) [ SIGCONT ] [] in
+    let cancelled = cond (nat_eqb g.signo SIGCONT) stopSignals resumes in
+    let hasTarget = g.processDirected || State-hasTid x g.target in
+    let found = hasTarget || (atOnce && any x.lastMasks λ y. bits_eqb y.0 g.target) in
+    let cleared =
+      flushSignals (filterBool (λ _. found) cancelled)
+        (cond (nat_eqb g.signo SIGCONT && found) (endStop x) x) in
+    cond (State-isFatal x g && (atOnce || nat_eqb g.signo SIGKILL))
+      (setGroupExit (ExitStatus.killed g.signo) (queueSignal g x)) (queueSignal g cleared)
+
+unfoldable pub State-nextSignal : (x : State) (i : ℕ) (mask : U64) → Option SigInfo
+State-nextSignal x i mask =
+    let t = task x i in
+    find? (λ g. isFor t.tid g && sigismember mask g.signo && not (State-hides x t g)) x.pending
+
+unfoldable pub dequeueSignal : (i : ℕ) (mask : U64) (x : State) → State
+dequeueSignal i mask x = elim (State-nextSignal x i mask) [
+  | none ↦ x
+  | some g ↦ record x {
+    pending =
+        AArch64User.Linux.State.eraseFirst (λ h. AArch64.Base.Table.isYes (SigInfo-discrete g h))
+          x.pending;
+    picked = optFilter (λ p. not (AArch64.Base.Table.isYes (SigInfo-discrete g p))) x.picked;
+  }
+]
+
+-- Raise a signal from a world syscall reply (e.g. `SIGPIPE` / `SIGXFSZ` on `write`/`writev`).
+unfoldable pub raiseOnSelf : (i : ℕ) (target : Option U64) (signo : Signo) → M (Unit {0})
+raiseOnSelf i target signo = get >>= λ x.
+    let pid = optGetOr target (task x i).tid in
+    let g : SigInfo = record {
+      target = pid;
+      processDirected = optIsSome target;
+      signo = signo;
+      code = some SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    modifyState (postExternal g false)
+
+-- ## Return to user code (zero x86 896-bit `clobberOnReturn`, zero `hasTiles`)
+
+-- Return to user code with registers intact.
+unfoldable pub returnLive : (i : ℕ) (u : UserRegs) (x : State) → M UserRegs
+returnLive _ u _ = pure u
+
+-- The thread ends if the process is dying. Otherwise the result is the state.
+unfoldable pub unlessGroupExit : (i : ℕ) → M State
+unlessGroupExit i =
+    get >>= λ x. elim x.groupExit [ none ↦ pure x | some status ↦ exitThread i status ]
+
+unfoldable pub exitToUser : (i : ℕ) (u : UserRegs) → M UserRegs
+exitToUser i u = unlessGroupExit i >>= λ x. returnLive i u x
+
+unfoldable pub restoreSavedMask : (i : ℕ) (x : State) → State
+restoreSavedMask i x =
+    changeMask i
+      (λ (t : KernelTask). record t {
+        blocked = optGetOr t.savedMask t.blocked;
+        savedMask = none;
+        sigpending = false;
+        recounted = false;
+        settled = true;
+      })
+      (record x { spuriouslyWoken = filterBool (λ j. not (nat_eqb j i)) x.spuriouslyWoken })
+
+unfoldable pub restoreMaskAndReturn : (i : ℕ) (u : UserRegs) → M UserRegs
+restoreMaskAndReturn i u = modifyState (restoreSavedMask i) >> exitToUser i u
+
+-- Deliver pending signals. Fatal default dispositions terminate cleanly via `exitGroup`;
+-- installed signal handlers and job-control stops cleanly return `unmodelled` until Spec #22 adds
+-- `Linux.Signal.Frame`.
+unfoldable pub deliverSignal : (i : ℕ) (u : UserRegs) → M UserRegs
+deliverSignal i u = unlessGroupExit i >>= λ x.
+    cond x.stopped unmodelled (elim (State-nextSignal x i (State-unblocked x i)) [
+      | none ↦ restoreMaskAndReturn i u
+      | some g ↦
+          modifyState (dequeueSignal i (State-unblocked x i))
+          >> elim (State-effectiveDisposition x g.signo) [
+            | Disposition.ignore ↦ restoreMaskAndReturn i u
+            | Disposition.kill ↦ exitGroup i (ExitStatus.killed g.signo)
+            | Disposition.stop ↦ unmodelled
+            | Disposition.handle ↦ unmodelled
+          ]
+    ])
+
+-- ## After a syscall (`x0` return register, `orig_x0` & `pc -= 4` restart hooks for #22)
+
+unfoldable pub setRestart : (i : ℕ) (r : Restart) → State → State
+setRestart i r = updateTask i λ t. record t { restartBlock = r }
+
+-- Step back over `SVC` (4 bytes), restoring `orig_x0` into `x0` and setting `x8` to
+-- `restart_syscall` (128) on `ERESTART_RESTARTBLOCK`.
+unfoldable pub rewindSyscall : (u : UserRegs) (origX0 : U64) (code : Errno) → UserRegs
+rewindSyscall u origX0 code =
+    let timed = ofNat64 (sysno_number restart_syscall) in
+    let number = cond (nat_eqb code ERESTART_RESTARTBLOCK) timed (GprMap-get u.gpr x8) in
+    record u {
+      pc = bits_sub u.pc (4 # 64);
+      gpr = GprMap-set (GprMap-set u.gpr x0 origX0) x8 number;
+    }
+
+-- The results that ask to repeat any call.
+unfoldable pub asksToRepeat : (code : Errno) → Bool
+asksToRepeat code = contains ⦃d = ℕ_discrete⦄ [ ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND ] code
+
+-- The waits that `restart_syscall` repeats on AArch64 (no legacy `poll`).
+unfoldable pub timedWait : (u : UserRegs) → Bool
+timedWait u = sysno_among [ nanosleep, futex, clock_nanosleep ] (callNumber u)
+
+-- A call that was cut short starts again, or fails with EINTR if `code` and the first handler say
+-- so. Preserves `orig_x0` in `KernelTask.origX0` and rewinds `pc -= 4`.
+unfoldable pub handleRestart : (i : ℕ) (u : UserRegs) (code : Errno) → M UserRegs
+handleRestart i u code =
+    let origX0 = GprMap-get u.gpr x0 in
+    let again = rewindSyscall u origX0 code in
+    let saveOrig : State → State = updateTask i λ t. record t { origX0 = origX0 } in
+    let keep : State → State =
+      λ y. setRestart i (Restart.again (GprMap-get u.gpr x8) (syscallArgs u)) (saveOrig y) in
+    getModifyState (λ y. cond (nat_eqb code ERESTART_RESTARTBLOCK) (keep y) (saveOrig y)) >>= λ x.
+    elim (State-nextSignal x i (State-unblocked x i)) [
+      | none ↦ restoreMaskAndReturn i again
+      | some g ↦ elim (State-effectiveDisposition x g.signo) [
+        | Disposition.ignore ↦
+            modifyState (dequeueSignal i (State-unblocked x i)) >> restoreMaskAndReturn i again
+        | Disposition.kill ↦ exitGroup i (ExitStatus.killed g.signo)
+        | Disposition.stop ↦ unmodelled
+        | Disposition.handle ↦ unmodelled
+      ]
+    ]
+
+-- Whether a thread that lives on finds a cause to look for signals.
+unfoldable pub looksForSignals : (i : ℕ) → M Bool
+looksForSignals i = get >>= λ x.
+    cond
+      (not (ThreadGroup-dying x.group)
+        && (State-signalPending x i || contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken i))
+      (chance signalUnnoticed >>= λ unnoticed. pure (not unnoticed)) (pure false)
+
+-- Return to user code or deliver a due signal.
+unfoldable pub exitOrDeliver : (i : ℕ) (u : UserRegs) (waited : Bool) (x : State) → M UserRegs
+exitOrDeliver i u _ x =
+    cond ((task x i).sigpending || State-signalPending x i) (deliverSignal i u) (exitToUser i u)
+
+-- The call starts again or gets its result in `x0`.
+unfoldable pub syscallReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs
+syscallReturn i u result = get >>= λ x.
+    let code = errnoOf result in
+    let restarts = asksToRepeat code || (nat_eqb code ERESTART_RESTARTBLOCK && timedWait u) in
+    let waited = not (sysno_among [ kill, rt_sigqueueinfo, rt_sigprocmask ] (callNumber u)) in
+    cond ((task x i).sigpending && restarts) (handleRestart i u code)
+      (exitOrDeliver i (record u { gpr = GprMap-set u.gpr x0 result }) waited x)

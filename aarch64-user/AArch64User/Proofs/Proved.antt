@@ -1,7 +1,7 @@
 -- Concrete verification checks and headline theorem exports for AArch64User.
 
-from AArch64.Base.Address use Bytes, Contents-write, Loc, Loc-place
-from AArch64.Base.Bits use Byte, eqb as bits_eqb, ofNat64, toBytes, ◌#◌
+from AArch64.Base.Address use Bytes, Contents, Contents-write, Loc, Loc-place
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ofNat64, toBytes, toNat, ◌#◌
 from AArch64.Base.Table use const, get, set
 from AArch64.Config.CpuModel use CpuModel-baseline, IdRegs-baseline
 from AArch64.Config.DecodeConfig use DecodeConfig-full
@@ -16,9 +16,9 @@ from AArch64.Machine.Step use
     CertAction, Idx, actFetchFresh, actLoad, actStore, actTranslate, certAnswer, certDone,
     certStart, flatTranslate
 from AArch64.Proofs.Unfold.Mem use mem
-from AArch64.State.Exception use svc as excSvc
-from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x1, x2, x3, x4, x5, x8, zeroView
-from AArch64.State.Regs use RegViews, Regs, initRegs, zeroUserRegs, zeroViews
+from AArch64.State.Exception use svc as excSvc, unknown as excUnknown
+from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x1, x19, x2, x3, x4, x5, x8, zeroView
+from AArch64.State.Regs use RegViews, Regs, UserRegs, initRegs, zeroUserRegs, zeroViews
 from AArch64.State.Translation use
     Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, normal, ok, permission,
     translation
@@ -36,8 +36,10 @@ from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 use AArch64User.Linux.Attr as Attr
 use AArch64User.Linux.Descriptors as Desc
+use AArch64User.Linux.External.Marshal as ExtMarshal
 use AArch64User.Linux.Host as Host
 use AArch64User.Linux.Interface as LinuxIface
+use AArch64User.Linux.Kernel as LinuxKernel
 use AArch64User.Linux.Mm.Allocator as MmAlloc
 use AArch64User.Linux.Mm.Madvise as MmMadvise
 use AArch64User.Linux.Mm.Mmap as MmMmap
@@ -77,7 +79,7 @@ from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, Memᴰ, [], all as list_all, ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- Linux 6.18 AArch64 address-space and ASLR limits check.
@@ -1338,6 +1340,417 @@ pub mm_madvise_check :
     ≡ true
 unfolding all sampleMmState runMmProg defaultChoiceAnswer hasNat
 mm_madvise_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #69: Core single-process Linux 6.18 syscalls (Mm, core I/O, exit, seccomp) & Kernel wiring
+-- ---------------------------------------------------------------------------
+
+-- Build `UserRegs` for an AArch64 `SVC` call: `x8` = syscall number, `x0..x5` = arguments,
+-- `x19` = sentinel callee-saved register (verifies zero x86 `clobberOnReturn`), `sp` = `0x10000F00`.
+pub mkSvcRegs : ℕ → List (AArch64.Base.Bits.Bits 64) → UserRegs
+mkSvcRegs nr args =
+    let arg : ℕ → AArch64.Base.Bits.Bits 64 = λ k. native.List.get_or args k (0 # 64) in
+    let gpr =
+      GprMap-set
+        (GprMap-set
+          (GprMap-set
+            (GprMap-set
+              (GprMap-set
+                (GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x8 (ofNat64 nr)) x0 (arg 0)) x1
+                  (arg 1))
+                x2 (arg 2))
+              x3 (arg 3))
+            x4 (arg 4))
+          x5 (arg 5))
+        x19 (0xCAFEBABE # 64) in
+    record zeroUserRegs { pc = 0x400004 # 64; sp = 0x10000F00 # 64; gpr = gpr }
+
+-- Single-thread Linux `State` with page `512` (`0x200000..0x200FFF`) mapped RW -> frame `512`,
+-- and an explicit `FdTable` with fds `0..3` `live` and `4+` `free`.
+pub sampleKernelState : LinuxState.State
+sampleKernelState =
+    let base = sampleMmState false in
+    let t0 = LinuxState.KernelTask-new 0 (100 # 64) (0 # 64) (0 # 64) in
+    let rwPage : LinuxState.UserPage = record {
+      frame = 512;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let fdSlots =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄
+            (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdState.free) 0 LinuxState.FdState.live) 1
+            LinuxState.FdState.live)
+          2 LinuxState.FdState.live)
+        3 LinuxState.FdState.live in
+    let fdt =
+      LinuxState.FdTable-of fdSlots (LinuxState.FdFiles-of (const LinuxState.FdInfo-unknown) 4) in
+    record base {
+      mm = record base.mm {
+        vm = record base.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 512 (some rwPage);
+          rightsExact = set ⦃d = ℕ_discrete⦄ base.mm.vm.rightsExact 512 true;
+        };
+      };
+      current = record base.current {
+        group = record base.current.group { threads = [ 0 ]; tasks = [ t0 ]; fds = some fdt };
+      };
+    }
+
+pub writeMemBytes : Contents → ℕ → List Byte → Contents
+writeMemBytes mem _ [] = mem
+writeMemBytes mem addr (b ∷ bs) = writeMemBytes (set ⦃d = ℕ_discrete⦄ mem addr b) (suc addr) bs
+
+pub readMemBytes : Contents → ℕ → ℕ → List Byte
+readMemBytes _ _ zero = []
+readMemBytes mem addr (suc n) = get mem addr ∷ readMemBytes mem (suc addr) n
+
+pub bpfInsn : ℕ → ℕ → ℕ → ℕ → AArch64.Base.Bits.Bits 64
+bpfInsn code jt jf k = ofNat64 (code + jt * 2 ^ 16 + jf * 2 ^ 24 + k * 2 ^ 32)
+
+-- Initial user memory in page 512 (VA == PA == 0x200000..0x200FFF):
+--   0x200000: "hi\n" (0x68, 0x69, 0x0A)
+--   0x200100: iovec[2] = [(0x200000, 2), (0x200002, 1)]
+--   0x200200: 8-byte zero read buffer
+--   0x2002F0: struct sock_fprog { len = 4, filter = 0x200300 }
+--   0x200300: 4-insn cBPF filter checking `AUDIT_ARCH_AARCH64` -> `SECCOMP_RET_ERRNO | EPERM`
+pub sampleKernelMem : Contents
+sampleKernelMem =
+    let m0 = const (0 # 8) in
+    let m1 = writeMemBytes m0 0x200000 [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ] in
+    let m2 = writeMemBytes m1 0x200100 (
+      toBytes (0x200000 # 64) ++ toBytes (2 # 64) ++ toBytes (0x200002 # 64) ++ toBytes (1 # 64)) in
+    let m3 = writeMemBytes m2 0x2002F0 (toBytes (4 # 64) ++ toBytes (0x200300 # 64)) in
+    let progBytes =
+      toBytes (bpfInsn 0x20 0 0 4)
+      ++ toBytes (bpfInsn 0x15 0 1 0xC00000B7)
+      ++ toBytes (bpfInsn 0x06 0 0 0x50001)
+      ++ toBytes (bpfInsn 0x06 0 0 0x7FFF0000) in
+    writeMemBytes m3 0x200300 progBytes
+
+-- Concrete outcome of stepping `linux.enter` against a mock World and in-memory `Contents`.
+pub data KernelOutcome : Type 0 where
+  returned :
+      (regs : UserRegs) (st : LinuxState.State) (mem : Contents) (sent : List LinuxIface.Request)
+      → KernelOutcome
+  exited : (status : Option LinuxIface.ExitStatus) (st : LinuxState.State) → KernelOutcome
+  unmod : KernelOutcome
+  stuck : KernelOutcome
+
+-- Deterministic mock World responder for core I/O & `seccomp` requests.
+pub mockWorldReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.read _ _) =
+    some (record { result = 3 # 64; outputs = [ [ 0x4F # 8, 0x4B # 8, 0x0A # 8 ] ]; signal = none })
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.write _ _) =
+    some (record { result = 3 # 64; outputs = []; signal = none })
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.writev _ _) =
+    some (record { result = 3 # 64; outputs = []; signal = none })
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.pwritev2 _ _) =
+    some (record { result = 3 # 64; outputs = []; signal = none })
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.close _ _) =
+    some (record { result = 0 # 64; outputs = []; signal = none })
+mockWorldReply (LinuxIface.Request.syscall Sysno.Sysno.seccomp _ _) =
+    some (record { result = 0 # 64; outputs = []; signal = none })
+mockWorldReply _ = none
+
+pub runKernelProg :
+    ℕ
+    → LinuxState.State
+    → Contents
+    → List LinuxIface.Request
+    → KernelProg LinuxIface.interface LinuxState.State UserRegs
+    → KernelOutcome
+runKernelProg zero _ _ _ _ = KernelOutcome.stuck
+runKernelProg (suc _) st mem sent (ret u) = KernelOutcome.returned u st mem sent
+runKernelProg (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in KernelOutcome.exited te.status te.state
+runKernelProg (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = KernelOutcome.unmod
+runKernelProg (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = KernelOutcome.stuck
+runKernelProg (suc fuel) st mem sent (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State UserRegs)
+          → KernelOutcome) [
+            | KernelReq.choose c ↦
+                λ cont. runKernelProg fuel st mem sent (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont. runKernelProg fuel (g st) mem sent (cont st)
+            | KernelReq.scanNonzero g ↦
+                λ cont. runKernelProg fuel (g (λ _. true) st) mem sent (cont tt)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runKernelProg fuel st mem sent (cont (readMemBytes mem (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.pinLoose buf ↦ λ cont.
+                let bs =
+                  cond (AArch64User.Linux.Mm.UserCopy.isWriteKind buf.kind) []
+                    (readMemBytes mem (toNat buf.start) buf.size) in
+                runKernelProg fuel st mem sent (cont bs)
+            | KernelReq.unpin _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.peek buf ↦ λ cont.
+                runKernelProg fuel st mem sent
+                  (cont (some (readMemBytes mem (toNat buf.start) buf.size), st))
+            | KernelReq.store addr bs ↦
+                λ cont. runKernelProg fuel st (writeMemBytes mem (toNat addr) bs) sent (cont tt)
+            | KernelReq.drain ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.drainOther _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.flushCode _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runKernelProg fuel st mem sent (cont tt)
+            | KernelReq.send req g ↦
+                λ cont. runKernelProg fuel (g st) mem (sent ++ [ req ]) (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (mockWorldReply req) [
+              | none ↦ runKernelProg fuel st mem sent (cont none)
+              | some reply ↦ elim (admit reply st) [
+                | none ↦ KernelOutcome.stuck
+                | some st' ↦ runKernelProg fuel st' mem sent (cont (some reply))
+              ]
+            ]
+            | _ ↦ λ _. KernelOutcome.stuck
+          ]
+      k
+
+pub stepSvcCall : LinuxState.State → Contents → ℕ → List (AArch64.Base.Bits.Bits 64) → KernelOutcome
+stepSvcCall st mem nr args =
+    runKernelProg 80 st mem [] (LinuxKernel.linux.enter 0 (mkSvcRegs nr args) KernelEntry.syscall)
+
+-- 1. Core I/O `SVC` dispatch (`write`, `read`, `writev`, `pwritev2`, `close`):
+--    verifies `x8`/`x0..x5`/`x0` ABI, exact marshalled World requests, `read` buffer scatter,
+--    `pwritev2` unused arg-4 zeroing, and `close` freeing fd `3` through `Descriptors`.
+pub kernel_core_io_check :
+    let s0 = sampleKernelState in
+    let m0 = sampleKernelMem in
+    let writeOk : Bool = elim (stepSvcCall s0 m0 64 [ 1 # 64, 0x200000 # 64, 3 # 64 ]) [
+      | KernelOutcome.returned u _ _ sent ↦
+          bits_eqb (GprMap-get u.gpr x0) (3 # 64)
+          && bits_eqb (GprMap-get u.gpr x19) (0xCAFEBABE # 64)
+          && elim sent [
+            | [ LinuxIface.Request.syscall Sysno.Sysno.write
+                    [ LinuxIface.Arg.value fd, LinuxIface.Arg.input bs, LinuxIface.Arg.value n ]
+                    false ] ↦
+                bits_eqb fd (1 # 64)
+                && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+                && bits_eqb n (3 # 64)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    let readOk : Bool = elim (stepSvcCall s0 m0 63 [ 0 # 64, 0x200200 # 64, 4 # 64 ]) [
+      | KernelOutcome.returned u _ m1 sent ↦
+          bits_eqb (GprMap-get u.gpr x0) (3 # 64)
+          && ExtMarshal.bytesEqb (readMemBytes m1 0x200200 3) [ 0x4F # 8, 0x4B # 8, 0x0A # 8 ]
+          && elim sent [
+            | [ LinuxIface.Request.syscall Sysno.Sysno.read
+                    [ LinuxIface.Arg.value fd, LinuxIface.Arg.output sz, LinuxIface.Arg.value n ]
+                    false ] ↦
+                bits_eqb fd (0 # 64) && eqb sz 4 && bits_eqb n (4 # 64)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    let writevOk : Bool = elim (stepSvcCall s0 m0 66 [ 1 # 64, 0x200100 # 64, 2 # 64 ]) [
+      | KernelOutcome.returned u _ _ sent ↦ bits_eqb (GprMap-get u.gpr x0) (3 # 64) && elim sent [
+        | [ LinuxIface.Request.syscall Sysno.Sysno.writev
+                [ LinuxIface.Arg.value fd, LinuxIface.Arg.input bs, LinuxIface.Arg.input lens ]
+                false ] ↦
+            bits_eqb fd (1 # 64)
+            && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+            && ExtMarshal.bytesEqb lens (toBytes (2 # 64) ++ toBytes (1 # 64))
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    let pwritev2Ok : Bool =
+      elim (stepSvcCall s0 m0 287
+        [ 1 # 64, 0x200100 # 64, 2 # 64, 16 # 64, 0xDEADBEEF # 64, 0 # 64 ]) [
+          | KernelOutcome.returned u _ _ sent ↦
+              bits_eqb (GprMap-get u.gpr x0) (3 # 64) && elim sent [
+                | [ LinuxIface.Request.syscall Sysno.Sysno.pwritev2
+                        [ LinuxIface.Arg.value fd, LinuxIface.Arg.input bs, LinuxIface.Arg.input _,
+                          LinuxIface.Arg.value posL, LinuxIface.Arg.value posH,
+                          LinuxIface.Arg.value fl ]
+                        false ] ↦
+                    bits_eqb fd (1 # 64)
+                    && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+                    && bits_eqb posL (16 # 64)
+                    && bits_eqb posH (0 # 64)
+                    && bits_eqb fl (0 # 64)
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ] in
+    let closeOk : Bool = elim (stepSvcCall s0 m0 57 [ 3 # 64 ]) [
+      | KernelOutcome.returned u s1 _ sent ↦
+          bits_eqb (GprMap-get u.gpr x0) (0 # 64)
+          && LinuxState.FdState-eqb (Desc.State-fdState s1 3) LinuxState.FdState.free
+          && LinuxState.FdState-eqb (Desc.State-fdState s1 2) LinuxState.FdState.live
+          && elim sent [
+            | [ LinuxIface.Request.syscall Sysno.Sysno.close [ LinuxIface.Arg.value fd ] false ] ↦
+                bits_eqb fd (3 # 64)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    (writeOk && readOk && writevOk && pwritev2Ok && closeOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
+    bpfInsn mockWorldReply runKernelProg stepSvcCall defaultChoiceAnswer
+kernel_core_io_check = refl
+
+-- 2. Memory-management `SVC` dispatch (`brk`, `mmap`, `mprotect`, `mremap`, `madvise`, `munmap`)
+--    through `linux.enter`: verifies `x8`/`x0..x5`/`x0` ABI and preservation of non-`x0` regs.
+pub kernel_mm_svc_check :
+    let s0 = sampleKernelState in
+    let m0 = sampleKernelMem in
+    let rw = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_WRITE in
+    let privAnon = AArch64.Base.Bits.◌|||◌ Flags.MAP_PRIVATE Flags.MAP_ANONYMOUS in
+    let moveFlags = AArch64.Base.Bits.◌|||◌ Flags.MREMAP_MAYMOVE Flags.MREMAP_FIXED in
+    -- `brk` (214): grow heap to 0x101000
+    elim (stepSvcCall s0 m0 214 [ 0x101000 # 64 ]) [
+      | KernelOutcome.returned u1 s1 _ _ ↦
+          bits_eqb (GprMap-get u1.gpr x0) (0x101000 # 64)
+          && bits_eqb (GprMap-get u1.gpr x19) (0xCAFEBABE # 64)
+          && eqb s1.brk 0x101000
+          -- `mmap` (222): map 4096B RW at 0x300000
+          && elim (stepSvcCall s1 m0 222
+              [ 0x300000 # 64, 4096 # 64, rw, privAnon, 0 # 64, 0 # 64 ]) [
+                | KernelOutcome.returned u2 s2 _ _ ↦
+                    bits_eqb (GprMap-get u2.gpr x0) (0x300000 # 64)
+                    -- `mprotect` (226): restrict 0x300000 to PROT_READ
+                    && elim (stepSvcCall s2 m0 226 [ 0x300000 # 64, 4096 # 64, Flags.PROT_READ ]) [
+                      | KernelOutcome.returned u3 s3 _ _ ↦
+                          bits_eqb (GprMap-get u3.gpr x0) (0 # 64)
+                          && (elim (get s3.pages 768) [
+                            | some p ↦ p.readable && not p.writable
+                            | none ↦ false
+                          ])
+                          -- `mremap` (216): move 0x300000 -> 0x310000
+                          && elim (stepSvcCall s3 m0 216
+                              [ 0x300000 # 64, 4096 # 64, 4096 # 64, moveFlags, 0x310000 # 64 ]) [
+                                | KernelOutcome.returned u4 s4 _ _ ↦
+                                    bits_eqb (GprMap-get u4.gpr x0) (0x310000 # 64)
+                                    -- `madvise` (233): `MADV_DONTFORK` on 0x310000
+                                    && elim (stepSvcCall s4 m0 233
+                                        [ 0x310000 # 64, 4096 # 64, ofNat64 Flags.MADV_DONTFORK ]) [
+                                          | KernelOutcome.returned u5 s5 _ _ ↦
+                                              bits_eqb (GprMap-get u5.gpr x0) (0 # 64)
+                                              && (get s5.forkAdvice 784).dontFork
+                                              -- `munmap` (215): unmap 0x310000
+                                              && elim (stepSvcCall s5 m0 215
+                                                  [ 0x310000 # 64, 4096 # 64 ]) [
+                                                    | KernelOutcome.returned u6 s6 _ _ ↦
+                                                        bits_eqb (GprMap-get u6.gpr x0) (0 # 64)
+                                                        && (elim (get s6.pages 784) [
+                                                          | none ↦ true
+                                                          | some _ ↦ false
+                                                        ])
+                                                    | _ ↦ false
+                                                  ]
+                                          | _ ↦ false
+                                        ]
+                                | _ ↦ false
+                              ]
+                      | _ ↦ false
+                    ]
+                | _ ↦ false
+              ]
+      | _ ↦ false
+    ]
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
+    bpfInsn mockWorldReply runKernelProg stepSvcCall defaultChoiceAnswer
+kernel_mm_svc_check = refl
+
+-- 3. `seccomp` `SVC` dispatch (`SECCOMP_SET_MODE_FILTER` with cBPF checking `AUDIT_ARCH_AARCH64`
+--    plus `SECCOMP_SET_MODE_STRICT`): installs filter via `x8 = 277`, then verifies a subsequent
+--    `write` (`x8 = 64`) is refused with `EPERM` without issuing any World request, while strict
+--    mode allows `write` and kills on `brk`.
+pub kernel_seccomp_check :
+    let s0 = sampleKernelState in
+    let m0 = sampleKernelMem in
+    let filterOk : Bool =
+      elim (stepSvcCall s0 m0 277 [ ofNat64 Cmd.SECCOMP_SET_MODE_FILTER, 0 # 64, 0x2002F0 # 64 ]) [
+        | KernelOutcome.returned u1 s1 _ _ ↦
+            bits_eqb (GprMap-get u1.gpr x0) (0 # 64)
+            && elim (stepSvcCall s1 m0 64 [ 1 # 64, 0x200000 # 64, 3 # 64 ]) [
+              | KernelOutcome.returned u2 _ _ sent2 ↦
+                  bits_eqb (GprMap-get u2.gpr x0) (Monad.negErrno Errno.EPERM)
+                  && elim sent2 [ [] ↦ true | _ ↦ false ]
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    let strictOk : Bool =
+      elim (stepSvcCall s0 m0 277 [ ofNat64 Cmd.SECCOMP_SET_MODE_STRICT, 0 # 64, 0 # 64 ]) [
+        | KernelOutcome.returned u1 s1 _ _ ↦
+            bits_eqb (GprMap-get u1.gpr x0) (0 # 64)
+            -- Strict mode allows `write` (64)
+            && (elim (stepSvcCall s1 m0 64 [ 1 # 64, 0x200000 # 64, 3 # 64 ]) [
+              | KernelOutcome.returned u2 _ _ _ ↦ bits_eqb (GprMap-get u2.gpr x0) (3 # 64)
+              | _ ↦ false
+            ])
+            -- Strict mode kills on `brk` (214) with SIGKILL
+            && (elim (stepSvcCall s1 m0 214 [ 0 # 64 ]) [
+              | KernelOutcome.exited (some (LinuxIface.ExitStatus.killed sig)) _ ↦
+                  eqb sig Sig.SIGKILL
+              | _ ↦ false
+            ])
+        | _ ↦ false
+      ] in
+    (filterOk && strictOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
+    bpfInsn mockWorldReply runKernelProg stepSvcCall defaultChoiceAnswer
+kernel_seccomp_check = refl
+
+-- 4. `set_tid_address`, `exit`, `exit_group`, `unmodelled` (remaining Linux 6.18 syscalls &
+--    non-`SVC` faults), `ENOSYS` (unassigned AArch64 slots + zero `X32_SYSCALL_BIT` special case),
+--    and `linux.effectOf` (`WorldActions`).
+pub kernel_exit_unmodelled_enosys_check :
+    let s0 = sampleKernelState in
+    let m0 = sampleKernelMem in
+    let tidOk : Bool = elim (stepSvcCall s0 m0 96 [ 0x200400 # 64 ]) [
+      | KernelOutcome.returned u s1 _ _ ↦
+          bits_eqb (GprMap-get u.gpr x0) (100 # 64)
+          && bits_eqb (LinuxState.task s1 0).clearChildTid (0x200400 # 64)
+      | _ ↦ false
+    ] in
+    let exitGroupOk : Bool = elim (stepSvcCall s0 m0 94 [ 42 # 64 ]) [
+      | KernelOutcome.exited (some (LinuxIface.ExitStatus.exited code)) _ ↦ bits_eqb code (42 # 8)
+      | _ ↦ false
+    ] in
+    let exitThreadOk : Bool = elim (stepSvcCall s0 m0 93 [ 7 # 64 ]) [
+      | KernelOutcome.exited (some (LinuxIface.ExitStatus.exited code)) _ ↦ bits_eqb code (7 # 8)
+      | _ ↦ false
+    ] in
+    let isUnmod : KernelOutcome → Bool = elim [ KernelOutcome.unmod ↦ true | _ ↦ false ] in
+    let isEnosys : ℕ → Bool = λ nr. elim (stepSvcCall s0 m0 nr []) [
+      | KernelOutcome.returned u _ _ _ ↦
+          bits_eqb (GprMap-get u.gpr x0) (Monad.negErrno Errno.ENOSYS)
+      | _ ↦ false
+    ] in
+    -- Remaining valid Linux 6.18 syscalls (`uname` = 160, `getuid` = 174, `clone` = 220) -> `unmodelled`
+    let unmodSyscallsOk =
+      isUnmod (stepSvcCall s0 m0 160 [])
+      && isUnmod (stepSvcCall s0 m0 174 [])
+      && isUnmod (stepSvcCall s0 m0 220 []) in
+    -- Non-`SVC` fault (`Exception.unknown`) -> `unmodelled`
+    let faultUnmodOk = isUnmod (
+      runKernelProg 10 s0 m0 []
+        (LinuxKernel.linux.enter 0 (mkSvcRegs 64 []) (KernelEntry.fault (excUnknown (0 # 32))))) in
+    -- Unassigned AArch64 slots (18, 42, 244, 295, 470, 0x40000000 with zero X32_SYSCALL_BIT) -> `ENOSYS`
+    let enosysOk = list_all [ 18, 42, 244, 295, 470, 0x40000000 ] isEnosys in
+    -- WorldActions (`linux.effectOf`) for `lateEnd` and `forgetFds`
+    let effLate = LinuxKernel.linux.effectOf s0 (LinuxIface.WorldAction.lateEnd (100 # 64)) in
+    let effForget = LinuxKernel.linux.effectOf s0 (LinuxIface.WorldAction.forgetFds (100 # 64)) in
+    let worldActsOk =
+      (elim effLate.next [ [ s1 ] ↦ s1.endsLate | _ ↦ false ])
+      && (elim effForget.next [ [ s1 ] ↦ not s1.lowestFds | _ ↦ false ]) in
+    (tidOk && exitGroupOk && exitThreadOk && unmodSyscallsOk && faultUnmodOk && enosysOk
+      && worldActsOk)
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
+    bpfInsn mockWorldReply runKernelProg stepSvcCall defaultChoiceAnswer
+kernel_exit_unmodelled_enosys_check = refl
 
 pub proved_ok : Unit {0}
 proved_ok = tt

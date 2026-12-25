@@ -1,0 +1,96 @@
+-- An interpreter for classic BPF. A program reads words of its input by offset (`word`), jumps only
+-- forwards and returns a word. There is no result where the model leaves the outcome out, as on a
+-- division by zero or a word that is not known.
+
+from AArch64.Base.Bits use
+    Bits, add as bits_add, bit as bits_bit, eqb as bits_eqb, mul as bits_mul, ofNat, slice,
+    sub as bits_sub, toNat, ule, ult, ◌#◌, ◌&&&◌, ◌<<<◌, ◌>>>◌, ◌^^^◌, ◌|||◌
+from AArch64User.Abi.Bpf use
+    BPF_ABS, BPF_ADD, BPF_ALU, BPF_AND, BPF_DIV, BPF_IMM, BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT,
+    BPF_JMP, BPF_JSET, BPF_LD, BPF_LDX, BPF_LEN, BPF_LSH, BPF_MEM, BPF_MUL, BPF_NEG, BPF_OR,
+    BPF_RET, BPF_RSH, BPF_ST, BPF_STX, BPF_SUB, BPF_TXA, BPF_XOR
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, bind as optBind, map as optMap, none, some
+
+-- An accumulator `a` and a second register `x`.
+pub record BpfRegs : Type 0 where
+  pub a : Bits 32
+  pub x : Bits 32
+  -- The words stored so far, newest first.
+  pub scratch : List (Bits 32 × Bits 32)
+  -- The instructions to jump over.
+  pub skip : ℕ
+
+unfoldable pub lookupNat {ℓ} : {A : Type ℓ} → ℕ → List (ℕ × A) → Option A
+lookupNat _ [] = none
+lookupNat k ((a, v) ∷ rest) = cond (nat_eqb a k) (some v) (lookupNat k rest)
+
+unfoldable pub lookupBits32 {ℓ} : {A : Type ℓ} → Bits 32 → List (Bits 32 × A) → Option A
+lookupBits32 _ [] = none
+lookupBits32 k ((a, v) ∷ rest) = cond (bits_eqb a k) (some v) (lookupBits32 k rest)
+
+-- A word of the input, a stored word, the constant, or the length of the input of a filter.
+unfoldable pub bpfLoad :
+    (word : ℕ → Option (Bits 32)) (r : BpfRegs) (mode : ℕ) (k : Bits 32) → Option (Bits 32)
+bpfLoad word r mode k = cond (nat_eqb mode BPF_ABS) (word (toNat k)) (
+    cond (nat_eqb mode BPF_MEM) (lookupBits32 k r.scratch)
+      (lookupNat mode [ (BPF_IMM, k), (BPF_LEN, 64 # 32) ]))
+
+-- Arithmetic on the accumulator, with operand `v`.
+unfoldable pub bpfChanges : (v : Bits 32) → List (ℕ × (Bits 32 → Bits 32))
+bpfChanges v = [
+  (BPF_ADD, λ x. bits_add x v),
+  (BPF_SUB, λ x. bits_sub x v),
+  (BPF_MUL, λ x. bits_mul x v),
+  (BPF_DIV, λ a. ofNat 32 (toNat a / toNat v)),
+  (BPF_OR, λ x. x ||| v),
+  (BPF_AND, λ x. x &&& v),
+  (BPF_LSH, λ x. x <<< toNat (slice 0 5 v)),
+  (BPF_RSH, λ x. x >>> toNat (slice 0 5 v)),
+  (BPF_NEG, λ x. bits_sub (0 # 32) x),
+  (BPF_XOR, λ x. x ^^^ v),
+]
+
+-- Conditions of jumps, which compare the accumulator with `v`.
+unfoldable pub bpfTests : (v : Bits 32) → List (ℕ × (Bits 32 → Bool))
+bpfTests v = [
+  (BPF_JEQ, λ x. bits_eqb x v),
+  (BPF_JGT, ult v),
+  (BPF_JGE, ule v),
+  (BPF_JSET, λ x. not (bits_eqb (x &&& v) (0 # 32))),
+]
+
+-- From its low bits up, an instruction has a class, a source of the operand, an operation, two jump
+-- lengths and a constant.
+unfoldable pub bpfStep : (word : ℕ → Option (Bits 32)) (r : BpfRegs) (w : U64) → Option BpfRegs
+bpfStep word r w =
+    let kind = toNat (slice 0 3 w) in
+    let op = 16 * toNat (slice 4 4 w) in
+    let k = slice 32 32 w in
+    let v = cond (bits_bit w 3) r.x k in
+    cond (not (nat_eqb r.skip 0)) (some (record r { skip = r.skip - 1 })) (
+      cond (nat_eqb kind BPF_LD) (optMap (λ a. record r { a = a }) (bpfLoad word r op k)) (
+        cond (nat_eqb kind BPF_LDX) (optMap (λ x. record r { x = x }) (bpfLoad word r op k)) (
+          cond (nat_eqb kind BPF_ST) (some (record r { scratch = (k, r.a) ∷ r.scratch })) (
+            cond (nat_eqb kind BPF_STX) (some (record r { scratch = (k, r.x) ∷ r.scratch })) (
+              cond (nat_eqb kind BPF_ALU)
+                (cond (nat_eqb op BPF_DIV && bits_eqb v (0 # 32)) none
+                  (optMap (λ f. record r { a = f r.a }) (lookupNat op (bpfChanges v))))
+                (cond (nat_eqb kind BPF_JMP)
+                  (cond (nat_eqb op BPF_JA) (some (record r { skip = toNat k })) (
+                    optMap (λ f. record r { skip = toNat (slice (cond (f r.a) 16 24) 8 w) })
+                      (lookupNat op (bpfTests v))))
+                  (cond (nat_eqb op BPF_TXA) (some (record r { a = r.x }))
+                    (some (record r { x = r.a })))))))))
+
+unfoldable pub runBpf :
+    (word : ℕ → Option (Bits 32)) (r : BpfRegs) (program : List U64) → Option (Bits 32)
+runBpf _ _ [] = none
+runBpf word r (w ∷ rest) =
+    cond (nat_eqb r.skip 0 && nat_eqb (toNat (slice 0 3 w)) BPF_RET)
+      (some (cond (bits_bit w 4) r.a (slice 32 32 w)))
+      (optBind (bpfStep word r w) λ s. runBpf word s rest)

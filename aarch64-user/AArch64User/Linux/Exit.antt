@@ -1,0 +1,160 @@
+-- The end of a thread or process (`exit`, `exit_group`, `set_tid_address`, `releaseThreadMemory`).
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ◌#◌
+from AArch64.Base.List use filterBool
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Elf use optIsNone
+from AArch64User.Linux.Interface use Chance, ExitStatus, Notice, Request, interface
+from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, pruneCache
+from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-sharedAt
+from AArch64User.Linux.Mm.Stack use growToRefused
+from AArch64User.Linux.Monad use M, askEvenIfDying, chance, demand, drain, notify, store32, when
+from AArch64User.Linux.State use
+    Family, KernelTask, State, ThreadGroup-dying, alone, focus, listIsEmpty, setGroupExit,
+    spacesLeft, task, updateTask
+from AArch64User.Machine.AddressSpace use Buffer-word32
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState, request
+from AArch64User.Machine.KernelProg use
+    KernelExit, KernelProg, KernelReq, ThreadEnd, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], all, any, map, ◌++◌, ◌∷◌
+from std.Option use get_or as optGetOr, map as optMap, none, some
+
+unfoldable pub setTidAddress : (i : ℕ) (a : U64) → M U64
+setTidAddress i a =
+    getModifyState (updateTask i λ t. record t { clearChildTid = a }) >>= λ x. pure (task x i).tid
+
+-- Remove thread `i` from `family.waiters`.
+unfoldable pub State-familyWithout : (x : State) (i : ℕ) → Family
+State-familyWithout x i = record x.family {
+  waiters = filterBool (λ j. not (nat_eqb j i)) x.family.waiters;
+}
+
+-- The last mask is kept, unless a call that waits under another mask was cut short or the thread
+-- was told to end.
+unfoldable pub removeTask : (i : ℕ) (x : State) → State
+removeTask i x =
+    let id = (task x i).tid in
+    let stack = (task x i).altStack.size in
+    let last =
+      map
+        (λ (t : KernelTask). (t.tid,
+          cond (optIsNone t.savedMask && not (ThreadGroup-dying x.group)) (some t.blocked) none))
+        (filterBool (λ t. nat_eqb t.thread i) x.tasks) in
+    record x {
+      tasks = filterBool (λ t. not (nat_eqb t.thread i)) x.tasks;
+      picked = none;
+      ending =
+          filterBool (λ t. nat_eqb t.thread i) x.tasks
+          ++ filterBool (λ t. not (nat_eqb t.thread i)) x.ending;
+      lastMasks = last ++ filterBool (λ y. not (bits_eqb y.0 id)) x.lastMasks;
+      lastStacks = stack ∷ filterBool (λ y. not (bits_eqb y stack)) x.lastStacks;
+      pending = filterBool (λ g. g.processDirected || not (bits_eqb g.target id)) x.pending;
+    }
+
+unfoldable pub unpinAndDrain : M (Unit {0})
+unpinAndDrain = request (KernelReq.unpin λ _. false) >> drain
+
+-- The last user of the space may leave alone the word to clear, which shows if it is shared. A
+-- dying process counts as leaving a private word, unless it `endsLate` or `vfork` made it. With
+-- no other thread and no shared mapping no one can see the store, so a bad word is passed over.
+unfoldable pub leavesWord : (x : State) (t : KernelTask) → M Bool
+leavesWord x t =
+    let last = all (x.current ∷ x.sharers) λ y. ThreadGroup-dying y.group || listIsEmpty y.tasks in
+    let prompt = ThreadGroup-dying x.group && not x.endsLate && not x.inVfork in
+    let unseen =
+      listIsEmpty x.sharers
+      && all x.tasks (λ y. nat_eqb y.thread t.thread)
+      && not (any x.files λ v. v.shared) in
+    let sharedWord = MmState-sharedAt x.mm (toNat t.clearChildTid) 4 in
+    let validAddr =
+      nat_eqb (toNat (slice 0 2 t.clearChildTid)) 0
+      && not (MmState-mustFault x.mm AccessKind.write t.clearChildTid) in
+    cond (last && sharedWord) (chance Chance.lastUser)
+      (pure ((prompt && not sharedWord) || (unseen && not validAddr)))
+
+-- What Linux does to memory at the end of a thread. It ignores a fault on the word to clear.
+-- Non-empty robust lists / PI locks / futex waiters are left `unmodelled` until Spec #22 adds
+-- `Linux.Robust` and `Linux.Futex`.
+unfoldable pub releaseThreadMemory : (t : KernelTask) (dying : Bool) → M (Unit {0})
+releaseThreadMemory t dying = demand (bits_eqb t.robustList (0 # 64)) >> get >>= λ x0.
+    demand (dying || listIsEmpty x0.piLocks)
+    >> when (not (bits_eqb t.clearChildTid (0 # 64))) (
+        get >>= λ x. leavesWord x t >>= λ skip. when (not skip) (
+          growToRefused x.mm [ Buffer-word32 t.clearChildTid AccessKind.write ]
+          >> when
+              (not (MmState-mustFault x.mm AccessKind.write t.clearChildTid)
+                || not (nat_eqb (toNat (slice 0 2 t.clearChildTid)) 0))
+              (store32 t.clearChildTid (0 # 32))
+          >> get
+          >>= λ y. demand (listIsEmpty y.futexQueue)))
+
+-- The state without the current process, unless it is the last.
+unfoldable pub dropProcess : (x : State) → State
+dropProcess x = optGetOr (optMap pruneCache (focus x (spacesLeft x) λ _. true)) x
+
+-- A process ends with its last thread, and the run with the last process.
+unfoldable pub threadEnd : (i : ℕ) (status : ExitStatus) (x : State) → ThreadEnd interface State
+threadEnd i status x =
+    let y = removeTask i x in
+    let left = record y {
+      threads = filterBool (λ j. not (nat_eqb j i)) x.threads;
+      family = State-familyWithout x i;
+    } in
+    let final = optGetOr x.groupExit status in
+    let root = cond x.isRoot (some final) x.rootStatus in
+    cond (not (listIsEmpty left.threads))
+      (record { state = left; notice = some Notice.threadExited; status = none })
+      (record {
+        state = record (dropProcess left) { rootStatus = root };
+        notice = some (Notice.finished final);
+        status = cond (alone x) root none;
+      })
+
+-- If the first process is alone, the run ends without waiting for its other threads.
+unfoldable pub processEnd : (i : ℕ) (status : ExitStatus) (x : State) → ThreadEnd interface State
+processEnd i status x =
+    let ending = setGroupExit status x in
+    cond (x.isRoot && alone x) (record { state = x; notice = none; status = ending.groupExit })
+      (threadEnd i status ending)
+
+-- The world takes a last look at what was stored in files.
+unfoldable pub syncFiles : M (Unit {0})
+syncFiles = get >>= λ x. when (MmState-writesFiles x.mm) (askEvenIfDying Request.syncAtExit)
+
+unfoldable pub syncAndExit : {α : Type 0} (i : ℕ) (status : ExitStatus) → M α
+syncAndExit i status = syncFiles >> KernelProg.exit (KernelExit.thread (processEnd i status))
+
+unfoldable pub exitThread : {α : Type 0} (i : ℕ) (status : ExitStatus) → M α
+exitThread i status = unpinAndDrain >> getModifyState (removeTask i) >>= λ x.
+    releaseThreadMemory (task x i) (ThreadGroup-dying x.group)
+    >> cond (listIsEmpty (removeTask i x).tasks) (syncAndExit i status)
+        (KernelProg.exit (KernelExit.thread (threadEnd i status)))
+
+-- Files may be written, other processes are left, or the end of a thread in `tasks` touches memory
+-- or may cut a call.
+unfoldable pub State-exitObservable : (x : State) → Bool
+State-exitObservable x =
+    MmState-writesFiles x.mm
+    || not (alone x)
+    || any x.tasks λ t.
+      not (bits_eqb t.clearChildTid (0 # 64)) || not (bits_eqb t.robustList (0 # 64)) || t.exposed
+
+-- The world may hear of the end before any thread does.
+unfoldable pub endProcess : {α : Type 0} (i : ℕ) (status : ExitStatus) → M α
+endProcess i status = unpinAndDrain >> chance Chance.endHeard >>= λ heard.
+    when heard (notify (Notice.ending (some status)))
+    >> getModifyState (λ y. cond (ThreadGroup-dying y.group) y (setGroupExit status y))
+    >>= λ x.
+        cond (ThreadGroup-dying x.group) (exitThread i status)
+          (releaseThreadMemory (task x i) true >> syncAndExit i status)
+
+-- If `exitObservable`, threads end one by one, each when it would next leave the kernel. The first
+-- caller ends the process, unless it is already dying.
+unfoldable pub exitGroup : {α : Type 0} (i : ℕ) (status : ExitStatus) → M α
+exitGroup i status = get >>= λ x. cond (ThreadGroup-dying x.group) (exitThread i status) (
+    cond (State-exitObservable x) (endProcess i status) (
+      KernelProg.exit (KernelExit.thread λ y. processEnd i status (record y { groupExit = none }))))

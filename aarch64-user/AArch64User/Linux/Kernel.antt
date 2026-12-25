@@ -1,0 +1,140 @@
+-- Linux 6.18 AArch64 Kernel (`kernel` and `linux`).
+-- Dispatches `SVC` syscalls through `x8`/`x0..x5`/`x0` ABI and `AUDIT_ARCH_AARCH64` seccomp
+-- filters; remaining Linux 6.18 syscalls cleanly return `unmodelled`, unassigned AArch64 syscall
+-- slots return `ENOSYS`, and non-`SVC` faults cleanly return `unmodelled` until Spec #22 adds
+-- `Linux.Signal.Fault`. Zero x86 `X32_SYSCALL_BIT`, `Sysno.probes`, `iret`, `arch_prctl`,
+-- `clobberOnReturn`, `readsBreakpointGate`, `readsUserCodeEntry`, or `hasTiles`.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ◌#◌
+from AArch64.Base.Table use const, get as tableGet
+from AArch64.State.Exception use Exception
+from AArch64.State.RegFile use GprMap-get, GprMap-set, x3, x8
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Errno use EINTR, ENOSYS
+use AArch64User.Abi.Sysno as SysnoMod
+from AArch64User.Abi.Sysno.Sysno use futex, restart_syscall
+from AArch64User.Linux.External.Marshal use validTimespec
+from AArch64User.Linux.Interface use interface
+use AArch64User.Linux.Mm.Allocator as Alloc
+from AArch64User.Linux.Mm.Allocator use Allocator, MmState-untouched
+from AArch64User.Linux.Mm.FileMap use frames as fileMapFrames
+from AArch64User.Linux.Mm.Freed use MmState-lazyFree
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-triesToGrow
+from AArch64User.Linux.Mm.Stack use MmState-stackAhead
+from AArch64User.Linux.Mm.Touch use residentSpace, touchingBuffers
+from AArch64User.Linux.Monad use
+    M, callNumber, demand, negErrno, pinRead, syscallArgs, toWord, unmodelled, when
+from AArch64User.Linux.Return use
+    State-signalPending, deliverSignal, exitToUser, setRestart, syscallReturn
+from AArch64User.Linux.Seccomp use refuseSyscall
+from AArch64User.Linux.State use Scope, Scope-alone, State, switchTo, task
+from AArch64User.Linux.State.Restart use again, interrupted, unknown
+from AArch64User.Linux.Syscalls use doSyscall
+from AArch64User.Linux.WorldActions use actionNext, actionReads, actionWrites
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
+from AArch64User.Machine.Kernel.Unpromised use emulated, faults, unspecified
+from AArch64User.Machine.KernelOps use get, getModifyState
+from AArch64User.Machine.KernelProg use ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], any, ◌∷◌
+from std.Option use none, some
+
+unfoldable pub isExecuteKind : AccessKind → Bool
+isExecuteKind AccessKind.execute = true
+isExecuteKind _ = false
+
+unfoldable pub isWriteKind : AccessKind → Bool
+isWriteKind AccessKind.write = true
+isWriteKind _ = false
+
+unfoldable pub u64ListEqb : List U64 → List U64 → Bool
+u64ListEqb [] [] = true
+u64ListEqb (a ∷ xs) (b ∷ ys) = bits_eqb a b && u64ListEqb xs ys
+u64ListEqb _ _ = false
+
+-- Unassigned Linux 6.18 AArch64 syscall numbers returning `ENOSYS` (zero `X32_SYSCALL_BIT`).
+unfoldable pub unassigned : (calls number : ℕ) → Bool
+unassigned = SysnoMod.unassigned
+
+unfoldable pub dispatch : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+dispatch A scope i u = elim (SysnoMod.decode (callNumber u)) [
+  | some call ↦ toWord (doSyscall A scope i u call) >>= syscallReturn i u
+  | none ↦ get >>= λ st.
+      demand (unassigned st.boot.calls (callNumber u)) >> syscallReturn i u (negErrno ENOSYS)
+]
+
+-- Runs the interrupted call again. The time of a futex wait (`x3`) must still be valid.
+unfoldable pub restartSyscall : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+restartSyscall A scope i u = getModifyState (setRestart i unknown) >>= λ st.
+    elim (task st i).restartBlock [
+      | unknown ↦ unmodelled
+      | interrupted ↦ syscallReturn i u (negErrno EINTR)
+      | again number args ↦
+          demand (u64ListEqb args (syscallArgs u))
+          >> when (nat_eqb (toNat (slice 0 32 number)) (SysnoMod.number futex))
+              (pinRead (GprMap-get u.gpr x3) 16 >>= λ ts. demand (validTimespec ts))
+          >> dispatch A scope i (record u { gpr = GprMap-set u.gpr x8 number })
+    ]
+
+unfoldable pub syscall : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+syscall A scope i u = get >>= λ st. elim ((task st i).seccomp (callNumber u) (syscallArgs u)) [
+  | some action ↦ refuseSyscall i u action
+  | none ↦
+      cond (nat_eqb (callNumber u) (SysnoMod.number restart_syscall)) (restartSyscall A scope i u)
+        (dispatch A scope i u)
+]
+
+-- Non-`SVC` faults cleanly map to `unmodelled` until Spec #22 adds `Linux.Signal.Fault`.
+unfoldable pub fault : (A : Allocator) (i : ℕ) (u : UserRegs) (e : Exception) → M UserRegs
+fault _ _ _ _ = unmodelled
+
+-- Running the vDSO, writing to a freed page, and growing the stack are emulated. Other accesses
+-- fault if `mustFault`, or if `A` is `demandPaged` and the page is untouched.
+unfoldable pub unpromised : (A : Allocator) (x : State) (kind : AccessKind) (la : U64) → Unpromised
+unpromised A x kind la =
+    let page = pageOf la in
+    cond
+      ((isExecuteKind kind && PR.contains x.vdso page)
+        || (isWriteKind kind && MmState-lazyFree x.mm page)
+        || MmState-triesToGrow x.mm page)
+      emulated
+      (cond
+        (MmState-mustFault x.mm kind la
+          || (A.demandPaged && not (nat_eqb (MmState-untouched x.mm (PR.of la (1 # 64))) 0)))
+        faults unspecified)
+
+unfoldable pub enter :
+    (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → KernelEntry → M UserRegs
+enter A scope i u KernelEntry.syscall = syscall A scope i u
+enter A _ i u (KernelEntry.fault e) = fault A i u e
+enter _ _ i u KernelEntry.interrupt = exitToUser i u
+enter _ _ i u KernelEntry.signal = deliverSignal i u
+enter _ _ _ _ KernelEntry.forked = unmodelled
+
+-- Linux 6.18 AArch64 kernel with allocator `A`, for the processes in `scope`.
+unfoldable pub kernel : (A : Allocator) (scope : Scope) → Kernel interface State
+kernel A scope = record {
+  viewOf = switchTo;
+  space = residentSpace A;
+  ahead = λ x. cond A.demandPaged (const none) (MmState-stackAhead x.mm);
+  unpromised = unpromised A;
+  -- Frames not yet used, and those of files.
+  forgets = λ x frame.
+      leb x.nextFrame frame
+      || tableGet x.shared frame
+      || any x.files λ v. PR.contains (fileMapFrames v) frame;
+  enter = λ i u entry. touchingBuffers A (enter A scope i u entry);
+  signalPending = State-signalPending;
+  effectOf =
+      λ x a. record { reads = actionReads a x; writes = actionWrites a x; next = actionNext a x };
+  Loads = λ _ _ _ _. ⊥;
+}
+
+unfoldable pub linux : Kernel interface State
+linux = kernel Alloc.any Scope-alone
