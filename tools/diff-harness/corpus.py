@@ -10,7 +10,7 @@ Encoding Class, plus straight-line multi-instruction snippets scaling up to
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Tuple
 
 MASK64 = (1 << 64) - 1
@@ -67,6 +67,17 @@ class RegState:
             bool(self.flags & 1),
         )
 
+    def copy(self) -> "RegState":
+        return RegState(
+            flags=self.flags,
+            pc=self.pc,
+            sp=self.sp,
+            tpidr_el0=self.tpidr_el0,
+            x=list(self.x),
+            fpcr=self.fpcr,
+            fpsr=self.fpsr,
+        )
+
 
 @dataclass
 class TestCase:
@@ -78,6 +89,14 @@ class TestCase:
     branch_delta: int = 0
     patch_reg: int = -1
     pc_align: int = 0
+    uses_mem: bool = False
+    lit_delta: int = 0
+    lit_val: int = 0
+    arena_regs: List[Tuple[int, int]] = field(default_factory=list)
+    mem_init: List[Tuple[int, int]] = field(default_factory=list)
+    # Populated at runtime by native_exec:
+    arena_base: int = 0
+    host_dczid: int = 4
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +473,7 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
                 enc_class=enc_class,
                 desc=desc,
                 words=[word],
-                pre=pre if pre is not None else det_state(rng),
+                pre=pre.copy() if pre is not None else det_state(rng),
                 branch_delta=branch_delta,
                 patch_reg=patch_reg,
                 pc_align=pc_align,
@@ -1145,4 +1164,871 @@ def build_snippet_case(length: int, seed: int = 0xA64_2026) -> TestCase:
         desc=f"{length}-instruction straight-line multi-class snippet",
         words=words,
         pre=det_state(rng),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #18 Load/Store, Pair, Exclusive, Ordered, FEAT_LSE & Cache encoders
+# ---------------------------------------------------------------------------
+
+def enc_ldst_pos(sz: int, opc: int, imm12: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (0b111001 << 24)
+        | ((opc & 3) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_ldst_imm(sz: int, opc: int, imm9: int, mode: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (0b111000 << 24)
+        | ((opc & 3) << 22)
+        | ((imm9 & 0x1FF) << 12)
+        | ((mode & 3) << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_ldst_reg(sz: int, opc: int, rm: int, opt: int, scale: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (0b111000 << 24)
+        | ((opc & 3) << 22)
+        | (1 << 21)
+        | ((rm & 31) << 16)
+        | ((opt & 7) << 13)
+        | ((scale & 1) << 12)
+        | (0b10 << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_load_lit(opc: int, byte_delta: int, rt: int) -> int:
+    imm19 = (byte_delta // 4) & 0x7FFFF
+    return ((opc & 3) << 30) | (0b011000 << 24) | (imm19 << 5) | (rt & 31)
+
+
+def enc_ldst_pair(opc: int, mode: int, lbit: int, imm7: int, rt2: int, rn: int, rt: int) -> int:
+    return (
+        ((opc & 3) << 30)
+        | (0b10100 << 25)
+        | ((mode & 3) << 23)
+        | ((lbit & 1) << 22)
+        | ((imm7 & 0x7F) << 15)
+        | ((rt2 & 31) << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_ldxr(sz: int, acq: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (0x085F << 16)
+        | ((acq & 1) << 15)
+        | (31 << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_stxr(sz: int, rel: int, rs: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (64 << 21)
+        | ((rs & 31) << 16)
+        | ((rel & 1) << 15)
+        | (31 << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_ldxp(sf: int, acq: int, rt2: int, rn: int, rt: int) -> int:
+    return (
+        (1 << 31)
+        | ((sf & 1) << 30)
+        | (0x087F << 16)
+        | ((acq & 1) << 15)
+        | ((rt2 & 31) << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_stxp(sf: int, rel: int, rs: int, rt2: int, rn: int, rt: int) -> int:
+    return (
+        (1 << 31)
+        | ((sf & 1) << 30)
+        | (65 << 21)
+        | ((rs & 31) << 16)
+        | ((rel & 1) << 15)
+        | ((rt2 & 31) << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_ldar(sz: int, rn: int, rt: int) -> int:
+    return ((sz & 3) << 30) | (145407 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_stlr(sz: int, rn: int, rt: int) -> int:
+    return ((sz & 3) << 30) | (141311 << 10) | ((rn & 31) << 5) | (rt & 31)
+
+
+def enc_cas(sz: int, acq: int, rel: int, rs: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (17 << 23)
+        | ((acq & 1) << 22)
+        | (1 << 21)
+        | ((rs & 31) << 16)
+        | ((rel & 1) << 15)
+        | (31 << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_casp(sf: int, acq: int, rel: int, rs: int, rn: int, rt: int) -> int:
+    return (
+        ((sf & 1) << 30)
+        | (16 << 23)
+        | ((acq & 1) << 22)
+        | (1 << 21)
+        | ((rs & 31) << 16)
+        | ((rel & 1) << 15)
+        | (31 << 10)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_atomic_mem(sz: int, op: int, acq: int, rel: int, rs: int, rn: int, rt: int) -> int:
+    return (
+        ((sz & 3) << 30)
+        | (0b111000 << 24)
+        | ((acq & 1) << 23)
+        | ((rel & 1) << 22)
+        | (1 << 21)
+        | ((rs & 31) << 16)
+        | ((op & 15) << 12)
+        | ((rn & 31) << 5)
+        | (rt & 31)
+    )
+
+
+def enc_sys(op1: int, crn: int, crm: int, op2: int, rt: int) -> int:
+    return (
+        0xD5080000
+        | ((op1 & 7) << 16)
+        | ((crn & 15) << 12)
+        | ((crm & 15) << 8)
+        | ((op2 & 7) << 5)
+        | (rt & 31)
+    )
+
+
+def le_bytes_init(off: int, val: int, nbytes: int) -> List[Tuple[int, int]]:
+    return [(off + i, (val >> (8 * i)) & 0xFF) for i in range(nbytes)]
+
+
+ALL_MEM_CLASSES = [
+    # Scalar Load/Store (7)
+    "ldst_pos",
+    "ldst_unscaled",
+    "ldst_immpost",
+    "ldst_unpriv",
+    "ldst_immpre",
+    "ldst_regoff",
+    "loadlit",
+    # Register Pairs (4)
+    "ldstnapair_offs",
+    "ldstpair_post",
+    "ldstpair_off",
+    "ldstpair_pre",
+    # Exclusives & Ordered (3)
+    "ldxr_stxr",
+    "ldxp_stxp",
+    "ldar_stlr",
+    # FEAT_LSE Atomics (3)
+    "cas",
+    "casp",
+    "ldst_memop",
+    # EL0 Cache Maintenance & Memory Barriers (1)
+    "cache_maint",
+]
+
+# All 14 single-register scalar (sz, opc, name, nbytes, is_store, is_prfm) specs
+LDST_SINGLE_OPS = [
+    (0, 0, "STRB", 1, True, False),
+    (0, 1, "LDRB", 1, False, False),
+    (0, 2, "LDRSB64", 1, False, False),
+    (0, 3, "LDRSB32", 1, False, False),
+    (1, 0, "STRH", 2, True, False),
+    (1, 1, "LDRH", 2, False, False),
+    (1, 2, "LDRSH64", 2, False, False),
+    (1, 3, "LDRSH32", 2, False, False),
+    (2, 0, "STRW", 4, True, False),
+    (2, 1, "LDRW", 4, False, False),
+    (2, 2, "LDRSW", 4, False, False),
+    (3, 0, "STRX", 8, True, False),
+    (3, 1, "LDRX", 8, False, False),
+    (3, 2, "PRFM", 8, False, True),
+]
+
+PAIR_OPS = [
+    (0, 0, "STPW", 4, True),
+    (0, 1, "LDPW", 4, False),
+    (1, 1, "LDPSW", 4, False),
+    (2, 0, "STPX", 8, True),
+    (2, 1, "LDPX", 8, False),
+]
+
+ATOMIC_MEM_OPS = [
+    (0, "ADD"),
+    (1, "CLR"),
+    (2, "EOR"),
+    (3, "SET"),
+    (4, "SMAX"),
+    (5, "SMIN"),
+    (6, "UMAX"),
+    (7, "UMIN"),
+    (8, "SWP"),
+]
+
+
+def build_mem_corpus(seed: int = 0xA64_5E18, quick: bool = False) -> List[TestCase]:
+    """Build deterministic vectors covering every Spec #18 Memory, Pair, Exclusive,
+    Ordered, FEAT_LSE Atomic, Barrier, and EL0 Cache-Maintenance Encoding Class."""
+    rng = random.Random(seed)
+    cases: List[TestCase] = []
+
+    def add_mem(
+        enc_class: str,
+        desc: str,
+        words: List[int],
+        pre: RegState | None = None,
+        arena_regs: List[Tuple[int, int]] | None = None,
+        mem_init: List[Tuple[int, int]] | None = None,
+        lit_delta: int = 0,
+        lit_val: int = 0,
+        pc_align: int = 0,
+    ) -> None:
+        cases.append(
+            TestCase(
+                name=f"mem_{enc_class}_{len(cases)}",
+                enc_class=enc_class,
+                desc=desc,
+                words=words,
+                pre=pre.copy() if pre is not None else det_state(rng),
+                pc_align=pc_align,
+                uses_mem=True,
+                lit_delta=lit_delta,
+                lit_val=lit_val,
+                arena_regs=list(arena_regs) if arena_regs else [],
+                mem_init=list(mem_init) if mem_init else [],
+            )
+        )
+
+    # ---- 1. ldst_pos (unsigned offset imm12: aligned, unaligned, SP, XZR, sign boundaries) ----
+    for sz, opc, mn, nbytes, is_store, is_prfm in LDST_SINGLE_OPS:
+        base_offs = [256] if quick else [256, 259]  # aligned & unaligned!
+        for base_off in base_offs:
+            imm12s = [0, 3] if quick else [0, 1, 7, 128]
+            for imm12 in imm12s:
+                if is_prfm and base_off != 256:
+                    continue
+                rn = 31 if (imm12 == 0 and base_off == 256) else 2
+                rt = 31 if (imm12 == 7) else 3
+                st = det_state(rng)
+                st.x[3] = 0xDEAD_BEEF_89AB_CDEF
+                eff_off = base_off + (imm12 << sz)
+                # Put sign-bit-set value on odd imm12 and sign-bit-clear on even
+                minit = []
+                if not is_store and not is_prfm:
+                    sign_val = (1 << (8 * nbytes - 1)) | 0x25 if (imm12 & 1) else ((1 << (8 * nbytes - 1)) - 1)
+                    minit = le_bytes_init(eff_off, sign_val, nbytes)
+                add_mem(
+                    "ldst_pos",
+                    f"{mn} x{rt}, [r{rn}, #{imm12 << sz}] (off={eff_off})",
+                    [enc_ldst_pos(sz, opc, imm12, rn, rt)],
+                    st,
+                    arena_regs=[(rn, base_off)],
+                    mem_init=minit,
+                )
+
+    # ---- 2-5. ldst_unscaled, ldst_immpost, ldst_unpriv, ldst_immpre ----
+    imm_modes = [
+        (0, "ldst_unscaled", "U"),
+        (1, "ldst_immpost", "POST"),
+        (2, "ldst_unpriv", "TR"),
+        (3, "ldst_immpre", "PRE"),
+    ]
+    for mode, cls_name, tag in imm_modes:
+        imm9_vals = [0, -13] if quick else [0, 1, 16, -1, -16, -256, 255]
+        for sz, opc, mn, nbytes, is_store, is_prfm in LDST_SINGLE_OPS:
+            if is_prfm and mode != 0:
+                continue
+            for idx_i, imm9 in enumerate(imm9_vals):
+                if quick and idx_i >= 2:
+                    break
+                # Keep Rn = SP only on 16-byte aligned base_off = 1024
+                use_sp = (idx_i == 0 and not is_prfm)
+                rn = 31 if use_sp else 4
+                # Avoid CONSTRAINED UNPREDICTABLE Rn==Rt on writeback
+                rt = 31 if (idx_i == 3 and not is_prfm) else 5
+                # Vary alignment on non-SP bases
+                base_off = 1024 if use_sp else (1024 + (idx_i % 3))
+                eff_off = base_off if mode == 1 else (base_off + imm9)
+                st = det_state(rng)
+                st.x[5] = 0xCAFE_BABE_8000_8080
+                minit = []
+                if not is_store and not is_prfm:
+                    val = (1 << (8 * nbytes - 1)) | 0x3A if (imm9 < 0) else 0x1234_5678_7F5A_3C1E
+                    minit = le_bytes_init(eff_off, val, nbytes)
+                add_mem(
+                    cls_name,
+                    f"{mn}({tag}) r{rt}, [r{rn}, #{imm9}] (ea={eff_off})",
+                    [enc_ldst_imm(sz, opc, imm9, mode, rn, rt)],
+                    st,
+                    arena_regs=[(rn, base_off)],
+                    mem_init=minit,
+                )
+
+    # ---- 6. ldst_regoff (all 14 ops x all 4 RegOffExtend modes x S=0/1, pos & neg indices) ----
+    regoff_exts = [(2, "UXTW"), (3, "LSL"), (6, "SXTW"), (7, "SXTX")]
+    for sz, opc, mn, nbytes, is_store, is_prfm in LDST_SINGLE_OPS:
+        for opt, ename in regoff_exts:
+            scales = [0, 1] if not quick else [1 if (opt in (2, 7)) else 0]
+            for sc in scales:
+                # Choose positive and negative indices for signed extends, plus unaligned
+                idx_samples = [3] if quick else ([5, -7] if opt in (6, 7) else [0, 5])
+                for iv in idx_samples:
+                    st = det_state(rng)
+                    base_off = 1024 if (iv == 0) else 1027
+                    rn = 31 if (iv == 0) else 6
+                    rm = 31 if (opt == 3 and sc == 0 and iv == 0) else 7
+                    rt = 31 if (opt == 6 and sc == 1 and iv == 5) else 8
+                    if rm < 31:
+                        if opt == 2:  # UXTW: dirty upper 32 bits must be ignored!
+                            st.x[rm] = (iv & MASK32) | 0xDEAD_BEEF_0000_0000
+                        elif opt == 6:  # SXTW: dirty upper 32 bits ignored, 32-bit sign extended!
+                            st.x[rm] = (iv & MASK32) | 0x1234_5678_0000_0000
+                        else:  # LSL / SXTX: full 64-bit
+                            st.x[rm] = iv & MASK64
+                    st.x[8] = 0x0123_4567_89AB_CDEF
+                    add_mem(
+                        "ldst_regoff",
+                        f"{mn} r{rt}, [r{rn}, r{rm}, {ename} #{sz if sc else 0}] (idx={iv})",
+                        [enc_ldst_reg(sz, opc, rm, opt, sc, rn, rt)],
+                        st,
+                        arena_regs=[(rn, base_off)],
+                    )
+
+    # Explicit silicon check: PRFM with misaligned SP must NOT raise SP alignment fault
+    for desc_p, w_p in (
+        ("PRFM(POS) misaligned SP", enc_ldst_pos(3, 2, 1, 31, 0)),
+        ("PRFM(U) misaligned SP", enc_ldst_imm(3, 2, 8, 0, 31, 0)),
+        ("PRFM(REG) misaligned SP", enc_ldst_reg(3, 2, 7, 3, 1, 31, 0)),
+    ):
+        st_p = det_state(rng)
+        st_p.x[7] = 2
+        add_mem(
+            "ldst_pos" if "POS" in desc_p else ("ldst_unscaled" if "(U)" in desc_p else "ldst_regoff"),
+            desc_p,
+            [w_p],
+            st_p,
+            arena_regs=[(31, 259)],  # 259 is NOT 16-byte aligned!
+        )
+
+    # ---- 7. loadlit (LDR W, LDR X, LDRSW, PRFM literal: fwd/bwd, aligned/4B-aligned PC, XZR) ----
+    lit_specs = [(0, "LDR(W) lit"), (1, "LDR(X) lit"), (2, "LDRSW lit"), (3, "PRFM lit")]
+    lit_deltas = [16, -8] if quick else [16, -8, 256, -256, 4096, -4096]
+    lit_vals = [0x89AB_CDEF_8000_0001, 0x0123_4567_7FFF_FFFE]
+    for opc, mn in lit_specs:
+        for i_d, delta in enumerate(lit_deltas):
+            lv = lit_vals[i_d % len(lit_vals)]
+            rt = 31 if (i_d == len(lit_deltas) - 1 and opc != 3) else 9
+            pc_al = 4 if (i_d & 1) else 0  # Test 4B-aligned (non-8B-aligned) PC for LDR X too!
+            add_mem(
+                "loadlit",
+                f"{mn} r{rt}, .{delta:+d} (pc_align={pc_al})",
+                [enc_load_lit(opc, delta, rt)],
+                lit_delta=delta,
+                lit_val=lv,
+                pc_align=pc_al,
+            )
+
+    # ---- 8-11. Pairs: ldstnapair_offs, ldstpair_post, ldstpair_off, ldstpair_pre ----
+    pair_modes = [
+        (0, "ldstnapair_offs", "NP"),
+        (1, "ldstpair_post", "POST"),
+        (2, "ldstpair_off", "OFF"),
+        (3, "ldstpair_pre", "PRE"),
+    ]
+    for mode, cls_name, tag in pair_modes:
+        imm7s = [0, -2] if quick else [0, 1, 7, -1, -8, -64, 63]
+        for opc, lbit, mn, ebytes, is_store in PAIR_OPS:
+            if mode == 0 and opc == 1:
+                continue  # LDPSW not valid in ldstnapair_offs
+            scale = 3 if ebytes == 8 else 2
+            for idx_i, imm7 in enumerate(imm7s):
+                use_sp = (idx_i == 0)
+                rn = 31 if use_sp else 10
+                # Distinct Rt != Rt2 != Rn (avoid CONSTRAINED UNPREDICTABLE)
+                rt = 31 if (idx_i == 2) else 11
+                rt2 = 31 if (idx_i == 3) else 12
+                base_off = 1024 if use_sp else (1024 + (idx_i % 3))  # test unaligned pairs too!
+                eff_off = base_off if mode == 1 else (base_off + (imm7 << scale))
+                st = det_state(rng)
+                st.x[11] = 0x1122_3344_8000_0001
+                st.x[12] = 0x5566_7788_7FFF_FFFF
+                minit = []
+                if not is_store:
+                    v1 = 0x8000_0001_8000_0002 if (imm7 < 0) else 0x7FFF_FFFF_0123_4567
+                    v2 = 0xFFFF_FFFF_89AB_CDEF if (imm7 & 1) else 0x0000_0000_7654_3210
+                    minit = le_bytes_init(eff_off, v1, ebytes) + le_bytes_init(eff_off + ebytes, v2, ebytes)
+                add_mem(
+                    cls_name,
+                    f"{mn}({tag}) r{rt}, r{rt2}, [r{rn}, #{imm7 << scale}] (ea={eff_off})",
+                    [enc_ldst_pair(opc, mode, lbit, imm7, rt2, rn, rt)],
+                    st,
+                    arena_regs=[(rn, base_off)],
+                    mem_init=minit,
+                )
+
+    # ---- 12. ldxr_stxr (LDXR/LDAXR/STXR/STLXR across 8/16/32/64-bit, pass/fail/CLREX/SP/WZR) ----
+    sz_names = [(0, "B", 1), (1, "H", 2), (2, "W", 4), (3, "X", 8)]
+    for sz, sfx, nbytes in sz_names:
+        for ord_bit in (0, 1):
+            a_tag = "A" if ord_bit else ""
+            l_tag = "L" if ord_bit else ""
+            base_off = 512  # 16-byte aligned (naturally aligned for all sizes)
+            # a) Standalone LDXR / LDAXR
+            add_mem(
+                "ldxr_stxr",
+                f"LD{a_tag}XR{sfx} r14, [x13]",
+                [enc_ldxr(sz, ord_bit, 13, 14)],
+                arena_regs=[(13, base_off)],
+            )
+            # b) Standalone STXR / STLXR (must FAIL with status=1, no memory write!)
+            st_fail = det_state(rng)
+            st_fail.x[14] = 0xDEAD_BEEF_CAFE_BABE
+            st_fail.x[15] = 0xFFFF_FFFF_FFFF_FFFF  # verify Ws=1 zero-extends upper 32 bits
+            add_mem(
+                "ldxr_stxr",
+                f"ST{l_tag}XR{sfx} w15, r14, [x13] (no-prior-LDXR fail)",
+                [enc_stxr(sz, ord_bit, 15, 13, 14)],
+                st_fail,
+                arena_regs=[(13, base_off)],
+            )
+            # c) Paired [LDXR, STXR, CBNZ retry] / [LDAXR, STLXR, CBNZ retry] (must SUCCEED with status=0,
+            #    memory written! The CBNZ retry handles rare OS-preemption spurious LL/SC fails on silicon.)
+            st_ok = det_state(rng)
+            st_ok.x[14] = 0x55AA_33CC_9911_77EE
+            st_ok.x[15] = 0xFFFF_FFFF_FFFF_FFFF  # verify Ws=0 clears upper 32 bits!
+            add_mem(
+                "ldxr_stxr",
+                f"LD{a_tag}XR{sfx} + ST{l_tag}XR{sfx} (pass)",
+                [
+                    enc_ldxr(sz, ord_bit, 13, 16),
+                    enc_stxr(sz, ord_bit, 15, 13, 14),
+                    enc_comp_branch(0, 1, -8, 15),  # CBNZ W15, .-8 (retry on spurious fail)
+                ],
+                st_ok,
+                arena_regs=[(13, base_off)],
+            )
+            # d) [LDXR, CLREX, STXR] (CLREX clears monitor -> must FAIL with status=1!)
+            add_mem(
+                "ldxr_stxr",
+                f"LD{a_tag}XR{sfx} + CLREX + ST{l_tag}XR{sfx} (CLREX fail)",
+                [enc_ldxr(sz, ord_bit, 13, 16), enc_barrier(2, 15), enc_stxr(sz, ord_bit, 15, 13, 14)],
+                st_ok,
+                arena_regs=[(13, base_off)],
+            )
+    # Also test SP base and WZR status on LDXR/STXR, plus mismatched-granule (>2048B ERG) failure
+    st_sp_x = det_state(rng)
+    st_sp_x.x[14] = 0x1122_3344_5566_7788
+    add_mem(
+        "ldxr_stxr",
+        "LDAXR X16, [SP]; STLXR WZR, X14, [SP] (pass w/ WZR status)",
+        [
+            enc_ldxr(3, 1, 31, 16),
+            enc_stxr(3, 1, 31, 31, 14),
+            enc_ldst_pos(3, 1, 0, 31, 17),          # LDR X17, [SP]
+            enc_add_sub_shift(1, 1, 1, 0, 0, 14, 17, 31),  # SUBS XZR, X17, X14
+            enc_branch_cond(-16, 1),                # B.NE .-16 (retry if preempted)
+        ],
+        st_sp_x,
+        arena_regs=[(31, 512)],
+    )
+    add_mem(
+        "ldxr_stxr",
+        "LDXR X16, [X13]; STXR W15, X14, [X12] (different ERG fail)",
+        [enc_ldxr(3, 0, 13, 16), enc_stxr(3, 0, 15, 12, 14)],
+        st_sp_x,
+        arena_regs=[(13, 256), (12, 2560)],
+    )
+
+    # ---- 13. ldxp_stxp (LDXP/LDAXP/STXP/STLXP 32 & 64-bit, pass/fail/CLREX/SP/WZR) ----
+    for sf, wtag in ((0, "W"), (1, "X")):
+        for ord_bit in (0, 1):
+            a_tag = "A" if ord_bit else ""
+            l_tag = "L" if ord_bit else ""
+            base_off = 528  # 16-byte aligned!
+            # Standalone LDXP / LDAXP
+            add_mem(
+                "ldxp_stxp",
+                f"LD{a_tag}XP({wtag}) r16, r17, [x13]",
+                [enc_ldxp(sf, ord_bit, 17, 13, 16)],
+                arena_regs=[(13, base_off)],
+            )
+            # Standalone STXP / STLXP (fail)
+            st_p = det_state(rng)
+            st_p.x[14] = 0xAAAA_BBBB_CCCC_DDDD
+            st_p.x[15] = 0x1111_2222_3333_4444
+            st_p.x[18] = MASK64
+            add_mem(
+                "ldxp_stxp",
+                f"ST{l_tag}XP({wtag}) w18, r14, r15, [x13] (fail)",
+                [enc_stxp(sf, ord_bit, 18, 15, 13, 14)],
+                st_p,
+                arena_regs=[(13, base_off)],
+            )
+            # Paired [LDXP, STXP, CBNZ retry] (pass)
+            add_mem(
+                "ldxp_stxp",
+                f"LD{a_tag}XP({wtag}) + ST{l_tag}XP({wtag}) (pass)",
+                [
+                    enc_ldxp(sf, ord_bit, 17, 13, 16),
+                    enc_stxp(sf, ord_bit, 18, 15, 13, 14),
+                    enc_comp_branch(0, 1, -8, 18),  # CBNZ W18, .-8 (retry on spurious fail)
+                ],
+                st_p,
+                arena_regs=[(13, base_off)],
+            )
+            # Paired [LDXP, CLREX, STXP] (CLREX fail)
+            add_mem(
+                "ldxp_stxp",
+                f"LD{a_tag}XP({wtag}) + CLREX + ST{l_tag}XP({wtag}) (CLREX fail)",
+                [enc_ldxp(sf, ord_bit, 17, 13, 16), enc_barrier(2, 15), enc_stxp(sf, ord_bit, 18, 15, 13, 14)],
+                st_p,
+                arena_regs=[(13, base_off)],
+            )
+    st_sp_p = det_state(rng)
+    st_sp_p.x[14] = 0x2233_4455_6677_8899
+    st_sp_p.x[15] = 0x9988_7766_5544_3322
+    add_mem(
+        "ldxp_stxp",
+        "LDAXP X16, X17, [SP]; STLXP WZR, X14, X15, [SP] (pass w/ WZR status)",
+        [
+            enc_ldxp(1, 1, 17, 31, 16),
+            enc_stxp(1, 1, 31, 15, 31, 14),
+            enc_ldst_pos(3, 1, 0, 31, 18),                 # LDR X18, [SP]
+            enc_add_sub_shift(1, 1, 1, 0, 0, 14, 18, 31),  # SUBS XZR, X18, X14
+            enc_branch_cond(-16, 1),                       # B.NE .-16 (retry if preempted)
+        ],
+        st_sp_p,
+        arena_regs=[(31, 544)],
+    )
+
+    # ---- 14. ldar_stlr (LDAR{B,H,}/STLR{B,H,}: all 4 sizes, SP base, XZR) ----
+    for sz, sfx, nbytes in sz_names:
+        base_off = 560  # 16-byte aligned
+        for rn in ([13] if quick else [13, 31]):
+            for rt in ([14] if quick else [14, 31]):
+                st = det_state(rng)
+                st.x[14] = 0xFEDC_BA98_7654_3210
+                add_mem(
+                    "ldar_stlr",
+                    f"LDAR{sfx} r{rt}, [r{rn}]",
+                    [enc_ldar(sz, rn, rt)],
+                    st,
+                    arena_regs=[(rn, base_off)],
+                )
+                add_mem(
+                    "ldar_stlr",
+                    f"STLR{sfx} r{rt}, [r{rn}]",
+                    [enc_stlr(sz, rn, rt)],
+                    st,
+                    arena_regs=[(rn, base_off)],
+                )
+
+    # ---- 15. cas (FEAT_LSE CAS{,A,L,AL}{B,H,W,X}: pass + fail + dirty upper bits + SP + XZR) ----
+    ord_specs = [(0, 0, ""), (1, 0, "A"), (0, 1, "L"), (1, 1, "AL")]
+    for sz, sfx, nbytes in sz_names:
+        mask = (1 << (8 * nbytes)) - 1
+        use_ords = ord_specs[:2] if quick else ord_specs
+        for acq, rel, otag in use_ords:
+            base_off = 576  # 16-byte aligned
+            mem_val = 0x89AB_CDEF_1234_5678 & mask
+            new_val = 0x0123_4567_FEDC_BA98 & mask
+            # Passing CAS (with dirty upper bits on sub-64-bit sizes!)
+            st_hit = det_state(rng)
+            st_hit.x[19] = mem_val | ((~mask) & 0xDEAD_BEEF_CAFE_0000)
+            st_hit.x[20] = new_val | ((~mask) & 0x1111_2222_3333_0000)
+            add_mem(
+                "cas",
+                f"CAS{otag}{sfx} x19, x20, [x13] (hit)",
+                [enc_cas(sz, acq, rel, 19, 13, 20)],
+                st_hit,
+                arena_regs=[(13, base_off)],
+                mem_init=le_bytes_init(base_off, mem_val, nbytes),
+            )
+            # Failing CAS
+            st_miss = det_state(rng)
+            st_miss.x[19] = (mem_val ^ 0x55) & mask | ((~mask) & 0xAAAA_BBBB_CCCC_0000)
+            st_miss.x[20] = new_val
+            add_mem(
+                "cas",
+                f"CAS{otag}{sfx} x19, x20, [x13] (miss)",
+                [enc_cas(sz, acq, rel, 19, 13, 20)],
+                st_miss,
+                arena_regs=[(13, base_off)],
+                mem_init=le_bytes_init(base_off, mem_val, nbytes),
+            )
+    # CAS with SP base and XZR compare/swap
+    add_mem(
+        "cas",
+        "CASAL XZR, X20, [SP] (hit 0 -> new)",
+        [enc_cas(3, 1, 1, 31, 31, 20)],
+        det_state(rng),
+        arena_regs=[(31, 592)],
+        mem_init=le_bytes_init(592, 0, 8),
+    )
+
+    # ---- 16. casp (FEAT_LSE CASP{,A,L,AL} 32 & 64-bit: hit, lo-miss, hi-miss, SP, X30/XZR) ----
+    for sf, wtag, ebytes in ((0, "W", 4), (1, "X", 8)):
+        mask = MASK64 if sf else MASK32
+        use_ords = [(0, 0, ""), (1, 1, "AL")] if quick else ord_specs
+        for acq, rel, otag in use_ords:
+            base_off = 608  # 16-byte aligned!
+            lo0 = 0x1122_3344_5566_7788 & mask
+            hi0 = 0x99AA_BBCC_DDEE_FF00 & mask
+            lo1 = 0xCAFE_BABE_DEAD_BEEF & mask
+            hi1 = 0x0123_4567_89AB_CDEF & mask
+            minit = le_bytes_init(base_off, lo0, ebytes) + le_bytes_init(base_off + ebytes, hi0, ebytes)
+            # Hit (with dirty upper 32 bits on W!)
+            st_hit = det_state(rng)
+            st_hit.x[2] = lo0 | (0xDEAD_0000_0000_0000 if sf == 0 else 0)
+            st_hit.x[3] = hi0 | (0xBEEF_0000_0000_0000 if sf == 0 else 0)
+            st_hit.x[4] = lo1 | (0xCAFE_0000_0000_0000 if sf == 0 else 0)
+            st_hit.x[5] = hi1 | (0xBABE_0000_0000_0000 if sf == 0 else 0)
+            add_mem(
+                "casp",
+                f"CASP{otag}({wtag}) r2,r3, r4,r5, [x13] (hit)",
+                [enc_casp(sf, acq, rel, 2, 13, 4)],
+                st_hit,
+                arena_regs=[(13, base_off)],
+                mem_init=minit,
+            )
+            # Lo mismatch
+            st_lo = det_state(rng)
+            st_lo.x[2] = (lo0 ^ 1) & mask
+            st_lo.x[3] = hi0
+            st_lo.x[4] = lo1
+            st_lo.x[5] = hi1
+            add_mem(
+                "casp",
+                f"CASP{otag}({wtag}) r2,r3, r4,r5, [x13] (lo-miss)",
+                [enc_casp(sf, acq, rel, 2, 13, 4)],
+                st_lo,
+                arena_regs=[(13, base_off)],
+                mem_init=minit,
+            )
+            # Hi mismatch
+            st_hi = det_state(rng)
+            st_hi.x[2] = lo0
+            st_hi.x[3] = (hi0 ^ 1) & mask
+            st_hi.x[4] = lo1
+            st_hi.x[5] = hi1
+            add_mem(
+                "casp",
+                f"CASP{otag}({wtag}) r2,r3, r4,r5, [x13] (hi-miss)",
+                [enc_casp(sf, acq, rel, 2, 13, 4)],
+                st_hi,
+                arena_regs=[(13, base_off)],
+                mem_init=minit,
+            )
+    # CASP with SP base and X30/XZR pair
+    st_casp_sp = det_state(rng)
+    st_casp_sp.x[30] = 0x1234_5678_9ABC_DEF0
+    st_casp_sp.x[4] = 0xAAAA_AAAA_AAAA_AAAA
+    st_casp_sp.x[5] = 0xBBBB_BBBB_BBBB_BBBB
+    add_mem(
+        "casp",
+        "CASPAL X30,XZR, X4,X5, [SP] (hit with XZR hi=0)",
+        [enc_casp(1, 1, 1, 30, 31, 4)],
+        st_casp_sp,
+        arena_regs=[(31, 624)],
+        mem_init=le_bytes_init(624, 0x1234_5678_9ABC_DEF0, 8) + le_bytes_init(632, 0, 8),
+    )
+
+    # ---- 17. ldst_memop (FEAT_LSE LDADD..LDUMIN, SWP, ST* across all sizes, orderings, edge values) ----
+    for op_code, op_name in ATOMIC_MEM_OPS:
+        for sz, sfx, nbytes in sz_names:
+            mask = (1 << (8 * nbytes)) - 1
+            smin = 1 << (8 * nbytes - 1)
+            smax = smin - 1
+            base_off = 640  # 16-byte aligned
+            # Edge value pairs specifically exercising wraparound, signed/unsigned min/max, bit ops
+            if op_name in ("SMAX", "SMIN", "UMAX", "UMIN"):
+                val_pairs = [(smax, smin), (smin, smax)] if quick else [(smax, smin), (smin, smax), (mask, 0), (0, mask)]
+            elif op_name == "ADD":
+                val_pairs = [(mask, 1)] if quick else [(mask, 1), (smax, 1), (0x1234_5678_9ABC_DEF0 & mask, 0x0F0F_0F0F_0F0F_0F0F & mask)]
+            else:
+                val_pairs = [(0xA5A5_5A5A_F0F0_0F0F & mask, 0x3C3C_C3C3_FF00_00FF & mask)]
+            for vp_i, (old_v, op_v) in enumerate(val_pairs):
+                acq, rel, otag = ord_specs[(op_code + sz + vp_i) % 4]
+                st = det_state(rng)
+                st.x[21] = op_v | ((~mask) & 0xDEAD_BEEF_0000_0000)
+                st.x[22] = MASK64
+                mn = f"SWP{otag}{sfx}" if op_name == "SWP" else f"LD{op_name}{otag}{sfx}"
+                add_mem(
+                    "ldst_memop",
+                    f"{mn} r21, r22, [x13] ({old_v:#x}, {op_v:#x})",
+                    [enc_atomic_mem(sz, op_code, acq, rel, 21, 13, 22)],
+                    st,
+                    arena_regs=[(13, base_off)],
+                    mem_init=le_bytes_init(base_off, old_v, nbytes),
+                )
+            # Also ST* form (Rt = XZR/WZR = 31) with plain and release ordering
+            if op_name != "SWP" or not quick:
+                st_f = det_state(rng)
+                st_f.x[21] = (0x0123_4567_89AB_CDEF & mask)
+                rel_st = 1 if (sz & 1) else 0
+                add_mem(
+                    "ldst_memop",
+                    f"ST{op_name}{'L' if rel_st else ''}{sfx} r21, [x13] (Rt=XZR)",
+                    [enc_atomic_mem(sz, op_code, 0, rel_st, 21, 13, 31)],
+                    st_f,
+                    arena_regs=[(13, base_off)],
+                    mem_init=le_bytes_init(base_off, smax, nbytes),
+                )
+    # Extra edge cases for ldst_memop: Rs == Rt, Rn == Rt, SP base, all 4 orderings on LDADD X
+    for acq, rel, otag in ord_specs:
+        add_mem(
+            "ldst_memop",
+            f"LDADD{otag} x21, x21, [SP] (Rs==Rt, SP base)",
+            [enc_atomic_mem(3, 0, acq, rel, 21, 31, 21)],
+            det_state(rng),
+            arena_regs=[(31, 656)],
+        )
+    add_mem(
+        "ldst_memop",
+        "SWPAL x21, x13, [x13] (Rn==Rt)",
+        [enc_atomic_mem(3, 8, 1, 1, 21, 13, 13)],
+        det_state(rng),
+        arena_regs=[(13, 672)],
+    )
+
+    # ---- 18. cache_maint (DC CVAU, IC IVAU, DC ZVA aligned & unaligned, plus barriers with mem) ----
+    # DC CVAU X13 (op1=3, CRn=7, CRm=11, op2=1)
+    add_mem(
+        "cache_maint",
+        "DC CVAU x13 (aligned)",
+        [enc_sys(3, 7, 11, 1, 13)],
+        arena_regs=[(13, 1024)],
+    )
+    add_mem(
+        "cache_maint",
+        "DC CVAU x13 (unaligned +17)",
+        [enc_sys(3, 7, 11, 1, 13)],
+        arena_regs=[(13, 1041)],
+    )
+    # IC IVAU X13 (op1=3, CRn=7, CRm=5, op2=1)
+    add_mem(
+        "cache_maint",
+        "IC IVAU x13 (aligned)",
+        [enc_sys(3, 7, 5, 1, 13)],
+        arena_regs=[(13, 1024)],
+    )
+    add_mem(
+        "cache_maint",
+        "IC IVAU x13 (unaligned +23)",
+        [enc_sys(3, 7, 5, 1, 13)],
+        arena_regs=[(13, 1047)],
+    )
+    # DC ZVA X13 (op1=3, CRn=7, CRm=4, op2=1): aligned and unaligned inside scratch arena!
+    add_mem(
+        "cache_maint",
+        "DC ZVA x13 (aligned 2048)",
+        [enc_sys(3, 7, 4, 1, 13)],
+        arena_regs=[(13, 2048)],
+    )
+    add_mem(
+        "cache_maint",
+        "DC ZVA x13 (unaligned 2048+19)",
+        [enc_sys(3, 7, 4, 1, 13)],
+        arena_regs=[(13, 2067)],
+    )
+    # Memory + Barrier sequences (STR + DMB/DSB/ISB + LDR)
+    st_bar = det_state(rng)
+    st_bar.x[2] = 0x1234_5678_9ABC_DEF0
+    for op2, crm, bname in (
+        (5, 15, "DMB SY"),
+        (5, 11, "DMB ISH"),
+        (5, 10, "DMB ISHST"),
+        (5, 9, "DMB ISHLD"),
+        (4, 15, "DSB SY"),
+        (4, 11, "DSB ISH"),
+        (6, 15, "ISB"),
+    ):
+        add_mem(
+            "cache_maint",
+            f"STR X2, [X13]; {bname}; LDR X3, [X13]",
+            [enc_ldst_pos(3, 0, 0, 13, 2), enc_barrier(op2, crm), enc_ldst_pos(3, 1, 0, 13, 3)],
+            st_bar,
+            arena_regs=[(13, 768)],
+        )
+
+    present = {c.enc_class for c in cases}
+    missing = set(ALL_MEM_CLASSES) - present
+    assert not missing, f"Missing Memory Encoding Classes in corpus: {sorted(missing)}"
+
+    return cases
+
+
+def build_mem_snippet_case(seed: int = 0xA64_5E18) -> TestCase:
+    """Build a multi-instruction mixed memory/pair/exclusive/LSE/barrier/ALU snippet."""
+    rng = random.Random(seed + 41)
+    st = det_state(rng)
+    st.x[1] = 0x0102_0304_0506_0708
+    st.x[2] = 0xF1F2_F3F4_F5F6_F7F8
+    st.x[3] = 0x0000_0000_0000_0040
+    st.x[4] = 0x0000_0000_0000_0005
+    words = [
+        # Store pair pre-indexed on SP (arena + 1024 -> 1008)
+        enc_ldst_pair(2, 3, 0, -2, 2, 31, 1),          # STP X1, X2, [SP, #-16]!
+        enc_barrier(5, 11),                             # DMB ISH
+        enc_ldst_pos(3, 1, 0, 31, 5),                   # LDR X5, [SP]
+        enc_ldst_pos(3, 1, 1, 31, 6),                   # LDR X6, [SP, #8]
+        enc_atomic_mem(3, 0, 1, 1, 4, 31, 7),           # LDADDAL X4, X7, [SP]
+        enc_ldxr(3, 1, 0, 8),                           # LDAXR X8, [X0]
+        enc_add_sub_imm(1, 0, 0, 0, 1, 8, 9),           # ADD X9, X8, #1
+        enc_stxr(3, 1, 10, 0, 9),                       # STLXR W10, X9, [X0]
+        enc_comp_branch(0, 1, -12, 10),                 # CBNZ W10, .-12 (retry on spurious fail)
+        enc_cas(3, 1, 1, 9, 0, 1),                      # CASAL X9, X1, [X0] (hit!)
+        enc_ldst_imm(2, 2, 4, 0, 0, 11),                # LDURSW X11, [X0, #4]
+        enc_sys(3, 7, 11, 1, 0),                        # DC CVAU X0
+        enc_barrier(4, 15),                             # DSB SY
+        enc_barrier(6, 15),                             # ISB
+        enc_ldst_pair(2, 1, 1, 2, 13, 31, 12),          # LDP X12, X13, [SP], #16
+    ]
+    return TestCase(
+        name="mem_snippet_mixed",
+        enc_class="mem_snippet",
+        desc="15-insn mixed pair/LSE/LL-SC/CAS/scalar/barrier/cache snippet",
+        words=words,
+        pre=st,
+        uses_mem=True,
+        arena_regs=[(0, 512), (31, 1024)],
     )

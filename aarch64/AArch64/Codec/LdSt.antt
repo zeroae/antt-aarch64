@@ -1,0 +1,1395 @@
+-- Single-source 32-bit Codec for all 11 ARMv8.2-A scalar Load/Store and Register-Pair
+-- Encoding Classes (ADR-0001-005): `ldst_pos`, `ldst_unscaled`, `ldst_immpost`, `ldst_unpriv`,
+-- `ldst_immpre`, `ldst_regoff`, `loadlit`, `ldstnapair_offs`, `ldstpair_post`, `ldstpair_off`,
+-- and `ldstpair_pre`, plus feature-gated FP/AdvSIMD load/store dispatch for #19.
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Atomic use
+    decodeAtomicOp12, decodeAtomicOp12_encodes, decodeAtomicOp4, decodeAtomicOp4_encodes, encodeLse,
+    encodeLse_decodes, isLorEncoding
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, DecodeResult, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec,
+    boolCodec_bijective, constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner,
+    ignoreL, ignoreL_bijective, iso, iso_bijective, ok, optionToDecodeResult, pair, pair_bijective,
+    pair_dec_some, pair_ignoreL_const_tag, partialIso, partialIso_bijective, partialIso_dec_raw,
+    regSpCodec, regSpCodec_bijective, regZrCodec, regZrCodec_bijective, splitHi, splitLo, undefined,
+    unmodelled
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.Syntax.Instr use
+    Instr, LdStImmMode, LdStOp, LoadLitOp, LoadStore, Lse, PairMode, PairOp, RegOffExtend, ldStImm,
+    ldStPair, ldStPos, ldStReg, litLdrSW, litLdrW, litLdrX, litPrfm, loadLit, loadStore, lsLdrB,
+    lsLdrH, lsLdrSB32, lsLdrSB64, lsLdrSH32, lsLdrSH64, lsLdrSW, lsLdrW, lsLdrX, lsPostIdx,
+    lsPreIdx, lsPrfm, lsStrB, lsStrH, lsStrW, lsStrX, lsUnpriv, lsUnscaled, lse, pairLdpSW,
+    pairLdpW, pairLdpX, pairNonTemp, pairOffset, pairPostIdx, pairPreIdx, pairStpW, pairStpX, roLsl,
+    roSxtw, roSxtx, roUxtw
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Operation and addressing-mode enum codecs
+-- =============================================================================
+
+-- Single-register `(size[31:30], opc[23:22])` <-> `LdStOp` (14 valid of 16 combinations).
+unfoldable pub ldStOpTo : Bits 2 → Bits 2 → Option LdStOp
+ldStOpTo sz opc =
+    let s = sz.val in
+    let o = opc.val in
+    cond (nat_ltb s 2)
+      (cond (nat_eqb s 0)
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some lsStrB) (some lsLdrB))
+          (cond (nat_eqb o 2) (some lsLdrSB64) (some lsLdrSB32)))
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some lsStrH) (some lsLdrH))
+          (cond (nat_eqb o 2) (some lsLdrSH64) (some lsLdrSH32))))
+      (cond (nat_eqb s 2)
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some lsStrW) (some lsLdrW))
+          (cond (nat_eqb o 2) (some lsLdrSW) none))
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some lsStrX) (some lsLdrX))
+          (cond (nat_eqb o 2) (some lsPrfm) none)))
+
+unfoldable pub ldStOpFrom : LdStOp → Bits 2 × Bits 2
+ldStOpFrom lsStrB = (0 # 2, 0 # 2)
+ldStOpFrom lsLdrB = (0 # 2, 1 # 2)
+ldStOpFrom lsLdrSB64 = (0 # 2, 2 # 2)
+ldStOpFrom lsLdrSB32 = (0 # 2, 3 # 2)
+ldStOpFrom lsStrH = (1 # 2, 0 # 2)
+ldStOpFrom lsLdrH = (1 # 2, 1 # 2)
+ldStOpFrom lsLdrSH64 = (1 # 2, 2 # 2)
+ldStOpFrom lsLdrSH32 = (1 # 2, 3 # 2)
+ldStOpFrom lsStrW = (2 # 2, 0 # 2)
+ldStOpFrom lsLdrW = (2 # 2, 1 # 2)
+ldStOpFrom lsLdrSW = (2 # 2, 2 # 2)
+ldStOpFrom lsStrX = (3 # 2, 0 # 2)
+ldStOpFrom lsLdrX = (3 # 2, 1 # 2)
+ldStOpFrom lsPrfm = (3 # 2, 2 # 2)
+
+ldStOp_bijective :
+    (sz opc : Bits 2) (op : LdStOp) → (ldStOpTo sz opc ≡ some op) ↔ (ldStOpFrom op ≡ (sz, opc))
+unfolding ldStOpTo ldStOpFrom ofNat toNat ◌#◌
+ldStOp_bijective sz opc lsStrB =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrB =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrSB64 =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 2 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 2 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrSB32 =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 3 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 3 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsStrH =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrH =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrSH64 =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 2 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 2 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrSH32 =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 3 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 3 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsStrW =
+    (λ h.
+        let hs : sz.val ≡ 2 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 2 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrW =
+    (λ h.
+        let hs : sz.val ≡ 2 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 2 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrSW =
+    (λ h.
+        let hs : sz.val ≡ 2 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 2 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 2 # 2 = sym (cc h) in let ho : opc ≡ 2 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsStrX =
+    (λ h.
+        let hs : sz.val ≡ 3 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 3 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsLdrX =
+    (λ h.
+        let hs : sz.val ≡ 3 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 3 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+ldStOp_bijective sz opc lsPrfm =
+    (λ h.
+        let hs : sz.val ≡ 3 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 2 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 3 # 2 = sym (cc h) in let ho : opc ≡ 2 # 2 = sym (cc h) in rw (hs, ho) refl)
+
+-- 9-bit signed-immediate addressing mode `b11:10`: 00=unscaled, 01=post, 10=unpriv, 11=pre.
+unfoldable pub ldStImmModeTo : Bits 2 → LdStImmMode
+ldStImmModeTo x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) lsUnscaled lsPostIdx)
+      (cond (nat_eqb x.val 2) lsUnpriv lsPreIdx)
+
+unfoldable pub ldStImmModeFrom : LdStImmMode → Bits 2
+ldStImmModeFrom lsUnscaled = 0 # 2
+ldStImmModeFrom lsPostIdx = 1 # 2
+ldStImmModeFrom lsUnpriv = 2 # 2
+ldStImmModeFrom lsPreIdx = 3 # 2
+
+unfoldable pub ldStImmModeCodec : BitCodec 2 LdStImmMode
+ldStImmModeCodec = iso (bitsCodec 2) ldStImmModeTo ldStImmModeFrom
+
+pub ldStImmModeCodec_bijective : Bijective ldStImmModeCodec
+unfolding ldStImmModeCodec ldStImmModeTo ldStImmModeFrom ofNat toNat ◌#◌
+ldStImmModeCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → ldStImmModeFrom (ldStImmModeTo x) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+    fromTo : (m : LdStImmMode) → ldStImmModeTo (ldStImmModeFrom m) ≡ m
+    fromTo lsUnscaled = refl
+    fromTo lsPostIdx = refl
+    fromTo lsUnpriv = refl
+    fromTo lsPreIdx = refl
+
+-- Register-offset index extension `option[15:13]`: 010=UXTW, 011=LSL, 110=SXTW, 111=SXTX.
+unfoldable pub regOffExtendTo : Bits 3 → Option RegOffExtend
+regOffExtendTo x = cond (nat_eqb x.val 2) (some roUxtw) (
+    cond (nat_eqb x.val 3) (some roLsl)
+      (cond (nat_eqb x.val 6) (some roSxtw) (cond (nat_eqb x.val 7) (some roSxtx) none)))
+
+unfoldable pub regOffExtendFrom : RegOffExtend → Option (Bits 3)
+regOffExtendFrom roUxtw = some (2 # 3)
+regOffExtendFrom roLsl = some (3 # 3)
+regOffExtendFrom roSxtw = some (6 # 3)
+regOffExtendFrom roSxtx = some (7 # 3)
+
+unfoldable pub regOffExtendCodec : BitCodec 3 RegOffExtend
+regOffExtendCodec = partialIso (bitsCodec 3) regOffExtendTo regOffExtendFrom
+
+pub regOffExtendCodec_bijective : Bijective regOffExtendCodec
+unfolding regOffExtendCodec regOffExtendTo regOffExtendFrom ofNat toNat ◌#◌
+regOffExtendCodec_bijective = partialIso_bijective (bitsCodec_bijective 3) tf
+  where
+    tf : (x : Bits 3) (e : RegOffExtend)
+        → (regOffExtendTo x ≡ some e) ↔ (regOffExtendFrom e ≡ some x)
+    tf x roUxtw = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x roLsl = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x roSxtw = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x roSxtx = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- PC-relative literal load `opc[31:30]`: 00=LDR W, 01=LDR X, 10=LDRSW X, 11=PRFM.
+unfoldable pub loadLitOpTo : Bits 2 → LoadLitOp
+loadLitOpTo x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) litLdrW litLdrX)
+      (cond (nat_eqb x.val 2) litLdrSW litPrfm)
+
+unfoldable pub loadLitOpFrom : LoadLitOp → Bits 2
+loadLitOpFrom litLdrW = 0 # 2
+loadLitOpFrom litLdrX = 1 # 2
+loadLitOpFrom litLdrSW = 2 # 2
+loadLitOpFrom litPrfm = 3 # 2
+
+unfoldable pub loadLitOpCodec : BitCodec 2 LoadLitOp
+loadLitOpCodec = iso (bitsCodec 2) loadLitOpTo loadLitOpFrom
+
+pub loadLitOpCodec_bijective : Bijective loadLitOpCodec
+unfolding loadLitOpCodec loadLitOpTo loadLitOpFrom ofNat toNat ◌#◌
+loadLitOpCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → loadLitOpFrom (loadLitOpTo x) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+    fromTo : (op : LoadLitOp) → loadLitOpTo (loadLitOpFrom op) ≡ op
+    fromTo litLdrW = refl
+    fromTo litLdrX = refl
+    fromTo litLdrSW = refl
+    fromTo litPrfm = refl
+
+-- Register-pair mode `b24:23`: 00=LDNP/STNP, 01=post, 10=offset, 11=pre.
+unfoldable pub pairModeTo : Bits 2 → PairMode
+pairModeTo x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) pairNonTemp pairPostIdx)
+      (cond (nat_eqb x.val 2) pairOffset pairPreIdx)
+
+unfoldable pub pairModeFrom : PairMode → Bits 2
+pairModeFrom pairNonTemp = 0 # 2
+pairModeFrom pairPostIdx = 1 # 2
+pairModeFrom pairOffset = 2 # 2
+pairModeFrom pairPreIdx = 3 # 2
+
+unfoldable pub pairModeCodec : BitCodec 2 PairMode
+pairModeCodec = iso (bitsCodec 2) pairModeTo pairModeFrom
+
+pub pairModeCodec_bijective : Bijective pairModeCodec
+unfolding pairModeCodec pairModeTo pairModeFrom ofNat toNat ◌#◌
+pairModeCodec_bijective = iso_bijective (bitsCodec_bijective 2) toFrom fromTo
+  where
+    toFrom : (x : Bits 2) → pairModeFrom (pairModeTo x) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+    fromTo : (m : PairMode) → pairModeTo (pairModeFrom m) ≡ m
+    fromTo pairNonTemp = refl
+    fromTo pairPostIdx = refl
+    fromTo pairOffset = refl
+    fromTo pairPreIdx = refl
+
+-- Register-pair `(opc[31:30], L[22])` <-> `PairOp` (5 valid of 8 combinations in ARMv8.2-A).
+unfoldable pub pairOpTo : Bits 2 → Bool → Option PairOp
+pairOpTo opc l = cond (nat_eqb opc.val 0) (some (cond l pairLdpW pairStpW)) (
+    cond (nat_eqb opc.val 1) (cond l (some pairLdpSW) none)
+      (cond (nat_eqb opc.val 2) (some (cond l pairLdpX pairStpX)) none))
+
+unfoldable pub pairOpFrom : PairOp → Bits 2 × Bool
+pairOpFrom pairStpW = (0 # 2, false)
+pairOpFrom pairLdpW = (0 # 2, true)
+pairOpFrom pairLdpSW = (1 # 2, true)
+pairOpFrom pairStpX = (2 # 2, false)
+pairOpFrom pairLdpX = (2 # 2, true)
+
+pairOp_bijective : (opc : Bits 2) (l : Bool) (op : PairOp)
+    → (pairOpTo opc l ≡ some op) ↔ (pairOpFrom op ≡ (opc, l))
+unfolding pairOpTo pairOpFrom ofNat toNat ◌#◌
+pairOp_bijective opc l pairStpW =
+    (λ h.
+        let ho : opc.val ≡ 0 = grind (h, toNat_lt opc) in
+        let hl : l ≡ false = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 0 # 2 = sym (cc h) in let hl : l ≡ false = sym (cc h) in rw (ho, hl) refl)
+pairOp_bijective opc l pairLdpW =
+    (λ h.
+        let ho : opc.val ≡ 0 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 0 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+pairOp_bijective opc l pairLdpSW =
+    (λ h.
+        let ho : opc.val ≡ 1 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 1 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+pairOp_bijective opc l pairStpX =
+    (λ h.
+        let ho : opc.val ≡ 2 = grind (h, toNat_lt opc) in
+        let hl : l ≡ false = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 2 # 2 = sym (cc h) in let hl : l ≡ false = sym (cc h) in rw (ho, hl) refl)
+pairOp_bijective opc l pairLdpX =
+    (λ h.
+        let ho : opc.val ≡ 2 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 2 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+
+-- =============================================================================
+-- Class 1: `ldst_pos` — size[31:30] 111001[29:24] opc[23:22] imm12[21:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdStPosRaw : Type 0
+LdStPosRaw = Bits 2 × (Bits 2 × (Bits 12 × (RegOrSp × RegOrZr)))
+
+unfoldable pub ldStPosLayout : BitCodec 32 LdStPosRaw
+ldStPosLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (57 # 6))
+      (pair (bitsCodec 2) (pair (bitsCodec 12) (pair regSpCodec regZrCodec))))
+
+unfoldable pub ldStPosTo : LdStPosRaw → Option LoadStore
+ldStPosTo (sz, (opc, (imm12, (rn, rt)))) = elim (ldStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (ldStPos op imm12 rn rt)
+]
+
+unfoldable pub ldStPosFrom : LoadStore → Option LdStPosRaw
+ldStPosFrom (ldStPos op imm12 rn rt) = let p = ldStOpFrom op in some (p.0, (p.1, (imm12, (rn, rt))))
+ldStPosFrom _ = none
+
+unfoldable pub ldStPosCodec : BitCodec 32 LoadStore
+ldStPosCodec = partialIso ldStPosLayout ldStPosTo ldStPosFrom
+
+pub ldStPosLayout_bijective : Bijective ldStPosLayout
+unfolding ldStPosLayout
+ldStPosLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (57 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        pair_bijective (bitsCodec_bijective 12)
+          (pair_bijective regSpCodec_bijective regZrCodec_bijective))))
+
+pub ldStPosCodec_bijective : Bijective ldStPosCodec
+unfolding ldStPosCodec ldStPosTo ldStPosFrom
+ldStPosCodec_bijective = partialIso_bijective ldStPosLayout_bijective tf
+  where
+    tf : (r : LdStPosRaw) (i : LoadStore) → (ldStPosTo r ≡ some i) ↔ (ldStPosFrom i ≡ some r)
+    tf (sz, (opc, (imm12, (rn, rt)))) (ldStPos op' imm12' rn' rt') = (fwd, bwd)
+      where
+        fwd :
+            elim (ldStOpTo sz opc) [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+              ≡ some (ldStPos op' imm12' rn' rt')
+            → ◌≡◌ {A = Option LdStPosRaw}
+                (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm12', (rn', rt')))))
+                (some (sz, (opc, (imm12, (rn, rt)))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+                  ≡ some (ldStPos op' imm12' rn' rt')
+                → o ≡ ldStOpTo sz opc
+                → ◌≡◌ {A = Option LdStPosRaw}
+                    (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm12', (rn', rt')))))
+                    (some (sz, (opc, (imm12, (rn, rt)))))}
+              (ldStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let himm : imm12 ≡ imm12' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : ldStOpFrom op' ≡ (sz, opc) =
+                  (ldStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (ldStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (ldStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, himm, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option LdStPosRaw}
+              (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm12', (rn', rt')))))
+              (some (sz, (opc, (imm12, (rn, rt)))))
+            → elim (ldStOpTo sz opc) [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+              ≡ some (ldStPos op' imm12' rn' rt')
+        bwd h =
+            let h0 : (ldStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (ldStOpFrom op').1 ≡ opc = cc h in
+            let himm : imm12' ≡ imm12 = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : ldStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : ldStOpTo sz opc ≡ some op' = (ldStOp_bijective sz opc op').1 hp in
+            rw (hto, himm, hrn, hrt) refl
+    tf (sz, (opc, (imm12, (rn, rt)))) (ldStImm op' mode' imm9' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+                  ≡ some (ldStImm op' mode' imm9' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (ldStReg op' rm' ext' sc' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+                  ≡ some (ldStReg op' rm' ext' sc' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (loadLit op' imm19' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+                  ≡ some (loadLit op' imm19' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (ldStPair op' mode' imm7' rt2' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPos op imm12 rn rt) ]
+                  ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Classes 2–5: `ldst_unscaled`, `ldst_immpost`, `ldst_unpriv`, `ldst_immpre`
+-- size[31:30] 111000[29:24] opc[23:22] 0[21] imm9[20:12] mode[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdStImmRaw : Type 0
+LdStImmRaw = Bits 2 × (Bits 2 × (Bits 9 × (LdStImmMode × (RegOrSp × RegOrZr))))
+
+unfoldable pub ldStImmLayout : BitCodec 32 LdStImmRaw
+ldStImmLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (56 # 6)) (
+      pair (bitsCodec 2) (
+        ignoreL (constCodec 1 (0 # 1))
+          (pair (bitsCodec 9) (pair ldStImmModeCodec (pair regSpCodec regZrCodec))))))
+
+-- `PRFM` (`size=11, opc=10`) is only allocated for `ldst_unscaled` (`PRFUM`), not pre/post/unpriv.
+unfoldable pub ldStImmValid : LdStOp → LdStImmMode → Bool
+ldStImmValid lsPrfm lsUnscaled = true
+ldStImmValid lsPrfm _ = false
+ldStImmValid _ _ = true
+
+unfoldable pub ldStImmIsValid : LoadStore → Bool
+ldStImmIsValid (ldStImm op mode _ _ _) = ldStImmValid op mode
+ldStImmIsValid _ = false
+
+unfoldable pub ldStImmToUnchecked : LdStImmRaw → Option LoadStore
+ldStImmToUnchecked (sz, (opc, (imm9, (mode, (rn, rt))))) = elim (ldStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (ldStImm op mode imm9 rn rt)
+]
+
+unfoldable pub ldStImmFromUnchecked : LoadStore → Option LdStImmRaw
+ldStImmFromUnchecked (ldStImm op mode imm9 rn rt) =
+    let p = ldStOpFrom op in some (p.0, (p.1, (imm9, (mode, (rn, rt)))))
+ldStImmFromUnchecked _ = none
+
+unfoldable pub ldStImmCodec : BitCodec 32 LoadStore
+ldStImmCodec =
+    guard ldStImmIsValid (partialIso ldStImmLayout ldStImmToUnchecked ldStImmFromUnchecked)
+
+pub ldStImmLayout_bijective : Bijective ldStImmLayout
+unfolding ldStImmLayout
+ldStImmLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (56 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+          pair_bijective (bitsCodec_bijective 9) (
+            pair_bijective ldStImmModeCodec_bijective
+              (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))
+
+pub ldStImmCodec_bijective : Bijective ldStImmCodec
+unfolding ldStImmCodec ldStImmToUnchecked ldStImmFromUnchecked
+ldStImmCodec_bijective = guard_bijective (partialIso_bijective ldStImmLayout_bijective tf)
+  where
+    tf : (r : LdStImmRaw) (i : LoadStore)
+        → (ldStImmToUnchecked r ≡ some i) ↔ (ldStImmFromUnchecked i ≡ some r)
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (ldStImm op' mode' imm9' rn' rt') = (fwd, bwd)
+      where
+        fwd :
+            elim (ldStOpTo sz opc) [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+              ≡ some (ldStImm op' mode' imm9' rn' rt')
+            → ◌≡◌ {A = Option LdStImmRaw}
+                (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+                (some (sz, (opc, (imm9, (mode, (rn, rt))))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+                  ≡ some (ldStImm op' mode' imm9' rn' rt')
+                → o ≡ ldStOpTo sz opc
+                → ◌≡◌ {A = Option LdStImmRaw}
+                    (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+                    (some (sz, (opc, (imm9, (mode, (rn, rt))))))}
+              (ldStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hmode : mode ≡ mode' = cc h' in
+                let himm : imm9 ≡ imm9' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : ldStOpFrom op' ≡ (sz, opc) =
+                  (ldStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (ldStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (ldStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, himm, hmode, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option LdStImmRaw}
+              (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+              (some (sz, (opc, (imm9, (mode, (rn, rt))))))
+            → elim (ldStOpTo sz opc) [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+              ≡ some (ldStImm op' mode' imm9' rn' rt')
+        bwd h =
+            let h0 : (ldStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (ldStOpFrom op').1 ≡ opc = cc h in
+            let himm : imm9' ≡ imm9 = cc h in
+            let hmode : mode' ≡ mode = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : ldStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : ldStOpTo sz opc ≡ some op' = (ldStOp_bijective sz opc op').1 hp in
+            rw (hto, hmode, himm, hrn, hrt) refl
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (ldStPos op' imm12' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+                  ≡ some (ldStPos op' imm12' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (ldStReg op' rm' ext' sc' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+                  ≡ some (ldStReg op' rm' ext' sc' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (loadLit op' imm19' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+                  ≡ some (loadLit op' imm19' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (ldStPair op' mode' imm7' rt2' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStImm op mode imm9 rn rt) ]
+                  ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 6: `ldst_regoff`
+-- size[31:30] 111000[29:24] opc[23:22] 1[21] Rm[20:16] opt[15:13] S[12] 10[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdStRegRaw : Type 0
+LdStRegRaw = Bits 2 × (Bits 2 × ((RegOrZr × (RegOffExtend × Bool)) × (RegOrSp × RegOrZr)))
+
+unfoldable pub ldStRegLayout : BitCodec 32 LdStRegRaw
+ldStRegLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (56 # 6)) (
+      pair (bitsCodec 2) (
+        ignoreL (constCodec 1 (1 # 1)) (
+          pair (pair regZrCodec (pair regOffExtendCodec boolCodec))
+            (ignoreL (constCodec 2 (2 # 2)) (pair regSpCodec regZrCodec))))))
+
+unfoldable pub ldStRegTo : LdStRegRaw → Option LoadStore
+ldStRegTo (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) = elim (ldStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (ldStReg op rm extTy scale rn rt)
+]
+
+unfoldable pub ldStRegFrom : LoadStore → Option LdStRegRaw
+ldStRegFrom (ldStReg op rm extTy scale rn rt) =
+    let p = ldStOpFrom op in some (p.0, (p.1, ((rm, (extTy, scale)), (rn, rt))))
+ldStRegFrom _ = none
+
+unfoldable pub ldStRegCodec : BitCodec 32 LoadStore
+ldStRegCodec = partialIso ldStRegLayout ldStRegTo ldStRegFrom
+
+pub ldStRegLayout_bijective : Bijective ldStRegLayout
+unfolding ldStRegLayout
+ldStRegLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (56 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+          pair_bijective
+            (pair_bijective regZrCodec_bijective
+              (pair_bijective regOffExtendCodec_bijective boolCodec_bijective))
+            (ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+              (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))
+
+pub ldStRegCodec_bijective : Bijective ldStRegCodec
+unfolding ldStRegCodec ldStRegTo ldStRegFrom
+ldStRegCodec_bijective = partialIso_bijective ldStRegLayout_bijective tf
+  where
+    tf : (r : LdStRegRaw) (i : LoadStore) → (ldStRegTo r ≡ some i) ↔ (ldStRegFrom i ≡ some r)
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (ldStReg op' rm' extTy' scale' rn' rt') =
+        (fwd, bwd)
+      where
+        fwd :
+            elim (ldStOpTo sz opc) [
+              | none ↦ none
+              | some op ↦ some (ldStReg op rm extTy scale rn rt)
+            ]
+              ≡ some (ldStReg op' rm' extTy' scale' rn' rt')
+            → ◌≡◌ {A = Option LdStRegRaw}
+                (some
+                  ((ldStOpFrom op').0, ((ldStOpFrom op').1, ((rm', (extTy', scale')), (rn', rt')))))
+                (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStReg op rm extTy scale rn rt) ]
+                  ≡ some (ldStReg op' rm' extTy' scale' rn' rt')
+                → o ≡ ldStOpTo sz opc
+                → ◌≡◌ {A = Option LdStRegRaw}
+                    (some ((ldStOpFrom op').0, ((ldStOpFrom op').1, ((rm', (extTy', scale')), (rn',
+                      rt')))))
+                    (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))}
+              (ldStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hrm : rm ≡ rm' = cc h' in
+                let hext : extTy ≡ extTy' = cc h' in
+                let hsc : scale ≡ scale' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : ldStOpFrom op' ≡ (sz, opc) =
+                  (ldStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (ldStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (ldStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, hrm, hext, hsc, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option LdStRegRaw}
+              (some
+                ((ldStOpFrom op').0, ((ldStOpFrom op').1, ((rm', (extTy', scale')), (rn', rt')))))
+              (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))
+            → elim (ldStOpTo sz opc) [
+              | none ↦ none
+              | some op ↦ some (ldStReg op rm extTy scale rn rt)
+            ]
+              ≡ some (ldStReg op' rm' extTy' scale' rn' rt')
+        bwd h =
+            let h0 : (ldStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (ldStOpFrom op').1 ≡ opc = cc h in
+            let hrm : rm' ≡ rm = cc h in
+            let hext : extTy' ≡ extTy = cc h in
+            let hsc : scale' ≡ scale = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : ldStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : ldStOpTo sz opc ≡ some op' = (ldStOp_bijective sz opc op').1 hp in
+            rw (hto, hrm, hext, hsc, hrn, hrt) refl
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (ldStPos op' imm12' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStReg op rm extTy scale rn rt) ]
+                  ≡ some (ldStPos op' imm12' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (ldStImm op' mode' imm9' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStReg op rm extTy scale rn rt) ]
+                  ≡ some (ldStImm op' mode' imm9' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (loadLit op' imm19' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStReg op rm extTy scale rn rt) ]
+                  ≡ some (loadLit op' imm19' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (ldStPair op' mode' imm7' rt2' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStReg op rm extTy scale rn rt) ]
+                  ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+                → ⊥}
+              (ldStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 7: `loadlit` — opc[31:30] 011000[29:24] imm19[23:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LoadLitRaw : Type 0
+LoadLitRaw = LoadLitOp × (Bits 19 × RegOrZr)
+
+unfoldable pub loadLitLayout : BitCodec 32 LoadLitRaw
+loadLitLayout =
+    pair loadLitOpCodec (ignoreL (constCodec 6 (24 # 6)) (pair (bitsCodec 19) regZrCodec))
+
+unfoldable pub loadLitTo : LoadLitRaw → Option LoadStore
+loadLitTo (op, (imm19, rt)) = some (loadLit op imm19 rt)
+
+unfoldable pub loadLitFrom : LoadStore → Option LoadLitRaw
+loadLitFrom (loadLit op imm19 rt) = some (op, (imm19, rt))
+loadLitFrom _ = none
+
+unfoldable pub loadLitCodec : BitCodec 32 LoadStore
+loadLitCodec = partialIso loadLitLayout loadLitTo loadLitFrom
+
+pub loadLitLayout_bijective : Bijective loadLitLayout
+unfolding loadLitLayout
+loadLitLayout_bijective = pair_bijective loadLitOpCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 6 (24 # 6))
+      (pair_bijective (bitsCodec_bijective 19) regZrCodec_bijective))
+
+pub loadLitCodec_bijective : Bijective loadLitCodec
+unfolding loadLitCodec loadLitTo loadLitFrom
+loadLitCodec_bijective = partialIso_bijective loadLitLayout_bijective tf
+  where
+    tf : (r : LoadLitRaw) (i : LoadStore) → (loadLitTo r ≡ some i) ↔ (loadLitFrom i ≡ some r)
+    tf _ (loadLit _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (ldStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (ldStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Classes 8–11: `ldstnapair_offs`, `ldstpair_post`, `ldstpair_off`, `ldstpair_pre`
+-- opc[31:30] 10100[29:25] mode[24:23] L[22] imm7[21:15] Rt2[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev LdStPairRaw : Type 0
+LdStPairRaw = Bits 2 × (PairMode × (Bool × (Bits 7 × (RegOrZr × (RegOrSp × RegOrZr)))))
+
+unfoldable pub ldStPairLayout : BitCodec 32 LdStPairRaw
+ldStPairLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 5 (20 # 5)) (
+      pair pairModeCodec
+        (pair boolCodec (pair (bitsCodec 7) (pair regZrCodec (pair regSpCodec regZrCodec))))))
+
+-- `LDPSW` (`opc=01, L=1`) is allocated for post/offset/pre, NOT for non-temporal (`ldstnapair_offs`).
+unfoldable pub ldStPairValid : PairOp → PairMode → Bool
+ldStPairValid pairLdpSW pairNonTemp = false
+ldStPairValid _ _ = true
+
+unfoldable pub ldStPairIsValid : LoadStore → Bool
+ldStPairIsValid (ldStPair op mode _ _ _ _) = ldStPairValid op mode
+ldStPairIsValid _ = false
+
+unfoldable pub ldStPairToUnchecked : LdStPairRaw → Option LoadStore
+ldStPairToUnchecked (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) = elim (pairOpTo opc l) [
+  | none ↦ none
+  | some op ↦ some (ldStPair op mode imm7 rt2 rn rt)
+]
+
+unfoldable pub ldStPairFromUnchecked : LoadStore → Option LdStPairRaw
+ldStPairFromUnchecked (ldStPair op mode imm7 rt2 rn rt) =
+    let p = pairOpFrom op in some (p.0, (mode, (p.1, (imm7, (rt2, (rn, rt))))))
+ldStPairFromUnchecked _ = none
+
+unfoldable pub ldStPairCodec : BitCodec 32 LoadStore
+ldStPairCodec =
+    guard ldStPairIsValid (partialIso ldStPairLayout ldStPairToUnchecked ldStPairFromUnchecked)
+
+pub ldStPairLayout_bijective : Bijective ldStPairLayout
+unfolding ldStPairLayout
+ldStPairLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 5 (20 # 5)) (
+      pair_bijective pairModeCodec_bijective (
+        pair_bijective boolCodec_bijective (
+          pair_bijective (bitsCodec_bijective 7) (
+            pair_bijective regZrCodec_bijective
+              (pair_bijective regSpCodec_bijective regZrCodec_bijective))))))
+
+pub ldStPairCodec_bijective : Bijective ldStPairCodec
+unfolding ldStPairCodec ldStPairToUnchecked ldStPairFromUnchecked
+ldStPairCodec_bijective = guard_bijective (partialIso_bijective ldStPairLayout_bijective tf)
+  where
+    tf : (r : LdStPairRaw) (i : LoadStore)
+        → (ldStPairToUnchecked r ≡ some i) ↔ (ldStPairFromUnchecked i ≡ some r)
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (ldStPair op' mode' imm7' rt2' rn' rt') =
+        (fwd, bwd)
+      where
+        fwd :
+            elim (pairOpTo opc l) [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+              ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+            → ◌≡◌ {A = Option LdStPairRaw}
+                (some
+                  ((pairOpFrom op').0, (mode', ((pairOpFrom op').1, (imm7', (rt2', (rn', rt')))))))
+                (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+                → o ≡ pairOpTo opc l
+                → ◌≡◌ {A = Option LdStPairRaw}
+                    (some ((pairOpFrom op').0, (mode', ((pairOpFrom op').1, (imm7', (rt2', (rn',
+                      rt')))))))
+                    (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))}
+              (pairOpTo opc l) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hmode : mode ≡ mode' = cc h' in
+                let himm : imm7 ≡ imm7' = cc h' in
+                let hrt2 : rt2 ≡ rt2' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : pairOpFrom op' ≡ (opc, l) =
+                  (pairOp_bijective opc l op').0 (sym heq ∙ ap some hop) in
+                let h0 : (pairOpFrom op').0 ≡ opc = ap (λ p. p.0) hp in
+                let h1 : (pairOpFrom op').1 ≡ l = ap (λ p. p.1) hp in
+                rw (h0, hmode, h1, himm, hrt2, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option LdStPairRaw}
+              (some
+                ((pairOpFrom op').0, (mode', ((pairOpFrom op').1, (imm7', (rt2', (rn', rt')))))))
+              (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))
+            → elim (pairOpTo opc l) [
+              | none ↦ none
+              | some op ↦ some (ldStPair op mode imm7 rt2 rn rt)
+            ]
+              ≡ some (ldStPair op' mode' imm7' rt2' rn' rt')
+        bwd h =
+            let h0 : (pairOpFrom op').0 ≡ opc = cc h in
+            let hmode : mode' ≡ mode = cc h in
+            let h1 : (pairOpFrom op').1 ≡ l = cc h in
+            let himm : imm7' ≡ imm7 = cc h in
+            let hrt2 : rt2' ≡ rt2 = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : pairOpFrom op' ≡ (opc, l) = λ k. (h0 k, h1 k) in
+            let hto : pairOpTo opc l ≡ some op' = (pairOp_bijective opc l op').1 hp in
+            rw (hto, hmode, himm, hrt2, hrn, hrt) refl
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (ldStPos op' imm12' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (ldStPos op' imm12' rn' rt')
+                → ⊥}
+              (pairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (ldStImm op' mode' imm9' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (ldStImm op' mode' imm9' rn' rt')
+                → ⊥}
+              (pairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (ldStReg op' rm' ext' sc' rn' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (ldStReg op' rm' ext' sc' rn' rt')
+                → ⊥}
+              (pairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (loadLit op' imm19' rt') =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (ldStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (loadLit op' imm19' rt')
+                → ⊥}
+              (pairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level Load/Store decode / encode dispatch and FP/AdvSIMD load/store gates
+-- =============================================================================
+
+-- Scalar `op0 = 4` (`0100`, `V = 0`, `b28 = 0`): pairs (`b29 = 1`) and exclusive/ordered/CAS/LOR space (`b29 = 0`).
+unfoldable pub decodeLdStOp4 : DecodeConfig → Bits 32 → DecodeResult
+decodeLdStOp4 cfg w =
+    cond (nat_eqb (bitsAt 29 1 w).val 1) (optionToDecodeResult loadStore (ldStPairCodec.dec w)) (
+      cond (nat_eqb (bitsAt 24 1 w).val 0)
+        (elim (decodeAtomicOp4 cfg w) [
+          | some a ↦ ok (lse a)
+          | none ↦ cond (isLorEncoding w) unmodelled undefined
+        ])
+        undefined)
+
+-- SIMD&FP `op0 = 6` (`0110`, `V = 1`, `b28 = 0`): AdvSIMD struct (`b29 = 0`) and SIMD&FP pair (`b29 = 1`).
+unfoldable pub decodeFpSimdLdStOp6 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdLdStOp6 cfg w =
+    cond (nat_eqb (bitsAt 29 1 w).val 0)
+      (cond (nat_eqb (bitsAt 31 1 w).val 0) (cond cfg.advsimd unmodelled undefined) undefined)
+      (cond (nat_ltb (bitsAt 30 2 w).val 3) (cond (cfg.fp || cfg.advsimd) unmodelled undefined)
+        undefined)
+
+-- Scalar `op0 = 12` (`1100`, `V = 0`, `b28 = 1`): literal, single-register load/store, and LSE `memop`.
+unfoldable pub decodeLdStOp12 : DecodeConfig → Bits 32 → DecodeResult
+decodeLdStOp12 cfg w =
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    cond (nat_eqb b29 0)
+      (cond (nat_eqb b24 0) (optionToDecodeResult loadStore (loadLitCodec.dec w)) undefined)
+      (cond (nat_eqb b24 1) (optionToDecodeResult loadStore (ldStPosCodec.dec w)) (
+        cond (nat_eqb (bitsAt 21 1 w).val 0) (optionToDecodeResult loadStore (ldStImmCodec.dec w))
+          let b10 = (bitsAt 10 2 w).val in
+            cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w))
+              (cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined)))
+
+-- SIMD&FP `op0 = 14` (`1110`, `V = 1`, `b28 = 1`): SIMD&FP literal and single-register load/store.
+unfoldable pub decodeFpSimdLdStOp14 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdLdStOp14 cfg w =
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let sz = (bitsAt 30 2 w).val in
+    let opc = (bitsAt 22 2 w).val in
+    let validSingleSzOpc = nat_ltb opc 2 || nat_eqb sz 0 in
+    cond (nat_eqb b29 0)
+      (cond (nat_eqb b24 0 && nat_ltb sz 3) (cond (cfg.fp || cfg.advsimd) unmodelled undefined)
+        undefined)
+      (cond validSingleSzOpc
+        (cond (nat_eqb b24 1) (cond (cfg.fp || cfg.advsimd) unmodelled undefined) (
+          cond (nat_eqb (bitsAt 21 1 w).val 0)
+            (cond (nat_eqb (bitsAt 10 2 w).val 2) undefined
+              (cond (cfg.fp || cfg.advsimd) unmodelled undefined))
+            (cond (nat_eqb (bitsAt 10 2 w).val 2 && nat_eqb (bitsAt 14 1 w).val 1)
+              (cond (cfg.fp || cfg.advsimd) unmodelled undefined) undefined)))
+        undefined)
+
+unfoldable pub encodeLoadStore : DecodeConfig → LoadStore → Option (Bits 32)
+encodeLoadStore _ (ldStPos op imm12 rn rt) = ldStPosCodec.enc (ldStPos op imm12 rn rt)
+encodeLoadStore _ (ldStImm op mode imm9 rn rt) = ldStImmCodec.enc (ldStImm op mode imm9 rn rt)
+encodeLoadStore _ (ldStReg op rm extTy scale rn rt) =
+    ldStRegCodec.enc (ldStReg op rm extTy scale rn rt)
+encodeLoadStore _ (loadLit op imm19 rt) = loadLitCodec.enc (loadLit op imm19 rt)
+encodeLoadStore _ (ldStPair op mode imm7 rt2 rn rt) =
+    ldStPairCodec.enc (ldStPair op mode imm7 rt2 rn rt)
+
+-- =============================================================================
+-- Tag extraction helpers and group-level bijection + monotonicity theorems
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {cLo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) cLo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {cLo = cLo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) cLo).dec w
+        → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let d = pair_dec_some {hi = constCodec m tag} {lo = cLo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ b'. cond b' (some tt) none ≡ some p.0 → eqb s tag ≡ b' → s ≡ tag}
+            (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.0 refl in
+        let hb : p.1 ≡ b = cc h' in (htag, rw (← hb) d.1))
+      h refl
+
+tag24_6_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 6 (shift_right w.val 24) ≡ ofNat 6 k
+    → ((bitsAt 25 4 w).val ≡ (k / 2) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 32) % 2)
+      × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag24_6_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 24 % 64 ≡ k % 64 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h24)), rw h29 (grind (hv, h24)), rw h24 (grind hv))
+
+tag25_5_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 5 (shift_right w.val 25) ≡ ofNat 5 k
+    → ((bitsAt 25 4 w).val ≡ k % 16) × ((bitsAt 29 1 w).val ≡ (k / 16) % 2)
+unfolding bitsAt ofNat toNat
+tag25_5_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 25 % 32 ≡ k % 32 = ap toNat h in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind hv), rw h29 (grind (hv, h25)))
+
+ldStPos_tag : {w : Bits 32} {i : LoadStore}
+    → ldStPosCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 12) × ((bitsAt 29 1 w).val ≡ 1) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding ldStPosCodec ldStPosLayout ◌#◌
+ldStPos_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldStPosLayout} h in
+    tag24_6_to_fields {k = 57} (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1)
+
+loadLit_tag : {w : Bits 32} {i : LoadStore}
+    → loadLitCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 12) × ((bitsAt 29 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding loadLitCodec loadLitLayout ◌#◌
+loadLit_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = loadLitLayout} h in
+    tag24_6_to_fields {k = 24} (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1)
+
+ldStPair_tag : {w : Bits 32} {i : LoadStore}
+    → ldStPairCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 4) × ((bitsAt 29 1 w).val ≡ 1)
+unfolding ldStPairCodec ldStPairLayout ◌#◌
+ldStPair_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldStPairLayout} (guard_dec_inner h) in
+    tag25_5_to_fields {k = 20} (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 25} raw.1)
+
+ldStImm_tag : {w : Bits 32} {i : LoadStore}
+    → ldStImmCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 12)
+      × ((bitsAt 29 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding ldStImmCodec ldStImmLayout bitsAt splitLo ofNat toNat ◌#◌
+ldStImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldStImmLayout} (guard_dec_inner h) in
+    let t24 =
+      tag24_6_to_fields {w = w} {k = 56}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1) in
+    let d1 = pair_dec_some {hi = bitsCodec 2} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 16777216) 21 % 2 ≡ 0 = ap toNat h21Raw in
+    let hs1 : shift_right (w.val % 1073741824 % 16777216) 21
+        ≡ w.val % 1073741824 % 16777216 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 16777216) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    (t24.0, t24.1, t24.2, rw hs2 (grind (hv21, hs1)))
+
+ldStReg_tag : {w : Bits 32} {i : LoadStore}
+    → ldStRegCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 12)
+      × ((bitsAt 29 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 2)
+unfolding ldStRegCodec ldStRegLayout bitsAt splitLo ofNat toNat ◌#◌
+ldStReg_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = ldStRegLayout} h in
+    let t24 =
+      tag24_6_to_fields {w = w} {k = 56}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1) in
+    let d1 = pair_dec_some {hi = bitsCodec 2} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 16777216) 21 % 2 ≡ 1 = ap toNat h21Raw in
+    let hs1 : shift_right (w.val % 1073741824 % 16777216) 21
+        ≡ w.val % 1073741824 % 16777216 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 16777216) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let d3 = pair_dec_some {hi = bitsCodec 2} d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let h10Raw = pair_ignoreL_const_tag {hi = 9} {mid = 2} {lo = 10} d4.1 in
+    let hv10 : shift_right (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10 % 4 ≡ 2 =
+      ap toNat h10Raw in
+    let hs10a : shift_right (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10
+        ≡ w.val % 1073741824 % 16777216 % 4194304 % 2097152 / 1024 =
+      shift_right-div (w.val % 1073741824 % 16777216 % 4194304 % 2097152) 10 in
+    let hs10b : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (t24.0, t24.1, t24.2, rw hs2 (grind (hv21, hs1)), rw hs10b (grind (hv10, hs10a)))
+
+-- Per-class `.enc` agreement with `encodeLoadStore`.
+ldStPos_enc_eq : (cfg : DecodeConfig) (i : LoadStore) (w : Bits 32)
+    → ldStPosCodec.enc i ≡ some w
+    → encodeLoadStore cfg i ≡ some w
+unfolding encodeLoadStore ldStPosCodec partialIso ldStPosFrom
+ldStPos_enc_eq _ (ldStPos _ _ _ _) _ h = h
+ldStPos_enc_eq _ (ldStImm _ _ _ _ _) _ h = absurd (cc h)
+ldStPos_enc_eq _ (ldStReg _ _ _ _ _ _) _ h = absurd (cc h)
+ldStPos_enc_eq _ (loadLit _ _ _) _ h = absurd (cc h)
+ldStPos_enc_eq _ (ldStPair _ _ _ _ _ _) _ h = absurd (cc h)
+
+ldStImm_enc_eq : (cfg : DecodeConfig) (i : LoadStore) (w : Bits 32)
+    → ldStImmCodec.enc i ≡ some w
+    → encodeLoadStore cfg i ≡ some w
+unfolding encodeLoadStore ldStImmCodec guard ldStImmIsValid
+ldStImm_enc_eq _ (ldStImm _ _ _ _ _) _ h = h
+ldStImm_enc_eq _ (ldStPos _ _ _ _) _ h = absurd (cc h)
+ldStImm_enc_eq _ (ldStReg _ _ _ _ _ _) _ h = absurd (cc h)
+ldStImm_enc_eq _ (loadLit _ _ _) _ h = absurd (cc h)
+ldStImm_enc_eq _ (ldStPair _ _ _ _ _ _) _ h = absurd (cc h)
+
+ldStReg_enc_eq : (cfg : DecodeConfig) (i : LoadStore) (w : Bits 32)
+    → ldStRegCodec.enc i ≡ some w
+    → encodeLoadStore cfg i ≡ some w
+unfolding encodeLoadStore ldStRegCodec partialIso ldStRegFrom
+ldStReg_enc_eq _ (ldStReg _ _ _ _ _ _) _ h = h
+ldStReg_enc_eq _ (ldStPos _ _ _ _) _ h = absurd (cc h)
+ldStReg_enc_eq _ (ldStImm _ _ _ _ _) _ h = absurd (cc h)
+ldStReg_enc_eq _ (loadLit _ _ _) _ h = absurd (cc h)
+ldStReg_enc_eq _ (ldStPair _ _ _ _ _ _) _ h = absurd (cc h)
+
+loadLit_enc_eq : (cfg : DecodeConfig) (i : LoadStore) (w : Bits 32)
+    → loadLitCodec.enc i ≡ some w
+    → encodeLoadStore cfg i ≡ some w
+unfolding encodeLoadStore loadLitCodec partialIso loadLitFrom
+loadLit_enc_eq _ (loadLit _ _ _) _ h = h
+loadLit_enc_eq _ (ldStPos _ _ _ _) _ h = absurd (cc h)
+loadLit_enc_eq _ (ldStImm _ _ _ _ _) _ h = absurd (cc h)
+loadLit_enc_eq _ (ldStReg _ _ _ _ _ _) _ h = absurd (cc h)
+loadLit_enc_eq _ (ldStPair _ _ _ _ _ _) _ h = absurd (cc h)
+
+ldStPair_enc_eq : (cfg : DecodeConfig) (i : LoadStore) (w : Bits 32)
+    → ldStPairCodec.enc i ≡ some w
+    → encodeLoadStore cfg i ≡ some w
+unfolding encodeLoadStore ldStPairCodec guard ldStPairIsValid
+ldStPair_enc_eq _ (ldStPair _ _ _ _ _ _) _ h = h
+ldStPair_enc_eq _ (ldStPos _ _ _ _) _ h = absurd (cc h)
+ldStPair_enc_eq _ (ldStImm _ _ _ _ _) _ h = absurd (cc h)
+ldStPair_enc_eq _ (ldStReg _ _ _ _ _ _) _ h = absurd (cc h)
+ldStPair_enc_eq _ (loadLit _ _ _) _ h = absurd (cc h)
+
+-- FP/AdvSIMD load/store gates never return `ok` (until #19 adds FP/AdvSIMD codecs).
+pub decodeFpSimdLdStOp6_ne_ok :
+    (cfg : DecodeConfig) (w : Bits 32) (i : Instr) → decodeFpSimdLdStOp6 cfg w ≡ ok i → ⊥
+unfolding decodeFpSimdLdStOp6
+decodeFpSimdLdStOp6_ne_ok cfg w i h = grind h
+
+pub decodeFpSimdLdStOp14_ne_ok :
+    (cfg : DecodeConfig) (w : Bits 32) (i : Instr) → decodeFpSimdLdStOp14 cfg w ≡ ok i → ⊥
+unfolding decodeFpSimdLdStOp14
+decodeFpSimdLdStOp14_ne_ok cfg w i h = grind h
+
+-- Forward round-trip proofs for `op0 = 4` and `op0 = 12`.
+pub decodeLdStOp4_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeLdStOp4 cfg w ≡ ok i
+    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))
+unfolding decodeLdStOp4 optionToDecodeResult
+decodeLdStOp4_encodes cfg w i h0 =
+    by_cases
+      {P = λ b29.
+        cond b29 (optionToDecodeResult loadStore (ldStPairCodec.dec w)) (
+            cond (nat_eqb (bitsAt 24 1 w).val 0)
+              (elim (decodeAtomicOp4 cfg w) [
+                | some a ↦ ok (lse a)
+                | none ↦ cond (isLorEncoding w) unmodelled undefined
+              ])
+              undefined)
+          ≡ ok i
+        → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+      (nat_eqb (bitsAt 29 1 w).val 1)
+      (λ _ h.
+        by_option
+          {P = λ o.
+            optionToDecodeResult loadStore o ≡ ok i
+            → o ≡ ldStPairCodec.dec w
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+          (ldStPairCodec.dec w) (λ _ h' _. absurd (cc h'))
+          (λ ls _ h' heq. inl (ls, sym (cc h'),
+            ldStPair_enc_eq cfg ls w ((ldStPairCodec_bijective w ls).0 (sym heq))))
+          h refl)
+      (λ _ h29.
+        by_cases
+          {P = λ b24.
+            cond b24
+                (elim (decodeAtomicOp4 cfg w) [
+                  | some a ↦ ok (lse a)
+                  | none ↦ cond (isLorEncoding w) unmodelled undefined
+                ])
+                undefined
+              ≡ ok i
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+          (nat_eqb (bitsAt 24 1 w).val 0)
+          (λ _ h.
+            by_option
+              {P = λ o.
+                elim o [ some a ↦ ok (lse a) | none ↦ cond (isLorEncoding w) unmodelled undefined ]
+                  ≡ ok i
+                → o ≡ decodeAtomicOp4 cfg w
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+              (decodeAtomicOp4 cfg w)
+              (λ _ h' _. absurd (
+                by_cases {P = λ b. cond b unmodelled undefined ≡ ok i → ⊥} (isLorEncoding w)
+                  (λ _ h''. cc h'') (λ _ h''. cc h'') h'))
+              (λ a _ h' heq. inr (a, sym (cc h'), decodeAtomicOp4_encodes cfg w a (sym heq))) h
+              refl)
+          (λ _ h. absurd (cc h)) h29)
+      h0
+
+pub decodeLdStOp12_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeLdStOp12 cfg w ≡ ok i
+    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))
+unfolding decodeLdStOp12 optionToDecodeResult
+decodeLdStOp12_encodes cfg w i h0 =
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    by_cases
+      {P = λ cb29.
+        cond cb29
+            (cond (nat_eqb b24 0) (optionToDecodeResult loadStore (loadLitCodec.dec w)) undefined)
+            (cond (nat_eqb b24 1) (optionToDecodeResult loadStore (ldStPosCodec.dec w)) (
+              cond (nat_eqb (bitsAt 21 1 w).val 0)
+                (optionToDecodeResult loadStore (ldStImmCodec.dec w))
+                let b10 = (bitsAt 10 2 w).val in
+                  cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                    cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                      undefined)))
+          ≡ ok i
+        → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+      (nat_eqb b29 0)
+      (λ _ h29.
+        by_cases
+          {P = λ cb24.
+            cond cb24 (optionToDecodeResult loadStore (loadLitCodec.dec w)) undefined ≡ ok i
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+          (nat_eqb b24 0)
+          (λ _ h.
+            by_option
+              {P = λ o.
+                optionToDecodeResult loadStore o ≡ ok i
+                → o ≡ loadLitCodec.dec w
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+              (loadLitCodec.dec w) (λ _ h' _. absurd (cc h'))
+              (λ ls _ h' heq. inl (ls, sym (cc h'),
+                loadLit_enc_eq cfg ls w ((loadLitCodec_bijective w ls).0 (sym heq))))
+              h refl)
+          (λ _ h. absurd (cc h)) h29)
+      (λ _ h29.
+        by_cases
+          {P = λ cb24.
+            cond cb24 (optionToDecodeResult loadStore (ldStPosCodec.dec w)) (
+                cond (nat_eqb (bitsAt 21 1 w).val 0)
+                  (optionToDecodeResult loadStore (ldStImmCodec.dec w))
+                  let b10 = (bitsAt 10 2 w).val in
+                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                      cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                        undefined))
+              ≡ ok i
+            → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+          (nat_eqb b24 1)
+          (λ _ h.
+            by_option
+              {P = λ o.
+                optionToDecodeResult loadStore o ≡ ok i
+                → o ≡ ldStPosCodec.dec w
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+              (ldStPosCodec.dec w) (λ _ h' _. absurd (cc h'))
+              (λ ls _ h' heq. inl (ls, sym (cc h'),
+                ldStPos_enc_eq cfg ls w ((ldStPosCodec_bijective w ls).0 (sym heq))))
+              h refl)
+          (λ _ h24.
+            by_cases
+              {P = λ cb21.
+                cond cb21 (optionToDecodeResult loadStore (ldStImmCodec.dec w)) (
+                    let b10 = (bitsAt 10 2 w).val in
+                    cond (nat_eqb b10 2) (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                      cond (nat_eqb b10 0) (optionToDecodeResult lse (decodeAtomicOp12 cfg w))
+                        undefined))
+                  ≡ ok i
+                → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                  ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+              (nat_eqb (bitsAt 21 1 w).val 0)
+              (λ _ h.
+                by_option
+                  {P = λ o.
+                    optionToDecodeResult loadStore o ≡ ok i
+                    → o ≡ ldStImmCodec.dec w
+                    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                  (ldStImmCodec.dec w) (λ _ h' _. absurd (cc h'))
+                  (λ ls _ h' heq. inl (ls, sym (cc h'),
+                    ldStImm_enc_eq cfg ls w ((ldStImmCodec_bijective w ls).0 (sym heq))))
+                  h refl)
+              (λ _ h21.
+                by_cases
+                  {P = λ cb10.
+                    cond cb10 (optionToDecodeResult loadStore (ldStRegCodec.dec w)) (
+                        cond (nat_eqb (bitsAt 10 2 w).val 0)
+                          (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined)
+                      ≡ ok i
+                    → ((ls : LoadStore) × (i ≡ loadStore ls) × (encodeLoadStore cfg ls ≡ some w))
+                      ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                  (nat_eqb (bitsAt 10 2 w).val 2)
+                  (λ _ h.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult loadStore o ≡ ok i
+                        → o ≡ ldStRegCodec.dec w
+                        → ((ls : LoadStore) × (i ≡ loadStore ls)
+                            × (encodeLoadStore cfg ls ≡ some w))
+                          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                      (ldStRegCodec.dec w) (λ _ h' _. absurd (cc h'))
+                      (λ ls _ h' heq. inl (ls, sym (cc h'),
+                        ldStReg_enc_eq cfg ls w ((ldStRegCodec_bijective w ls).0 (sym heq))))
+                      h refl)
+                  (λ _ h10.
+                    by_cases
+                      {P = λ cb0.
+                        cond cb0 (optionToDecodeResult lse (decodeAtomicOp12 cfg w)) undefined
+                          ≡ ok i
+                        → ((ls : LoadStore) × (i ≡ loadStore ls)
+                            × (encodeLoadStore cfg ls ≡ some w))
+                          ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                      (nat_eqb (bitsAt 10 2 w).val 0)
+                      (λ _ h.
+                        by_option
+                          {P = λ o.
+                            optionToDecodeResult lse o ≡ ok i
+                            → o ≡ decodeAtomicOp12 cfg w
+                            → ((ls : LoadStore) × (i ≡ loadStore ls)
+                                × (encodeLoadStore cfg ls ≡ some w))
+                              ⊎ ((a : Lse) × (i ≡ lse a) × (encodeLse cfg a ≡ some w))}
+                          (decodeAtomicOp12 cfg w) (λ _ h' _. absurd (cc h'))
+                          (λ a _ h' heq.
+                            inr (a, sym (cc h'), decodeAtomicOp12_encodes cfg w a (sym heq)))
+                          h refl)
+                      (λ _ h. absurd (cc h)) h10)
+                  h21)
+              h24)
+          h29)
+      h0
+
+-- Backward round-trip proof for `encodeLse` through `decodeLdStOp4`/`decodeLdStOp12`.
+pub encodeLse_decodes_ldst : (cfg : DecodeConfig) (a : Lse) (w : Bits 32)
+    → encodeLse cfg a ≡ some w
+    → (((bitsAt 25 4 w).val ≡ 4) × (decodeLdStOp4 cfg w ≡ ok (lse a)))
+      ⊎ (((bitsAt 25 4 w).val ≡ 12) × (decodeLdStOp12 cfg w ≡ ok (lse a)))
+unfolding decodeLdStOp4 decodeLdStOp12 optionToDecodeResult
+encodeLse_decodes_ldst cfg a w h = elim (encodeLse_decodes cfg a w h) [
+  | inl p ↦ inl (p.0, rw (p.1, p.2, p.3) refl)
+  | inr p ↦ inr (p.0, rw (p.1, p.2, p.3, p.4, p.5) refl)
+]
+
+-- Backward round-trip proof for `encodeLoadStore`.
+pub encodeLoadStore_decodes : (cfg : DecodeConfig) (ls : LoadStore) (w : Bits 32)
+    → encodeLoadStore cfg ls ≡ some w
+    → (((bitsAt 25 4 w).val ≡ 4) × (decodeLdStOp4 cfg w ≡ ok (loadStore ls)))
+      ⊎ (((bitsAt 25 4 w).val ≡ 12) × (decodeLdStOp12 cfg w ≡ ok (loadStore ls)))
+unfolding encodeLoadStore decodeLdStOp4 decodeLdStOp12 optionToDecodeResult
+encodeLoadStore_decodes _ (ldStPos op imm12 rn rt) w h =
+    let hd = (ldStPosCodec_bijective w (ldStPos op imm12 rn rt)).1 h in
+    let t = ldStPos_tag hd in inr (t.0, rw (t.1, t.2, hd) refl)
+encodeLoadStore_decodes _ (ldStImm op mode imm9 rn rt) w h =
+    let hd = (ldStImmCodec_bijective w (ldStImm op mode imm9 rn rt)).1 h in
+    let t = ldStImm_tag hd in inr (t.0, rw (t.1, t.2, t.3, hd) refl)
+encodeLoadStore_decodes _ (ldStReg op rm extTy scale rn rt) w h =
+    let hd = (ldStRegCodec_bijective w (ldStReg op rm extTy scale rn rt)).1 h in
+    let t = ldStReg_tag hd in inr (t.0, rw (t.1, t.2, t.3, t.4, hd) refl)
+encodeLoadStore_decodes _ (loadLit op imm19 rt) w h =
+    let hd = (loadLitCodec_bijective w (loadLit op imm19 rt)).1 h in
+    let t = loadLit_tag hd in inr (t.0, rw (t.1, t.2, hd) refl)
+encodeLoadStore_decodes _ (ldStPair op mode imm7 rt2 rn rt) w h =
+    let hd = (ldStPairCodec_bijective w (ldStPair op mode imm7 rt2 rn rt)).1 h in
+    let t = ldStPair_tag hd in inl (t.0, rw (t.1, hd) refl)
+
+-- Feature monotonicity of scalar load/store encoding (baseline ARMv8.0-A: independent of cfg).
+pub encodeLoadStore_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (ls : LoadStore) (w : Bits 32) → encodeLoadStore c₁ ls ≡ some w
+    → encodeLoadStore c₂ ls ≡ some w
+unfolding encodeLoadStore
+encodeLoadStore_extends _ (ldStPos _ _ _ _) _ h = h
+encodeLoadStore_extends _ (ldStImm _ _ _ _ _) _ h = h
+encodeLoadStore_extends _ (ldStReg _ _ _ _ _ _) _ h = h
+encodeLoadStore_extends _ (loadLit _ _ _) _ h = h
+encodeLoadStore_extends _ (ldStPair _ _ _ _ _ _) _ h = h

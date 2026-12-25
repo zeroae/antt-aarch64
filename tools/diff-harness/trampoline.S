@@ -82,6 +82,9 @@ run_jit_trampoline:
     ldr     x30,      [x1, #240]
     ldr     x1,       [x1, #8]
 
+    // Ensure local exclusive monitor is deterministically cleared before JIT entry.
+    clrex
+
     // Jump into JIT prologue (`fmov x0, d0; b code_start`).
     br      x0
 

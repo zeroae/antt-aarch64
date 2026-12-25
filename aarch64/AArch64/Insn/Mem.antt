@@ -1,0 +1,547 @@
+-- ARMv8.2-A EL0 scalar load/store and register-pair execution semantics (ADR-0001-006/007):
+-- syntactic Dependency View propagation, SP/SCTLR_EL1 alignment checks, Prog-level SCA tearing
+-- and reordering (`tearUnaligned`, `tearPair`, `loadsReorder`, `storesReorder`), non-temporal
+-- `LDNP` dependency drop (`nonTemporalDropsAddr`), `STNP` plain stores, and `CONSTRAINED
+-- UNPREDICTABLE` register-overlap hooks (`ChipResult` / `Choice`).
+
+from AArch64.Base.Address use Bytes, Loc, placeAux
+from AArch64.Base.Bits use Bits, mod64, ofNat32, ofNat64
+from AArch64.Base.Size use w32, w64
+from AArch64.Config.Choice use
+    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, nonTemporalDropsAddr,
+    overlapLoadVal, overlapStoreVal, storesReorder, tearPair, tearUnaligned
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.Alu use extendReg, rev16W, rev32W, rev64W, sext32To64
+from AArch64.Insn.Sem use
+    SVal, Sem, getSys, pureVal, raise, readPc, readWZr, readXSp, readXZr, reqAny, reqChoice,
+    reqLoad, reqStore, reqTranslate, ret, sval, writeWZr, writeXSp, writeXZr, ◌>>=◌, ◌>>◌
+from AArch64.Machine.Request use MemOrder, plain
+from AArch64.State.Exception use dataAbort, spAlignment, unknown
+from AArch64.State.RegFile use View, joinView, zeroView
+from AArch64.State.SystemRegs use sctlr_a, sctlr_e0e, sctlr_sa0
+from AArch64.State.Translation use
+    Access, Access-load, Access-store, Access-unprivLoad, Access-unprivStore, alignment, device,
+    el0, fault, normal, ok as trOk
+from AArch64.Syntax.Instr use
+    LdStOp, LoadLitOp, LoadStore, PairMode, PairOp, RegOffExtend, ldStImm, ldStPair, ldStPos,
+    ldStReg, litLdrSW, litLdrW, litLdrX, litPrfm, loadLit, lsLdrB, lsLdrH, lsLdrSB32, lsLdrSB64,
+    lsLdrSH32, lsLdrSH64, lsLdrSW, lsLdrW, lsLdrX, lsPostIdx, lsPreIdx, lsPrfm, lsStrB, lsStrH,
+    lsStrW, lsStrX, lsUnpriv, pairLdpSW, pairLdpW, pairLdpX, pairNonTemp, pairPostIdx, pairPreIdx,
+    pairStpW, pairStpX, roLsl, roSxtw, roSxtx, roUxtw
+from AArch64.Syntax.Operand use ExtendType, RegOrSp, RegOrZr, extSxtw, extSxtx, extUxtw, extUxtx
+from Prim.Native.Nat use bit_and, bit_or, shift_left, shift_right, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- =============================================================================
+-- Reusable Prog-level SCA byte-slice tearing helpers (shared with `tearSimd` in #19)
+-- =============================================================================
+
+-- Split a physical location into single-byte SCA slices.
+unfoldable pub splitToBytesLoc : Loc → List Loc
+splitToBytesLoc [] = []
+splitToBytesLoc (p ∷ ps) = [ p ] ∷ splitToBytesLoc ps
+
+-- Split a byte sequence into single-byte SCA store slices.
+unfoldable pub splitToBytes : Bytes → List Bytes
+splitToBytes [] = []
+splitToBytes (b ∷ bs) = [ b ] ∷ splitToBytes bs
+
+-- Split a physical location into fixed-size chunks (with structural fuel).
+unfoldable pub splitChunksLocAux : ℕ → ℕ → Loc → List Loc
+splitChunksLocAux zero _ _ = []
+splitChunksLocAux _ _ [] = []
+splitChunksLocAux (suc fuel) chunkSize loc =
+    take chunkSize loc ∷ splitChunksLocAux fuel chunkSize (drop chunkSize loc)
+
+unfoldable pub splitChunksLoc : ℕ → Loc → List Loc
+splitChunksLoc chunkSize loc = splitChunksLocAux (length loc) chunkSize loc
+
+-- Split a byte sequence into fixed-size chunks (with structural fuel).
+unfoldable pub splitChunksBytesAux : ℕ → ℕ → Bytes → List Bytes
+splitChunksBytesAux zero _ _ = []
+splitChunksBytesAux _ _ [] = []
+splitChunksBytesAux (suc fuel) chunkSize bs =
+    take chunkSize bs ∷ splitChunksBytesAux fuel chunkSize (drop chunkSize bs)
+
+unfoldable pub splitChunksBytes : ℕ → Bytes → List Bytes
+splitChunksBytes chunkSize bs = splitChunksBytesAux (length bs) chunkSize bs
+
+-- Load a list of physical byte-slices in forward (LSB-first) order, packing little-endian bits
+-- and joining all returned memory views.
+unfoldable pub loadSlicesFwd : List Loc → MemOrder → View → Sem (SVal ℕ)
+loadSlicesFwd [] _ _ = ret (pureVal 0)
+loadSlicesFwd (sl ∷ rest) ord addrView = reqLoad sl ord false addrView zeroView >>= λ lo.
+    loadSlicesFwd rest ord addrView >>= λ hi.
+    ret (sval (bit_or lo.0.val (shift_left hi.0 (8 * length sl))) (joinView lo.1 hi.1))
+
+-- Load a list of physical byte-slices in reverse (MSB-first) order for `Choice.loadsReorder`,
+-- assembling the identical little-endian bit value and joined memory view.
+unfoldable pub loadSlicesRev : List Loc → MemOrder → View → Sem (SVal ℕ)
+loadSlicesRev [] _ _ = ret (pureVal 0)
+loadSlicesRev (sl ∷ rest) ord addrView = loadSlicesRev rest ord addrView >>= λ hi.
+    reqLoad sl ord false addrView zeroView >>= λ lo.
+    ret (sval (bit_or lo.0.val (shift_left hi.0 (8 * length sl))) (joinView lo.1 hi.1))
+
+unfoldable pub loadSlicesOrdered : Bool → List Loc → MemOrder → View → Sem (SVal ℕ)
+loadSlicesOrdered false sls ord av = loadSlicesFwd sls ord av
+loadSlicesOrdered true sls ord av = loadSlicesRev sls ord av
+
+-- Store a list of byte-slices in forward or reverse order (`Choice.storesReorder`).
+unfoldable pub storeSlicesFwd : List Bytes → MemOrder → View → View → Sem (Unit {0})
+storeSlicesFwd [] _ _ _ = ret tt
+storeSlicesFwd (sl ∷ rest) ord addrView dataView =
+    reqStore sl ord addrView dataView zeroView >> storeSlicesFwd rest ord addrView dataView
+
+unfoldable pub storeSlicesRev : List Bytes → MemOrder → View → View → Sem (Unit {0})
+storeSlicesRev [] _ _ _ = ret tt
+storeSlicesRev (sl ∷ rest) ord addrView dataView =
+    storeSlicesRev rest ord addrView dataView >> reqStore sl ord addrView dataView zeroView
+
+unfoldable pub storeSlicesOrdered : Bool → List Bytes → MemOrder → View → View → Sem (Unit {0})
+storeSlicesOrdered false sls ord av dv = storeSlicesFwd sls ord av dv
+storeSlicesOrdered true sls ord av dv = storeSlicesRev sls ord av dv
+
+-- Single-register SCA memory load: aligned or 1-byte loads emit one `Req.load`; unaligned
+-- multi-byte loads may tear into single-byte SCA `Req.load`s under `tearUnaligned`/`loadsReorder`.
+unfoldable pub loadMemorySca : Loc → Bool → MemOrder → View → Sem (SVal ℕ)
+loadMemorySca loc isAligned ord addrView =
+    cond (isAligned || nat_leb (length loc) 1)
+      (reqLoad loc ord false addrView zeroView >>= λ r. ret (sval r.0.val r.1))
+      (reqChoice tearUnaligned >>= λ tear.
+        cond tear
+          (reqChoice loadsReorder >>= λ reord.
+            loadSlicesOrdered reord (splitToBytesLoc loc) ord addrView)
+          (reqLoad loc ord false addrView zeroView >>= λ r. ret (sval r.0.val r.1)))
+
+-- Single-register SCA memory store: aligned or 1-byte stores emit one `Req.store`; unaligned
+-- multi-byte stores may tear into single-byte SCA `Req.store`s under `tearUnaligned`/`storesReorder`.
+unfoldable pub storeMemorySca : Bytes → Bool → MemOrder → View → View → Sem (Unit {0})
+storeMemorySca bs isAligned ord addrView dataView =
+    cond (isAligned || nat_leb (length bs) 1) (reqStore bs ord addrView dataView zeroView) (
+      reqChoice tearUnaligned >>= λ tear.
+      cond tear
+        (reqChoice storesReorder >>= λ reord.
+          storeSlicesOrdered reord (splitToBytes bs) ord addrView dataView)
+        (reqStore bs ord addrView dataView zeroView))
+
+-- Pick a `CONSTRAINED UNPREDICTABLE` / `IMPLEMENTATION DEFINED` value: arbitrary 64-bit bits
+-- when `Choice.free cr` fires, otherwise deterministic `cpu.chipResult cr`.
+unfoldable pub pickChipResult : CpuModel → ChipResult → Sem (Bits 64)
+pickChipResult cpu cr =
+    reqChoice (free cr) >>= λ isFree. cond isFree (reqAny 64) (ret (cpu.chipResult cr))
+
+-- =============================================================================
+-- Endianness, sign-extension, and alignment helpers
+-- =============================================================================
+
+unfoldable pub bswapBytes : ℕ → ℕ → ℕ
+bswapBytes n v =
+    cond (nat_eqb n 2) (rev16W w32 (bit_and v 65535))
+      (cond (nat_eqb n 4) (rev32W w32 v) (cond (nat_eqb n 8) (rev64W v) (bit_and v 255)))
+
+unfoldable pub maybeBswap : Bool → ℕ → ℕ → ℕ
+maybeBswap false _ v = v
+maybeBswap true n v = bswapBytes n v
+
+unfoldable pub sext8To32 : ℕ → ℕ
+sext8To32 v = let b = bit_and v 255 in cond (nat_leb 128 b) (bit_or b 4294967040) b
+
+unfoldable pub sext8To64 : ℕ → ℕ
+sext8To64 v = let b = bit_and v 255 in cond (nat_leb 128 b) (bit_or b 18446744073709551360) b
+
+unfoldable pub sext16To32 : ℕ → ℕ
+sext16To32 v = let h = bit_and v 65535 in cond (nat_leb 32768 h) (bit_or h 4294901760) h
+
+unfoldable pub sext16To64 : ℕ → ℕ
+sext16To64 v = let h = bit_and v 65535 in cond (nat_leb 32768 h) (bit_or h 18446744073709486080) h
+
+unfoldable pub sextImm9 : Bits 9 → ℕ
+sextImm9 imm9 = cond (nat_leb 256 imm9.val) (mod64 - (512 - imm9.val)) imm9.val
+
+unfoldable pub sextImm7Scaled : ℕ → Bits 7 → ℕ
+sextImm7Scaled scale imm7 =
+    cond (nat_leb 64 imm7.val) (mod64 - shift_left (128 - imm7.val) scale)
+      (shift_left imm7.val scale)
+
+unfoldable pub sextImm19Scaled2 : Bits 19 → ℕ
+sextImm19Scaled2 imm19 =
+    cond (nat_leb 262144 imm19.val) (mod64 - shift_left (524288 - imm19.val) 2)
+      (shift_left imm19.val 2)
+
+-- ARMv8-A `CheckSPAlignment()` for EL0 (`SCTLR_EL1.SA0`, 16-byte SP alignment).
+unfoldable pub checkSpAlign : RegOrSp → Bits 64 → Sem (Unit {0})
+checkSpAlign rn base =
+    cond (nat_eqb rn.code.val 31)
+      (getSys >>= λ sys.
+        cond (sctlr_sa0 sys && not (nat_eqb (bit_and base.val 15) 0)) (raise (spAlignment base))
+          (ret tt))
+      (ret tt)
+
+-- Translate `ea` for `nBytes` bytes with strict alignment (`SCTLR_EL1.A`) and Device alignment
+-- checks, raising `Exception.dataAbort ea cause isWrite` on any fault.
+unfoldable pub translateAligned : Bits 64 → ℕ → ℕ → Access → Bool → Sem (Loc × Bool × Bool)
+translateAligned ea nBytes alignBytes acc isWrite =
+    let aligned = nat_eqb (ea.val % alignBytes) 0 in
+    getSys >>= λ sys. cond (sctlr_a sys && not aligned) (raise (dataAbort ea alignment isWrite)) (
+      reqTranslate ea nBytes acc >>= λ tr. elim tr [
+        | fault cause ↦ raise (dataAbort ea cause isWrite)
+        | trOk loc attr ↦ elim attr [
+          | normal ↦ ret (loc, aligned, sctlr_e0e sys)
+          | device ↦
+              cond aligned (ret (loc, aligned, sctlr_e0e sys))
+                (raise (dataAbort ea alignment isWrite))
+        ]
+      ])
+
+-- =============================================================================
+-- Operation metadata helpers
+-- =============================================================================
+
+unfoldable pub ldStOpScale : LdStOp → ℕ
+ldStOpScale lsStrB = 0
+ldStOpScale lsLdrB = 0
+ldStOpScale lsLdrSB64 = 0
+ldStOpScale lsLdrSB32 = 0
+ldStOpScale lsStrH = 1
+ldStOpScale lsLdrH = 1
+ldStOpScale lsLdrSH64 = 1
+ldStOpScale lsLdrSH32 = 1
+ldStOpScale lsStrW = 2
+ldStOpScale lsLdrW = 2
+ldStOpScale lsLdrSW = 2
+ldStOpScale lsStrX = 3
+ldStOpScale lsLdrX = 3
+ldStOpScale lsPrfm = 3
+
+unfoldable pub ldStOpBytes : LdStOp → ℕ
+ldStOpBytes lsStrB = 1
+ldStOpBytes lsLdrB = 1
+ldStOpBytes lsLdrSB64 = 1
+ldStOpBytes lsLdrSB32 = 1
+ldStOpBytes lsStrH = 2
+ldStOpBytes lsLdrH = 2
+ldStOpBytes lsLdrSH64 = 2
+ldStOpBytes lsLdrSH32 = 2
+ldStOpBytes lsStrW = 4
+ldStOpBytes lsLdrW = 4
+ldStOpBytes lsLdrSW = 4
+ldStOpBytes lsStrX = 8
+ldStOpBytes lsLdrX = 8
+ldStOpBytes lsPrfm = 8
+
+unfoldable pub ldStOpIsStore : LdStOp → Bool
+ldStOpIsStore lsStrB = true
+ldStOpIsStore lsStrH = true
+ldStOpIsStore lsStrW = true
+ldStOpIsStore lsStrX = true
+ldStOpIsStore _ = false
+
+unfoldable pub ldStOpIsPrfm : LdStOp → Bool
+ldStOpIsPrfm lsPrfm = true
+ldStOpIsPrfm _ = false
+
+unfoldable pub regOffToExtend : RegOffExtend → ExtendType
+regOffToExtend roUxtw = extUxtw
+regOffToExtend roLsl = extUxtx
+regOffToExtend roSxtw = extSxtw
+regOffToExtend roSxtx = extSxtx
+
+unfoldable pub pairOpScale : PairOp → ℕ
+pairOpScale pairStpW = 2
+pairOpScale pairLdpW = 2
+pairOpScale pairLdpSW = 2
+pairOpScale pairStpX = 3
+pairOpScale pairLdpX = 3
+
+unfoldable pub pairOpElemBytes : PairOp → ℕ
+pairOpElemBytes pairStpW = 4
+pairOpElemBytes pairLdpW = 4
+pairOpElemBytes pairLdpSW = 4
+pairOpElemBytes pairStpX = 8
+pairOpElemBytes pairLdpX = 8
+
+unfoldable pub pairOpIsStore : PairOp → Bool
+pairOpIsStore pairStpW = true
+pairOpIsStore pairStpX = true
+pairOpIsStore _ = false
+
+-- =============================================================================
+-- Single-register load/store execution
+-- =============================================================================
+
+unfoldable pub readSingleStoreData : LdStOp → RegOrZr → Sem (SVal ℕ)
+readSingleStoreData lsStrB rt = readWZr rt.code >>= λ v. ret (sval (bit_and v.0.val 255) v.1)
+readSingleStoreData lsStrH rt = readWZr rt.code >>= λ v. ret (sval (bit_and v.0.val 65535) v.1)
+readSingleStoreData lsStrW rt = readWZr rt.code >>= λ v. ret (sval v.0.val v.1)
+readSingleStoreData lsStrX rt = readXZr rt.code >>= λ v. ret (sval v.0.val v.1)
+readSingleStoreData _ _ = ret (pureVal 0)
+
+unfoldable pub writeLoadedSingle : LdStOp → RegOrZr → SVal ℕ → Sem (Unit {0})
+writeLoadedSingle lsLdrB rt v = writeWZr rt.code (sval (ofNat32 (bit_and v.0 255)) v.1)
+writeLoadedSingle lsLdrSB32 rt v = writeWZr rt.code (sval (ofNat32 (sext8To32 v.0)) v.1)
+writeLoadedSingle lsLdrSB64 rt v = writeXZr rt.code (sval (ofNat64 (sext8To64 v.0)) v.1)
+writeLoadedSingle lsLdrH rt v = writeWZr rt.code (sval (ofNat32 (bit_and v.0 65535)) v.1)
+writeLoadedSingle lsLdrSH32 rt v = writeWZr rt.code (sval (ofNat32 (sext16To32 v.0)) v.1)
+writeLoadedSingle lsLdrSH64 rt v = writeXZr rt.code (sval (ofNat64 (sext16To64 v.0)) v.1)
+writeLoadedSingle lsLdrW rt v = writeWZr rt.code (sval (ofNat32 v.0) v.1)
+writeLoadedSingle lsLdrSW rt v = writeXZr rt.code (sval (ofNat64 (sext32To64 v.0)) v.1)
+writeLoadedSingle lsLdrX rt v = writeXZr rt.code (sval (ofNat64 v.0) v.1)
+writeLoadedSingle _ _ _ = ret tt
+
+-- Execute a single-register load or store at `(ea, addrView)` with optional write-back `(wb, wbAddr,
+-- baseView)` and unprivileged descriptor flag.
+unfoldable pub execSingleAccess :
+    CpuModel
+    → Bits 32
+    → LdStOp
+    → RegOrSp
+    → RegOrZr
+    → Bits 64
+    → View
+    → Bool
+    → Bits 64
+    → View
+    → Bool
+    → Sem (Unit {0})
+execSingleAccess cpu word op rn rt ea addrView doWb wbAddr baseView isUnpriv =
+    let nBytes = ldStOpBytes op in
+    let isStore = ldStOpIsStore op in
+    let overlapWb = doWb && nat_eqb rn.code.val rt.code.val && not (nat_eqb rn.code.val 31) in
+    let acc =
+      cond isStore (cond isUnpriv (Access-unprivStore el0) (Access-store el0 false false false))
+        (cond isUnpriv (Access-unprivLoad el0) (Access-load el0 false false false)) in
+    let runBody : Sem (Unit {0}) =
+      cond isStore
+        (cond overlapWb
+            (pickChipResult cpu (overlapStoreVal word) >>= λ cv. ret (sval cv.val baseView))
+            (readSingleStoreData op rt)
+          >>= λ d. translateAligned ea nBytes nBytes acc true >>= λ tr.
+              let loc = tr.0 in
+              let aligned = tr.1 in
+              let bigEnd = tr.2 in
+              let bs = placeAux loc (maybeBswap bigEnd nBytes d.0) in
+              storeMemorySca bs aligned plain addrView d.1
+              >> cond doWb (writeXSp rn.code (sval wbAddr baseView)) (ret tt))
+        (translateAligned ea nBytes nBytes acc false >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          loadMemorySca loc aligned plain addrView >>= λ raw.
+          let val = sval (maybeBswap bigEnd nBytes raw.0) raw.1 in
+          cond overlapWb
+            (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+              writeXSp rn.code (sval cv (joinView baseView val.1)))
+            (writeLoadedSingle op rt val
+              >> cond doWb (writeXSp rn.code (sval wbAddr baseView)) (ret tt))) in
+    cond overlapWb
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+-- =============================================================================
+-- Register-pair load/store execution (`LDP`, `STP`, `LDPSW`, `LDNP`, `STNP`)
+-- =============================================================================
+
+unfoldable pub loadPairElement : Loc → Bool → Bool → View → Sem (SVal ℕ)
+loadPairElement loc false _ addrView =
+    reqLoad loc plain false addrView zeroView >>= λ r. ret (sval r.0.val r.1)
+loadPairElement loc true reord addrView =
+    loadSlicesOrdered reord (splitToBytesLoc loc) plain addrView
+
+unfoldable pub loadPairSplit : Loc → Loc → Bool → Bool → View → Sem (SVal ℕ × SVal ℕ)
+loadPairSplit loc1 loc2 tearBytes false addrView =
+    loadPairElement loc1 tearBytes false addrView >>= λ r1.
+    loadPairElement loc2 tearBytes false addrView >>= λ r2. ret (r1, r2)
+loadPairSplit loc1 loc2 tearBytes true addrView =
+    loadPairElement loc2 tearBytes true addrView >>= λ r2.
+    loadPairElement loc1 tearBytes true addrView >>= λ r1. ret (r1, r2)
+
+unfoldable pub loadPairWhole : Loc → ℕ → View → Sem (SVal ℕ × SVal ℕ)
+loadPairWhole loc elemBytes addrView =
+    let elemBits = 8 * elemBytes in
+    let elemMask = shift_left 1 elemBits - 1 in
+    reqLoad loc plain false addrView zeroView >>= λ r. ret (sval (bit_and r.0.val elemMask) r.1,
+      sval (bit_and (shift_right r.0.val elemBits) elemMask) r.1)
+
+unfoldable pub loadPairSca : Loc → ℕ → Bool → View → Sem (SVal ℕ × SVal ℕ)
+loadPairSca loc elemBytes isAligned addrView =
+    let loc1 = take elemBytes loc in
+    let loc2 = drop elemBytes loc in
+    let tryPairTear : Sem (SVal ℕ × SVal ℕ) = reqChoice tearPair >>= λ tearP.
+    cond tearP (reqChoice loadsReorder >>= λ reord. loadPairSplit loc1 loc2 false reord addrView)
+      (loadPairWhole loc elemBytes addrView) in
+    cond isAligned tryPairTear (
+      reqChoice tearUnaligned >>= λ tearU.
+      cond tearU (reqChoice loadsReorder >>= λ reord. loadPairSplit loc1 loc2 true reord addrView)
+        tryPairTear)
+
+unfoldable pub storePairElement : Bytes → Bool → Bool → View → View → Sem (Unit {0})
+storePairElement bs false _ addrView dataView = reqStore bs plain addrView dataView zeroView
+storePairElement bs true reord addrView dataView =
+    storeSlicesOrdered reord (splitToBytes bs) plain addrView dataView
+
+unfoldable pub storePairSplit : Bytes → Bytes → Bool → Bool → View → View → View → Sem (Unit {0})
+storePairSplit bs1 bs2 tearBytes false addrView dv1 dv2 =
+    storePairElement bs1 tearBytes false addrView dv1
+    >> storePairElement bs2 tearBytes false addrView dv2
+storePairSplit bs1 bs2 tearBytes true addrView dv1 dv2 =
+    storePairElement bs2 tearBytes true addrView dv2
+    >> storePairElement bs1 tearBytes true addrView dv1
+
+unfoldable pub storePairSca : Loc → ℕ → Bool → View → SVal ℕ → SVal ℕ → Sem (Unit {0})
+storePairSca loc elemBytes isAligned addrView d1 d2 =
+    let loc1 = take elemBytes loc in
+    let loc2 = drop elemBytes loc in
+    let bs1 = placeAux loc1 d1.0 in
+    let bs2 = placeAux loc2 d2.0 in
+    let tryPairTear : Sem (Unit {0}) = reqChoice tearPair >>= λ tearP.
+    cond tearP
+      (reqChoice storesReorder >>= λ reord. storePairSplit bs1 bs2 false reord addrView d1.1 d2.1)
+      (reqStore (bs1 ++ bs2) plain addrView (joinView d1.1 d2.1) zeroView) in
+    cond isAligned tryPairTear (
+      reqChoice tearUnaligned >>= λ tearU.
+      cond tearU
+        (reqChoice storesReorder >>= λ reord. storePairSplit bs1 bs2 true reord addrView d1.1 d2.1)
+        tryPairTear)
+
+unfoldable pub readPairStoreData : PairOp → RegOrZr → Sem (SVal ℕ)
+readPairStoreData pairStpW rt = readWZr rt.code >>= λ v. ret (sval v.0.val v.1)
+readPairStoreData pairStpX rt = readXZr rt.code >>= λ v. ret (sval v.0.val v.1)
+readPairStoreData _ _ = ret (pureVal 0)
+
+unfoldable pub writeLoadedPairElem : PairOp → RegOrZr → SVal ℕ → Sem (Unit {0})
+writeLoadedPairElem pairLdpW rt v = writeWZr rt.code (sval (ofNat32 v.0) v.1)
+writeLoadedPairElem pairLdpSW rt v = writeXZr rt.code (sval (ofNat64 (sext32To64 v.0)) v.1)
+writeLoadedPairElem pairLdpX rt v = writeXZr rt.code (sval (ofNat64 v.0) v.1)
+writeLoadedPairElem _ _ _ = ret tt
+
+unfoldable pub writeOverlapPairLoadReg : PairOp → RegOrZr → SVal (Bits 64) → Sem (Unit {0})
+writeOverlapPairLoadReg pairLdpW rt sv = writeWZr rt.code (sval (ofNat32 sv.0.val) sv.1)
+writeOverlapPairLoadReg pairLdpSW rt sv = writeXZr rt.code sv
+writeOverlapPairLoadReg pairLdpX rt sv = writeXZr rt.code sv
+writeOverlapPairLoadReg _ _ _ = ret tt
+
+unfoldable pub execPair :
+    CpuModel → Bits 32 → PairOp → PairMode → Bits 7 → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
+execPair cpu word op mode imm7 rt2 rn rt =
+    let scale = pairOpScale op in
+    let elemBytes = pairOpElemBytes op in
+    let isStore = pairOpIsStore op in
+    let isNonTemp : Bool = elim mode [ pairNonTemp ↦ true | _ ↦ false ] in
+    let isPost : Bool = elim mode [ pairPostIdx ↦ true | _ ↦ false ] in
+    let isPre : Bool = elim mode [ pairPreIdx ↦ true | _ ↦ false ] in
+    let doWb = isPost || isPre in
+    let wbOverlap1 = doWb && nat_eqb rn.code.val rt.code.val && not (nat_eqb rn.code.val 31) in
+    let wbOverlap2 = doWb && nat_eqb rn.code.val rt2.code.val && not (nat_eqb rn.code.val 31) in
+    let loadSameRt = not isStore && nat_eqb rt.code.val rt2.code.val in
+    let hasOverlap = wbOverlap1 || wbOverlap2 || loadSameRt in
+    let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let simm = sextImm7Scaled scale imm7 in
+      let ea = cond isPost base.0 (ofNat64 (base.0.val + simm)) in
+      let wbAddr = ofNat64 (base.0.val + simm) in
+      let acc =
+        cond isStore (Access-store el0 false false false) (Access-load el0 false false false) in
+      cond isStore
+        (cond wbOverlap1
+            (pickChipResult cpu (overlapStoreVal word) >>= λ cv. ret (sval cv.val base.1))
+            (readPairStoreData op rt)
+          >>= λ d1.
+              cond wbOverlap2
+                (pickChipResult cpu (overlapStoreVal word) >>= λ cv. ret (sval cv.val base.1))
+                (readPairStoreData op rt2)
+              >>= λ d2. translateAligned ea (2 * elemBytes) elemBytes acc true >>= λ tr.
+                  let loc = tr.0 in
+                  let aligned = tr.1 in
+                  let bigEnd = tr.2 in
+                  let s1 = sval (maybeBswap bigEnd elemBytes d1.0) d1.1 in
+                  let s2 = sval (maybeBswap bigEnd elemBytes d2.0) d2.1 in
+                  storePairSca loc elemBytes aligned base.1 s1 s2
+                  >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))
+        (translateAligned ea (2 * elemBytes) elemBytes acc false >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          cond isNonTemp
+            (reqChoice nonTemporalDropsAddr >>= λ dropAddr. ret (cond dropAddr zeroView base.1))
+            (ret base.1)
+          >>= λ effAddrView. loadPairSca loc elemBytes aligned effAddrView >>= λ res.
+              let v1 = sval (maybeBswap bigEnd elemBytes res.0.0) res.0.1 in
+              let v2 = sval (maybeBswap bigEnd elemBytes res.1.0) res.1.1 in
+              cond loadSameRt
+                (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+                  let vJoin = joinView v1.1 v2.1 in
+                  cond (wbOverlap1 || wbOverlap2)
+                    (writeXSp rn.code (sval cv (joinView base.1 vJoin)))
+                    (writeOverlapPairLoadReg op rt (sval cv vJoin)
+                      >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))
+                (cond (wbOverlap1 || wbOverlap2)
+                  (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+                    cond wbOverlap1
+                      (writeLoadedPairElem op rt2 v2
+                        >> writeXSp rn.code (sval cv (joinView base.1 v1.1)))
+                      (writeLoadedPairElem op rt v1
+                        >> writeXSp rn.code (sval cv (joinView base.1 v2.1))))
+                  (writeLoadedPairElem op rt v1
+                    >> writeLoadedPairElem op rt2 v2
+                    >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))) in
+    cond hasOverlap
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+-- =============================================================================
+-- PC-relative literal load execution (`loadlit`: `LDR` W/X, `LDRSW`, `PRFM`)
+-- =============================================================================
+
+unfoldable pub execLoadLit : LoadLitOp → Bits 19 → RegOrZr → Sem (Unit {0})
+execLoadLit litPrfm _ _ = ret tt
+execLoadLit op imm19 rt =
+    let nBytes : ℕ = elim op [ litLdrX ↦ 8 | _ ↦ 4 ] in
+    readPc >>= λ pcSv.
+    let ea = ofNat64 (pcSv.0.val + sextImm19Scaled2 imm19) in
+    translateAligned ea nBytes nBytes (Access-load el0 false false false) false >>= λ tr.
+    let loc = tr.0 in
+    let aligned = tr.1 in
+    let bigEnd = tr.2 in
+    loadMemorySca loc aligned plain pcSv.1 >>= λ raw.
+    let v = sval (maybeBswap bigEnd nBytes raw.0) raw.1 in
+    elim op [
+      | litLdrW ↦ writeWZr rt.code (sval (ofNat32 v.0) v.1)
+      | litLdrX ↦ writeXZr rt.code (sval (ofNat64 v.0) v.1)
+      | litLdrSW ↦ writeXZr rt.code (sval (ofNat64 (sext32To64 v.0)) v.1)
+      | litPrfm ↦ ret tt
+    ]
+
+-- =============================================================================
+-- Top-level EL0 scalar Load/Store and Register-Pair dispatcher
+-- =============================================================================
+
+unfoldable pub execLoadStore : CpuModel → Bits 32 → LoadStore → Sem (Unit {0})
+execLoadStore cpu word (ldStPos op imm12 rn rt) = cond (ldStOpIsPrfm op) (ret tt) (
+    readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let ea = ofNat64 (base.0.val + shift_left imm12.val (ldStOpScale op)) in
+      execSingleAccess cpu word op rn rt ea base.1 false base.0 base.1 false)
+execLoadStore cpu word (ldStImm op mode imm9 rn rt) = cond (ldStOpIsPrfm op) (ret tt) (
+    readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let simm = sextImm9 imm9 in
+      let isPost : Bool = elim mode [ lsPostIdx ↦ true | _ ↦ false ] in
+      let isPre : Bool = elim mode [ lsPreIdx ↦ true | _ ↦ false ] in
+      let isUnpriv : Bool = elim mode [ lsUnpriv ↦ true | _ ↦ false ] in
+      let ea = cond isPost base.0 (ofNat64 (base.0.val + simm)) in
+      let wbAddr = ofNat64 (base.0.val + simm) in
+      execSingleAccess cpu word op rn rt ea base.1 (isPost || isPre) wbAddr base.1 isUnpriv)
+execLoadStore cpu word (ldStReg op rm extTy scaleBit rn rt) = cond (ldStOpIsPrfm op) (ret tt) (
+    readXSp rn.code >>= λ base. checkSpAlign rn base.0 >> readXZr rm.code >>= λ idx.
+    let shiftAmt = cond scaleBit (ldStOpScale op) 0 in
+    let offset = extendReg w64 (regOffToExtend extTy) idx.0.val shiftAmt in
+    let ea = ofNat64 (base.0.val + offset) in
+    let addrView = joinView base.1 idx.1 in
+    execSingleAccess cpu word op rn rt ea addrView false base.0 base.1 false)
+execLoadStore _ _ (loadLit op imm19 rt) = execLoadLit op imm19 rt
+execLoadStore cpu word (ldStPair op mode imm7 rt2 rn rt) = execPair cpu word op mode imm7 rt2 rn rt

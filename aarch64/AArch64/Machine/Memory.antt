@@ -1,0 +1,982 @@
+-- Uncertified pure mixed-size UMPromising operational memory LTS (ADR-0001-007).
+-- Polymorphic in agent index `π` with `Discrete π`, shared by bare-metal `AArch64` and `AArch64User`.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Loc, Loc-Value, Loc-place, PAddr, byteAfter, lineBytes, overlap
+from AArch64.Base.Bits use Byte, eqb as Bits_eqb, ofBytes
+from AArch64.Base.Lts use Lts
+from AArch64.Base.Table use Table, const, get, isYes, map as tableMap, ofFn, set
+from AArch64.Config.Choice use spuriousExclFail, staleCode, staleOwnCode
+from AArch64.Config.Profile use Profile, Profile-allows
+from AArch64.Machine.Request use
+    Barrier, BarrierKind, CacheOp, MemOrder, ShareDomain, acqRel, acquire, dcCvau, dmb, dsb, full,
+    icIvau, isb, ish, ld, nsh, osh, plain, release, st, sy
+from AArch64.State.RegFile use View, zeroView
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.HLevel use hedberg
+from std.List use List, [], all, any, map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ◌≡◌
+
+-- Memory system agent: either a processor indexed by `π` or an external device.
+pub data Agent (π : Type 0) : Type 0 where
+  processor : π → Agent π
+  device : ℕ → Agent π
+
+unfoldable pub Agent-discrete : {π : Type 0} ⦃d : Discrete π⦄ → Discrete (Agent π)
+Agent-discrete ⦃d⦄ (processor i) (processor j) = elim (d i j) [
+  | yes p ↦ yes (ap processor p)
+  | no ne ↦ no λ eq. ne (cc eq)
+]
+Agent-discrete (device a) (device b) = elim (ℕ_discrete a b) [
+  | yes p ↦ yes (ap device p)
+  | no ne ↦ no λ eq. ne (cc eq)
+]
+Agent-discrete (processor _) (device _) = no cc
+Agent-discrete (device _) (processor _) = no cc
+
+pub Agent-set : {π : Type 0} ⦃d : Discrete π⦄ → IsSet (Agent π)
+Agent-set = hedberg Agent-discrete
+
+unfoldable pub Agent-eqb : {π : Type 0} ⦃d : Discrete π⦄ → Agent π → Agent π → Bool
+Agent-eqb a b = isYes (Agent-discrete a b)
+
+-- First-order memory/concurrency events served by `armMemory` (1-to-1 with memory `Req`s).
+pub data MemEvent : Type 0 where
+  evLoad : (loc : Loc) → MemOrder → Bool → View → View → Loc-Value loc → View → MemEvent
+  evStore : Bytes → MemOrder → View → View → View → MemEvent
+  evStoreExcl : Bytes → MemOrder → View → View → View → Bool → View → MemEvent
+  evClearExcl : MemEvent
+  evRmw : (loc : Loc)
+      → MemOrder
+      → Bool
+      → View
+      → View
+      → View
+      → Loc-Value loc
+      → Option (Loc-Value loc)
+      → View
+      → MemEvent
+  evBarrier : Barrier → MemEvent
+  evBranch : View → MemEvent
+  evCacheOp : CacheOp → View → MemEvent
+  evFetch : (loc : Loc) → Option (Loc-Value loc) → MemEvent
+
+-- Generic memory system LTS interface (`Agent π × Option MemEvent` labels).
+abbrev pub MemorySystem : Type 0 → Type 0 → Type 1
+MemorySystem π State = Lts State (Agent π × Option MemEvent)
+
+-- A single-copy-atomic write message recorded in the 1-indexed append-only global log.
+pub record Msg (π : Type 0) : Type 0 where
+  pub tid : Agent π
+  pub bytes : Bytes
+
+-- Per-byte store-to-load forwarding entry (`xclView` encodes `[[R]; rmw; rfi; [A]]`).
+pub record FwdItem : Type 0 where
+  pub time : View
+  pub view : View
+  pub byte : Byte
+  pub xclView : Option View
+
+-- Per-agent exclusive-load reservation (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`).
+pub record XclItem : Type 0 where
+  pub time : View
+  pub loc : Loc
+  pub view : View
+
+-- Lightweight per-agent prefetched code entry (for stale-code modeling under `staleCode`/`staleOwnCode`).
+pub record Prefetched : Type 0 where
+  pub loc : Loc
+  pub bytes : Bytes
+
+-- Per-agent `UMPromising` view and exclusive/promise state.
+pub record ThreadView : Type 0 where
+  pub coh : Table PAddr View
+  pub vrd : View
+  pub vwr : View
+  pub vdmb : View
+  pub vdmbst : View
+  pub vdmbRd : View
+  pub visb : View
+  pub vacq : View
+  pub vrel : View
+  pub vcap : View
+  pub fwdb : Table PAddr (Option FwdItem)
+  pub xclb : Option XclItem
+  pub prom : List View
+
+-- Global operational memory state: initial contents (timestamp 0), 1-indexed write log
+-- (newest at head, timestamp `length log`), per-agent `ThreadView`, and lightweight PoU/I-cache state.
+pub record Memory (π : Type 0) : Type 0 where
+  pub initial : Contents
+  pub log : List (Msg π)
+  pub local : Table (Agent π) ThreadView
+  pub dcPending : Table (Agent π) (Table PAddr View)
+  pub dcCvau : Table PAddr View
+  pub icPending : Table (Agent π) (Table PAddr View)
+  pub icCompleted : Table (Agent π) (Table PAddr View)
+  pub icIvau : Table (Agent π) (Table PAddr View)
+  pub prefetched : Table (Agent π) (List Prefetched)
+
+-- Whether a store/storeExcl/rmw appends immediately at `suc (length log)` or fulfills a Promise.
+pub data WriteMode : Type 0 where
+  immediate : WriteMode
+  fulfillAt : View → WriteMode
+
+-- Ordering and shareability helpers.
+unfoldable pub isAcquire : MemOrder → Bool
+isAcquire plain = false
+isAcquire acquire = true
+isAcquire release = false
+isAcquire acqRel = true
+
+unfoldable pub isRelease : MemOrder → Bool
+isRelease plain = false
+isRelease acquire = false
+isRelease release = true
+isRelease acqRel = true
+
+unfoldable pub isAcqRel : MemOrder → Bool
+isAcqRel plain = false
+isAcqRel acquire = false
+isAcqRel release = false
+isAcqRel acqRel = true
+
+unfoldable pub isGlobalDomain : ShareDomain → Bool
+isGlobalDomain osh = true
+isGlobalDomain nsh = false
+isGlobalDomain ish = true
+isGlobalDomain sy = true
+
+-- Only a full `DSB` (both loads and stores, e.g. `DSB ISH`/`DSB SY`/`DSB NSH`) completes cache
+-- maintenance ops (`DC CVAU`, `IC IVAU`) per Arm ARM DDI0487 D7.5.9.15 (`DSB LD`/`DSB ST` do not).
+unfoldable pub isCacheSyncDsb : BarrierKind → Bool
+isCacheSyncDsb full = true
+isCacheSyncDsb _ = false
+
+unfoldable pub natMin : ℕ → ℕ → ℕ
+natMin a b = cond (nat_leb a b) a b
+
+unfoldable pub optView : Option View → View
+optView none = zeroView
+optView (some v) = v
+
+unfoldable pub locEq : Loc → Loc → Bool
+locEq [] [] = true
+locEq (a ∷ r₁) (b ∷ r₂) = nat_eqb a b && locEq r₁ r₂
+locEq _ _ = false
+
+unfoldable pub bytesEq : Bytes → Bytes → Bool
+bytesEq [] [] = true
+bytesEq ((a₁, b₁) ∷ r₁) ((a₂, b₂) ∷ r₂) = nat_eqb a₁ a₂ && Bits_eqb b₁ b₂ && bytesEq r₁ r₂
+bytesEq _ _ = false
+
+unfoldable pub sameLine : PAddr → PAddr → Bool
+sameLine a b = nat_eqb (a / lineBytes) (b / lineBytes)
+
+unfoldable pub mergeTableMax : Table PAddr View → Table PAddr View → Table PAddr View
+mergeTableMax t₁ t₂ = ofFn λ a. max (get t₁ a) (get t₂ a)
+
+unfoldable pub nthOpt {ℓ} : {A : Type ℓ} → List A → ℕ → Option A
+nthOpt [] _ = none
+nthOpt (x ∷ _) zero = some x
+nthOpt (_ ∷ xs) (suc k) = nthOpt xs k
+
+-- Initial thread view and memory state.
+unfoldable pub initThreadView : ThreadView
+initThreadView = record {
+  coh = const zeroView;
+  vrd = zeroView;
+  vwr = zeroView;
+  vdmb = zeroView;
+  vdmbst = zeroView;
+  vdmbRd = zeroView;
+  visb = zeroView;
+  vacq = zeroView;
+  vrel = zeroView;
+  vcap = zeroView;
+  fwdb = const none;
+  xclb = none;
+  prom = [];
+}
+
+unfoldable pub Memory-init : {π : Type 0} → Contents → Memory π
+Memory-init c = record {
+  initial = c;
+  log = [];
+  local = const initThreadView;
+  dcPending = const (const zeroView);
+  dcCvau = const zeroView;
+  icPending = const (const zeroView);
+  icCompleted = const (const zeroView);
+  icIvau = const (const zeroView);
+  prefetched = const [];
+}
+
+-- Clear an agent's exclusive-load reservation (`CLREX`, exceptions, interrupts, Kernel entry).
+unfoldable pub Memory-clearExcl : {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → Memory π
+Memory-clearExcl m i =
+    let tv = get m.local i in
+    record m { local = set ⦃d = Agent-discrete⦄ m.local i (record tv { xclb = none }) }
+
+-- Coherence and forwarding table helpers.
+unfoldable pub cohMax : Table PAddr View → Loc → View
+cohMax _ [] = zeroView
+cohMax coh (a ∷ rest) = max (get coh a) (cohMax coh rest)
+
+unfoldable pub updateCoh : Table PAddr View → Loc → View → Table PAddr View
+updateCoh coh [] _ = coh
+updateCoh coh (a ∷ rest) t = updateCoh (set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) t)) rest t
+
+unfoldable pub updateFwdb :
+    Table PAddr (Option FwdItem) → Bytes → View → View → Option View → Table PAddr (Option FwdItem)
+updateFwdb fwdb [] _ _ _ = fwdb
+updateFwdb fwdb ((a, b) ∷ rest) twrite vdep xv =
+    updateFwdb
+      (set ⦃d = ℕ_discrete⦄ fwdb a
+        (some (record { time = twrite; view = vdep; byte = b; xclView = xv })))
+      rest twrite vdep xv
+
+-- 1-indexed log lookup (head = timestamp `length log`, tail = timestamp `1`).
+unfoldable pub msgAtAux : {π : Type 0} → ℕ → List (Msg π) → View → Option (Msg π)
+msgAtAux _ [] _ = none
+msgAtAux zero (_ ∷ _) _ = none
+msgAtAux (suc k) (m ∷ ms) t = cond (nat_eqb (suc k) t) (some m) (msgAtAux k ms t)
+
+unfoldable pub msgAt : {π : Type 0} → List (Msg π) → View → Option (Msg π)
+msgAt log t = msgAtAux (length log) log t
+
+-- Latest byte written to `a` at or before timestamp `t` (returns `(byte, writeTimestamp)`).
+unfoldable pub readByteAtAux :
+    {π : Type 0} → Contents → ℕ → List (Msg π) → View → PAddr → Byte × View
+readByteAtAux init _ [] _ a = (get init a, zeroView)
+readByteAtAux init zero (_ ∷ _) _ a = (get init a, zeroView)
+readByteAtAux init (suc k) (m ∷ ms) t a =
+    cond (nat_leb (suc k) t)
+      (elim (byteAfter m.bytes a) [ some b ↦ (b, suc k) | none ↦ readByteAtAux init k ms t a ])
+      (readByteAtAux init k ms t a)
+
+unfoldable pub readByteAt : {π : Type 0} → Contents → List (Msg π) → View → PAddr → Byte × View
+readByteAt init log t a = readByteAtAux init (length log) log t a
+
+-- Mixed-size byte-slice read with `fwdb` forwarding (including `fwdb.xclView` on Acquire loads).
+unfoldable pub readBytesFrom : {π : Type 0}
+    → Contents
+    → List (Msg π)
+    → Table PAddr (Option FwdItem)
+    → Table PAddr View
+    → MemOrder
+    → Loc
+    → View
+    → List Byte × View × Table PAddr View
+readBytesFrom _ _ _ coh _ [] _ = ([], zeroView, coh)
+readBytesFrom init log fwdb coh ord (a ∷ rest) tread =
+    let bw = readByteAt init log tread a in
+    let b = bw.0 in
+    let tw = bw.1 in
+    let vb : View = elim (get fwdb a) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw) (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ] in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) tw) in
+    let r = readBytesFrom init log fwdb coh1 ord rest tread in (b ∷ r.0, max vb r.1, r.2)
+
+unfoldable pub read_from : {π : Type 0}
+    → Contents
+    → List (Msg π)
+    → Table PAddr (Option FwdItem)
+    → Table PAddr View
+    → MemOrder
+    → (loc : Loc) → View
+    → Loc-Value loc × View × Table PAddr View
+read_from init log fwdb coh ord loc tread =
+    let r = readBytesFrom init log fwdb coh ord loc tread in
+    (ofBytes (8 * length loc) r.0, r.1, r.2)
+
+-- Exclusivity check (`tread < twrite` and no foreign overlapping write strictly in `(tread, twrite)`).
+unfoldable pub exclusiveAux :
+    {π : Type 0} ⦃d : Discrete π⦄ → Agent π → Loc → View → View → ℕ → List (Msg π) → Bool
+exclusiveAux _ _ _ _ _ [] = true
+exclusiveAux _ _ _ _ zero (_ ∷ _) = true
+exclusiveAux tid loc tread twrite (suc k) (m ∷ ms) =
+    let cur = suc k in
+    let conflict =
+      nat_ltb tread cur
+      && nat_ltb cur twrite
+      && not (Agent-eqb m.tid tid)
+      && overlap (Bytes-loc m.bytes) loc in
+    cond conflict false (exclusiveAux tid loc tread twrite k ms)
+
+unfoldable pub exclusive :
+    {π : Type 0} ⦃d : Discrete π⦄ → Agent π → Loc → View → View → List (Msg π) → Bool
+exclusive tid loc tread twrite log =
+    nat_ltb tread twrite && exclusiveAux tid loc tread twrite (length log) log
+
+-- Remove the first matching promised timestamp from `prom`.
+unfoldable pub removeFirstNat : ℕ → List ℕ → Option (List ℕ)
+removeFirstNat _ [] = none
+removeFirstNat t (x ∷ xs) =
+    cond (nat_eqb x t) (some xs)
+      (elim (removeFirstNat t xs) [ none ↦ none | some rest ↦ some (x ∷ rest) ])
+
+-- Fulfill a pending Promise at timestamp `t` matching `(tid, bs)` and remove `t` from `prom`.
+unfoldable pub fulfill : {π : Type 0} ⦃d : Discrete π⦄
+    → Agent π
+    → Bytes
+    → View
+    → List View
+    → List (Msg π)
+    → Option (List View)
+fulfill tid bs t prom log = elim (msgAt log t) [
+  | none ↦ none
+  | some msg ↦ cond (Agent-eqb msg.tid tid && bytesEq msg.bytes bs) (removeFirstNat t prom) none
+]
+
+-- Every pending Promise in `prom` must lie strictly after view `v`.
+unfoldable pub noPromisesUntil : View → List View → Bool
+noPromisesUntil v prom = all prom λ t. nat_ltb v t
+
+-- ---------------------------------------------------------------------------
+-- Executable UMPromising transition functions (exact 2022 UMArm rules)
+-- ---------------------------------------------------------------------------
+
+-- Load transition (`plain`, `acquire`, `excl`) at witness timestamp `tread`.
+unfoldable pub stepLoad : {π : Type 0} ⦃d : Discrete π⦄
+    → Memory π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → Bool
+    → View
+    → View
+    → View
+    → Option (Loc-Value loc × View × Memory π)
+stepLoad m i loc ord excl av cv tread =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    cond ok
+      (let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let val = rd.0 in
+        let vfwd = rd.1 in
+        let coh' = rd.2 in
+        let vpost = max vpre vfwd in
+        let tv' : ThreadView = record tv {
+          coh = coh';
+          vrd = max tv.vrd vpost;
+          vacq = cond (isAcquire ord) (max tv.vacq vpost) tv.vacq;
+          vcap = vcap';
+          xclb = cond excl (some (record { time = tread; loc = loc; view = vpost })) tv.xclb;
+        } in
+        let m' = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+        some (val, vpost, m'))
+      none
+
+-- Store transition (`plain`, `release`), either appending immediately or fulfilling a Promise.
+unfoldable pub stepStore : {π : Type 0} ⦃d : Discrete π⦄
+    → Memory π
+    → Agent π
+    → Bytes
+    → MemOrder
+    → View
+    → View
+    → View
+    → WriteMode
+    → Option (Memory π)
+stepStore m i bs ord av dv cv mode =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (elim mode [
+        | immediate ↦
+            let twrite = suc (length m.log) in
+            cond (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+              (let msg : Msg _ = record { tid = i; bytes = bs } in
+                let tv' : ThreadView = record tv {
+                  coh = updateCoh tv.coh loc twrite;
+                  vwr = max tv.vwr twrite;
+                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                  vcap = vcap';
+                  fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                } in
+                some
+                  (record m { log = msg ∷ m.log; local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+              none
+        | fulfillAt twrite ↦
+            cond (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+              (elim (fulfill i bs twrite tv.prom m.log) [
+                | none ↦ none
+                | some prom' ↦
+                    let tv' : ThreadView = record tv {
+                      coh = updateCoh tv.coh loc twrite;
+                      vwr = max tv.vwr twrite;
+                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                      vcap = vcap';
+                      fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                      prom = prom';
+                    } in
+                    some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+              ])
+              none
+      ])
+      none
+
+-- Asynchronous Promise internal transition: appends `Msg` to `log` and records timestamp in `prom`.
+unfoldable pub stepPromise : {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → Bytes → Memory π
+stepPromise m i bs =
+    let tv = get m.local i in
+    let tnew = suc (length m.log) in
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    let tv' : ThreadView = record tv { prom = tnew ∷ tv.prom } in
+    record m { log = msg ∷ m.log; local = set ⦃d = Agent-discrete⦄ m.local i tv' }
+
+-- Exclusive store (`STXR`/`STLXR`/`STXP`/`STLXP`) succeeding transition:
+-- requires matching `xclb`, `exclusive` reservation, `Profile-allows p spuriousExclFail false`,
+-- fulfills a Promise or appends immediately, clears `xclb`, and records `xclView = some twrite`.
+unfoldable pub stepStoreExclOk : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π
+    → Bytes
+    → MemOrder
+    → View
+    → View
+    → View
+    → WriteMode
+    → Option (View × Memory π)
+stepStoreExclOk p m i bs ord av dv cv mode =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    cond (Profile-allows p spuriousExclFail false && noPromisesUntil vcap' tv.prom)
+      (elim tv.xclb [
+        | none ↦ none
+        | some xcl ↦
+            cond (locEq xcl.loc loc)
+              (let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                elim mode [
+                  | immediate ↦
+                      let twrite = suc (length m.log) in
+                      cond
+                        (exclusive i loc xcl.time twrite m.log
+                          && nat_ltb vpre twrite
+                          && nat_ltb (cohMax tv.coh loc) twrite)
+                        (let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let tv' : ThreadView = record tv {
+                            coh = updateCoh tv.coh loc twrite;
+                            vwr = max tv.vwr twrite;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                            xclb = none;
+                          } in
+                          some (vpostStatus,
+                            record m {
+                              log = msg ∷ m.log;
+                              local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                            }))
+                        none
+                  | fulfillAt twrite ↦
+                      cond
+                        (exclusive i loc xcl.time twrite m.log
+                          && nat_ltb vpre twrite
+                          && nat_ltb (cohMax tv.coh loc) twrite)
+                        (elim (fulfill i bs twrite tv.prom m.log) [
+                          | none ↦ none
+                          | some prom' ↦
+                              let tv' : ThreadView = record tv {
+                                coh = updateCoh tv.coh loc twrite;
+                                vwr = max tv.vwr twrite;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                xclb = none;
+                                prom = prom';
+                              } in
+                              some (vpostStatus,
+                                record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                        ])
+                        none
+                ])
+              none
+      ])
+      none
+
+-- Exclusive store (`STXR`/`STLXR`/`STXP`/`STLXP`) failing transition:
+-- always allowed if reservation is absent, mismatched, or broken by a foreign write;
+-- allowed when intact iff `Profile-allows p spuriousExclFail true`. Clears `xclb`.
+unfoldable pub stepStoreExclFail : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π
+    → Bytes
+    → View
+    → View
+    → Option (View × Memory π)
+stepStoreExclFail p m i bs av cv =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let xclValid : Bool = elim tv.xclb [
+      | none ↦ false
+      | some xcl ↦ locEq xcl.loc loc && exclusive i loc xcl.time (suc (length m.log)) m.log
+    ] in
+    let canFail = cond xclValid (Profile-allows p spuriousExclFail true) true in
+    cond (noPromisesUntil vcap' tv.prom && canFail)
+      (let tv' : ThreadView = record tv { vcap = vcap'; xclb = none } in
+        some (vpostStatus, record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+      none
+
+-- Single-step FEAT_LSE RMW failing write-back (`none`, e.g. failing `CAS`/`CASP`):
+-- behaves strictly as a pure read without store-side view advancement (`vwr`/`vrel`/`fwdb` untouched).
+unfoldable pub stepRmwReadOnly : {π : Type 0} ⦃d : Discrete π⦄
+    → Memory π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → View
+    → View
+    → View
+    → Option (Loc-Value loc × View × Memory π)
+stepRmwReadOnly m i loc ord av cv tread = stepLoad m i loc ord false av cv tread
+
+-- Single-step FEAT_LSE RMW succeeding write-back (`some newVal`):
+-- enforces `exclusive` between read and write timestamps, fulfills a Promise or appends immediately,
+-- advances `vacq := max vacq twrite` on `acqRel` (`*AL`), records `xclView = some twrite` on `fwdb`,
+-- and includes `vpostRead` in `fwdb.view` when `readDataDep = true` (`LDADD`/`LDCLR`/etc.).
+unfoldable pub stepRmwUpdate : {π : Type 0} ⦃d : Discrete π⦄
+    → Memory π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → Bool
+    → View
+    → View
+    → View
+    → Loc-Value loc
+    → View
+    → WriteMode
+    → Option (Loc-Value loc × View × Memory π)
+stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    cond readOk
+      (let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let oldVal = rd.0 in
+        let vfwd = rd.1 in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead vfwd in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode [
+          | immediate ↦
+              let twrite = suc (length m.log) in
+              cond
+                (exclusive i loc tread twrite m.log
+                  && nat_ltb vpreWrite twrite
+                  && nat_ltb (cohMax cohRead loc) twrite)
+                (let msg : Msg _ = record { tid = i; bytes = bs } in
+                  let tv' : ThreadView = record tv {
+                    coh = updateCoh cohRead loc twrite;
+                    vrd = vrdMid;
+                    vwr = max tv.vwr twrite;
+                    vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                    vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                    vcap = vcap';
+                    fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                  } in
+                  some (oldVal, vpostRead,
+                    record m { log = msg ∷ m.log; local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+                none
+          | fulfillAt twrite ↦
+              cond
+                (exclusive i loc tread twrite m.log
+                  && nat_ltb vpreWrite twrite
+                  && nat_ltb (cohMax cohRead loc) twrite)
+                (elim (fulfill i bs twrite tv.prom m.log) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : ThreadView = record tv {
+                        coh = updateCoh cohRead loc twrite;
+                        vrd = vrdMid;
+                        vwr = max tv.vwr twrite;
+                        vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                        prom = prom';
+                      } in
+                      some (oldVal, vpostRead,
+                        record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                ])
+                none
+        ])
+      none
+
+-- Barrier transition (`DMB`, `DSB`, `ISB`) with `ShareDomain` and `noPromisesUntil`:
+-- `ISH`/`OSH`/`SY` act globally in EL0; `NSH` is thread-local.
+-- `DMB ST` updates `vdmbst` (orders writes only); `DSB ST` updates `vdmb` (orders reads & writes),
+-- while only full `DSB` (`BarrierKind.full`) completes PoU (`dcCvau`) / I-cache (`icCompleted`) ops;
+-- `vdmbRd := max vdmbRd vrd` is raised only by global `DMB full`, `DSB ld`, and `DSB full`:
+-- excluding `DMB LD`, `DMB ST`, and load-acquire from `DC CVAU` ordering matches `aarch64hwreqs.cat`,
+-- while omitting `vwr`/same-cache-line `DC CVAU` ordering (including `DSB ST`, tracked in `#45`)
+-- is a conservative safe over-approximation;
+-- `ISB` updates `visb := max visb vcap`, commits `icCompleted` into `icIvau`, and clears `prefetched`.
+unfoldable pub stepBarrier :
+    {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → Barrier → Option (Memory π)
+stepBarrier m i (dmb dom kind) =
+    let tv = get m.local i in
+    cond (isGlobalDomain dom)
+      (elim kind [
+        | ld ↦
+            let v = tv.vrd in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : ThreadView = record tv { vdmb = max tv.vdmb v } in
+                some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+              none
+        | st ↦
+            let v = tv.vwr in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : ThreadView = record tv { vdmbst = max tv.vdmbst v } in
+                some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+              none
+        | full ↦
+            let v = max tv.vrd tv.vwr in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : ThreadView = record tv {
+                vdmb = max tv.vdmb v;
+                vdmbRd = max tv.vdmbRd tv.vrd;
+              } in
+                some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+              none
+      ])
+      (cond (noPromisesUntil zeroView tv.prom) (some m) none)
+stepBarrier m i (dsb dom kind) =
+    let tv = get m.local i in
+    let global = isGlobalDomain dom in
+    let v : View =
+      cond global (elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ]) zeroView in
+    let vRd : View = elim kind [ ld ↦ tv.vrd | st ↦ zeroView | full ↦ tv.vrd ] in
+    cond (noPromisesUntil v tv.prom)
+      (let tv' : ThreadView =
+          cond global (record tv { vdmb = max tv.vdmb v; vdmbRd = max tv.vdmbRd vRd }) tv in
+        let syncCache = isCacheSyncDsb kind in
+        let dcPendI = get m.dcPending i in
+        let icPendI = get m.icPending i in
+        let dcPending' =
+          cond syncCache (set ⦃d = Agent-discrete⦄ m.dcPending i (const zeroView)) m.dcPending in
+        let dcCvau' = cond syncCache (mergeTableMax m.dcCvau dcPendI) m.dcCvau in
+        let icPending' =
+          cond syncCache (set ⦃d = Agent-discrete⦄ m.icPending i (const zeroView)) m.icPending in
+        let icComp' =
+          cond syncCache
+            (cond global (tableMap (λ t. mergeTableMax t icPendI) m.icCompleted) (
+              set ⦃d = Agent-discrete⦄ m.icCompleted i
+                (mergeTableMax (get m.icCompleted i) icPendI)))
+            m.icCompleted in
+        some (record m {
+          local = set ⦃d = Agent-discrete⦄ m.local i tv';
+          dcPending = dcPending';
+          dcCvau = dcCvau';
+          icPending = icPending';
+          icCompleted = icComp';
+        }))
+      none
+stepBarrier m i isb =
+    let tv = get m.local i in
+    let v = tv.vcap in
+    cond (noPromisesUntil v tv.prom)
+      (let tv' : ThreadView = record tv { visb = max tv.visb v } in
+        let icIvauI' = mergeTableMax (get m.icIvau i) (get m.icCompleted i) in
+        some (record m {
+          local = set ⦃d = Agent-discrete⦄ m.local i tv';
+          icCompleted = set ⦃d = Agent-discrete⦄ m.icCompleted i (const zeroView);
+          icIvau = set ⦃d = Agent-discrete⦄ m.icIvau i icIvauI';
+          prefetched = set ⦃d = Agent-discrete⦄ m.prefetched i [];
+        }))
+      none
+
+-- Branch control-dependency transition: advances `vcap := max vcap ctrlView` and checks `noPromisesUntil`.
+unfoldable pub stepBranch :
+    {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → View → Option (Memory π)
+stepBranch m i cv =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap cv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (let tv' : ThreadView = record tv { vcap = vcap' } in
+        some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
+      none
+
+-- EL0 cache maintenance (`DC CVAU` / `IC IVAU`) updating lightweight PoU / per-agent I-cache state.
+unfoldable pub stepCacheOp :
+    {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → CacheOp → View → Option (Memory π)
+stepCacheOp m i op av =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap av in
+    cond (noPromisesUntil vcap' tv.prom)
+      (let tv' : ThreadView = record tv { vcap = vcap' } in
+        elim op [
+          | dcCvau pa ↦
+              let oldPend = get m.dcPending i in
+              let newPend = ofFn λ a.
+                let dcView = max (get tv.coh a) (max tv.vdmbRd (max tv.visb vcap')) in
+                cond (sameLine a pa) (max (get oldPend a) dcView) (get oldPend a) in
+              some (record m {
+                local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                dcPending = set ⦃d = Agent-discrete⦄ m.dcPending i newPend;
+              })
+          | icIvau pa ↦
+              let oldPend = get m.icPending i in
+              let newPend =
+                ofFn λ a.
+                  cond (sameLine a pa) (max (get oldPend a) (get m.dcCvau a)) (get oldPend a) in
+              some (record m {
+                local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                icPending = set ⦃d = Agent-discrete⦄ m.icPending i newPend;
+              })
+        ])
+      none
+
+-- ---------------------------------------------------------------------------
+-- PoU / I-cache freshness and instruction fetch helpers
+-- ---------------------------------------------------------------------------
+
+-- Latest byte written to `a` across the entire log, plus timestamp and optional writer agent.
+unfoldable pub readByteLatestAux :
+    {π : Type 0} → Contents → ℕ → List (Msg π) → PAddr → Byte × View × Option (Agent π)
+readByteLatestAux init _ [] a = (get init a, zeroView, none)
+readByteLatestAux init zero (_ ∷ _) a = (get init a, zeroView, none)
+readByteLatestAux init (suc k) (m ∷ ms) a = elim (byteAfter m.bytes a) [
+  | some b ↦ (b, suc k, some m.tid)
+  | none ↦ readByteLatestAux init k ms a
+]
+
+unfoldable pub readByteLatest :
+    {π : Type 0} → Contents → List (Msg π) → PAddr → Byte × View × Option (Agent π)
+readByteLatest init log a = readByteLatestAux init (length log) log a
+
+-- Latest little-endian value at `loc` in `Memory π`.
+unfoldable pub fetchLatestVal : {π : Type 0} → Contents → List (Msg π) → (loc : Loc) → Loc-Value loc
+fetchLatestVal init log loc =
+    ofBytes (8 * length loc) (map (λ a. (readByteLatest init log a).0) loc)
+
+-- Whether byte `a` is clean at PoU and synchronized in agent `i`'s I-cache up to its latest write.
+unfoldable pub byteFetchFresh : {π : Type 0} → Memory π → Agent π → PAddr → Bool
+byteFetchFresh m i a =
+    let info = readByteLatest m.initial m.log a in
+    let tw = info.1 in
+    nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a))
+
+unfoldable pub locFetchFresh : {π : Type 0} → Memory π → Agent π → Loc → Bool
+locFetchFresh m i loc = all loc λ a. byteFetchFresh m i a
+
+-- Profile-governed fresh fetch check for byte `a` / location `loc`.
+unfoldable pub byteAllowsFresh :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
+byteAllowsFresh p m i a =
+    let info = readByteLatest m.initial m.log a in
+    let tw = info.1 in
+    cond
+      (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
+      true
+      (elim info.2 [
+        | none ↦ true
+        | some writer ↦
+            let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in Profile-allows p ch false
+      ])
+
+unfoldable pub locAllowsFresh :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
+locAllowsFresh p m i loc = all loc λ a. byteAllowsFresh p m i a
+
+-- Profile-governed stale fetch check for byte `a` / location `loc`.
+unfoldable pub byteAllowsStale :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
+byteAllowsStale p m i a =
+    let info = readByteLatest m.initial m.log a in
+    let tw = info.1 in
+    cond
+      (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
+      false
+      (elim info.2 [
+        | none ↦ false
+        | some writer ↦
+            let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in Profile-allows p ch true
+      ])
+
+unfoldable pub locAllowsStale :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
+locAllowsStale p m i loc = any loc λ a. byteAllowsStale p m i a
+
+-- Synchronized PoU + I-cache visibility floor for byte `a` on agent `i`.
+unfoldable pub byteSyncFloor : {π : Type 0} → Memory π → Agent π → PAddr → View
+byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
+
+unfoldable pub bytePrefetchOk :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → View → PAddr → Bool
+bytePrefetchOk p m i tread a =
+    let tAt = (readByteAt m.initial m.log tread a).1 in
+    let tLatest = (readByteLatest m.initial m.log a).1 in
+    nat_leb (byteSyncFloor m i a) tread && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
+
+unfoldable pub bytesAllowPrefetched :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Bytes → Bool
+bytesAllowPrefetched p m i bs = all bs λ ab.
+    cond (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) true (byteAllowsStale p m i ab.0)
+
+unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π
+    → (loc : Loc) → Option (Loc-Value loc)
+stepFetchFresh p m i loc =
+    cond (locAllowsFresh p m i loc) (some (fetchLatestVal m.initial m.log loc)) none
+
+unfoldable pub stepFetchPrefetched : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π
+    → (loc : Loc) → ℕ
+    → Option (Loc-Value loc)
+stepFetchPrefetched p m i loc idx = elim (nthOpt (get m.prefetched i) idx) [
+  | none ↦ none
+  | some pf ↦
+      cond (locEq pf.loc loc && bytesAllowPrefetched p m i pf.bytes)
+        (some (ofBytes (8 * length loc) (map (λ q. q.1) pf.bytes))) none
+]
+
+unfoldable pub stepFetchStale :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
+stepFetchStale p m i loc = locAllowsStale p m i loc
+
+-- Internal prefetch transition recording code bytes at timestamp `tread` under `staleCode`/`staleOwnCode`,
+-- respecting the synchronized PoU + I-cache floor (`byteSyncFloor`) and per-byte stale permissions.
+unfoldable pub stepPrefetch :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → View → Option (Memory π)
+stepPrefetch p m i loc tread =
+    let allowed = Profile-allows p staleCode true || Profile-allows p staleOwnCode true in
+    cond (allowed && nat_leb tread (length m.log) && all loc (bytePrefetchOk p m i tread))
+      (let bs : Bytes = map (λ a. (a, (readByteAt m.initial m.log tread a).0)) loc in
+        let pf : Prefetched = record { loc = loc; bytes = bs } in
+        some (record m {
+          prefetched = set ⦃d = Agent-discrete⦄ m.prefetched i (pf ∷ get m.prefetched i);
+        }))
+      none
+
+-- ---------------------------------------------------------------------------
+-- Constructive Type 0 operational LTS (`Serve`, `Internal`, `armMemory`)
+-- ---------------------------------------------------------------------------
+
+pub data Serve {π : Type 0} ⦃d : Discrete π⦄ (p : Profile)
+    : Memory π → Agent π → MemEvent → Memory π → Type 0 where
+  serveLoad :
+      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View}
+      {val : Loc-Value loc} {pv : View} (tread : View)
+      → stepLoad m i loc ord excl av cv tread ≡ some (val, pv, m')
+      → Serve p m i (evLoad loc ord excl av cv val pv) m'
+  serveStore :
+      {m m' : Memory π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+      (mode : WriteMode)
+      → stepStore m i bs ord av dv cv mode ≡ some m'
+      → Serve p m i (evStore bs ord av dv cv) m'
+  serveStoreExclOk :
+      {m m' : Memory π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      (mode : WriteMode)
+      → stepStoreExclOk p m i bs ord av dv cv mode ≡ some (pv, m')
+      → Serve p m i (evStoreExcl bs ord av dv cv true pv) m'
+  serveStoreExclFail :
+      {m m' : Memory π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      → stepStoreExclFail p m i bs av cv ≡ some (pv, m')
+      → Serve p m i (evStoreExcl bs ord av dv cv false pv) m'
+  serveClearExcl : {m : Memory π} {i : Agent π} → Serve p m i evClearExcl (Memory-clearExcl m i)
+  serveRmwReadOnly :
+      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal : Loc-Value loc} {pv : View} (tread : View)
+      → stepRmwReadOnly m i loc ord av cv tread ≡ some (oldVal, pv, m')
+      → Serve p m i (evRmw loc ord readDataDep av dv cv oldVal none pv) m'
+  serveRmwUpdate :
+      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal newVal : Loc-Value loc} {pv : View} (tread : View)
+      (mode : WriteMode)
+      → stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+      → Serve p m i (evRmw loc ord readDataDep av dv cv oldVal (some newVal) pv) m'
+  serveBarrier : {m m' : Memory π} {i : Agent π} {b : Barrier}
+      → stepBarrier m i b ≡ some m'
+      → Serve p m i (evBarrier b) m'
+  serveBranch : {m m' : Memory π} {i : Agent π} {cv : View}
+      → stepBranch m i cv ≡ some m'
+      → Serve p m i (evBranch cv) m'
+  serveCacheOp : {m m' : Memory π} {i : Agent π} {op : CacheOp} {av : View}
+      → stepCacheOp m i op av ≡ some m'
+      → Serve p m i (evCacheOp op av) m'
+  serveFetchFresh : {m : Memory π} {i : Agent π} {loc : Loc} {val : Loc-Value loc}
+      → stepFetchFresh p m i loc ≡ some val
+      → Serve p m i (evFetch loc (some val)) m
+  serveFetchPrefetched : {m : Memory π} {i : Agent π} {loc : Loc} {val : Loc-Value loc} (idx : ℕ)
+      → stepFetchPrefetched p m i loc idx ≡ some val
+      → Serve p m i (evFetch loc (some val)) m
+  serveFetchStale : {m : Memory π} {i : Agent π} {loc : Loc}
+      → stepFetchStale p m i loc ≡ true
+      → Serve p m i (evFetch loc none) m
+
+pub data Internal {π : Type 0} ⦃d : Discrete π⦄ (p : Profile)
+    : Memory π → Agent π → Memory π → Type 0 where
+  intPromise : {m : Memory π} {i : Agent π} (bs : Bytes) → Internal p m i (stepPromise m i bs)
+  intPrefetch : {m m' : Memory π} {i : Agent π} {loc : Loc} (tread : View)
+      → stepPrefetch p m i loc tread ≡ some m'
+      → Internal p m i m'
+
+-- Memory step dispatching `some ev` to `Serve` and `none` to `Internal`.
+abbrev pub Memory-step : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π × Option MemEvent
+    → Memory π
+    → Type 0
+Memory-step p m (i, some ev) m' = Serve p m i ev m'
+Memory-step p m (i, none) m' = Internal p m i m'
+
+-- Uncertified pure mixed-size UMPromising operational memory LTS, polymorphic in agent index `π`.
+unfoldable pub armMemory : {π : Type 0} ⦃d : Discrete π⦄ → Profile → MemorySystem π (Memory π)
+armMemory p = record { init = λ m. (c : Contents) × (m ≡ Memory-init c); step = Memory-step p }
