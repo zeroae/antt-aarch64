@@ -22,6 +22,8 @@ from manifest import (  # noqa: E402
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     IMPLEMENTED_45_CLASSES,
+    IMPLEMENTED_CLASSES,
+    SCALAR_FP_CLASSES,
 )
 from xml_parser import parse_spec  # noqa: E402
 
@@ -137,6 +139,23 @@ class AuditTests(unittest.TestCase):
             report.unexpected_discrepancies,
             (),
             "Unexpected discrepancies in 45 implemented classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
+    def test_live_audit_scalar_fp_9_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        report = audit_classes(
+            spec,
+            classes=sorted(SCALAR_FP_CLASSES),
+            implemented_classes=IMPLEMENTED_CLASSES,
+        )
+        self.assertEqual(len(report.audited_classes), 9)
+        self.assertGreater(report.total_probes, 400)
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in 9 scalar FP classes:\n"
             + "\n".join(str(d) for d in report.unexpected_discrepancies),
         )
         self.assertTrue(report.passed)

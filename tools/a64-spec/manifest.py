@@ -163,6 +163,9 @@ SCALAR_FP_CLASSES: tuple[str, ...] = (
     "floatsel",
 )
 
+# All Encoding Classes currently implemented in AArch64.Decode (45 integer/mem/LSE + 9 scalar FP).
+IMPLEMENTED_CLASSES: frozenset[str] = IMPLEMENTED_45_CLASSES | frozenset(SCALAR_FP_CLASSES)
+
 ADVSIMD_VEC_CORE_CLASSES: tuple[str, ...] = (
     "asimdall",
     "asimdmisc",
