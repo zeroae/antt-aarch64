@@ -127,19 +127,39 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(len(key), 3)
             self.assertTrue(reason.strip(), f"Empty reason for allowlist key {key}")
 
-    def test_live_audit_45_implemented_classes_zero_unexpected_discrepancies(self) -> None:
+    def test_live_audit_implemented_classes_zero_unexpected_discrepancies(self) -> None:
         spec = self._require_spec()
         report = audit_classes(
             spec,
-            classes=sorted(IMPLEMENTED_45_CLASSES),
-            implemented_classes=IMPLEMENTED_45_CLASSES,
+            classes=sorted(IMPLEMENTED_CLASSES),
+            implemented_classes=IMPLEMENTED_CLASSES,
         )
-        self.assertEqual(len(report.audited_classes), 45)
-        self.assertGreater(report.total_probes, 500)
+        self.assertEqual(len(report.audited_classes), len(IMPLEMENTED_CLASSES))
+        self.assertGreater(report.total_probes, 700)
         self.assertEqual(
             report.unexpected_discrepancies,
             (),
-            "Unexpected discrepancies in 45 implemented classes:\n"
+            "Unexpected discrepancies in implemented classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
+    def test_live_audit_all_21_ldst_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        ldst_classes = tuple(
+            sorted(ic for ic, ec in spec.baseline_classes.items() if ec.top_group == "ldst")
+        )
+        self.assertEqual(len(ldst_classes), 21)
+        report = audit_classes(
+            spec,
+            classes=ldst_classes,
+            implemented_classes=IMPLEMENTED_CLASSES,
+            fp_ldst_implemented=True,
+        )
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in 21 ldst classes:\n"
             + "\n".join(str(d) for d in report.unexpected_discrepancies),
         )
         self.assertTrue(report.passed)

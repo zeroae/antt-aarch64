@@ -265,7 +265,7 @@ def build_audit_probes(
     spec: SpecIndex,
     classes: Sequence[str],
     implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
-    fp_ldst_implemented: bool = False,
+    fp_ldst_implemented: bool = True,
 ) -> list[AuditProbe]:
     """Build deterministic audit probes covering masks, fixed bits, feature gates, and `!=`."""
     probes: list[AuditProbe] = []
@@ -652,7 +652,7 @@ def audit_classes(
     spec: SpecIndex,
     classes: Sequence[str],
     implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
-    fp_ldst_implemented: bool = False,
+    fp_ldst_implemented: bool = True,
     evaluator: ProbeEvaluator | None = None,
     cache_dir: Path | None = None,
 ) -> AuditReport:
@@ -716,7 +716,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fp-ldst-implemented",
         action="store_true",
-        help="Treat V=1 FP/AdvSIMD load/store encodings as implemented (`ok` instead of `unmodelled`).",
+        default=True,
+        help="Treat V=1 FP/AdvSIMD load/store encodings as implemented (`ok` instead of `unmodelled`, default: true).",
     )
     parser.add_argument(
         "--xml-dir",
