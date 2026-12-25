@@ -1,0 +1,289 @@
+-- Generic AdvSIMD lane extraction/insertion and vector map/zip/widen/narrow/pairwise/reduce
+-- combinators (plain, saturating `QC`-accumulating, and FP `FloatResult`-accumulating).
+
+from AArch64.Arith.Ieee use
+    FloatBits, FloatFormat, FloatResult, defaultNan, formatWidth, mapResult, mkResult, packNat,
+    unpackNat
+from AArch64.Base.Bits use Bits, lane, ofNat, splice
+from AArch64.State.FpControl use FpFlags, noFlags, orFlags
+from Prim.Native.Nat use bit_or, shift_left, shift_right, suc, zero as natZero, ℕ, ◌*◌, ◌/◌
+from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Single-lane get/set wrappers.
+unfoldable pub getLane : {n : ℕ} (w : ℕ) → Bits n → ℕ → Bits w
+getLane w x idx = lane w x idx
+
+unfoldable pub setLane : {n : ℕ} (w : ℕ) → Bits n → ℕ → Bits w → Bits n
+setLane w x idx v = splice (idx * w) x v
+
+-- Unpack a `totalW`-bit register into `totalW / elemW` LSB-first `elemW`-bit lanes.
+unfoldable pub unpackLanesAux : (elemW : ℕ) → ℕ → ℕ → List (Bits elemW)
+unpackLanesAux _ natZero _ = []
+unpackLanesAux elemW (suc k) raw = ofNat elemW raw ∷ unpackLanesAux elemW k (shift_right raw elemW)
+
+unfoldable pub unpackLanes : (totalW elemW : ℕ) → Bits totalW → List (Bits elemW)
+unpackLanes totalW elemW x = unpackLanesAux elemW (totalW / elemW) x.val
+
+-- Pack a list of LSB-first `elemW`-bit lanes into a `totalW`-bit register.
+unfoldable pub packLanesAux : (elemW : ℕ) → List (Bits elemW) → ℕ
+packLanesAux _ [] = 0
+packLanesAux elemW (v ∷ rest) = bit_or v.val (shift_left (packLanesAux elemW rest) elemW)
+
+unfoldable pub packLanes : (totalW elemW : ℕ) → List (Bits elemW) → Bits totalW
+packLanes totalW elemW xs = ofNat totalW (packLanesAux elemW xs)
+
+-- Replicate an `elemW`-bit value across `totalW` bits.
+unfoldable pub dupLanesAux : (elemW : ℕ) → ℕ → Bits elemW → ℕ
+dupLanesAux _ natZero _ = 0
+dupLanesAux elemW (suc k) v = bit_or v.val (shift_left (dupLanesAux elemW k v) elemW)
+
+unfoldable pub dupLane : (totalW elemW : ℕ) → Bits elemW → Bits totalW
+dupLane totalW elemW v = ofNat totalW (dupLanesAux elemW (totalW / elemW) v)
+
+-- Plain list combinators.
+unfoldable pub mapList : {A B : Type 0} → (A → B) → List A → List B
+mapList _ [] = []
+mapList f (x ∷ xs) = f x ∷ mapList f xs
+
+unfoldable pub zipList : {A B C : Type 0} → (A → B → C) → List A → List B → List C
+zipList f (x ∷ xs) (y ∷ ys) = f x y ∷ zipList f xs ys
+zipList _ _ _ = []
+
+unfoldable pub zip3List : {A B C D : Type 0} → (A → B → C → D) → List A → List B → List C → List D
+zip3List f (x ∷ xs) (y ∷ ys) (z ∷ zs) = f x y z ∷ zip3List f xs ys zs
+zip3List _ _ _ _ = []
+
+unfoldable pub foldlList : {A B : Type 0} → (B → A → B) → B → List A → B
+foldlList _ acc [] = acc
+foldlList f acc (x ∷ xs) = foldlList f (f acc x) xs
+
+-- Split a list of `(A × Bool)` into `(List A × Bool)` OR-ing all saturation flags.
+unfoldable pub collectSat : {A : Type 0} → List (A × Bool) → List A × Bool
+collectSat [] = ([], false)
+collectSat (p ∷ rest) = let r = collectSat rest in (p.0 ∷ r.0, p.1 || r.1)
+
+-- Split a list of `FloatResult A` into `FloatResult (List A)` OR-ing all FP exception flags.
+unfoldable pub collectFp : {A : Type 0} → List (FloatResult A) → FloatResult (List A)
+collectFp [] = mkResult [] noFlags
+collectFp (x ∷ xs) =
+    let r = collectFp xs in
+    let trappableUfc = (x.flags.ufc && not x.ufcFlushed) || (r.flags.ufc && not r.ufcFlushed) in
+    record {
+      val = x.val ∷ r.val;
+      flags = orFlags x.flags r.flags;
+      ufcFlushed = not trappableUfc && (x.ufcFlushed || r.ufcFlushed);
+    }
+
+-- Plain per-lane map / zip / zip3.
+unfoldable pub mapLanes : (totalW elemW : ℕ) → (Bits elemW → Bits elemW) → Bits totalW → Bits totalW
+mapLanes totalW elemW f x = packLanes totalW elemW (mapList f (unpackLanes totalW elemW x))
+
+unfoldable pub zipLanes : (totalW elemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits elemW)
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+zipLanes totalW elemW f x y =
+    packLanes totalW elemW (zipList f (unpackLanes totalW elemW x) (unpackLanes totalW elemW y))
+
+unfoldable pub zip3Lanes : (totalW elemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits elemW → Bits elemW)
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+zip3Lanes totalW elemW f a b c = packLanes totalW elemW (
+    zip3List f (unpackLanes totalW elemW a) (unpackLanes totalW elemW b)
+      (unpackLanes totalW elemW c))
+
+-- Saturating per-lane combinators returning `(Bits totalW × Bool)` for sticky `FPSR.qc`.
+unfoldable pub mapLanesSat :
+    (totalW elemW : ℕ) → (Bits elemW → Bits elemW × Bool) → Bits totalW → Bits totalW × Bool
+mapLanesSat totalW elemW f x =
+    let r = collectSat (mapList f (unpackLanes totalW elemW x)) in (packLanes totalW elemW r.0, r.1)
+
+unfoldable pub zipLanesSat : (totalW elemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits elemW × Bool)
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW × Bool
+zipLanesSat totalW elemW f x y =
+    let r = collectSat (zipList f (unpackLanes totalW elemW x) (unpackLanes totalW elemW y)) in
+    (packLanes totalW elemW r.0, r.1)
+
+unfoldable pub zip3LanesSat : (totalW elemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits elemW → Bits elemW × Bool)
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW × Bool
+zip3LanesSat totalW elemW f a b c =
+    let r = collectSat (
+      zip3List f (unpackLanes totalW elemW a) (unpackLanes totalW elemW b)
+        (unpackLanes totalW elemW c)) in
+    (packLanes totalW elemW r.0, r.1)
+
+-- Widening & narrowing lane combinators (plain and saturating).
+unfoldable pub mapLanesCast :
+    (srcW dstW srcElemW dstElemW : ℕ) → (Bits srcElemW → Bits dstElemW) → Bits srcW → Bits dstW
+mapLanesCast srcW dstW srcElemW dstElemW f x =
+    packLanes dstW dstElemW (mapList f (unpackLanes srcW srcElemW x))
+
+unfoldable pub mapLanesCastSat : (srcW dstW srcElemW dstElemW : ℕ)
+    → (Bits srcElemW → Bits dstElemW × Bool)
+    → Bits srcW
+    → Bits dstW × Bool
+mapLanesCastSat srcW dstW srcElemW dstElemW f x =
+    let r = collectSat (mapList f (unpackLanes srcW srcElemW x)) in
+    (packLanes dstW dstElemW r.0, r.1)
+
+unfoldable pub zipLanesCast : (srcW dstW srcElemW dstElemW : ℕ)
+    → (Bits srcElemW → Bits srcElemW → Bits dstElemW)
+    → Bits srcW
+    → Bits srcW
+    → Bits dstW
+zipLanesCast srcW dstW srcElemW dstElemW f x y =
+    packLanes dstW dstElemW (zipList f (unpackLanes srcW srcElemW x) (unpackLanes srcW srcElemW y))
+
+unfoldable pub zipLanesCastSat : (srcW dstW srcElemW dstElemW : ℕ)
+    → (Bits srcElemW → Bits srcElemW → Bits dstElemW × Bool)
+    → Bits srcW
+    → Bits srcW
+    → Bits dstW × Bool
+zipLanesCastSat srcW dstW srcElemW dstElemW f x y =
+    let r = collectSat (zipList f (unpackLanes srcW srcElemW x) (unpackLanes srcW srcElemW y)) in
+    (packLanes dstW dstElemW r.0, r.1)
+
+unfoldable pub zip3LanesWidenSat : (dstW srcW dstElemW srcElemW : ℕ)
+    → (Bits dstElemW → Bits srcElemW → Bits srcElemW → Bits dstElemW × Bool)
+    → Bits dstW
+    → Bits srcW
+    → Bits srcW
+    → Bits dstW × Bool
+zip3LanesWidenSat dstW srcW dstElemW srcElemW f acc x y =
+    let r = collectSat (
+      zip3List f (unpackLanes dstW dstElemW acc) (unpackLanes srcW srcElemW x)
+        (unpackLanes srcW srcElemW y)) in
+    (packLanes dstW dstElemW r.0, r.1)
+
+-- Pairwise adjacent-element combinators (`ADDP`, `SMAXP`, `SMINP`, `SADDLP`, `FADDP`, `FMAXP`, ...).
+unfoldable pub pairAdjList : {A B : Type 0} → (A → A → B) → List A → List B
+pairAdjList f (x ∷ y ∷ rest) = f x y ∷ pairAdjList f rest
+pairAdjList _ _ = []
+
+unfoldable pub pairwiseLanes : (totalW elemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits elemW)
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+pairwiseLanes totalW elemW f x y =
+    packLanes totalW elemW
+      (pairAdjList f (unpackLanes totalW elemW x ++ unpackLanes totalW elemW y))
+
+unfoldable pub pairwiseWiden : (totalW elemW dstElemW : ℕ)
+    → (Bits elemW → Bits elemW → Bits dstElemW)
+    → Bits totalW
+    → Bits totalW
+pairwiseWiden totalW elemW dstElemW f x =
+    packLanes totalW dstElemW (pairAdjList f (unpackLanes totalW elemW x))
+
+-- Across-vector reduction (`ADDV`, `SADDLV`, `UADDLV`, `SMINV`, `SMAXV`, `UMINV`, `UMAXV`).
+unfoldable pub reduceLanes :
+    (totalW elemW : ℕ) {A : Type 0} → (A → Bits elemW → A) → A → Bits totalW → A
+reduceLanes totalW elemW f init x = foldlList f init (unpackLanes totalW elemW x)
+
+-- Floating-point per-lane list & packed combinators (using `FloatFormat` widths).
+unfoldable pub unpackFpLanes : (totalW : ℕ) (fmt : FloatFormat) → Bits totalW → List (FloatBits fmt)
+unpackFpLanes totalW fmt x =
+    mapList (λ b. packNat fmt b.val) (unpackLanes totalW (formatWidth fmt) x)
+
+unfoldable pub packFpLanes : (totalW : ℕ) (fmt : FloatFormat) → List (FloatBits fmt) → Bits totalW
+packFpLanes totalW fmt xs =
+    let w = formatWidth fmt in packLanes totalW w (mapList (λ v. ofNat w (unpackNat fmt v)) xs)
+
+unfoldable pub mapLanesFpList : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+mapLanesFpList totalW fmt f x = mapList f (unpackFpLanes totalW fmt x)
+
+unfoldable pub zipLanesFpList : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+zipLanesFpList totalW fmt f x y =
+    zipList f (unpackFpLanes totalW fmt x) (unpackFpLanes totalW fmt y)
+
+unfoldable pub zip3LanesFpList : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+zip3LanesFpList totalW fmt f a b c =
+    zip3List f (unpackFpLanes totalW fmt a) (unpackFpLanes totalW fmt b)
+      (unpackFpLanes totalW fmt c)
+
+unfoldable pub mapLanesFp : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → FloatResult (Bits totalW)
+mapLanesFp totalW fmt f x =
+    mapResult (packFpLanes totalW fmt) (collectFp (mapLanesFpList totalW fmt f x))
+
+unfoldable pub zipLanesFp : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → FloatResult (Bits totalW)
+zipLanesFp totalW fmt f x y =
+    mapResult (packFpLanes totalW fmt) (collectFp (zipLanesFpList totalW fmt f x y))
+
+unfoldable pub zip3LanesFp : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → FloatResult (Bits totalW)
+zip3LanesFp totalW fmt f a b c =
+    mapResult (packFpLanes totalW fmt) (collectFp (zip3LanesFpList totalW fmt f a b c))
+
+unfoldable pub pairwiseLanesFpList : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+pairwiseLanesFpList totalW fmt f x y =
+    pairAdjList f (unpackFpLanes totalW fmt x ++ unpackFpLanes totalW fmt y)
+
+unfoldable pub pairwiseLanesFp : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → Bits totalW
+    → FloatResult (Bits totalW)
+pairwiseLanesFp totalW fmt f x y =
+    mapResult (packFpLanes totalW fmt) (collectFp (pairwiseLanesFpList totalW fmt f x y))
+
+-- Binary-tree FP reduction matching ARMv8.2-A `FMAXV`/`FMINV`/`FMAXNMV`/`FMINNMV` NaN priority.
+unfoldable pub reduceTreeFpAux : (fmt : FloatFormat)
+    → ℕ
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → List (FloatBits fmt)
+    → FpFlags
+    → FloatResult (FloatBits fmt)
+reduceTreeFpAux fmt _ _ [] fl = mkResult (defaultNan fmt) fl
+reduceTreeFpAux _ _ _ [ v ] fl = mkResult v fl
+reduceTreeFpAux fmt natZero _ (v ∷ _) fl = mkResult v fl
+reduceTreeFpAux fmt (suc fuel) f xs fl =
+    let step = collectFp (pairAdjList f xs) in
+    reduceTreeFpAux fmt fuel f step.val (orFlags fl step.flags)
+
+unfoldable pub reduceTreeFp : (totalW : ℕ) (fmt : FloatFormat)
+    → (FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt))
+    → Bits totalW
+    → FloatResult (FloatBits fmt)
+reduceTreeFp totalW fmt f x =
+    let xs = unpackFpLanes totalW fmt x in
+    reduceTreeFpAux fmt (totalW / formatWidth fmt) f xs noFlags

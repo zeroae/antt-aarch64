@@ -7,107 +7,151 @@ pub from AArch64.Codec.Combinators use DecodeResult, ok, undefined, unmodelled
 from AArch64.Codec.Control use decodeControl, decodeReserved
 from AArch64.Codec.DataProcImm use decodeDataProcImm
 from AArch64.Codec.DataProcReg use decodeDataProcReg
-from AArch64.Codec.LdSt use decodeFpSimdLdStOp14, decodeFpSimdLdStOp6, decodeLdStOp12, decodeLdStOp4
+from AArch64.Codec.FpSimdLdSt use decodeFpSimdLdStOp14, decodeFpSimdLdStOp6
+from AArch64.Codec.FpSimdScalarFp use decodeScalarFp
+from AArch64.Codec.FpSimdScalarSimd use decodeScalarSimd
+from AArch64.Codec.FpSimdVecArith use decodeVecArith
+from AArch64.Codec.FpSimdVecLane use decodeVecLane
+from AArch64.Codec.LdSt use decodeLdStOp12, decodeLdStOp4
 from AArch64.Config.DecodeConfig use DecodeConfig
-from AArch64.Syntax.Instr use dpImm, dpReg
+from AArch64.Syntax.Instr use dpImm, dpReg, fpSimd, scalarFp, scalarSimd, vecArith, vecLane
 from native.Bool use eqb as nat_eqb, ltb as nat_ltb
 from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 
--- Scalar `FEAT_FP16` encoding predicate (ARMv8.2-A half-precision scalar FP, excluding base
--- `FCVT Sd, Hn` and `FCVT Dd, Hn` which belong to `FEAT_FP`).
-unfoldable pub isScalarFp16Encoding : Bits 32 → Bool
-isScalarFp16Encoding w =
-    let hi8 = (bitsAt 24 8 w).val in
-    let ftype = (bitsAt 22 2 w).val in
+-- Exact class-partition predicate inside `op0 = 0111` (`bits[28:25] = 7`), routing all 6
+-- AdvSIMD vector core classes (`asimdsame`, `asimdsamefp16`, `asimdsame2`, `asimdmisc`,
+-- `asimdmiscfp16`, `asimdall`) to `decodeVecArith` while routing the remaining 8 vector lane
+-- classes and optional crypto to `decodeFpSimdOp7` without loading `Unfold.FpSimd` into
+-- `Unfold.Int`.
+unfoldable pub isVecArithOp7 : Bits 32 → Bool
+isVecArithOp7 w =
+    let b31 = (bitsAt 31 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let b22 = (bitsAt 22 1 w).val in
     let b21 = (bitsAt 21 1 w).val in
-    let op15 = (bitsAt 15 6 w).val in
-    let op10 = (bitsAt 10 5 w).val in
-    -- Scalar FP 3-source (`FMADD/FMSUB/FNMADD/FNMSUB` half-precision: [31:24]=0x1f, ftype=3).
-    let isScalarFp3 = nat_eqb hi8 31 && nat_eqb ftype 3 in
-    -- Scalar FP 1/2-src, cmp, ccmp, sel, imm, 32-bit int/fix ([31:24]=0x1e, ftype=3),
-    -- excluding baseline `FCVT Sd, Hn` (op15=4) and `FCVT Dd, Hn` (op15=5).
-    let isBaseFcvtFromH = nat_eqb b21 1 && nat_eqb op10 16 && (nat_eqb op15 4 || nat_eqb op15 5) in
-    let isScalarFpOther = nat_eqb hi8 30 && nat_eqb ftype 3 && not isBaseFcvtFromH in
-    -- Scalar FP-int / FP-fix conversions with sf=1 ([31:24]=0x9e, ftype=3).
-    let isScalarFpInt64 = nat_eqb hi8 158 && nat_eqb ftype 3 in
-    isScalarFp3 || isScalarFpOther || isScalarFpInt64
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
+    let b14 = (bitsAt 14 1 w).val in
+    let b11_10 = (bitsAt 10 2 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    nat_eqb b31 0
+    && nat_eqb b24 0
+    && cond (nat_eqb b21 1)
+        (nat_eqb b10 1
+          || (nat_eqb b11_10 2
+              && (nat_eqb b20_17 0 || nat_eqb b20_17 8 || (nat_eqb b20_17 12 && nat_eqb b22 1))))
+        (nat_eqb b10 1 && (nat_eqb b15 1 || (nat_eqb b22 1 && nat_eqb b14 0)))
 
--- AdvSIMD vector and scalar `FEAT_FP16` encoding predicate covering all 6 ARMv8.2-A AdvSIMD
--- half-precision classes (three same, two-reg misc, across lanes & scalar pairwise, indexed
--- element, modified immediate `FMOV`, and shift-by-immediate fixed-point conversions).
--- Verified empirically against GNU `as`/`objdump` with 0 false positives on baseline FP/AdvSIMD.
-unfoldable pub isAdvSimdFp16Encoding : Bits 32 → Bool
-isAdvSimdFp16Encoding w =
+-- Optional ARMv8.2-A cryptographic extensions in `op0 = 7` (`FEAT_AES`, 64-bit `FEAT_PMULL` with
+-- `size = 11`, `FEAT_SHA512`, `FEAT_SHA3`) explicitly gated to `DecodeResult.unmodelled` without
+-- colliding with any base `FEAT_AdvSIMD` vector encoding.
+unfoldable pub isCryptoOp7 : Bits 32 → Bool
+isCryptoOp7 w =
     let b31 = (bitsAt 31 1 w).val in
     let b30 = (bitsAt 30 1 w).val in
     let b29 = (bitsAt 29 1 w).val in
-    let b28 = (bitsAt 28 1 w).val in
     let b24 = (bitsAt 24 1 w).val in
-    let b23 = (bitsAt 23 1 w).val in
-    let b22 = (bitsAt 22 1 w).val in
+    let b23_22 = (bitsAt 22 2 w).val in
     let b21 = (bitsAt 21 1 w).val in
-    let b21_17 = (bitsAt 17 5 w).val in
-    let immh = (bitsAt 19 4 w).val in
-    let op16_12 = (bitsAt 12 5 w).val in
-    let op15_12 = (bitsAt 12 4 w).val in
-    let op15_11 = (bitsAt 11 5 w).val in
-    let op15_10 = (bitsAt 10 6 w).val in
-    let b15_14 = (bitsAt 14 2 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b16_12 = (bitsAt 12 5 w).val in
+    let b15_12 = (bitsAt 12 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
     let b11_10 = (bitsAt 10 2 w).val in
-    let b10 = (bitsAt 10 1 w).val in
-    let isVec = nat_eqb b31 0 && nat_eqb b28 0 in
-    let isSca = nat_eqb b31 0 && nat_eqb b30 1 && nat_eqb b28 1 in
-    -- 1) AdvSIMD three same FP16 (vector & scalar)
-    let c3Same =
-      nat_eqb b24 0 && nat_eqb b22 1 && nat_eqb b21 0 && nat_eqb b15_14 0 && nat_eqb b10 1 in
-    -- 2) AdvSIMD two-register miscellaneous FP16 (vector & scalar)
-    let c2Misc = nat_eqb b24 0 && nat_eqb b22 1 && nat_eqb b21_17 28 && nat_eqb b11_10 2 in
-    -- 3) AdvSIMD across lanes FP16 (vector) & scalar pairwise FP16 (scalar)
-    let cAcrossPair =
-      nat_eqb b24 0
+    -- `FEAT_AES` (`cryptoaes`: `AESE`, `AESD`, `AESMC`, `AESIMC`).
+    let isAes =
+      nat_eqb b31 0
+      && nat_eqb b30 1
       && nat_eqb b29 0
-      && nat_eqb b22 0
-      && nat_eqb b21_17 24
-      && nat_eqb b11_10 2
-      && ((isVec && (nat_eqb op16_12 12 || nat_eqb op16_12 15))
-          || (isSca && (nat_eqb op16_12 12 || nat_eqb op16_12 13 || nat_eqb op16_12 15))) in
-    -- 4) AdvSIMD indexed element FP16 (vector & scalar: FMLA/FMLS/FMUL/FMULX)
-    let cElem =
-      nat_eqb b24 1
-      && nat_eqb b23 0
-      && nat_eqb b22 0
-      && nat_eqb b10 0
-      && (nat_eqb op15_12 1 || nat_eqb op15_12 5 || nat_eqb op15_12 9) in
-    -- 5) AdvSIMD modified immediate FP16 (vector `FMOV Vd.4H/8H, #imm`)
-    let cModImm =
-      isVec
+      && nat_eqb b24 0
+      && nat_eqb b23_22 0
+      && nat_eqb b21 1
+      && nat_eqb b20_17 4
+      && not (nat_ltb b16_12 4)
+      && nat_ltb b16_12 8
+      && nat_eqb b11_10 2 in
+    -- 64-bit `FEAT_PMULL` (`PMULL` / `PMULL2` with `size = 11` in `asimddiff`).
+    let isPmull64 =
+      nat_eqb b31 0
       && nat_eqb b29 0
-      && nat_eqb b24 1
-      && nat_eqb b23 0
-      && nat_eqb immh 0
-      && nat_eqb op15_10 63 in
-    -- 6) AdvSIMD shift by immediate FP16 (vector & scalar fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU)
-    let cShImm =
-      nat_eqb b24 1
-      && nat_eqb b23 0
-      && (nat_eqb immh 2 || nat_eqb immh 3)
-      && nat_eqb b10 1
-      && (nat_eqb op15_11 28 || nat_eqb op15_11 31) in
-    (isVec || isSca) && (c3Same || c2Misc || cAcrossPair || cElem || cModImm || cShImm)
+      && nat_eqb b24 0
+      && nat_eqb b23_22 3
+      && nat_eqb b21 1
+      && nat_eqb b15_12 14
+      && nat_eqb b11_10 0 in
+    -- `FEAT_SHA512` (`SHA512SU0`, `SHA512H`, `SHA512H2`, `SHA512SU1`) and
+    -- `FEAT_SHA3` (`RAX1`, `XAR`, `EOR3`, `BCAX`).
+    let isSha512_3 =
+      nat_eqb b31 1
+      && nat_eqb b30 1
+      && nat_eqb b29 0
+      && nat_eqb b24 0
+      && ((nat_eqb b23_22 3
+            && nat_eqb b21 0
+            && nat_eqb b20_17 0
+            && nat_eqb b16_12 8
+            && nat_eqb b11_10 0)
+          || (nat_eqb b23_22 1 && nat_eqb b21 1 && nat_eqb b15_12 8)
+          || (nat_eqb b23_22 2 && nat_eqb b21 0)
+          || (nat_eqb b23_22 0 && nat_eqb b15 0)) in
+    isAes || isPmull64 || isSha512_3
 
--- Combined ARMv8.2-A `FEAT_FP16` predicate (scalar FP + AdvSIMD vector/scalar).
-unfoldable pub isFp16Encoding : Bits 32 → Bool
-isFp16Encoding w = isScalarFp16Encoding w || isAdvSimdFp16Encoding w
+-- Optional ARMv8.2-A cryptographic extensions in `op0 = 15` (`FEAT_SHA1`, `FEAT_SHA256`:
+-- `cryptosha2` `SHA1H`/`SHA1SU1`/`SHA256SU0` and `cryptosha3` `SHA1C/P/M/SU0`/`SHA256H/H2/SU1`).
+unfoldable pub isCryptoOp15 : Bits 32 → Bool
+isCryptoOp15 w =
+    let b31 = (bitsAt 31 1 w).val in
+    let b30 = (bitsAt 30 1 w).val in
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let b23_22 = (bitsAt 22 2 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b16_12 = (bitsAt 12 5 w).val in
+    let b15_12 = (bitsAt 12 4 w).val in
+    let b11_10 = (bitsAt 10 2 w).val in
+    let isSha2 =
+      nat_eqb b31 0
+      && nat_eqb b30 1
+      && nat_eqb b29 0
+      && nat_eqb b24 0
+      && nat_eqb b23_22 0
+      && nat_eqb b21 1
+      && nat_eqb b20_17 4
+      && nat_ltb b16_12 3
+      && nat_eqb b11_10 2 in
+    let isSha3 =
+      nat_eqb b31 0
+      && nat_eqb b30 1
+      && nat_eqb b29 0
+      && nat_eqb b24 0
+      && nat_eqb b23_22 0
+      && nat_eqb b21 0
+      && nat_ltb b15_12 7
+      && nat_eqb b11_10 0 in
+    isSha2 || isSha3
 
--- Feature gate for `simd_dp` (`op0 = x111`): rejects scalar and AdvSIMD `FEAT_FP16` as
--- `undefined` when `fp16 = false` (or when scalar `fp` / `advsimd` is disabled) and marks
--- enabled unimplemented FP/AdvSIMD encodings as `unmodelled` (implemented in #19).
-unfoldable pub decodeFpSimdGate : DecodeConfig → Bits 32 → DecodeResult
-decodeFpSimdGate cfg w =
-    cond (isScalarFp16Encoding w) (cond (cfg.fp && cfg.fp16) unmodelled undefined) (
-      cond (isAdvSimdFp16Encoding w) (cond (cfg.advsimd && cfg.fp16) unmodelled undefined)
-        (cond (cfg.fp || cfg.advsimd) unmodelled undefined))
+-- `op0 = 7` (`0111`, `b28 = 0`): routes the 6 AdvSIMD vector core classes to `FpSimdVecArith`,
+-- optional ARMv8.2-A crypto (`FEAT_AES`, 64-bit `FEAT_PMULL`, `FEAT_SHA512`, `FEAT_SHA3`) to
+-- `DecodeResult.unmodelled`, and the 8 AdvSIMD vector lane/widening/shift/immediate/copy/permute/
+-- extract/table classes to `FpSimdVecLane`.
+unfoldable pub decodeFpSimdOp7 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdOp7 cfg w =
+    cond (isVecArithOp7 w) (optionToDecodeResult (λ v. fpSimd (vecArith v)) (decodeVecArith cfg w))
+      (cond (isCryptoOp7 w) (cond cfg.advsimd unmodelled undefined)
+        (optionToDecodeResult (λ v. fpSimd (vecLane v)) (decodeVecLane cfg w)))
+
+-- `op0 = 15` (`1111`, `b28 = 1`): `b30 = 0` dispatches all 9 scalar FP Encoding Classes
+-- (`AArch64.Codec.FpSimdScalarFp`); `b30 = 1` routes optional `FEAT_SHA1`/`FEAT_SHA256` crypto to
+-- `DecodeResult.unmodelled` and all 10 AdvSIMD scalar data-processing Encoding Classes to
+-- `AArch64.Codec.FpSimdScalarSimd`.
+unfoldable pub decodeFpSimdOp15 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdOp15 cfg w =
+    cond (nat_eqb (bitsAt 30 1 w).val 0)
+      (optionToDecodeResult (λ s. fpSimd (scalarFp s)) (decodeScalarFp cfg w))
+      (cond (isCryptoOp15 w) (cond cfg.advsimd unmodelled undefined)
+        (optionToDecodeResult (λ s. fpSimd (scalarSimd s)) (decodeScalarSimd cfg w)))
 
 -- Top-level deterministic 3-way A64 decoder (`op0 = word[28:25]`).
 unfoldable pub decode : DecodeConfig → Bits 32 → DecodeResult
@@ -117,20 +161,20 @@ decode cfg w =
       (cond (nat_ltb op0 4)
         -- 0000: Reserved / UDF (#31); 0001/0010/0011: Unallocated / SVE (undefined in ARMv8.2-A).
         (cond (nat_eqb op0 0) (optionToDecodeResult (λ i. i) (decodeReserved cfg w)) undefined)
-        -- 0100/0110: LoadStore (#34); 0101: DataProcReg (#30); 0111: FpSimd (#19).
+        -- 0100/0110: LoadStore (#34); 0101: DataProcReg (#30); 0111: AdvSIMD Vector/Crypto (#19).
         (cond (nat_ltb op0 6)
           (cond (nat_eqb op0 4) (decodeLdStOp4 cfg w)
             (optionToDecodeResult dpReg (decodeDataProcReg cfg w)))
-          (cond (nat_eqb op0 6) (decodeFpSimdLdStOp6 cfg w) (decodeFpSimdGate cfg w))))
+          (cond (nat_eqb op0 6) (decodeFpSimdLdStOp6 cfg w) (decodeFpSimdOp7 cfg w))))
       (cond (nat_ltb op0 12)
         -- 1000/1001: DataProcImm (#28); 1010/1011: Control (#31).
         (cond (nat_ltb op0 10) (optionToDecodeResult dpImm (decodeDataProcImm cfg w))
           (optionToDecodeResult (λ i. i) (decodeControl cfg w)))
-        -- 1100/1110: LoadStore (#34); 1101: DataProcReg (#30); 1111: FpSimd (#19).
+        -- 1100/1110: LoadStore (#34); 1101: DataProcReg (#30); 1111: Scalar FP / AdvSIMD Scalar (#19).
         (cond (nat_ltb op0 14)
           (cond (nat_eqb op0 12) (decodeLdStOp12 cfg w)
             (optionToDecodeResult dpReg (decodeDataProcReg cfg w)))
-          (cond (nat_eqb op0 14) (decodeFpSimdLdStOp14 cfg w) (decodeFpSimdGate cfg w))))
+          (cond (nat_eqb op0 14) (decodeFpSimdLdStOp14 cfg w) (decodeFpSimdOp15 cfg w))))
 
 -- 4-byte little-endian A64 instruction decoder.
 unfoldable pub decodeBytes : DecodeConfig → List Byte → DecodeResult

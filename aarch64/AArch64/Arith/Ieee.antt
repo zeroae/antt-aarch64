@@ -1,0 +1,810 @@
+-- Exact-rational ARMv8.2-A IEEE-754 floating-point core (`half`, `single`, `double`)
+-- over native `Prim.Native.Nat.log2` and logarithmic-fuel Newton `isqrt`.
+
+from AArch64.Base.Bits use Bits, allOnes, ofNat, zeroBits
+from AArch64.Base.Table use get
+from AArch64.Config.CpuModel use ufc
+from AArch64.State.FpControl use
+    FpFlags, Fpcr, RoundMode, RoundMode-eqb, flagDzc, flagIdc, flagIoc, flagIxc, flagOfc, flagUfc,
+    negInf, noFlags, odd, orFlags, posInf, tiesAway, tiesEven, towardZero
+from Prim.Native.Nat use
+    bit_and, bit_or, log2, shift_left, shift_right, suc, zero as natZero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Int use
+    diff, down, leb as int_leb, ltb as int_ltb, neg_of_nat, of_nat, up, ℤ, 𝟘, ◌+◌ as ◌+ᵢ◌,
+    ◌-◌ as ◌-ᵢ◌
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.HLevel use hedberg
+from std.Option use Option, none, some
+from std.Path use refl
+
+-- ARMv8.2-A IEEE-754 binary formats: binary16 (5,10), binary32 (8,23), binary64 (11,52).
+pub data FloatFormat : Type 0 where
+  half : FloatFormat
+  single : FloatFormat
+  double : FloatFormat
+
+abbrev pub FloatBits : FloatFormat → Type 0
+FloatBits half = Bits 16
+FloatBits single = Bits 32
+FloatBits double = Bits 64
+
+unfoldable pub FloatFormat-discrete : Discrete FloatFormat
+FloatFormat-discrete half half = yes refl
+FloatFormat-discrete single single = yes refl
+FloatFormat-discrete double double = yes refl
+FloatFormat-discrete half single = no cc
+FloatFormat-discrete half double = no cc
+FloatFormat-discrete single half = no cc
+FloatFormat-discrete single double = no cc
+FloatFormat-discrete double half = no cc
+FloatFormat-discrete double single = no cc
+
+pub FloatFormat-set : IsSet FloatFormat
+FloatFormat-set = hedberg FloatFormat-discrete
+
+unfoldable pub expBits : FloatFormat → ℕ
+expBits half = 5
+expBits single = 8
+expBits double = 11
+
+unfoldable pub fracBits : FloatFormat → ℕ
+fracBits half = 10
+fracBits single = 23
+fracBits double = 52
+
+unfoldable pub formatWidth : FloatFormat → ℕ
+formatWidth half = 16
+formatWidth single = 32
+formatWidth double = 64
+
+unfoldable pub bias : FloatFormat → ℕ
+bias half = 15
+bias single = 127
+bias double = 1023
+
+unfoldable pub maxExp : FloatFormat → ℕ
+maxExp half = 31
+maxExp single = 255
+maxExp double = 2047
+
+unfoldable pub eminInt : FloatFormat → ℤ
+eminInt half = neg_of_nat 14
+eminInt single = neg_of_nat 126
+eminInt double = neg_of_nat 1022
+
+unfoldable pub emaxInt : FloatFormat → ℤ
+emaxInt half = of_nat 15
+emaxInt single = of_nat 127
+emaxInt double = of_nat 1023
+
+unfoldable pub subnormalExpInt : FloatFormat → ℤ
+subnormalExpInt half = neg_of_nat 24
+subnormalExpInt single = neg_of_nat 149
+subnormalExpInt double = neg_of_nat 1074
+
+unfoldable pub isHalf : FloatFormat → Bool
+isHalf half = true
+isHalf single = false
+isHalf double = false
+
+unfoldable pub packNat : (fmt : FloatFormat) → ℕ → FloatBits fmt
+packNat half v = ofNat 16 v
+packNat single v = ofNat 32 v
+packNat double v = ofNat 64 v
+
+unfoldable pub unpackNat : (fmt : FloatFormat) → FloatBits fmt → ℕ
+unpackNat half x = x.val
+unpackNat single x = x.val
+unpackNat double x = x.val
+
+unfoldable pub pack : (fmt : FloatFormat) → Bool → ℕ → ℕ → FloatBits fmt
+pack fmt sign exp frac =
+    let fb = fracBits fmt in
+    let eb = expBits fmt in
+    let sBit = cond sign (shift_left 1 (eb + fb)) 0 in
+    let eBits = shift_left exp fb in packNat fmt (bit_or (bit_or sBit eBits) frac)
+
+-- Positive ARMv8.2-A canonical default NaN (`sign = 0`):
+-- half = 0x7E00 (32256), single = 0x7FC0_0000 (2143289344), double = 0x7FF8_0000_0000_0000.
+unfoldable pub defaultNan : (fmt : FloatFormat) → FloatBits fmt
+defaultNan half = ofNat 16 32256
+defaultNan single = ofNat 32 2143289344
+defaultNan double = ofNat 64 9221120237041090560
+
+unfoldable pub fpZeroBits : (fmt : FloatFormat) → Bool → FloatBits fmt
+fpZeroBits fmt sign = pack fmt sign 0 0
+
+unfoldable pub fpInfBits : (fmt : FloatFormat) → Bool → FloatBits fmt
+fpInfBits fmt sign = pack fmt sign (maxExp fmt) 0
+
+unfoldable pub fpMaxFiniteBits : (fmt : FloatFormat) → Bool → FloatBits fmt
+fpMaxFiniteBits fmt sign = pack fmt sign (maxExp fmt - 1) (shift_left 1 (fracBits fmt) - 1)
+
+-- Logarithmic-fuel Newton integer square root: starts from `shift_left 1 (suc (log2 n / 2))`
+-- with fuel `log2 n + 4` and stops early as soon as `g' >= g`.
+unfoldable pub isqrtFuel : ℕ → ℕ → ℕ → ℕ
+isqrtFuel natZero _ g = g
+isqrtFuel (suc fuel) n g =
+    let g' = shift_right (g + n / g) 1 in cond (nat_ltb g' g) (isqrtFuel fuel n g') g
+
+unfoldable pub isqrt : ℕ → ℕ
+isqrt natZero = 0
+isqrt (suc m) =
+    let n = suc m in
+    let guess = shift_left 1 (suc (shift_right (log2 n) 1)) in isqrtFuel (log2 n + 4) n guess
+
+-- Result of a single IEEE-754 operation paired with its raised exception flags.
+-- `ufcFlushed = true` marks an underflow caused by FZ/FZ16 flush-to-zero, which Arm ARM
+-- guarantees never generates a trapped exception even when `FPCR.UFE = 1`.
+pub record FloatResult (A : Type 0) : Type 0 where
+  pub val : A
+  pub flags : FpFlags
+  pub ufcFlushed : Bool
+
+unfoldable pub mkResult : {A : Type 0} → A → FpFlags → FloatResult A
+mkResult v f = record { val = v; flags = f; ufcFlushed = false }
+
+unfoldable pub mkFzResult : {A : Type 0} → A → FpFlags → FloatResult A
+mkFzResult v f = record { val = v; flags = f; ufcFlushed = true }
+
+unfoldable pub withFlags : {A : Type 0} → FpFlags → FloatResult A → FloatResult A
+withFlags extra r = record r { flags = orFlags extra r.flags }
+
+unfoldable pub mapResult : {A B : Type 0} → (A → B) → FloatResult A → FloatResult B
+mapResult f r = record { val = f r.val; flags = r.flags; ufcFlushed = r.ufcFlushed }
+
+-- Unpacked exact-rational IEEE-754 value (`fpFinite sign sig exp` denotes `(-1)^sign * sig * 2^exp`).
+pub data Unpacked : Type 0 where
+  fpZero : Bool → Unpacked
+  fpInf : Bool → Unpacked
+  fpQNaN : Bool → ℕ → Unpacked
+  fpSNaN : Bool → ℕ → Unpacked
+  fpFinite : Bool → ℕ → ℤ → Unpacked
+
+-- Remainder classification `r ∈ [0, 1)` relative to `0` and `1/2` for exact single rounding.
+pub data RemCmp : Type 0 where
+  remZero : RemCmp
+  remLtHalf : RemCmp
+  remEqHalf : RemCmp
+  remGtHalf : RemCmp
+
+unfoldable pub remIsZero : RemCmp → Bool
+remIsZero remZero = true
+remIsZero _ = false
+
+-- Whether flush-to-zero applies to `fmt` under `fpcr` (`allowFz16 = false` for `FCVT`).
+unfoldable pub fpFzEnabled : FloatFormat → Fpcr → Bool → Bool
+fpFzEnabled half fpcr allowFz16 = allowFz16 && fpcr.fz16
+fpFzEnabled single fpcr _ = fpcr.fz
+fpFzEnabled double fpcr _ = fpcr.fz
+
+-- Unpack a bit-level float into exact-rational `Unpacked` per ARMv8.2-A `FPUnpackBase`.
+-- `FZ=0` never raises `IDC`; `FZ=1` flushes single/double subnormals raising `IDC`;
+-- `FZ16=1` (when `allowFz16 = true`) flushes half subnormals silently (`IDC = 0`).
+unfoldable pub unpack : (fmt : FloatFormat) → Fpcr → Bool → FloatBits fmt → FloatResult Unpacked
+unpack fmt fpcr allowFz16 x =
+    let bits = unpackNat fmt x in
+    let fb = fracBits fmt in
+    let eb = expBits fmt in
+    let me = maxExp fmt in
+    let sign = nat_eqb (bit_and (shift_right bits (eb + fb)) 1) 1 in
+    let rawExp = bit_and (shift_right bits fb) me in
+    let rawFrac = bit_and bits (shift_left 1 fb - 1) in
+    cond (nat_eqb rawExp 0)
+      (cond (nat_eqb rawFrac 0) (mkResult (fpZero sign) noFlags) (
+        cond (fpFzEnabled fmt fpcr allowFz16)
+          (mkResult (fpZero sign) (cond (isHalf fmt) noFlags flagIdc))
+          (mkResult (fpFinite sign rawFrac (subnormalExpInt fmt)) noFlags)))
+      (cond (nat_eqb rawExp me)
+        (cond (nat_eqb rawFrac 0) (mkResult (fpInf sign) noFlags)
+          let isQuiet = nat_eqb (bit_and (shift_right rawFrac (fb - 1)) 1) 1 in
+            cond isQuiet (mkResult (fpQNaN sign rawFrac) noFlags)
+              (mkResult (fpSNaN sign rawFrac) noFlags))
+        let sig = shift_left 1 fb + rawFrac in
+          let exp = diff rawExp (bias fmt + fb) in mkResult (fpFinite sign sig exp) noFlags)
+
+-- Quiet a NaN payload (setting MSB of fraction) and canonicalize to `defaultNan` if `FPCR.DN = 1`.
+unfoldable pub quietNan : (fmt : FloatFormat) → Bool → ℕ → FloatBits fmt
+quietNan fmt sign frac =
+    let qBit = shift_left 1 (fracBits fmt - 1) in pack fmt sign (maxExp fmt) (bit_or frac qBit)
+
+unfoldable pub processNaN :
+    (fmt : FloatFormat) → Fpcr → Bool → Bool → ℕ → FloatResult (FloatBits fmt)
+processNaN fmt fpcr isSNaN sign frac =
+    let fl = cond isSNaN flagIoc noFlags in
+    let res = cond fpcr.dn (defaultNan fmt) (quietNan fmt sign frac) in mkResult res fl
+
+unfoldable pub processNaN1 :
+    (fmt : FloatFormat) → Fpcr → Unpacked → Option (FloatResult (FloatBits fmt))
+processNaN1 fmt fpcr (fpSNaN s f) = some (processNaN fmt fpcr true s f)
+processNaN1 fmt fpcr (fpQNaN s f) = some (processNaN fmt fpcr false s f)
+processNaN1 _ _ _ = none
+
+-- ARMv8.2-A `FPProcessNaNs`: prioritizes `sNaN` over `qNaN`, then `u1` over `u2`.
+unfoldable pub processNaNs :
+    (fmt : FloatFormat) → Fpcr → Unpacked → Unpacked → Option (FloatResult (FloatBits fmt))
+processNaNs fmt fpcr (fpSNaN s1 f1) _ = some (processNaN fmt fpcr true s1 f1)
+processNaNs fmt fpcr _ (fpSNaN s2 f2) = some (processNaN fmt fpcr true s2 f2)
+processNaNs fmt fpcr (fpQNaN s1 f1) _ = some (processNaN fmt fpcr false s1 f1)
+processNaNs fmt fpcr _ (fpQNaN s2 f2) = some (processNaN fmt fpcr false s2 f2)
+processNaNs _ _ _ _ = none
+
+-- ARMv8.2-A `FPProcessNaNs3`: prioritizes `sNaN` over `qNaN`, in order `addend` (`uA`), `u1`, `u2`.
+unfoldable pub processNaNs3 : (fmt : FloatFormat)
+    → Fpcr
+    → Unpacked
+    → Unpacked
+    → Unpacked
+    → Option (FloatResult (FloatBits fmt))
+processNaNs3 fmt fpcr (fpSNaN sA fA) _ _ = some (processNaN fmt fpcr true sA fA)
+processNaNs3 fmt fpcr _ (fpSNaN s1 f1) _ = some (processNaN fmt fpcr true s1 f1)
+processNaNs3 fmt fpcr _ _ (fpSNaN s2 f2) = some (processNaN fmt fpcr true s2 f2)
+processNaNs3 fmt fpcr (fpQNaN sA fA) _ _ = some (processNaN fmt fpcr false sA fA)
+processNaNs3 fmt fpcr _ (fpQNaN s1 f1) _ = some (processNaN fmt fpcr false s1 f1)
+processNaNs3 fmt fpcr _ _ (fpQNaN s2 f2) = some (processNaN fmt fpcr false s2 f2)
+processNaNs3 _ _ _ _ _ = none
+
+-- Exact rounding decision across all 6 ARMv8.2-A rounding modes.
+unfoldable pub shouldRoundUp : Bool → RoundMode → ℕ → RemCmp → Bool
+shouldRoundUp _ _ _ remZero = false
+shouldRoundUp _ tiesEven _ remLtHalf = false
+shouldRoundUp _ tiesEven q remEqHalf = nat_eqb (bit_and q 1) 1
+shouldRoundUp _ tiesEven _ remGtHalf = true
+shouldRoundUp _ tiesAway _ remLtHalf = false
+shouldRoundUp _ tiesAway _ remEqHalf = true
+shouldRoundUp _ tiesAway _ remGtHalf = true
+shouldRoundUp sign posInf _ _ = not sign
+shouldRoundUp sign negInf _ _ = sign
+shouldRoundUp _ towardZero _ _ = false
+shouldRoundUp _ odd q _ = nat_eqb (bit_and q 1) 0
+
+-- Whether overflow produces `±Inf` (`true`) vs `±maxFinite` (`false`) for `(sign, rm)`.
+-- Note: `odd` (`FCVTXN`) overflows to `±maxFinite` (all-ones fraction = odd LSB).
+unfoldable pub overflowToInf : Bool → RoundMode → Bool
+overflowToInf _ tiesEven = true
+overflowToInf _ tiesAway = true
+overflowToInf sign posInf = not sign
+overflowToInf sign negInf = sign
+overflowToInf _ towardZero = false
+overflowToInf _ odd = false
+
+unfoldable pub overflowResult : (fmt : FloatFormat) → RoundMode → Bool → FloatResult (FloatBits fmt)
+overflowResult fmt rm sign =
+    let v = cond (overflowToInf sign rm) (fpInfBits fmt sign) (fpMaxFiniteBits fmt sign) in
+    mkResult v (orFlags flagOfc flagIxc)
+
+-- Single-rounding core `FPRoundBase` from exact `(tinyBefore, k = floor(log2 |v|), sign, q, rem)`.
+-- Tininess is detected BEFORE rounding (`tinyBefore = k < emin`).
+unfoldable pub roundFromUnits : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → Bool
+    → Bool
+    → ℤ
+    → Bool
+    → ℕ
+    → RemCmp
+    → FloatResult (FloatBits fmt)
+roundFromUnits fmt fpcr rm allowFz16 tinyBefore k sign q rem =
+    let fb = fracBits fmt in
+    let inexact = not (remIsZero rem) in
+    let q' = cond (shouldRoundUp sign rm q rem) (suc q) q in
+    cond tinyBefore
+      (cond (fpFzEnabled fmt fpcr allowFz16) (mkFzResult (fpZeroBits fmt sign) flagUfc)
+        let underflow = inexact || get fpcr.trapEnable ufc in
+          let fl = orFlags (cond underflow flagUfc noFlags) (cond inexact flagIxc noFlags) in
+          let minNormSig = shift_left 1 fb in
+          cond (nat_eqb q' minNormSig) (mkResult (pack fmt sign 1 0) fl)
+            (mkResult (pack fmt sign 0 q') fl))
+      let carrySig = shift_left 1 (suc fb) in
+        let carried = nat_eqb q' carrySig in
+        let finalExp = cond carried (k +ᵢ of_nat 1) k in
+        cond (int_ltb (emaxInt fmt) finalExp) (overflowResult fmt rm sign)
+          let biasedExp = up (finalExp +ᵢ of_nat (bias fmt)) in
+            let frac = cond carried 0 (q' - shift_left 1 fb) in
+            let fl = cond inexact flagIxc noFlags in mkResult (pack fmt sign biasedExp frac) fl
+
+-- Exact quotient & remainder classification of `sig / 2^s` (`sig > 0, s > 0`).
+unfoldable pub shrRem : ℕ → ℕ → ℕ × RemCmp
+shrRem sig s =
+    cond (nat_ltb (suc (log2 sig)) s) (0, remLtHalf)
+      let q = shift_right sig s in
+        let r = sig - shift_left q s in
+        let half = shift_left 1 (s - 1) in
+        cond (nat_eqb r 0) (q, remZero)
+          (cond (nat_ltb r half) (q, remLtHalf)
+            (cond (nat_eqb r half) (q, remEqHalf) (q, remGtHalf)))
+
+-- Exact units `(q, rem)` for `sig * 2^shift` (`sig > 0`).
+unfoldable pub dyadicUnits : ℕ → ℤ → ℕ × RemCmp
+dyadicUnits sig shift =
+    cond (int_leb 𝟘 shift) (shift_left sig (up shift), remZero) (shrRem sig (down shift))
+
+-- Round an exact non-zero dyadic rational `(-1)^sign * sig * 2^exp` (`sig > 0`) to `fmt`.
+unfoldable pub roundDyadic :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Bool → Bool → ℕ → ℤ → FloatResult (FloatBits fmt)
+roundDyadic fmt fpcr rm allowFz16 sign sig exp =
+    let k = of_nat (log2 sig) +ᵢ exp in
+    cond (int_ltb (emaxInt fmt) k) (overflowResult fmt rm sign)
+      let tinyBefore = int_ltb k (eminInt fmt) in
+        cond (tinyBefore && fpFzEnabled fmt fpcr allowFz16)
+          (mkFzResult (fpZeroBits fmt sign) flagUfc)
+          let ulpExp = cond tinyBefore (subnormalExpInt fmt) (k -ᵢ of_nat (fracBits fmt)) in
+            let u = dyadicUnits sig (exp -ᵢ ulpExp) in
+            roundFromUnits fmt fpcr rm allowFz16 tinyBefore k sign u.0 u.1
+
+unfoldable pub xorBool : Bool → Bool → Bool
+xorBool a b = not (beq a b)
+
+unfoldable pub negUnpackedNonNaN : Unpacked → Unpacked
+negUnpackedNonNaN (fpZero s) = fpZero (not s)
+negUnpackedNonNaN (fpInf s) = fpInf (not s)
+negUnpackedNonNaN (fpFinite s m e) = fpFinite (not s) m e
+negUnpackedNonNaN u = u
+
+-- Exact addition of two non-NaN unpacked values.
+unfoldable pub addUnpacked :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Unpacked → Unpacked → FloatResult (FloatBits fmt)
+addUnpacked fmt _ _ (fpInf s1) (fpInf s2) =
+    cond (beq s1 s2) (mkResult (fpInfBits fmt s1) noFlags) (mkResult (defaultNan fmt) flagIoc)
+addUnpacked fmt _ _ (fpInf s1) _ = mkResult (fpInfBits fmt s1) noFlags
+addUnpacked fmt _ _ _ (fpInf s2) = mkResult (fpInfBits fmt s2) noFlags
+addUnpacked fmt _ rm (fpZero s1) (fpZero s2) =
+    let s = cond (beq s1 s2) s1 (RoundMode-eqb rm negInf) in mkResult (fpZeroBits fmt s) noFlags
+addUnpacked fmt fpcr rm (fpZero _) (fpFinite s2 m2 e2) = roundDyadic fmt fpcr rm true s2 m2 e2
+addUnpacked fmt fpcr rm (fpFinite s1 m1 e1) (fpZero _) = roundDyadic fmt fpcr rm true s1 m1 e1
+addUnpacked fmt fpcr rm (fpFinite s1 m1 e1) (fpFinite s2 m2 e2) =
+    let aligned : ℕ × ℕ × ℤ =
+      cond (int_leb e2 e1) (shift_left m1 (up (e1 -ᵢ e2)), m2, e2)
+        (m1, shift_left m2 (up (e2 -ᵢ e1)), e1) in
+    let a1 = aligned.0 in
+    let a2 = aligned.1 in
+    let ec = aligned.2 in
+    cond (beq s1 s2) (roundDyadic fmt fpcr rm true s1 (a1 + a2) ec) (
+      cond (nat_eqb a1 a2) (mkResult (fpZeroBits fmt (RoundMode-eqb rm negInf)) noFlags) (
+        cond (nat_ltb a2 a1) (roundDyadic fmt fpcr rm true s1 (a1 - a2) ec)
+          (roundDyadic fmt fpcr rm true s2 (a2 - a1) ec)))
+addUnpacked fmt _ _ _ _ = mkResult (defaultNan fmt) flagIoc
+
+-- ARMv8.2-A `FPAdd`.
+unfoldable pub add : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+add fmt fpcr rm x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ withFlags inFl (addUnpacked fmt fpcr rm ux.val uy.val)
+    ]
+
+-- ARMv8.2-A `FPSub`: runs `processNaNs` BEFORE negating `y` (preserving NaN sign bit).
+unfoldable pub sub : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+sub fmt fpcr rm x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ withFlags inFl (addUnpacked fmt fpcr rm ux.val (negUnpackedNonNaN uy.val))
+    ]
+
+-- Exact multiplication of two non-NaN unpacked values.
+unfoldable pub mulUnpacked :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Unpacked → Unpacked → FloatResult (FloatBits fmt)
+mulUnpacked fmt _ _ (fpInf _) (fpZero _) = mkResult (defaultNan fmt) flagIoc
+mulUnpacked fmt _ _ (fpZero _) (fpInf _) = mkResult (defaultNan fmt) flagIoc
+mulUnpacked fmt _ _ (fpInf s1) (fpInf s2) = mkResult (fpInfBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt _ _ (fpInf s1) (fpFinite s2 _ _) = mkResult (fpInfBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt _ _ (fpFinite s1 _ _) (fpInf s2) = mkResult (fpInfBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt _ _ (fpZero s1) (fpZero s2) = mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt _ _ (fpZero s1) (fpFinite s2 _ _) =
+    mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt _ _ (fpFinite s1 _ _) (fpZero s2) =
+    mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+mulUnpacked fmt fpcr rm (fpFinite s1 m1 e1) (fpFinite s2 m2 e2) =
+    roundDyadic fmt fpcr rm true (xorBool s1 s2) (m1 * m2) (e1 +ᵢ e2)
+mulUnpacked fmt _ _ _ _ = mkResult (defaultNan fmt) flagIoc
+
+-- ARMv8.2-A `FPMul`.
+unfoldable pub mul : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+mul fmt fpcr rm x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ withFlags inFl (mulUnpacked fmt fpcr rm ux.val uy.val)
+    ]
+
+-- Exact division of two finite positive dyadic rationals `(a * 2^ea) / (b * 2^eb)`.
+unfoldable pub divFinite :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Bool → ℕ → ℤ → ℕ → ℤ → FloatResult (FloatBits fmt)
+divFinite fmt fpcr rm sign a ea b eb =
+    let la = log2 a in
+    let lb = log2 b in
+    let ge =
+      cond (nat_leb lb la) (nat_leb (shift_left b (la - lb)) a)
+        (nat_leb b (shift_left a (lb - la))) in
+    let kBase = (ea -ᵢ eb) +ᵢ diff la lb in
+    let k = cond ge kBase (kBase -ᵢ of_nat 1) in
+    cond (int_ltb (emaxInt fmt) k) (overflowResult fmt rm sign)
+      let tinyBefore = int_ltb k (eminInt fmt) in
+        cond (tinyBefore && fpFzEnabled fmt fpcr true) (mkFzResult (fpZeroBits fmt sign) flagUfc) (
+          cond (int_ltb k (subnormalExpInt fmt -ᵢ of_nat 1))
+            (roundFromUnits fmt fpcr rm true true k sign 0 remLtHalf)
+            let ulpExp = cond tinyBefore (subnormalExpInt fmt) (k -ᵢ of_nat (fracBits fmt)) in
+              let shift = (ea -ᵢ eb) -ᵢ ulpExp in
+              let nd : ℕ × ℕ =
+                cond (int_leb 𝟘 shift) (shift_left a (up shift), b)
+                  (a, shift_left b (down shift)) in
+              let num = nd.0 in
+              let den = nd.1 in
+              let q = num / den in
+              let r = num % den in
+              let r2 = shift_left r 1 in
+              let rem =
+                cond (nat_eqb r 0) remZero
+                  (cond (nat_ltb r2 den) remLtHalf (cond (nat_eqb r2 den) remEqHalf remGtHalf)) in
+              roundFromUnits fmt fpcr rm true tinyBefore k sign q rem)
+
+unfoldable pub divUnpacked :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Unpacked → Unpacked → FloatResult (FloatBits fmt)
+divUnpacked fmt _ _ (fpZero _) (fpZero _) = mkResult (defaultNan fmt) flagIoc
+divUnpacked fmt _ _ (fpInf _) (fpInf _) = mkResult (defaultNan fmt) flagIoc
+divUnpacked fmt _ _ (fpInf s1) (fpZero s2) = mkResult (fpInfBits fmt (xorBool s1 s2)) noFlags
+divUnpacked fmt _ _ (fpInf s1) (fpFinite s2 _ _) = mkResult (fpInfBits fmt (xorBool s1 s2)) noFlags
+divUnpacked fmt _ _ (fpFinite s1 _ _) (fpZero s2) = mkResult (fpInfBits fmt (xorBool s1 s2)) flagDzc
+divUnpacked fmt _ _ (fpZero s1) (fpInf s2) = mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+divUnpacked fmt _ _ (fpZero s1) (fpFinite s2 _ _) =
+    mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+divUnpacked fmt _ _ (fpFinite s1 _ _) (fpInf s2) = mkResult (fpZeroBits fmt (xorBool s1 s2)) noFlags
+divUnpacked fmt fpcr rm (fpFinite s1 m1 e1) (fpFinite s2 m2 e2) =
+    divFinite fmt fpcr rm (xorBool s1 s2) m1 e1 m2 e2
+divUnpacked fmt _ _ _ _ = mkResult (defaultNan fmt) flagIoc
+
+-- ARMv8.2-A `FPDiv`.
+unfoldable pub div : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+div fmt fpcr rm x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ withFlags inFl (divUnpacked fmt fpcr rm ux.val uy.val)
+    ]
+
+-- Euclidean floor division by 2 on `ℤ`.
+unfoldable pub floorDiv2 : ℤ → ℤ
+floorDiv2 z =
+    let q = down z in
+    cond (nat_ltb 0 q) (neg_of_nat (shift_right (suc q) 1)) (of_nat (shift_right (up z) 1))
+
+-- Exact square root of a positive finite dyadic rational `m * 2^e` via logarithmic-fuel Newton `isqrt`.
+unfoldable pub sqrtFinite :
+    (fmt : FloatFormat) → Fpcr → RoundMode → ℕ → ℤ → FloatResult (FloatBits fmt)
+sqrtFinite fmt fpcr rm m e =
+    let log2v = of_nat (log2 m) +ᵢ e in
+    let k = floorDiv2 log2v in
+    let tinyBefore = int_ltb k (eminInt fmt) in
+    let ulpExp = cond tinyBefore (subnormalExpInt fmt) (k -ᵢ of_nat (fracBits fmt)) in
+    let shift = e -ᵢ (ulpExp +ᵢ ulpExp) in
+    let n = shift_left m (up shift) in
+    let q = isqrt n in
+    let q2 = q * q in
+    let rem = cond (nat_eqb q2 n) remZero (cond (nat_leb n (q2 + q)) remLtHalf remGtHalf) in
+    roundFromUnits fmt fpcr rm true tinyBefore k false q rem
+
+unfoldable pub sqrtUnpacked :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Unpacked → FloatResult (FloatBits fmt)
+sqrtUnpacked fmt _ _ (fpZero s) = mkResult (fpZeroBits fmt s) noFlags
+sqrtUnpacked fmt _ _ (fpInf false) = mkResult (fpInfBits fmt false) noFlags
+sqrtUnpacked fmt _ _ (fpInf true) = mkResult (defaultNan fmt) flagIoc
+sqrtUnpacked fmt _ _ (fpFinite true _ _) = mkResult (defaultNan fmt) flagIoc
+sqrtUnpacked fmt fpcr rm (fpFinite false m e) = sqrtFinite fmt fpcr rm m e
+sqrtUnpacked fmt _ _ _ = mkResult (defaultNan fmt) flagIoc
+
+-- ARMv8.2-A `FPSqrt`.
+unfoldable pub sqrt :
+    (fmt : FloatFormat) → Fpcr → RoundMode → FloatBits fmt → FloatResult (FloatBits fmt)
+sqrt fmt fpcr rm x =
+    let ux = unpack fmt fpcr true x in
+    elim (processNaN1 fmt fpcr ux.val) [
+      | some r ↦ withFlags ux.flags r
+      | none ↦ withFlags ux.flags (sqrtUnpacked fmt fpcr rm ux.val)
+    ]
+
+unfoldable pub isUnpackedZero : Unpacked → Bool
+isUnpackedZero (fpZero _) = true
+isUnpackedZero _ = false
+
+unfoldable pub isUnpackedInf : Unpacked → Bool
+isUnpackedInf (fpInf _) = true
+isUnpackedInf _ = false
+
+unfoldable pub isUnpackedQNaN : Unpacked → Bool
+isUnpackedQNaN (fpQNaN _ _) = true
+isUnpackedQNaN _ = false
+
+unfoldable pub isUnpackedSNaN : Unpacked → Bool
+isUnpackedSNaN (fpSNaN _ _) = true
+isUnpackedSNaN _ = false
+
+unfoldable pub mulExactProduct : Unpacked → Unpacked → Option Unpacked
+mulExactProduct (fpInf _) (fpZero _) = none
+mulExactProduct (fpZero _) (fpInf _) = none
+mulExactProduct (fpInf s1) (fpInf s2) = some (fpInf (xorBool s1 s2))
+mulExactProduct (fpInf s1) (fpFinite s2 _ _) = some (fpInf (xorBool s1 s2))
+mulExactProduct (fpFinite s1 _ _) (fpInf s2) = some (fpInf (xorBool s1 s2))
+mulExactProduct (fpZero s1) (fpZero s2) = some (fpZero (xorBool s1 s2))
+mulExactProduct (fpZero s1) (fpFinite s2 _ _) = some (fpZero (xorBool s1 s2))
+mulExactProduct (fpFinite s1 _ _) (fpZero s2) = some (fpZero (xorBool s1 s2))
+mulExactProduct (fpFinite s1 m1 e1) (fpFinite s2 m2 e2) =
+    some (fpFinite (xorBool s1 s2) (m1 * m2) (e1 +ᵢ e2))
+mulExactProduct _ _ = none
+
+-- ARMv8.2-A `FPMulAdd(addend, op1, op2)` computing `addend + op1 * op2` with single rounding.
+-- Follows ARMv8.2-A `FPProcessNaNs3` priority (`addend`, `op1`, `op2`; `sNaN` over `qNaN`) and
+-- returns `defaultNan` + `IOC` for `(qNaN, 0, Inf)` / `(qNaN, Inf, 0)` even when `FPCR.DN = 0`.
+unfoldable pub mulAdd : (fmt : FloatFormat)
+    → Fpcr
+    → RoundMode
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+mulAdd fmt fpcr rm addend op1 op2 =
+    let uA = unpack fmt fpcr true addend in
+    let u1 = unpack fmt fpcr true op1 in
+    let u2 = unpack fmt fpcr true op2 in
+    let inFl = orFlags uA.flags (orFlags u1.flags u2.flags) in
+    let isZeroInf =
+      (isUnpackedZero u1.val && isUnpackedInf u2.val)
+      || (isUnpackedInf u1.val && isUnpackedZero u2.val) in
+    let anySNaN = isUnpackedSNaN uA.val || isUnpackedSNaN u1.val || isUnpackedSNaN u2.val in
+    cond (not anySNaN && isUnpackedQNaN uA.val && isZeroInf)
+      (mkResult (defaultNan fmt) (orFlags inFl flagIoc))
+      (elim (processNaNs3 fmt fpcr uA.val u1.val u2.val) [
+        | some r ↦ withFlags inFl r
+        | none ↦ elim (mulExactProduct u1.val u2.val) [
+          | none ↦ mkResult (defaultNan fmt) (orFlags inFl flagIoc)
+          | some prod ↦ withFlags inFl (addUnpacked fmt fpcr rm uA.val prod)
+        ]
+      ])
+
+-- ARMv8.2-A `FPRoundInt(op, fpcr, rounding, exact)` (`FRINT{N,P,M,Z,A,I}` with `exact=false`,
+-- `FRINTX` with `exact=true`).
+unfoldable pub roundToIntegral :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Bool → FloatBits fmt → FloatResult (FloatBits fmt)
+roundToIntegral fmt fpcr rm exact x =
+    let ux = unpack fmt fpcr true x in
+    elim (processNaN1 fmt fpcr ux.val) [
+      | some r ↦ withFlags ux.flags r
+      | none ↦ elim ux.val [
+        | fpZero s ↦ mkResult (fpZeroBits fmt s) ux.flags
+        | fpInf s ↦ mkResult (fpInfBits fmt s) ux.flags
+        | fpFinite s sig exp ↦
+            cond (int_leb 𝟘 exp) (mkResult x ux.flags)
+              let u = shrRem sig (down exp) in
+                let inexact = not (remIsZero u.1) in
+                let intMag = cond (shouldRoundUp s rm u.0 u.1) (suc u.0) u.0 in
+                let outFl = cond (exact && inexact) (orFlags ux.flags flagIxc) ux.flags in
+                cond (nat_eqb intMag 0) (mkResult (fpZeroBits fmt s) outFl)
+                  let packed = roundDyadic fmt fpcr rm true s intMag 𝟘 in mkResult packed.val outFl
+        | _ ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+      ]
+    ]
+
+-- IEEE-754 comparison ordering (`FCMP`/`FCMPE`/`FCCMP`/`FCCMPE`).
+pub data CompareResult : Type 0 where
+  cmpLt : CompareResult
+  cmpEq : CompareResult
+  cmpGt : CompareResult
+  cmpUnordered : CompareResult
+
+unfoldable pub CompareResult-discrete : Discrete CompareResult
+CompareResult-discrete cmpLt cmpLt = yes refl
+CompareResult-discrete cmpEq cmpEq = yes refl
+CompareResult-discrete cmpGt cmpGt = yes refl
+CompareResult-discrete cmpUnordered cmpUnordered = yes refl
+CompareResult-discrete cmpLt cmpEq = no cc
+CompareResult-discrete cmpLt cmpGt = no cc
+CompareResult-discrete cmpLt cmpUnordered = no cc
+CompareResult-discrete cmpEq cmpLt = no cc
+CompareResult-discrete cmpEq cmpGt = no cc
+CompareResult-discrete cmpEq cmpUnordered = no cc
+CompareResult-discrete cmpGt cmpLt = no cc
+CompareResult-discrete cmpGt cmpEq = no cc
+CompareResult-discrete cmpGt cmpUnordered = no cc
+CompareResult-discrete cmpUnordered cmpLt = no cc
+CompareResult-discrete cmpUnordered cmpEq = no cc
+CompareResult-discrete cmpUnordered cmpGt = no cc
+
+pub CompareResult-set : IsSet CompareResult
+CompareResult-set = hedberg CompareResult-discrete
+
+unfoldable pub cmpMag : ℕ → ℤ → ℕ → ℤ → CompareResult
+cmpMag m1 e1 m2 e2 =
+    let k1 = of_nat (log2 m1) +ᵢ e1 in
+    let k2 = of_nat (log2 m2) +ᵢ e2 in
+    cond (int_ltb k1 k2) cmpLt (
+      cond (int_ltb k2 k1) cmpGt
+        let aligned : ℕ × ℕ =
+            cond (int_leb e2 e1) (shift_left m1 (up (e1 -ᵢ e2)), m2)
+              (m1, shift_left m2 (up (e2 -ᵢ e1))) in
+          cond (nat_ltb aligned.0 aligned.1) cmpLt (cond (nat_eqb aligned.0 aligned.1) cmpEq cmpGt))
+
+unfoldable pub flipCmp : CompareResult → CompareResult
+flipCmp cmpLt = cmpGt
+flipCmp cmpGt = cmpLt
+flipCmp c = c
+
+unfoldable pub compareNonNaN : Unpacked → Unpacked → CompareResult
+compareNonNaN (fpZero _) (fpZero _) = cmpEq
+compareNonNaN (fpZero _) (fpInf s2) = cond s2 cmpGt cmpLt
+compareNonNaN (fpZero _) (fpFinite s2 _ _) = cond s2 cmpGt cmpLt
+compareNonNaN (fpInf s1) (fpZero _) = cond s1 cmpLt cmpGt
+compareNonNaN (fpFinite s1 _ _) (fpZero _) = cond s1 cmpLt cmpGt
+compareNonNaN (fpInf s1) (fpInf s2) = cond (beq s1 s2) cmpEq (cond s1 cmpLt cmpGt)
+compareNonNaN (fpInf s1) (fpFinite _ _ _) = cond s1 cmpLt cmpGt
+compareNonNaN (fpFinite _ _ _) (fpInf s2) = cond s2 cmpGt cmpLt
+compareNonNaN (fpFinite s1 m1 e1) (fpFinite s2 m2 e2) =
+    cond (beq s1 s2) (let mc = cmpMag m1 e1 m2 e2 in cond s1 (flipCmp mc) mc) (cond s1 cmpLt cmpGt)
+compareNonNaN _ _ = cmpUnordered
+
+-- ARMv8.2-A `FPCompare(op1, op2, signalQuietNaN, fpcr)`.
+unfoldable pub compare :
+    (fmt : FloatFormat) → Fpcr → Bool → FloatBits fmt → FloatBits fmt → FloatResult CompareResult
+compare fmt fpcr signalQuietNaN x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    let anySNaN = isUnpackedSNaN ux.val || isUnpackedSNaN uy.val in
+    let anyQNaN = isUnpackedQNaN ux.val || isUnpackedQNaN uy.val in
+    cond (anySNaN || anyQNaN)
+      (let raiseIoc = anySNaN || signalQuietNaN in
+        mkResult cmpUnordered (cond raiseIoc (orFlags inFl flagIoc) inFl))
+      (mkResult (compareNonNaN ux.val uy.val) inFl)
+
+-- Convert a NaN payload between formats (`DN = 1` canonicalizes to `defaultNan dst`).
+unfoldable pub convertNaN :
+    (src dst : FloatFormat) → Fpcr → Bool → Bool → ℕ → FloatResult (FloatBits dst)
+convertNaN src dst fpcr isSNaN sign frac =
+    let fl = cond isSNaN flagIoc noFlags in
+    cond fpcr.dn (mkResult (defaultNan dst) fl)
+      let sf = fracBits src in
+        let df = fracBits dst in
+        let aligned =
+          cond (nat_leb sf df) (shift_left frac (df - sf)) (shift_right frac (sf - df)) in
+        mkResult (quietNan dst sign aligned) fl
+
+-- ARMv8.2-A `FPConvert(src, dst)`: ignores `FPCR.FZ16` for half↔single/double, honors `FPCR.FZ`
+-- for single/double source/destination, and supports `odd` (`FCVTXN`).
+unfoldable pub convert :
+    (src dst : FloatFormat) → Fpcr → RoundMode → FloatBits src → FloatResult (FloatBits dst)
+convert src dst fpcr rm x =
+    let ux = unpack src fpcr false x in
+    elim ux.val [
+      | fpSNaN s f ↦ withFlags ux.flags (convertNaN src dst fpcr true s f)
+      | fpQNaN s f ↦ withFlags ux.flags (convertNaN src dst fpcr false s f)
+      | fpZero s ↦ mkResult (fpZeroBits dst s) ux.flags
+      | fpInf s ↦ mkResult (fpInfBits dst s) ux.flags
+      | fpFinite s sig exp ↦ withFlags ux.flags (roundDyadic dst fpcr rm false s sig exp)
+    ]
+
+-- Round `(-1)^sign * sig * 2^effExp` (`sig > 0`) to unbounded integer magnitude `(intMag, inexact)`.
+unfoldable pub roundDyadicToNat : Bool → RoundMode → ℕ → ℤ → ℕ × Bool
+roundDyadicToNat sign rm sig effExp =
+    cond (int_leb 𝟘 effExp) (shift_left sig (up effExp), false)
+      let u = shrRem sig (down effExp) in
+        let inexact = not (remIsZero u.1) in
+        let mag = cond (shouldRoundUp sign rm u.0 u.1) (suc u.0) u.0 in (mag, inexact)
+
+-- ARMv8.2-A saturating `FPToFixed` (signed `w`-bit with `fbits` fractional bits).
+unfoldable pub toSignedFixed :
+    (fmt : FloatFormat) (w : ℕ) → ℕ → Fpcr → RoundMode → FloatBits fmt → FloatResult (Bits w)
+toSignedFixed _ natZero _ _ _ _ = mkResult (zeroBits 0) noFlags
+toSignedFixed fmt (suc w') fbits fpcr rm x =
+    let w = suc w' in
+    let halfRange = shift_left 1 w' in
+    let minVal = ofNat w halfRange in
+    let maxVal = ofNat w (halfRange - 1) in
+    let ux = unpack fmt fpcr true x in
+    elim ux.val [
+      | fpSNaN _ _ ↦ mkResult (zeroBits w) (orFlags ux.flags flagIoc)
+      | fpQNaN _ _ ↦ mkResult (zeroBits w) (orFlags ux.flags flagIoc)
+      | fpZero _ ↦ mkResult (zeroBits w) ux.flags
+      | fpInf s ↦ mkResult (cond s minVal maxVal) (orFlags ux.flags flagIoc)
+      | fpFinite s sig exp ↦
+          let effExp = exp +ᵢ of_nat fbits in
+          let k = of_nat (log2 sig) +ᵢ effExp in
+          cond (int_ltb (of_nat (suc w)) k)
+            (mkResult (cond s minVal maxVal) (orFlags ux.flags flagIoc))
+            let r = roundDyadicToNat s rm sig effExp in
+              let mag = r.0 in
+              let inexact = r.1 in
+              let okFl = cond inexact (orFlags ux.flags flagIxc) ux.flags in
+              cond (nat_eqb mag 0) (mkResult (zeroBits w) okFl) (
+                cond s
+                  (cond (nat_leb mag halfRange) (mkResult (ofNat w (shift_left 1 w - mag)) okFl)
+                    (mkResult minVal (orFlags ux.flags flagIoc)))
+                  (cond (nat_ltb mag halfRange) (mkResult (ofNat w mag) okFl)
+                    (mkResult maxVal (orFlags ux.flags flagIoc))))
+    ]
+
+unfoldable pub toSigned :
+    (fmt : FloatFormat) (w : ℕ) → Fpcr → RoundMode → FloatBits fmt → FloatResult (Bits w)
+toSigned fmt w fpcr rm x = toSignedFixed fmt w 0 fpcr rm x
+
+-- ARMv8.2-A saturating `FPToFixed` (unsigned `w`-bit with `fbits` fractional bits).
+unfoldable pub toUnsignedFixed :
+    (fmt : FloatFormat) (w : ℕ) → ℕ → Fpcr → RoundMode → FloatBits fmt → FloatResult (Bits w)
+toUnsignedFixed fmt w fbits fpcr rm x =
+    let maxVal = allOnes w in
+    let ux = unpack fmt fpcr true x in
+    elim ux.val [
+      | fpSNaN _ _ ↦ mkResult (zeroBits w) (orFlags ux.flags flagIoc)
+      | fpQNaN _ _ ↦ mkResult (zeroBits w) (orFlags ux.flags flagIoc)
+      | fpZero _ ↦ mkResult (zeroBits w) ux.flags
+      | fpInf s ↦ mkResult (cond s (zeroBits w) maxVal) (orFlags ux.flags flagIoc)
+      | fpFinite s sig exp ↦
+          let effExp = exp +ᵢ of_nat fbits in
+          let k = of_nat (log2 sig) +ᵢ effExp in
+          cond (int_ltb (of_nat (suc w)) k)
+            (mkResult (cond s (zeroBits w) maxVal) (orFlags ux.flags flagIoc))
+            let r = roundDyadicToNat s rm sig effExp in
+              let mag = r.0 in
+              let inexact = r.1 in
+              let okFl = cond inexact (orFlags ux.flags flagIxc) ux.flags in
+              cond (nat_eqb mag 0) (mkResult (zeroBits w) okFl) (
+                cond s (mkResult (zeroBits w) (orFlags ux.flags flagIoc)) (
+                  cond (nat_ltb mag (shift_left 1 w)) (mkResult (ofNat w mag) okFl)
+                    (mkResult maxVal (orFlags ux.flags flagIoc))))
+    ]
+
+unfoldable pub toUnsigned :
+    (fmt : FloatFormat) (w : ℕ) → Fpcr → RoundMode → FloatBits fmt → FloatResult (Bits w)
+toUnsigned fmt w fpcr rm x = toUnsignedFixed fmt w 0 fpcr rm x
+
+-- ARMv8.2-A `FixedToFP` (signed integer `z / 2^fbits` -> `FloatBits fmt`).
+unfoldable pub ofIntFixed :
+    (fmt : FloatFormat) → ℕ → Fpcr → RoundMode → ℤ → FloatResult (FloatBits fmt)
+ofIntFixed fmt fbits fpcr rm z =
+    let p = up z in
+    let q = down z in
+    cond (nat_eqb p 0 && nat_eqb q 0) (mkResult (fpZeroBits fmt false) noFlags) (
+      cond (nat_ltb 0 p) (roundDyadic fmt fpcr rm true false p (neg_of_nat fbits))
+        (roundDyadic fmt fpcr rm true true q (neg_of_nat fbits)))
+
+unfoldable pub ofInt : (fmt : FloatFormat) → Fpcr → RoundMode → ℤ → FloatResult (FloatBits fmt)
+ofInt fmt fpcr rm z = ofIntFixed fmt 0 fpcr rm z
+
+-- ARMv8.2-A `FixedToFP` (unsigned natural `n / 2^fbits` -> `FloatBits fmt`).
+unfoldable pub ofNatFixed :
+    (fmt : FloatFormat) → ℕ → Fpcr → RoundMode → ℕ → FloatResult (FloatBits fmt)
+ofNatFixed fmt fbits fpcr rm n =
+    cond (nat_eqb n 0) (mkResult (fpZeroBits fmt false) noFlags)
+      (roundDyadic fmt fpcr rm true false n (neg_of_nat fbits))
+
+unfoldable pub ofNatFloat : (fmt : FloatFormat) → Fpcr → RoundMode → ℕ → FloatResult (FloatBits fmt)
+ofNatFloat fmt fpcr rm n = ofNatFixed fmt 0 fpcr rm n

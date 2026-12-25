@@ -1,0 +1,939 @@
+-- Concrete refl verification of all 14 ARMv8.2-A FP/AdvSIMD Load/Store Encoding Classes:
+--   * Single-source Codec decode/encode against GNU `as` reference words, accurate feature gates
+--     (`fp || advsimd` vs `advsimd`), non-canonical/unallocated rejections, and `ExecUnit`
+--     classification (`euFp` vs `euAdvSimd`).
+--   * EL0 execution semantics through `Isa.instructionCycle` enforcing `CPACR_EL1.FPEN`, SP/strict/
+--     Device alignment, `SCTLR_EL1.E0E` endianness, `LDNP` `nonTemporalDropsAddr`, full-write
+--     `RegViews.vec` replacement vs single-lane `max`-join (`updateVecLane`), `Choice.tearSimd` /
+--     `tearPair` / `tearUnaligned` / `loadsReorder` / `storesReorder` tearing, and
+--     `ChipResult.overlapSimdStruct` / `Choice.{free, constrainedUnpredictableUndefined}` overlaps.
+
+use AArch64.Base.Address as Addr
+from AArch64.Base.Bits use Bits, ofNat, ◌#◌
+use AArch64.Base.Table as Table
+use AArch64.Config.Choice as Choice
+use AArch64.Config.CpuModel as CpuModel
+use AArch64.Config.DecodeConfig as DecodeConfig
+use AArch64.Config.Feature as Feature
+use AArch64.Decode as Decode
+use AArch64.Encode as Encode
+use AArch64.Insn.ExecUnit as ExecUnit
+use AArch64.Isa as Isa
+use AArch64.Machine.Prog as Prog
+use AArch64.Machine.Request as Req
+use AArch64.Proofs.Isa as ProofsIsa
+use AArch64.Proofs.Mem as ProofsMem
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
+use AArch64.State.Exception as Exc
+use AArch64.State.RegFile as RegFile
+use AArch64.State.Regs as Regs
+use AArch64.State.SystemRegs as SysRegs
+use AArch64.State.Translation as Trans
+use AArch64.Syntax.Alias as Alias
+use AArch64.Syntax.Instr as Instr
+use AArch64.Syntax.Operand as Operand
+from Prim.Native.Nat use ◌*◌, ◌+◌
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- =============================================================================
+-- Slice 1: Codec decode/encode against GNU `as` reference words, gates, & ExecUnit
+-- =============================================================================
+
+pub codec_fp_single_lit_pair_check :
+    let cfg = DecodeConfig.DecodeConfig-baseline in
+    let cfgFpOnly = DecodeConfig.DecodeConfig-withFeature cfg Feature.advsimd false in
+    let cfgSimdOnly = DecodeConfig.DecodeConfig-withFeature cfg Feature.fp false in
+    let cfgNoFpSimd = DecodeConfig.DecodeConfig-withFeature cfgFpOnly Feature.fp false in
+    let x1Sp = Operand.regSp (1 # 5) in
+    let x2Sp = Operand.regSp (2 # 5) in
+    let x2Zr = Operand.regZr (2 # 5) in
+    -- 1) ldst_pos (V=1)
+    let iStrB = Alias.strB RegFile.v0 x1Sp (5 # 12) in
+    let iLdrB = Alias.ldrB RegFile.v0 x1Sp (5 # 12) in
+    let iStrH = Alias.strH RegFile.v0 x1Sp (5 # 12) in
+    let iLdrH = Alias.ldrH RegFile.v0 x1Sp (5 # 12) in
+    let iStrS = Alias.strS RegFile.v0 x1Sp (5 # 12) in
+    let iLdrS = Alias.ldrS RegFile.v0 x1Sp (5 # 12) in
+    let iStrD = Alias.strD RegFile.v0 x1Sp (5 # 12) in
+    let iLdrD = Alias.ldrD RegFile.v0 x1Sp (5 # 12) in
+    let iStrQ = Alias.strQ RegFile.v0 x1Sp (5 # 12) in
+    let iLdrQ = Alias.ldrQ RegFile.v0 x1Sp (5 # 12) in
+    -- 2) ldst_unscaled / ldst_immpost / ldst_immpre (V=1)
+    let iSturB = Alias.sturB RegFile.v0 x1Sp (511 # 9) in
+    let iLdurH = Alias.ldurH RegFile.v0 x1Sp (2 # 9) in
+    let iSturS = Alias.sturS RegFile.v0 x1Sp (508 # 9) in
+    let iLdurD = Alias.ldurD RegFile.v0 x1Sp (504 # 9) in
+    let iSturQ = Alias.sturQ RegFile.v0 x1Sp (16 # 9) in
+    let iLdurQ = Alias.ldurQ RegFile.v0 x1Sp (496 # 9) in
+    let iStrDPost = Alias.strDPost RegFile.v0 x1Sp (8 # 9) in
+    let iLdrDPost = Alias.ldrDPost RegFile.v0 x1Sp (8 # 9) in
+    let iStrQPre = Alias.strQPre RegFile.v0 x1Sp (16 # 9) in
+    let iLdrQPre = Alias.ldrQPre RegFile.v0 x1Sp (16 # 9) in
+    let iLdrBPreSp = Alias.ldrBPre RegFile.v0 Operand.sp (511 # 9) in
+    -- 3) ldst_regoff (V=1)
+    let iLdrBReg = Alias.fpLdStRegOff Instr.fpLsLdrB RegFile.v0 x1Sp x2Zr Instr.roLsl true in
+    let iStrBReg = Alias.fpLdStRegOff Instr.fpLsStrB RegFile.v0 x1Sp x2Zr Instr.roUxtw true in
+    let iLdrHReg = Alias.fpLdStRegOff Instr.fpLsLdrH RegFile.v0 x1Sp x2Zr Instr.roLsl true in
+    let iStrSReg = Alias.fpLdStRegOff Instr.fpLsStrS RegFile.v0 x1Sp x2Zr Instr.roSxtw true in
+    let iLdrDReg = Alias.fpLdStRegOff Instr.fpLsLdrD RegFile.v0 x1Sp x2Zr Instr.roLsl true in
+    let iStrQReg = Alias.fpLdStRegOff Instr.fpLsStrQ RegFile.v0 x1Sp x2Zr Instr.roLsl true in
+    let iLdrQReg0 = Alias.fpLdStRegOff Instr.fpLsLdrQ RegFile.v0 x1Sp x2Zr Instr.roLsl false in
+    -- 4) loadlit (V=1)
+    let iLdrSLit = Alias.ldrSLit RegFile.v0 (4 # 19) in
+    let iLdrDLit = Alias.ldrDLit RegFile.v1 (4 # 19) in
+    let iLdrQLit = Alias.ldrQLit RegFile.v2 (524284 # 19) in
+    -- 5) ldstpair_* & ldstnapair_offs (V=1)
+    let iStpS = Alias.stpS RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iLdpS = Alias.ldpS RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iStpD = Alias.stpD RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iLdpD = Alias.ldpD RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iStpQ = Alias.stpQ RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iLdpQ = Alias.ldpQ RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iStpQPre = Alias.stpQPre RegFile.v0 RegFile.v1 x2Sp (126 # 7) in
+    let iLdpQPost = Alias.ldpQPost RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iStnpD = Alias.stnpD RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iLdnpD = Alias.ldnpD RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iStnpQ = Alias.stnpQ RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    let iLdnpQ = Alias.ldnpQ RegFile.v0 RegFile.v1 x2Sp (2 # 7) in
+    (Encode.encode cfg iStrB ≡ some (1023415328 # 32))
+    × (Decode.decode cfg (1023415328 # 32) ≡ Decode.ok iStrB)
+    × (Encode.encode cfg iLdrB ≡ some (1027609632 # 32))
+    × (Decode.decode cfg (1027609632 # 32) ≡ Decode.ok iLdrB)
+    × (Encode.encode cfg iStrH ≡ some (2097157152 # 32))
+    × (Decode.decode cfg (2097157152 # 32) ≡ Decode.ok iStrH)
+    × (Encode.encode cfg iLdrH ≡ some (2101351456 # 32))
+    × (Decode.decode cfg (2101351456 # 32) ≡ Decode.ok iLdrH)
+    × (Encode.encode cfg iStrS ≡ some (3170898976 # 32))
+    × (Decode.decode cfg (3170898976 # 32) ≡ Decode.ok iStrS)
+    × (Encode.encode cfg iLdrS ≡ some (3175093280 # 32))
+    × (Decode.decode cfg (3175093280 # 32) ≡ Decode.ok iLdrS)
+    × (Encode.encode cfg iStrD ≡ some (4244640800 # 32))
+    × (Decode.decode cfg (4244640800 # 32) ≡ Decode.ok iStrD)
+    × (Encode.encode cfg iLdrD ≡ some (4248835104 # 32))
+    × (Decode.decode cfg (4248835104 # 32) ≡ Decode.ok iLdrD)
+    × (Encode.encode cfg iStrQ ≡ some (1031803936 # 32))
+    × (Decode.decode cfg (1031803936 # 32) ≡ Decode.ok iStrQ)
+    × (Encode.encode cfg iLdrQ ≡ some (1035998240 # 32))
+    × (Decode.decode cfg (1035998240 # 32) ≡ Decode.ok iLdrQ)
+    × (Encode.encode cfg iSturB ≡ some (1008726048 # 32))
+    × (Decode.decode cfg (1008726048 # 32) ≡ Decode.ok iSturB)
+    × (Encode.encode cfg iLdurH ≡ some (2084577312 # 32))
+    × (Decode.decode cfg (2084577312 # 32) ≡ Decode.ok iLdurH)
+    × (Encode.encode cfg iSturS ≡ some (3156197408 # 32))
+    × (Decode.decode cfg (3156197408 # 32) ≡ Decode.ok iSturS)
+    × (Encode.encode cfg iLdurD ≡ some (4234117152 # 32))
+    × (Decode.decode cfg (4234117152 # 32) ≡ Decode.ok iLdurD)
+    × (Encode.encode cfg iSturQ ≡ some (1015087136 # 32))
+    × (Decode.decode cfg (1015087136 # 32) ≡ Decode.ok iSturQ)
+    × (Encode.encode cfg iLdurQ ≡ some (1021247520 # 32))
+    × (Decode.decode cfg (1021247520 # 32) ≡ Decode.ok iLdurQ)
+    × (Encode.encode cfg iStrDPost ≡ some (4227892256 # 32))
+    × (Decode.decode cfg (4227892256 # 32) ≡ Decode.ok iStrDPost)
+    × (Encode.encode cfg iLdrDPost ≡ some (4232086560 # 32))
+    × (Decode.decode cfg (4232086560 # 32) ≡ Decode.ok iLdrDPost)
+    × (Encode.encode cfg iStrQPre ≡ some (1015090208 # 32))
+    × (Decode.decode cfg (1015090208 # 32) ≡ Decode.ok iStrQPre)
+    × (Encode.encode cfg iLdrQPre ≡ some (1019284512 # 32))
+    × (Decode.decode cfg (1019284512 # 32) ≡ Decode.ok iLdrQPre)
+    × (Encode.encode cfg iLdrBPreSp ≡ some (1012924384 # 32))
+    × (Decode.decode cfg (1012924384 # 32) ≡ Decode.ok iLdrBPreSp)
+    × (Encode.encode cfg iLdrBReg ≡ some (1013086240 # 32))
+    × (Decode.decode cfg (1013086240 # 32) ≡ Decode.ok iLdrBReg)
+    × (Encode.encode cfg iStrBReg ≡ some (1008883744 # 32))
+    × (Decode.decode cfg (1008883744 # 32) ≡ Decode.ok iStrBReg)
+    × (Encode.encode cfg iLdrHReg ≡ some (2086828064 # 32))
+    × (Decode.decode cfg (2086828064 # 32) ≡ Decode.ok iLdrHReg)
+    × (Encode.encode cfg iStrSReg ≡ some (3156400160 # 32))
+    × (Decode.decode cfg (3156400160 # 32) ≡ Decode.ok iStrSReg)
+    × (Encode.encode cfg iLdrDReg ≡ some (4234311712 # 32))
+    × (Decode.decode cfg (4234311712 # 32) ≡ Decode.ok iLdrDReg)
+    × (Encode.encode cfg iStrQReg ≡ some (1017280544 # 32))
+    × (Decode.decode cfg (1017280544 # 32) ≡ Decode.ok iStrQReg)
+    × (Encode.encode cfg iLdrQReg0 ≡ some (1021470752 # 32))
+    × (Decode.decode cfg (1021470752 # 32) ≡ Decode.ok iLdrQReg0)
+    × (Encode.encode cfg iLdrSLit ≡ some (469762176 # 32))
+    × (Decode.decode cfg (469762176 # 32) ≡ Decode.ok iLdrSLit)
+    × (Encode.encode cfg iLdrDLit ≡ some (1543504001 # 32))
+    × (Decode.decode cfg (1543504001 # 32) ≡ Decode.ok iLdrDLit)
+    × (Encode.encode cfg iLdrQLit ≡ some (2634022786 # 32))
+    × (Decode.decode cfg (2634022786 # 32) ≡ Decode.ok iLdrQLit)
+    × (Encode.encode cfg iStpS ≡ some (755041344 # 32))
+    × (Decode.decode cfg (755041344 # 32) ≡ Decode.ok iStpS)
+    × (Encode.encode cfg iLdpS ≡ some (759235648 # 32))
+    × (Decode.decode cfg (759235648 # 32) ≡ Decode.ok iLdpS)
+    × (Encode.encode cfg iStpD ≡ some (1828783168 # 32))
+    × (Decode.decode cfg (1828783168 # 32) ≡ Decode.ok iStpD)
+    × (Encode.encode cfg iLdpD ≡ some (1832977472 # 32))
+    × (Decode.decode cfg (1832977472 # 32) ≡ Decode.ok iLdpD)
+    × (Encode.encode cfg iStpQ ≡ some (2902524992 # 32))
+    × (Decode.decode cfg (2902524992 # 32) ≡ Decode.ok iStpQ)
+    × (Encode.encode cfg iLdpQ ≡ some (2906719296 # 32))
+    × (Decode.decode cfg (2906719296 # 32) ≡ Decode.ok iLdpQ)
+    × (Encode.encode cfg iStpQPre ≡ some (2914976832 # 32))
+    × (Decode.decode cfg (2914976832 # 32) ≡ Decode.ok iStpQPre)
+    × (Encode.encode cfg iLdpQPost ≡ some (2898330688 # 32))
+    × (Decode.decode cfg (2898330688 # 32) ≡ Decode.ok iLdpQPost)
+    × (Encode.encode cfg iStnpD ≡ some (1812005952 # 32))
+    × (Decode.decode cfg (1812005952 # 32) ≡ Decode.ok iStnpD)
+    × (Encode.encode cfg iLdnpD ≡ some (1816200256 # 32))
+    × (Decode.decode cfg (1816200256 # 32) ≡ Decode.ok iLdnpD)
+    × (Encode.encode cfg iStnpQ ≡ some (2885747776 # 32))
+    × (Decode.decode cfg (2885747776 # 32) ≡ Decode.ok iStnpQ)
+    × (Encode.encode cfg iLdnpQ ≡ some (2889942080 # 32))
+    × (Decode.decode cfg (2889942080 # 32) ≡ Decode.ok iLdnpQ)
+    -- Feature gate `fp || advsimd`: succeeds if either is true, undefined if both false
+    × (Decode.decode cfgFpOnly (1035998240 # 32) ≡ Decode.ok iLdrQ)
+    × (Decode.decode cfgSimdOnly (1035998240 # 32) ≡ Decode.ok iLdrQ)
+    × (Decode.decode cfgNoFpSimd (1035998240 # 32) ≡ Decode.undefined)
+    × (Encode.encode cfgNoFpSimd iLdrQ ≡ none)
+    × (Decode.decode cfgFpOnly (2906719296 # 32) ≡ Decode.ok iLdpQ)
+    × (Decode.decode cfgNoFpSimd (2906719296 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgNoFpSimd (469762176 # 32) ≡ Decode.undefined)
+    -- ExecUnit classification (`euFp`)
+    × (ExecUnit.Instr-unit iLdrQ ≡ ExecUnit.euFp)
+    × (ExecUnit.Instr-unit iLdpQ ≡ ExecUnit.euFp)
+    × (ExecUnit.Instr-unit iLdrSLit ≡ ExecUnit.euFp)
+unfolding fpsimd
+codec_fp_single_lit_pair_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl)
+
+pub codec_advsimd_struct_check :
+    let cfg = DecodeConfig.DecodeConfig-baseline in
+    let cfgFpOnly = DecodeConfig.DecodeConfig-withFeature cfg Feature.advsimd false in
+    let x1Sp = Operand.regSp (1 # 5) in
+    let x2Zr = Operand.regZr (2 # 5) in
+    -- 1) asisdlse (multi-element, no post-index)
+    let iLd1x1 = Alias.ld1x1 true (0 # 2) RegFile.v0 x1Sp in
+    let iSt1x1 = Alias.st1x1 true (0 # 2) RegFile.v0 x1Sp in
+    let iLd1x2 = Alias.ld1x2 false (0 # 2) RegFile.v0 x1Sp in
+    let iSt1x3 = Alias.st1x3 false (1 # 2) RegFile.v0 x1Sp in
+    let iLd1x4 = Alias.ld1x4 true (3 # 2) RegFile.v0 x1Sp in
+    let iLd1_1d = Alias.ld1x1 false (3 # 2) RegFile.v0 x1Sp in
+    let iLd2 = Alias.ld2Mult true (2 # 2) RegFile.v0 x1Sp in
+    let iSt2 = Alias.st2Mult false (2 # 2) RegFile.v0 x1Sp in
+    let iLd3 = Alias.ld3Mult true (1 # 2) RegFile.v0 x1Sp in
+    let iSt3 = Alias.st3Mult false (0 # 2) RegFile.v0 x1Sp in
+    let iLd4 = Alias.ld4Mult true (2 # 2) RegFile.v0 x1Sp in
+    let iSt4Wrap = Alias.st4Mult true (3 # 2) RegFile.v30 x1Sp in
+    -- 2) asisdlsep (multi-element, post-index imm & reg)
+    let iLd1PostImm = Alias.ldMultPostImm true Instr.smLdSt1x1 (0 # 2) RegFile.v0 x1Sp in
+    let iSt1x2PostImm = Alias.stMultPostImm false Instr.smLdSt1x2 (0 # 2) RegFile.v0 x1Sp in
+    let iLd2PostImm = Alias.ldMultPostImm true Instr.smLdSt2 (2 # 2) RegFile.v0 x1Sp in
+    let iLd2PostReg = Alias.ldMultPostReg true Instr.smLdSt2 (2 # 2) RegFile.v0 x1Sp x2Zr in
+    let iSt3PostReg = Alias.stMultPostReg false Instr.smLdSt3 (1 # 2) RegFile.v0 x1Sp x2Zr in
+    let iLd4PostSp = Alias.ldMultPostImm true Instr.smLdSt4 (0 # 2) RegFile.v0 Operand.sp in
+    -- 3) asisdlso (single-element & replicate, no post-index)
+    let iLd1B5 = Alias.ldSingle 1 0 5 RegFile.v0 x1Sp in
+    let iSt1B15 = Alias.stSingle 1 0 15 RegFile.v0 x1Sp in
+    let iLd2H3 = Alias.ldSingle 2 1 3 RegFile.v0 x1Sp in
+    let iSt2H7 = Alias.stSingle 2 1 7 RegFile.v0 x1Sp in
+    let iLd3S2 = Alias.ldSingle 3 2 2 RegFile.v0 x1Sp in
+    let iSt3S3 = Alias.stSingle 3 2 3 RegFile.v0 x1Sp in
+    let iLd4D1 = Alias.ldSingle 4 3 1 RegFile.v0 x1Sp in
+    let iSt4D0Wrap = Alias.stSingle 4 3 0 RegFile.v31 x1Sp in
+    let iLd1r = Alias.ldRep 1 true (0 # 2) RegFile.v0 x1Sp in
+    let iLd2r = Alias.ldRep 2 false (1 # 2) RegFile.v0 x1Sp in
+    let iLd3r = Alias.ldRep 3 true (2 # 2) RegFile.v0 x1Sp in
+    let iLd4r = Alias.ldRep 4 false (3 # 2) RegFile.v0 x1Sp in
+    -- 4) asisdlsop (single-element & replicate, post-index imm & reg)
+    let iLd1B5Post = Alias.ldSinglePostImm 1 0 5 RegFile.v0 x1Sp in
+    let iLd2H3PostReg = Alias.ldSinglePostReg 2 1 3 RegFile.v0 x1Sp x2Zr in
+    let iSt3S2Post = Alias.stSinglePostImm 3 2 2 RegFile.v0 x1Sp in
+    let iLd4D1PostReg = Alias.ldSinglePostReg 4 3 1 RegFile.v0 x1Sp x2Zr in
+    let iLd1rPost = Alias.ldRepPostImm 1 true (2 # 2) RegFile.v0 x1Sp in
+    let iLd2rPostReg = Alias.ldRepPostReg 2 true (3 # 2) RegFile.v0 x1Sp x2Zr in
+    let iLd3rPost = Alias.ldRepPostImm 3 true (1 # 2) RegFile.v0 x1Sp in
+    let iLd4rPostSp = Alias.ldRepPostImm 4 true (0 # 2) RegFile.v0 Operand.sp in
+    -- Non-canonical ASTs rejected by encode (`LD2 .1D`, `ST1R`, `LD1 .D` with S=1)
+    let badLd2_1d = Alias.ld2Mult false (3 # 2) RegFile.v0 x1Sp in
+    let badSt1r = Instr.fpSimd (Instr.fpSimdLdSt
+        (Instr.simdStructSingle true false false (6 # 3) false (0 # 2) x1Sp RegFile.v0)) in
+    (Encode.encode cfg iLd1x1 ≡ some (1279291424 # 32))
+    × (Decode.decode cfg (1279291424 # 32) ≡ Decode.ok iLd1x1)
+    × (Encode.encode cfg iSt1x1 ≡ some (1275097120 # 32))
+    × (Decode.decode cfg (1275097120 # 32) ≡ Decode.ok iSt1x1)
+    × (Encode.encode cfg iLd1x2 ≡ some (205561888 # 32))
+    × (Decode.decode cfg (205561888 # 32) ≡ Decode.ok iLd1x2)
+    × (Encode.encode cfg iSt1x3 ≡ some (201352224 # 32))
+    × (Decode.decode cfg (201352224 # 32) ≡ Decode.ok iSt1x3)
+    × (Encode.encode cfg iLd1x4 ≡ some (1279274016 # 32))
+    × (Decode.decode cfg (1279274016 # 32) ≡ Decode.ok iLd1x4)
+    × (Encode.encode cfg iLd1_1d ≡ some (205552672 # 32))
+    × (Decode.decode cfg (205552672 # 32) ≡ Decode.ok iLd1_1d)
+    × (Encode.encode cfg iLd2 ≡ some (1279297568 # 32))
+    × (Decode.decode cfg (1279297568 # 32) ≡ Decode.ok iLd2)
+    × (Encode.encode cfg iSt2 ≡ some (201361440 # 32))
+    × (Decode.decode cfg (201361440 # 32) ≡ Decode.ok iSt2)
+    × (Encode.encode cfg iLd3 ≡ some (1279280160 # 32))
+    × (Decode.decode cfg (1279280160 # 32) ≡ Decode.ok iLd3)
+    × (Encode.encode cfg iSt3 ≡ some (201343008 # 32))
+    × (Decode.decode cfg (201343008 # 32) ≡ Decode.ok iSt3)
+    × (Encode.encode cfg iLd4 ≡ some (1279264800 # 32))
+    × (Decode.decode cfg (1279264800 # 32) ≡ Decode.ok iLd4)
+    × (Encode.encode cfg iSt4Wrap ≡ some (1275071550 # 32))
+    × (Decode.decode cfg (1275071550 # 32) ≡ Decode.ok iSt4Wrap)
+    × (Encode.encode cfg iLd1PostImm ≡ some (1289711648 # 32))
+    × (Decode.decode cfg (1289711648 # 32) ≡ Decode.ok iLd1PostImm)
+    × (Encode.encode cfg iSt1x2PostImm ≡ some (211787808 # 32))
+    × (Decode.decode cfg (211787808 # 32) ≡ Decode.ok iSt1x2PostImm)
+    × (Encode.encode cfg iLd2PostImm ≡ some (1289717792 # 32))
+    × (Decode.decode cfg (1289717792 # 32) ≡ Decode.ok iLd2PostImm)
+    × (Encode.encode cfg iLd2PostReg ≡ some (1287817248 # 32))
+    × (Decode.decode cfg (1287817248 # 32) ≡ Decode.ok iLd2PostReg)
+    × (Encode.encode cfg iSt3PostReg ≡ some (209863712 # 32))
+    × (Decode.decode cfg (209863712 # 32) ≡ Decode.ok iSt3PostReg)
+    × (Encode.encode cfg iLd4PostSp ≡ some (1289683936 # 32))
+    × (Decode.decode cfg (1289683936 # 32) ≡ Decode.ok iLd4PostSp)
+    × (Encode.encode cfg iLd1B5 ≡ some (222303264 # 32))
+    × (Decode.decode cfg (222303264 # 32) ≡ Decode.ok iLd1B5)
+    × (Encode.encode cfg iSt1B15 ≡ some (1291852832 # 32))
+    × (Decode.decode cfg (1291852832 # 32) ≡ Decode.ok iSt1B15)
+    × (Encode.encode cfg iLd2H3 ≡ some (224417824 # 32))
+    × (Decode.decode cfg (224417824 # 32) ≡ Decode.ok iLd2H3)
+    × (Encode.encode cfg iSt2H7 ≡ some (1293965344 # 32))
+    × (Decode.decode cfg (1293965344 # 32) ≡ Decode.ok iSt2H7)
+    × (Encode.encode cfg iLd3S2 ≡ some (1296080928 # 32))
+    × (Decode.decode cfg (1296080928 # 32) ≡ Decode.ok iLd3S2)
+    × (Encode.encode cfg iSt3S3 ≡ some (1291890720 # 32))
+    × (Decode.decode cfg (1291890720 # 32) ≡ Decode.ok iSt3S3)
+    × (Encode.encode cfg iLd4D1 ≡ some (1298179104 # 32))
+    × (Decode.decode cfg (1298179104 # 32) ≡ Decode.ok iLd4D1)
+    × (Encode.encode cfg iSt4D0Wrap ≡ some (220243007 # 32))
+    × (Decode.decode cfg (220243007 # 32) ≡ Decode.ok iSt4D0Wrap)
+    × (Encode.encode cfg iLd1r ≡ some (1296089120 # 32))
+    × (Decode.decode cfg (1296089120 # 32) ≡ Decode.ok iLd1r)
+    × (Encode.encode cfg iLd2r ≡ some (224445472 # 32))
+    × (Decode.decode cfg (224445472 # 32) ≡ Decode.ok iLd2r)
+    × (Encode.encode cfg iLd3r ≡ some (1296099360 # 32))
+    × (Decode.decode cfg (1296099360 # 32) ≡ Decode.ok iLd3r)
+    × (Encode.encode cfg iLd4r ≡ some (224455712 # 32))
+    × (Decode.decode cfg (224455712 # 32) ≡ Decode.ok iLd4r)
+    × (Encode.encode cfg iLd1B5Post ≡ some (232723488 # 32))
+    × (Decode.decode cfg (232723488 # 32) ≡ Decode.ok iLd1B5Post)
+    × (Encode.encode cfg iLd2H3PostReg ≡ some (232937504 # 32))
+    × (Decode.decode cfg (232937504 # 32) ≡ Decode.ok iLd2H3PostReg)
+    × (Encode.encode cfg iSt3S2Post ≡ some (1302306848 # 32))
+    × (Decode.decode cfg (1302306848 # 32) ≡ Decode.ok iSt3S2Post)
+    × (Encode.encode cfg iLd4D1PostReg ≡ some (1306698784 # 32))
+    × (Decode.decode cfg (1306698784 # 32) ≡ Decode.ok iLd4D1PostReg)
+    × (Encode.encode cfg iLd1rPost ≡ some (1306511392 # 32))
+    × (Decode.decode cfg (1306511392 # 32) ≡ Decode.ok iLd1rPost)
+    × (Encode.encode cfg iLd2rPostReg ≡ some (1306709024 # 32))
+    × (Decode.decode cfg (1306709024 # 32) ≡ Decode.ok iLd2rPostReg)
+    × (Encode.encode cfg iLd3rPost ≡ some (1306518560 # 32))
+    × (Decode.decode cfg (1306518560 # 32) ≡ Decode.ok iLd3rPost)
+    × (Encode.encode cfg iLd4rPostSp ≡ some (1308615648 # 32))
+    × (Decode.decode cfg (1308615648 # 32) ≡ Decode.ok iLd4rPostSp)
+    -- Strict `advsimd` gate (`fp = true, advsimd = false` must reject AdvSIMD structures!)
+    × (Decode.decode cfgFpOnly (1279291424 # 32) ≡ Decode.undefined)
+    × (Encode.encode cfgFpOnly iLd1x1 ≡ none)
+    × (Decode.decode cfgFpOnly (222303264 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgFpOnly (1296089120 # 32) ≡ Decode.undefined)
+    -- Non-canonical rejections & ExecUnit classification (`euAdvSimd`)
+    × (Encode.encode cfg badLd2_1d ≡ none)
+    × (Encode.encode cfg badSt1r ≡ none)
+    × (ExecUnit.Instr-unit iLd1x1 ≡ ExecUnit.euAdvSimd)
+    × (ExecUnit.Instr-unit iLd1B5 ≡ ExecUnit.euAdvSimd)
+    × (ExecUnit.Instr-unit iLd1r ≡ ExecUnit.euAdvSimd)
+unfolding fpsimd
+codec_advsimd_struct_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 2: V=1 FP/AdvSIMD single, literal, pair execution, FPEN, endian, tearing, overlaps
+-- =============================================================================
+
+pub mkFpDriverCfg : Bits 32 → Addr.Contents → ProofsMem.MemDriverCfg
+mkFpDriverCfg w m = record {
+  insnWord = w;
+  mem = m;
+  loadView = 20;
+  attr = Trans.normal;
+  dataFault = none;
+  choiceAnswer = λ _. false;
+  anyVal = 0;
+}
+
+pub driveFpCycle :
+    ProofsMem.MemDriverCfg
+    → Prog.Prog Regs.Regs
+    → List ProofsMem.MemEvent × Addr.Contents × ProofsIsa.CycleOutcome
+driveFpCycle cfg (Prog.done r) = ([], cfg.mem, ProofsIsa.outDone r)
+driveFpCycle cfg (Prog.exit ex) = ([], cfg.mem, ProofsIsa.outExit ex)
+driveFpCycle cfg (Prog.step (Req.translate va n acc) k) = elim acc.kind [
+  | Trans.execute ↦ driveFpCycle cfg (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
+  | _ ↦
+      let tr : Trans.Translation = elim cfg.dataFault [
+        | some cause ↦ Trans.fault cause
+        | none ↦ Trans.ok (Addr.contiguous va.val n) cfg.attr
+      ] in
+      let res = driveFpCycle cfg (k tr) in
+      (ProofsMem.evTrans va n acc.isUnprivileged ∷ res.0, res.1, res.2)
+]
+driveFpCycle cfg (Prog.step (Req.fetch loc) k) =
+    driveFpCycle cfg (k (some (ofNat (8 * length loc) cfg.insnWord.val)))
+driveFpCycle cfg (Prog.step (Req.load loc _ _ av _) k) =
+    let v = Addr.Contents-read cfg.mem loc in
+    let cfg' = record cfg { loadView = cfg.loadView + 1 } in
+    let res = driveFpCycle cfg' (k (v, cfg.loadView)) in
+    (ProofsMem.evLoad loc av ∷ res.0, res.1, res.2)
+driveFpCycle cfg (Prog.step (Req.store bs _ av dv _) k) =
+    let cfg' = record cfg { mem = Addr.Contents-write cfg.mem bs } in
+    let res = driveFpCycle cfg' (k tt) in (ProofsMem.evStore bs av dv ∷ res.0, res.1, res.2)
+driveFpCycle cfg (Prog.step (Req.choice c) k) =
+    let ans = cfg.choiceAnswer c in
+    let res = driveFpCycle cfg (k ans) in (ProofsMem.evChoice c ans ∷ res.0, res.1, res.2)
+driveFpCycle cfg (Prog.step (Req.any n) k) =
+    let res = driveFpCycle cfg (k (ofNat n cfg.anyVal)) in (ProofsMem.evAny n ∷ res.0, res.1, res.2)
+driveFpCycle cfg (Prog.step _ _) = ([], cfg.mem, ProofsIsa.outUnexpected)
+
+pub runFp :
+    CpuModel.CpuModel
+    → ProofsMem.MemDriverCfg
+    → Regs.Regs
+    → List ProofsMem.MemEvent × Addr.Contents × ProofsIsa.CycleOutcome
+runFp cpu dcfg r = driveFpCycle dcfg (Isa.instructionCycle cpu r)
+
+pub readU64 : Addr.Contents → Addr.PAddr → Bits 64
+readU64 m a = Addr.Contents-read m [ a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7 ]
+
+pub readU128 : Addr.Contents → Addr.PAddr → Bits 128
+unfolding fpsimd
+readU128 m a = Addr.Contents-read m (Addr.contiguous a 16)
+
+pub fp_mem_buf : Addr.Contents
+fp_mem_buf =
+    let m0 = Table.const {K = Addr.PAddr} (0 # 8) in
+    -- 32 contiguous bytes at 8192..8223: 0x01, 0x02, ..., 0x20
+    let m1 = Addr.Contents-write m0 [
+      (8192, 1 # 8),
+      (8193, 2 # 8),
+      (8194, 3 # 8),
+      (8195, 4 # 8),
+      (8196, 5 # 8),
+      (8197, 6 # 8),
+      (8198, 7 # 8),
+      (8199, 8 # 8),
+      (8200, 9 # 8),
+      (8201, 10 # 8),
+      (8202, 11 # 8),
+      (8203, 12 # 8),
+      (8204, 13 # 8),
+      (8205, 14 # 8),
+      (8206, 15 # 8),
+      (8207, 16 # 8),
+      (8208, 17 # 8),
+      (8209, 18 # 8),
+      (8210, 19 # 8),
+      (8211, 20 # 8),
+      (8212, 21 # 8),
+      (8213, 22 # 8),
+      (8214, 23 # 8),
+      (8215, 24 # 8),
+      (8216, 25 # 8),
+      (8217, 26 # 8),
+      (8218, 27 # 8),
+      (8219, 28 # 8),
+      (8220, 29 # 8),
+      (8221, 30 # 8),
+      (8222, 31 # 8),
+      (8223, 32 # 8),
+    ] in
+    -- Literal pool at pc=4096 +/- 16 (4080..4095 and 4112..4127)
+    Addr.Contents-write m1 [
+      (4080, 16 # 8),
+      (4081, 15 # 8),
+      (4082, 14 # 8),
+      (4083, 13 # 8),
+      (4084, 12 # 8),
+      (4085, 11 # 8),
+      (4086, 10 # 8),
+      (4087, 9 # 8),
+      (4088, 8 # 8),
+      (4089, 7 # 8),
+      (4090, 6 # 8),
+      (4091, 5 # 8),
+      (4092, 4 # 8),
+      (4093, 3 # 8),
+      (4094, 2 # 8),
+      (4095, 1 # 8),
+      (4112, 171 # 8),
+      (4113, 205 # 8),
+      (4114, 239 # 8),
+      (4115, 18 # 8),
+      (4116, 52 # 8),
+      (4117, 86 # 8),
+      (4118, 120 # 8),
+      (4119, 154 # 8),
+    ]
+
+pub exec_fp_single_lit_pair_check :
+    let cpu = record CpuModel.CpuModel-baseline { chipResult = λ _. 3735928559 # 64 } in
+    let r0 =
+      Regs.initRegs
+        (record Regs.zeroUserRegs { pc = 4096 # 64; sp = 8192 # 64 })
+        SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set r0.user.gpr RegFile.x1 (8192 # 64))
+              RegFile.x2
+              (8192 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set r0.user.vec RegFile.v0
+                (340282366920938463463374607431768211455 # 128))
+              RegFile.v1
+              (1311768467463790320 # 128);
+      };
+      views = record Regs.zeroViews {
+        sp = 4;
+        gpr = RegFile.GprMap-set (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 7) RegFile.x2 9;
+        vec =
+            RegFile.VecMap-set (RegFile.VecMap-set Regs.zeroViews.vec RegFile.v0 15) RegFile.v1 12;
+      };
+    } in
+    let rNext = record rSeed { user = record rSeed.user { pc = 4100 # 64 } } in
+    -- 1) `ldr b0, [x1, #5]` (1027609632): loads byte 6 (0x06), zeroes upper 120 bits of v0, replaces vec view 15 -> 20
+    let rLdrB = runFp cpu (mkFpDriverCfg (1027609632 # 32) fp_mem_buf) rSeed in
+    -- 2) `ldr d0, [x1], #8` (4232086560): loads 8 bytes 0x0807060504030201 = 578437695752307201, zeroes upper 64 bits, x1 := 8200 view 7
+    let rLdrDPost = runFp cpu (mkFpDriverCfg (4232086560 # 32) fp_mem_buf) rSeed in
+    -- 3) `ldr q0, [x1, #16]!` (1019284512) with tearSimd=true & loadsReorder=true: 2 x 8B loads in reverse, x1 := 8208 view 7
+    let cfgTearQ = record (mkFpDriverCfg (1019284512 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
+    } in
+    let rLdrQPreTear = runFp cpu cfgTearQ rSeed in
+    -- 4) `ldr s0, .+16` (469762176): loads 0x12EFCDAB = 317705643 from 4112, zeroes upper 96 bits
+    let rLitS = runFp cpu (mkFpDriverCfg (469762176 # 32) fp_mem_buf) rSeed in
+    -- 5) `ldp q0, q1, [x2], #32` (2898330688):
+    --    a) tearSimd=false, tearPair=true, loadsReorder=true: 2 x 16B loads (v1=20, v0=21), x2 := 8224
+    let cfgLdpQReord = record (mkFpDriverCfg (2898330688 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearPair ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
+    } in
+    let rLdpQReord = runFp cpu cfgLdpQReord rSeed in
+    --    b) tearSimd=true, loadsReorder=false: 4 x 8B loads forward (v0=21, v1=23), x2 := 8224
+    let cfgLdpQTearFwd = record (mkFpDriverCfg (2898330688 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.tearSimd ↦ true | _ ↦ false ];
+    } in
+    let rLdpQTearFwd = runFp cpu cfgLdpQTearFwd rSeed in
+    --    c) tearSimd=true, loadsReorder=true: 4 x 8B loads reverse (v1=21, v0=23), x2 := 8224
+    let cfgLdpQTearRev = record (mkFpDriverCfg (2898330688 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
+    } in
+    let rLdpQTearRev = runFp cpu cfgLdpQTearRev rSeed in
+    --    d) `stp q0, q1, [x2, #32]` (2902524992) with tearSimd=true & storesReorder=true: 4 x 8B stores reverse
+    let cfgStpQTearRev = record (mkFpDriverCfg (2902524992 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.storesReorder ↦ true | _ ↦ false ];
+    } in
+    let rStpQTearRev = runFp cpu cfgStpQTearRev rSeed in
+    --    e) `stp q0, q1, [x2, #32]` (2902524992) with tearSimd=false & tearPair=true: 2 x 16B stores forward
+    let cfgStpQPair = record (mkFpDriverCfg (2902524992 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.tearPair ↦ true | _ ↦ false ];
+    } in
+    let rStpQPair = runFp cpu cfgStpQPair rSeed in
+    -- 6) `ldnp d0, d1, [x2, #16]` (1816200256) with nonTemporalDropsAddr=true -> addrView=0
+    let cfgLdnpDrop = record (mkFpDriverCfg (1816200256 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.nonTemporalDropsAddr ↦ true | _ ↦ false ];
+    } in
+    let rLdnpDrop = runFp cpu cfgLdnpDrop rSeed in
+    -- 7) `ldp q1, q1, [x2]` (2906653761): CONSTRAINED UNPREDICTABLE overlap
+    --    a) constrainedUnpredictableUndefined = true -> unknown
+    let cfgOvUndef = record (mkFpDriverCfg (2906653761 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+    } in
+    let rOvUndef = runFp cpu cfgOvUndef rSeed in
+    --    b) deterministic ChipResult.overlapSimdStruct (0xDEADBEEF = 3735928559)
+    let rOvDet = runFp cpu (mkFpDriverCfg (2906653761 # 32) fp_mem_buf) rSeed in
+    --    c) Choice.free (overlapSimdStruct w) -> Req.any 128 (0xCAFE = 51966)
+    let cfgOvFree = record (mkFpDriverCfg (2906653761 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.free _ ↦ true | _ ↦ false ];
+      anyVal = 51966;
+    } in
+    let rOvFree = runFp cpu cfgOvFree rSeed in
+    -- 8) CPACR_EL1.FPEN = 0 -> Exception.fpAccessTrap word
+    let rFpenOff = record rSeed { sys = record rSeed.sys { cpacr_el1 = 0 # 64 } } in
+    let rTrap = runFp cpu (mkFpDriverCfg (1027609632 # 32) fp_mem_buf) rFpenOff in
+    -- 9) Big-endian SCTLR_EL1.E0E = 1 (bit 24 set: 67420176 + 16777216 = 84197392) on `ldr s0, .+16`:
+    --    bytes [0xAB, 0xCD, 0xEF, 0x12] -> big-endian 0xABCDEF12 = 2882400018
+    let rBigEnd = record rSeed { sys = record rSeed.sys { sctlr_el1 = 84197392 # 64 } } in
+    let rLitSBe = runFp cpu (mkFpDriverCfg (469762176 # 32) fp_mem_buf) rBigEnd in
+    -- 10) Strict alignment fault (SCTLR_EL1.A = 1) on unaligned `ldr d0, [x1]` (4248829984)
+    let rStrictMis = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (8194 # 64) };
+      sys = record rSeed.sys { sctlr_el1 = 67420178 # 64 };
+    } in
+    let rAlignFault = runFp cpu (mkFpDriverCfg (4248829984 # 32) fp_mem_buf) rStrictMis in
+    -- 11) `ldr d0, [x1, x2, lsl #3]` (4234311712) with x2=1 -> ea=8200, addrView = max(7, 9) = 9
+    let rRegSeed = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x2 (1 # 64) };
+    } in
+    let rRegOff = runFp cpu (mkFpDriverCfg (4234311712 # 32) fp_mem_buf) rRegSeed in
+    -- 12) `str q0, [x1, #16]!` (1015090208) with tearSimd=true & storesReorder=true: stores v0 at 8208 in 2 x 8B reverse chunks, x1 := 8208
+    let cfgStrQ = record (mkFpDriverCfg (1015090208 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.storesReorder ↦ true | _ ↦ false ];
+    } in
+    let rStrQ = runFp cpu cfgStrQ rSeed in
+    -- 13) `stnp q0, q1, [x2, #32]` (2885747776): emits plain Req.store at 8224 (no nonTemporalDropsAddr)
+    let rStnpQ = runFp cpu (mkFpDriverCfg (2885747776 # 32) fp_mem_buf) rSeed in
+    let qLo = 21345817372864405881847059188222722561 # 128 in
+    let qHi = 42696867846335054569745073772176806417 # 128 in
+    (rLdrB.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user { vec = RegFile.VecMap-set rNext.user.vec RegFile.v0 (6 # 128) };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 20 };
+    }))
+    × (rLdrDPost.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8200 # 64);
+        vec = RegFile.VecMap-set rNext.user.vec RegFile.v0 (578437695752307201 # 128);
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 20 };
+    }))
+    × (rLdrQPreTear.0 ≡ [ ProofsMem.evTrans (8208 # 64) 16 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.loadsReorder true,
+        ProofsMem.evLoad (Addr.contiguous 8216 8) 7, ProofsMem.evLoad (Addr.contiguous 8208 8) 7 ])
+    × (rLdrQPreTear.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8208 # 64);
+        vec = RegFile.VecMap-set rNext.user.vec RegFile.v0 qHi;
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 21 };
+    }))
+    × (rLitS.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        vec = RegFile.VecMap-set rNext.user.vec RegFile.v0 (317705643 # 128);
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 20 };
+    }))
+    × (rLdpQReord.0 ≡ [ ProofsMem.evTrans (8192 # 64) 32 false,
+        ProofsMem.evChoice Choice.tearSimd false, ProofsMem.evChoice Choice.tearPair true,
+        ProofsMem.evChoice Choice.loadsReorder true, ProofsMem.evLoad (Addr.contiguous 8208 16) 9,
+        ProofsMem.evLoad (Addr.contiguous 8192 16) 9 ])
+    × (rLdpQReord.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x2 (8224 # 64);
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.user.vec RegFile.v0 qLo) RegFile.v1 qHi;
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 21) RegFile.v1 20;
+      };
+    }))
+    × (rLdpQTearFwd.0 ≡ [ ProofsMem.evTrans (8192 # 64) 32 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.loadsReorder false,
+        ProofsMem.evLoad (Addr.contiguous 8192 8) 9, ProofsMem.evLoad (Addr.contiguous 8200 8) 9,
+        ProofsMem.evLoad (Addr.contiguous 8208 8) 9, ProofsMem.evLoad (Addr.contiguous 8216 8) 9 ])
+    × (rLdpQTearFwd.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x2 (8224 # 64);
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.user.vec RegFile.v0 qLo) RegFile.v1 qHi;
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 21) RegFile.v1 23;
+      };
+    }))
+    × (rLdpQTearRev.0 ≡ [ ProofsMem.evTrans (8192 # 64) 32 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.loadsReorder true,
+        ProofsMem.evLoad (Addr.contiguous 8216 8) 9, ProofsMem.evLoad (Addr.contiguous 8208 8) 9,
+        ProofsMem.evLoad (Addr.contiguous 8200 8) 9, ProofsMem.evLoad (Addr.contiguous 8192 8) 9 ])
+    × (rLdpQTearRev.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x2 (8224 # 64);
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.user.vec RegFile.v0 qLo) RegFile.v1 qHi;
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 23) RegFile.v1 21;
+      };
+    }))
+    × (rStpQTearRev.0 ≡ [ ProofsMem.evTrans (8224 # 64) 32 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.storesReorder true,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8248 8) 0) 9 12,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8240 8) 1311768467463790320) 9 12,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8232 8) 18446744073709551615) 9 15,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8224 8) 18446744073709551615) 9 15 ])
+    × (readU128 rStpQTearRev.1 8224 ≡ 340282366920938463463374607431768211455 # 128)
+    × (readU128 rStpQTearRev.1 8240 ≡ 1311768467463790320 # 128)
+    × (rStpQPair.0 ≡ [ ProofsMem.evTrans (8224 # 64) 32 false,
+        ProofsMem.evChoice Choice.tearSimd false, ProofsMem.evChoice Choice.tearPair true,
+        ProofsMem.evChoice Choice.storesReorder false,
+        ProofsMem.evStore
+          (Addr.placeAux (Addr.contiguous 8224 16) 340282366920938463463374607431768211455)
+          9 15,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8240 16) 1311768467463790320) 9 12 ])
+    × (rLdnpDrop.0 ≡ [ ProofsMem.evTrans (8208 # 64) 16 false,
+        ProofsMem.evChoice Choice.nonTemporalDropsAddr true,
+        ProofsMem.evChoice Choice.tearPair false, ProofsMem.evLoad (Addr.contiguous 8208 16) 0 ])
+    × (rOvUndef.2 ≡ ProofsIsa.outExit (Req.raise (Exc.unknown (2906653761 # 32))))
+    × (rOvDet.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        vec = RegFile.VecMap-set rNext.user.vec RegFile.v1 (3735928559 # 128);
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v1 20 };
+    }))
+    × (rOvFree.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user { vec = RegFile.VecMap-set rNext.user.vec RegFile.v1 (51966 # 128) };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v1 20 };
+    }))
+    × (rTrap.2 ≡ ProofsIsa.outExit (Req.raise (Exc.fpAccessTrap (1027609632 # 32))))
+    × (rLitSBe.2 ≡ ProofsIsa.outDone (record rBigEnd {
+      user = record rBigEnd.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rBigEnd.user.vec RegFile.v0 (2882400018 # 128);
+      };
+      views = record rBigEnd.views { vec = RegFile.VecMap-set rBigEnd.views.vec RegFile.v0 20 };
+    }))
+    × (rAlignFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8194 # 64) Trans.alignment false)))
+    × (rRegOff.0 ≡ [ ProofsMem.evTrans (8200 # 64) 8 false,
+          ProofsMem.evLoad (Addr.contiguous 8200 8) 9 ])
+    × (readU128 rStrQ.1 8208 ≡ 340282366920938463463374607431768211455 # 128)
+    × (rStrQ.0 ≡ [ ProofsMem.evTrans (8208 # 64) 16 false, ProofsMem.evChoice Choice.tearSimd true,
+        ProofsMem.evChoice Choice.storesReorder true,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8216 8) 18446744073709551615) 7 15,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8208 8) 18446744073709551615) 7 15 ])
+    × (readU128 rStnpQ.1 8224 ≡ 340282366920938463463374607431768211455 # 128)
+    × (readU128 rStnpQ.1 8240 ≡ 1311768467463790320 # 128)
+unfolding fpsimd driveFpCycle runFp mkFpDriverCfg fp_mem_buf readU128
+exec_fp_single_lit_pair_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 3: AdvSIMD structure load/store (`asisdlse`, `asisdlsep`, `asisdlso`, `asisdlsop`),
+-- `Choice.tearSimd`, partial-lane `updateVecLane` max-join vs full-write view replacement
+-- =============================================================================
+
+pub exec_advsimd_struct_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 =
+      Regs.initRegs
+        (record Regs.zeroUserRegs { pc = 4096 # 64; sp = 8192 # 64 })
+        SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user {
+        gpr =
+            RegFile.GprMap-set
+              (RegFile.GprMap-set r0.user.gpr RegFile.x1 (8192 # 64))
+              RegFile.x2
+              (24 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set
+                (RegFile.VecMap-set r0.user.vec RegFile.v0
+                  (340282366920938463463374607431768211455 # 128))
+                RegFile.v1
+                (1311768467463790320 # 128))
+              RegFile.v31
+              (240 # 128);
+      };
+      views = record Regs.zeroViews {
+        sp = 4;
+        gpr = RegFile.GprMap-set (RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 7) RegFile.x2 11;
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set
+                (RegFile.VecMap-set Regs.zeroViews.vec RegFile.v0 25)
+                RegFile.v1 12)
+              RegFile.v31 6;
+      };
+    } in
+    let rNext = record rSeed { user = record rSeed.user { pc = 4100 # 64 } } in
+    -- 1) `ld2 {v0.4s, v1.4s}, [x1], #32` (1289717792): de-interleaves 8 words into v0, v1,
+    --    REPLACES RegViews.vec (v0: 25 -> 20, v1: 12 -> 20), x1 := 8224 view 7.
+    let rLd2Strict = runFp cpu (mkFpDriverCfg (1289717792 # 32) fp_mem_buf) rSeed in
+    -- 2) `ld2 {v0.4s, v1.4s}, [x1], x2` (1287817248) with tearSimd=true & loadsReorder=false:
+    --    8 x 4B SCA loads (views 20..27 -> v0 gets max(20,22,24,26)=26, v1 gets max(21,23,25,27)=27),
+    --    x1 := 8192 + 24 = 8216 with view max(7, 11) = 11!
+    let cfgTearSimd = record (mkFpDriverCfg (1287817248 # 32) fp_mem_buf) {
+      choiceAnswer = λ c. elim c [ Choice.tearSimd ↦ true | _ ↦ false ];
+    } in
+    let rLd2Tear = runFp cpu cfgTearSimd rSeed in
+    -- 3) `ld1 {v0.8b, v1.8b}, [x1]` (205561888): Q=0 zeroes upper 64 bits and replaces views 25->20, 12->20
+    let rLd1x2 = runFp cpu (mkFpDriverCfg (205561888 # 32) fp_mem_buf) rSeed in
+    -- 4) `ld1 {v0.b}[5], [x1], #1` (232723488): single-lane update preserves other 15 bytes AND
+    --    joins max(25, 20) = 25 into RegViews.vec[v0] (does NOT drop prior view 25)!
+    let rLd1B5Post = runFp cpu (mkFpDriverCfg (232723488 # 32) fp_mem_buf) rSeed in
+    -- 5) `ld2 {v0.h, v1.h}[3], [x1], x2` (232937504) with tearSimd=true & loadsReorder=true:
+    --    loads v1's halfword first (view 20 -> max(12, 20) = 20) and v0's halfword second (view 21 -> max(25, 21) = 25),
+    --    x1 := 8216 with view max(7, 11) = 11!
+    let cfgLd2SnglReord = record (mkFpDriverCfg (232937504 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
+    } in
+    let rLd2H3Reord = runFp cpu cfgLd2SnglReord rSeed in
+    -- 6) `ld2r {v0.4h, v1.4h}, [x1]` (224445472): replicates 2 halfwords across 64b (zeroing upper 64b),
+    --    REPLACES views (v0: 25 -> 20, v1: 12 -> 20)!
+    let rLd2r = runFp cpu (mkFpDriverCfg (224445472 # 32) fp_mem_buf) rSeed in
+    -- 7) `ld1r {v0.4s}, [x1], #4` (1306511392): replicates 32b across 128b, replaces view 25->20, x1 := 8196
+    let rLd1rPost = runFp cpu (mkFpDriverCfg (1306511392 # 32) fp_mem_buf) rSeed in
+    -- 8) Big-endian `ld2r {v0.4h, v1.4h}, [x1]` (SCTLR_EL1.E0E = 1) byte-swaps each 2-byte element!
+    let rBigEnd = record rSeed { sys = record rSeed.sys { sctlr_el1 = 84197392 # 64 } } in
+    let rLd2rBe = runFp cpu (mkFpDriverCfg (224445472 # 32) fp_mem_buf) rBigEnd in
+    -- 9) `st2 {v0.2s, v1.2s}, [x1]` (201361440): interleaves low 2 words of v0 and v1 into memory
+    --    with tearSimd=true & storesReorder=true (4 x 4B stores in reverse, carrying per-reg dataViews 12 and 25!)
+    let cfgSt2Reord = record (mkFpDriverCfg (201361440 # 32) fp_mem_buf) {
+      choiceAnswer =
+          λ c. elim c [ Choice.tearSimd ↦ true | Choice.storesReorder ↦ true | _ ↦ false ];
+    } in
+    let rSt2Reord = runFp cpu cfgSt2Reord rSeed in
+    -- 10) `st4 {v31.d, v0.d, v1.d, v2.d}[0], [x1]` (220243007): tests v31->v0 wrap-around store!
+    let rSt4Wrap = runFp cpu (mkFpDriverCfg (220243007 # 32) fp_mem_buf) rSeed in
+    -- 11) Element-size alignment: `ld1 {v0.16b}, [x1]` (ebytes=1) at odd x1=8193 SUCCEEDS even with SCTLR_EL1.A=1,
+    --     whereas `ld2r {v0.4h, v1.4h}, [x1]` (ebytes=2) at odd x1=8193 FAULTS!
+    let rOddStrict = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (8193 # 64) };
+      sys = record rSeed.sys { sctlr_el1 = 67420178 # 64 };
+    } in
+    let rLd1BOdd = runFp cpu (mkFpDriverCfg (1279291424 # 32) fp_mem_buf) rOddStrict in
+    let rLd2rHOdd = runFp cpu (mkFpDriverCfg (224445472 # 32) fp_mem_buf) rOddStrict in
+    -- 12) CPACR_EL1.FPEN = 0 traps AdvSIMD structure load
+    let rFpenOff = record rSeed { sys = record rSeed.sys { cpacr_el1 = 0 # 64 } } in
+    let rSimdTrap = runFp cpu (mkFpDriverCfg (1279291424 # 32) fp_mem_buf) rFpenOff in
+    -- 13) SP alignment fault (SCTLR_EL1.SA0 = 1, sp = 8196) on `ld4 {v0.16b-v3.16b}, [sp], #64` (1289683936)
+    let rSpMis = record rSeed { user = record rSeed.user { sp = 8196 # 64 } } in
+    let rSpFault = runFp cpu (mkFpDriverCfg (1289683936 # 32) fp_mem_buf) rSpMis in
+    -- 14) Device memory unaligned fault on `ld2r {v0.4h, v1.4h}, [x1]` at odd x1=8193 (even with SCTLR_EL1.A = 0)
+    let rOddNorm = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x1 (8193 # 64) };
+    } in
+    let cfgDev = record (mkFpDriverCfg (224445472 # 32) fp_mem_buf) { attr = Trans.device } in
+    let rDevFault = runFp cpu cfgDev rOddNorm in
+    (rLd2Strict.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8224 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rNext.user.vec RegFile.v0
+                (37359105226724597691375102178399289857 # 128))
+              RegFile.v1
+              (42696867845092259863349605824387810821 # 128);
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 20) RegFile.v1 20;
+      };
+    }))
+    × (rLd2Tear.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8216 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rNext.user.vec RegFile.v0
+                (37359105226724597691375102178399289857 # 128))
+              RegFile.v1
+              (42696867845092259863349605824387810821 # 128);
+      };
+      views = record rNext.views {
+        gpr = RegFile.GprMap-set rNext.views.gpr RegFile.x1 11;
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 26) RegFile.v1 27;
+      };
+    }))
+    × (rLd1x2.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rNext.user.vec RegFile.v0 (578437695752307201 # 128))
+              RegFile.v1
+              (1157159078456920585 # 128);
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 20) RegFile.v1 20;
+      };
+    }))
+    × (rLd1B5Post.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8193 # 64);
+        vec =
+            RegFile.VecMap-set rNext.user.vec RegFile.v0
+              (340282366920938463463374328155814756351 # 128);
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 25 };
+    }))
+    × (rLd2H3Reord.0 ≡ [ ProofsMem.evTrans (8192 # 64) 4 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.loadsReorder true,
+        ProofsMem.evLoad [ 8194, 8195 ] 7, ProofsMem.evLoad [ 8192, 8193 ] 7 ])
+    × (rLd2H3Reord.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8216 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rNext.user.vec RegFile.v0
+                (340282366920938463445072541496087937023 # 128))
+              RegFile.v1
+              (289169877073977072 # 128);
+      };
+      views = record rNext.views {
+        gpr = RegFile.GprMap-set rNext.views.gpr RegFile.x1 11;
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 25) RegFile.v1 20;
+      };
+    }))
+    × (rLd2r.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rNext.user.vec RegFile.v0 (144398866404409857 # 128))
+              RegFile.v1
+              (289079212080563203 # 128);
+      };
+      views = record rNext.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rNext.views.vec RegFile.v0 20) RegFile.v1 20;
+      };
+    }))
+    × (rLd1rPost.2 ≡ ProofsIsa.outDone (record rNext {
+      user = record rNext.user {
+        gpr = RegFile.GprMap-set rNext.user.gpr RegFile.x1 (8196 # 64);
+        vec =
+            RegFile.VecMap-set rNext.user.vec RegFile.v0
+              (5332529519004214072319016198046155265 # 128);
+      };
+      views = record rNext.views { vec = RegFile.VecMap-set rNext.views.vec RegFile.v0 20 };
+    }))
+    × (rLd2rBe.2 ≡ ProofsIsa.outDone (record rBigEnd {
+      user = record rBigEnd.user {
+        pc = 4100 # 64;
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set rBigEnd.user.vec RegFile.v0 (72621652109820162 # 128))
+              RegFile.v1
+              (217301997785973508 # 128);
+      };
+      views = record rBigEnd.views {
+        vec = RegFile.VecMap-set (RegFile.VecMap-set rBigEnd.views.vec RegFile.v0 20) RegFile.v1 20;
+      };
+    }))
+    × (rSt2Reord.0 ≡ [ ProofsMem.evTrans (8192 # 64) 16 false,
+        ProofsMem.evChoice Choice.tearSimd true, ProofsMem.evChoice Choice.storesReorder true,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8204 4) 305419896) 7 12,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8200 4) 4294967295) 7 25,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8196 4) 2596069104) 7 12,
+        ProofsMem.evStore (Addr.placeAux (Addr.contiguous 8192 4) 4294967295) 7 25 ])
+    × (readU64 rSt4Wrap.1 8192 ≡ 240 # 64)
+    × (readU64 rSt4Wrap.1 8200 ≡ 18446744073709551615 # 64)
+    × (readU64 rSt4Wrap.1 8208 ≡ 1311768467463790320 # 64)
+    × (readU64 rSt4Wrap.1 8216 ≡ 0 # 64)
+    × (rLd1BOdd.0 ≡ [ ProofsMem.evTrans (8193 # 64) 16 false,
+        ProofsMem.evChoice Choice.tearSimd false, ProofsMem.evLoad (Addr.contiguous 8193 16) 7 ])
+    × (rLd2rHOdd.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8193 # 64) Trans.alignment false)))
+    × (rSimdTrap.2 ≡ ProofsIsa.outExit (Req.raise (Exc.fpAccessTrap (1279291424 # 32))))
+    × (rSpFault.2 ≡ ProofsIsa.outExit (Req.raise (Exc.spAlignment (8196 # 64))))
+    × (rDevFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8193 # 64) Trans.alignment false)))
+unfolding fpsimd driveFpCycle runFp mkFpDriverCfg fp_mem_buf readU64
+exec_advsimd_struct_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl)

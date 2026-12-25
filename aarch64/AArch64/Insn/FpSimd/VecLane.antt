@@ -1,0 +1,555 @@
+-- ARMv8.2-A EL0 view-propagating execution semantics for the 8 AdvSIMD vector widening/narrowing,
+-- indexed-element, shift-by-immediate, modified-immediate, copy/insert, permute, extract, and
+-- table-lookup Encoding Classes:
+-- `asimddiff`, `asimdelem`, `asimdshf`, `asimdimm`, `asimdins`, `asimdperm`, `asimdext`, `asimdtbl`
+-- (ADR-0001-010).
+
+from AArch64.Arith.Convert use fcvtzsFixed, fcvtzuFixed, scvtfFixed, ucvtfFixed
+from AArch64.Arith.Estimate use fmulx
+from AArch64.Arith.FloatArith use fmadd, fmsub, fmul
+from AArch64.Arith.FloatLane use advSimdExpandImm, advSimdExpandImm128, rep16x4, vfpExpandImm
+from AArch64.Arith.Ieee use FloatBits, FloatFormat, FloatResult, double, formatWidth, half, single
+from AArch64.Arith.Lanes use
+    dupLane, getLane, mapLanes, mapLanesCast, mapLanesSat, mapList, unpackFpLanes, unpackLanes,
+    zip3LanesFpList, zipLanes, zipLanesFpList
+from AArch64.Arith.Packed use
+    vecAdd, vecAddhn, vecBic, vecMla, vecMls, vecMul, vecNot, vecOrr, vecPmull8, vecRaddhn,
+    vecRshrn, vecRsubhn, vecSabdl, vecSaddl, vecShrn, vecSmull, vecSqdmlal, vecSqdmlsl, vecSqdmulh,
+    vecSqdmull, vecSqrdmlah, vecSqrdmlsh, vecSqrdmulh, vecSqrshrn, vecSqrshrun, vecSqshluImm,
+    vecSqshrn, vecSqshrun, vecSrshrImm, vecSshrImm, vecSsubl, vecSub, vecSubhn, vecUabdl, vecUaddl,
+    vecUmull, vecUqrshrn, vecUqshrn, vecUrshrImm, vecUshrImm, vecUsubl
+from AArch64.Arith.Scalar use mulPow2Int, signedSatQ, unsignedSatQ
+from AArch64.Arith.Shuffle use
+    vecDupElem, vecExt, vecInsElem, vecInsGeneral, vecTbl, vecTbx, vecTrn1, vecTrn2, vecUzp1,
+    vecUzp2, vecZip1, vecZip2
+from AArch64.Base.Bits use
+    Bits, allOnes, bitNot, ofNat, sext, slice, toInt, zext, ◌&&&◌, ◌<<<◌, ◌>>>◌, ◌|||◌
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.FpSimd.FloatEnv use
+    accumulateQc, withFpEnabled, withFpEnv, writeVec64WithQc, writeVecWithQc
+from AArch64.Insn.FpSimd.VecArith use
+    commitVecFpFmt, readVecHi64, readVecLo64, vecElemWidth, writeVecPart64
+from AArch64.Insn.Sem use
+    SVal, Sem, pureVal, readVec, readXZr, ret, sval, updateVecLane, writeVec, writeVecScalar,
+    writeWZr, writeXZr, ◌>>=◌, ◌>>◌
+from AArch64.State.FpControl use Fpcr
+from AArch64.State.RegFile use VReg, VReg-ofBits5, VReg-toNat, View, joinView, zeroView
+from AArch64.Syntax.Instr use
+    VecLane, vecDiff, vecElem, vecExt as instrVecExt, vecImm, vecIns, vecPerm, vecShf,
+    vecTbl as instrVecTbl
+from Prim.Native.Nat use
+    bit_and, bit_or, shift_left, shift_right, suc, zero as natZero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from native.Int use of_nat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- Read `Vpart{64}(v, part)`: `false` reads `[63:0]`, `true` reads `[127:64]`.
+unfoldable pub readVecPart64 : Bool → VReg → Sem (SVal (Bits 64))
+readVecPart64 false v = readVecLo64 v
+readVecPart64 true v = readVecHi64 v
+
+-- =============================================================================
+-- Class 1: `asimddiff` (26 widening/narrowing/long/PMULL8 instructions)
+-- =============================================================================
+
+unfoldable pub execVecDiff :
+    Bits 32 → Bool → Bool → Bits 2 → VReg → Bits 4 → VReg → VReg → Sem (Unit {0})
+execVecDiff word q u size rm opc rn rd =
+    let esize = vecElemWidth size in
+    let dstW = 2 * esize in
+    let op = opc.val in
+    withFpEnabled word (
+      -- Wide ops (`SADDW`/`SSUBW`/`UADDW`/`USUBW`: `op ∈ {1, 3}`)
+      cond (nat_eqb op 1 || nat_eqb op 3)
+        (readVec rn >>= λ vn. readVecPart64 q rm >>= λ vm64.
+          let depView = joinView vn.1 vm64.1 in
+          let widened = mapLanesCast 64 128 esize dstW (cond u (zext dstW) (sext dstW)) vm64.0 in
+          let res =
+            cond (nat_eqb op 1) (vecAdd 128 dstW vn.0 widened) (vecSub 128 dstW vn.0 widened) in
+          writeVec rd (sval res depView))
+        -- Narrow ops (`ADDHN`/`RADDHN`/`SUBHN`/`RSUBHN`: `op ∈ {4, 6}`)
+        (cond (nat_eqb op 4 || nat_eqb op 6)
+          (readVec rn >>= λ vn. readVec rm >>= λ vm.
+            let depView = joinView vn.1 vm.1 in
+            let res =
+              cond (nat_eqb op 4)
+                (cond u (vecRaddhn dstW esize vn.0 vm.0) (vecAddhn dstW esize vn.0 vm.0))
+                (cond u (vecRsubhn dstW esize vn.0 vm.0) (vecSubhn dstW esize vn.0 vm.0)) in
+            writeVecPart64 q rd res depView)
+          -- Accumulating long ops (`SABAL`/`UABAL`, `SMLAL`/`UMLAL`, `SQDMLAL`, `SMLSL`/`UMLSL`, `SQDMLSL`)
+          (cond (nat_eqb op 5 || nat_eqb op 8 || nat_eqb op 9 || nat_eqb op 10 || nat_eqb op 11)
+            (readVec rd >>= λ vd. readVecPart64 q rn >>= λ vn64. readVecPart64 q rm >>= λ vm64.
+              let depView = joinView (joinView vd.1 vn64.1) vm64.1 in
+              cond (nat_eqb op 9)
+                (writeVecWithQc rd (vecSqdmlal esize dstW vd.0 vn64.0 vm64.0) depView)
+                (cond (nat_eqb op 11)
+                  (writeVecWithQc rd (vecSqdmlsl esize dstW vd.0 vn64.0 vm64.0) depView)
+                  let res =
+                      cond (nat_eqb op 5)
+                        (vecAdd 128 dstW vd.0 (
+                          cond u (vecUabdl esize dstW vn64.0 vm64.0)
+                            (vecSabdl esize dstW vn64.0 vm64.0)))
+                        let prod =
+                            cond u (vecUmull esize dstW vn64.0 vm64.0)
+                              (vecSmull esize dstW vn64.0 vm64.0) in
+                          cond (nat_eqb op 8) (vecAdd 128 dstW vd.0 prod)
+                            (vecSub 128 dstW vd.0 prod) in
+                    writeVec rd (sval res depView)))
+            -- Non-accumulating long ops (`SADDL`/`UADDL`, `SSUBL`/`USUBL`, `SABDL`/`UABDL`, `SMULL`/`UMULL`, `SQDMULL`, `PMULL8`)
+            (readVecPart64 q rn >>= λ vn64. readVecPart64 q rm >>= λ vm64.
+              let depView = joinView vn64.1 vm64.1 in
+              cond (nat_eqb op 13) (writeVecWithQc rd (vecSqdmull esize dstW vn64.0 vm64.0) depView)
+                let res =
+                    cond (nat_eqb op 0)
+                      (cond u (vecUaddl esize dstW vn64.0 vm64.0)
+                        (vecSaddl esize dstW vn64.0 vm64.0))
+                      (cond (nat_eqb op 2)
+                        (cond u (vecUsubl esize dstW vn64.0 vm64.0)
+                          (vecSsubl esize dstW vn64.0 vm64.0))
+                        (cond (nat_eqb op 7)
+                          (cond u (vecUabdl esize dstW vn64.0 vm64.0)
+                            (vecSabdl esize dstW vn64.0 vm64.0))
+                          (cond (nat_eqb op 12)
+                            (cond u (vecUmull esize dstW vn64.0 vm64.0)
+                              (vecSmull esize dstW vn64.0 vm64.0))
+                            (vecPmull8 vn64.0 vm64.0)))) in
+                  writeVec rd (sval res depView)))))
+
+-- =============================================================================
+-- Class 2: `asimdelem` (24 indexed-element integer, FEAT_RDM, FP32/64, and FEAT_FP16 ops)
+-- =============================================================================
+
+unfoldable pub evalVecElemFpLanes : (totalW : ℕ) (fmt : FloatFormat)
+    → Fpcr
+    → Bool
+    → ℕ
+    → Bits totalW
+    → Bits totalW
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+evalVecElemFpLanes totalW fmt fpcr false op vd vn vmDup =
+    cond (nat_eqb op 1) (zip3LanesFpList totalW fmt (fmadd fmt fpcr) vd vn vmDup) (
+      cond (nat_eqb op 5) (zip3LanesFpList totalW fmt (fmsub fmt fpcr) vd vn vmDup)
+        (zipLanesFpList totalW fmt (fmul fmt fpcr) vn vmDup))
+evalVecElemFpLanes totalW fmt fpcr true _ _ vn vmDup =
+    zipLanesFpList totalW fmt (fmulx fmt fpcr) vn vmDup
+
+unfoldable pub execVecElemFp :
+    CpuModel → Bits 32 → Bool → FloatFormat → Bool → ℕ → VReg → ℕ → VReg → VReg → Sem (Unit {0})
+execVecElemFp cpu word false fmt u op rm idx rn rd =
+    let isAcc = not u && (nat_eqb op 1 || nat_eqb op 5) in
+    let ew = formatWidth fmt in
+    withFpEnv cpu word λ fpcrSv. readVecLo64 rn >>= λ vn. readVec rm >>= λ vm.
+    readVecLo64 rd >>= λ vd.
+    let baseView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let depView = cond isAcc (joinView baseView vd.1) baseView in
+    let vmDup = dupLane 64 ew (getLane ew vm.0 idx) in
+    let lanes = evalVecElemFpLanes 64 fmt fpcrSv.0 u op vd.0 vn.0 vmDup in
+    commitVecFpFmt 64 fmt cpu fpcrSv.0 vd.0 vd.1 lanes depView λ r vw. writeVecScalar rd (sval r vw)
+execVecElemFp cpu word true fmt u op rm idx rn rd =
+    let isAcc = not u && (nat_eqb op 1 || nat_eqb op 5) in
+    let ew = formatWidth fmt in
+    withFpEnv cpu word λ fpcrSv. readVec rn >>= λ vn. readVec rm >>= λ vm. readVec rd >>= λ vd.
+    let baseView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let depView = cond isAcc (joinView baseView vd.1) baseView in
+    let vmDup = dupLane 128 ew (getLane ew vm.0 idx) in
+    let lanes = evalVecElemFpLanes 128 fmt fpcrSv.0 u op vd.0 vn.0 vmDup in
+    commitVecFpFmt 128 fmt cpu fpcrSv.0 vd.0 vd.1 lanes depView λ r vw. writeVec rd (sval r vw)
+
+unfoldable pub execVecElemIntSame :
+    Bits 32 → Bool → Bool → ℕ → ℕ → VReg → ℕ → VReg → VReg → Sem (Unit {0})
+execVecElemIntSame word false u esize op rm idx rn rd = withFpEnabled word (
+    readVecLo64 rn >>= λ vn. readVec rm >>= λ vm.
+    let vmDup = dupLane 64 esize (getLane esize vm.0 idx) in
+    let baseView = joinView vn.1 vm.1 in
+    cond u
+      (readVecLo64 rd >>= λ vd.
+        let depView = joinView baseView vd.1 in
+        cond (nat_eqb op 0) (writeVecScalar rd (sval (vecMla 64 esize vd.0 vn.0 vmDup) depView)) (
+          cond (nat_eqb op 4) (writeVecScalar rd (sval (vecMls 64 esize vd.0 vn.0 vmDup) depView)) (
+            cond (nat_eqb op 13)
+              (writeVec64WithQc rd (vecSqrdmlah 64 esize vd.0 vn.0 vmDup) depView)
+              (writeVec64WithQc rd (vecSqrdmlsh 64 esize vd.0 vn.0 vmDup) depView))))
+      (cond (nat_eqb op 8) (writeVecScalar rd (sval (vecMul 64 esize vn.0 vmDup) baseView)) (
+        cond (nat_eqb op 12) (writeVec64WithQc rd (vecSqdmulh 64 esize vn.0 vmDup) baseView)
+          (writeVec64WithQc rd (vecSqrdmulh 64 esize vn.0 vmDup) baseView))))
+execVecElemIntSame word true u esize op rm idx rn rd = withFpEnabled word (
+    readVec rn >>= λ vn. readVec rm >>= λ vm.
+    let vmDup = dupLane 128 esize (getLane esize vm.0 idx) in
+    let baseView = joinView vn.1 vm.1 in
+    cond u
+      (readVec rd >>= λ vd.
+        let depView = joinView baseView vd.1 in
+        cond (nat_eqb op 0) (writeVec rd (sval (vecMla 128 esize vd.0 vn.0 vmDup) depView)) (
+          cond (nat_eqb op 4) (writeVec rd (sval (vecMls 128 esize vd.0 vn.0 vmDup) depView)) (
+            cond (nat_eqb op 13) (writeVecWithQc rd (vecSqrdmlah 128 esize vd.0 vn.0 vmDup) depView)
+              (writeVecWithQc rd (vecSqrdmlsh 128 esize vd.0 vn.0 vmDup) depView))))
+      (cond (nat_eqb op 8) (writeVec rd (sval (vecMul 128 esize vn.0 vmDup) baseView)) (
+        cond (nat_eqb op 12) (writeVecWithQc rd (vecSqdmulh 128 esize vn.0 vmDup) baseView)
+          (writeVecWithQc rd (vecSqrdmulh 128 esize vn.0 vmDup) baseView))))
+
+unfoldable pub execVecElemIntWiden :
+    Bits 32 → Bool → Bool → ℕ → ℕ → VReg → ℕ → VReg → VReg → Sem (Unit {0})
+execVecElemIntWiden word q u esize op rm idx rn rd =
+    let dstW = 2 * esize in
+    withFpEnabled word (
+      readVecPart64 q rn >>= λ vn64. readVec rm >>= λ vm.
+      let vm64 = dupLane 64 esize (getLane esize vm.0 idx) in
+      let baseView = joinView vn64.1 vm.1 in
+      cond (nat_eqb op 10)
+        (let prod = cond u (vecUmull esize dstW vn64.0 vm64) (vecSmull esize dstW vn64.0 vm64) in
+          writeVec rd (sval prod baseView))
+        (cond (nat_eqb op 11) (writeVecWithQc rd (vecSqdmull esize dstW vn64.0 vm64) baseView) (
+          readVec rd >>= λ vd.
+          let depView = joinView baseView vd.1 in
+          cond (nat_eqb op 3) (writeVecWithQc rd (vecSqdmlal esize dstW vd.0 vn64.0 vm64) depView) (
+            cond (nat_eqb op 7) (writeVecWithQc rd (vecSqdmlsl esize dstW vd.0 vn64.0 vm64) depView)
+              let prod =
+                  cond u (vecUmull esize dstW vn64.0 vm64) (vecSmull esize dstW vn64.0 vm64) in
+                let res =
+                  cond (nat_eqb op 2) (vecAdd 128 dstW vd.0 prod) (vecSub 128 dstW vd.0 prod) in
+                writeVec rd (sval res depView)))))
+
+unfoldable pub execVecElem :
+    CpuModel
+    → Bits 32
+    → Bool
+    → Bool
+    → Bits 2
+    → Bool
+    → Bool
+    → Bits 4
+    → Bits 4
+    → Bool
+    → VReg
+    → VReg
+    → Sem (Unit {0})
+execVecElem cpu word q u size l m rm4 opc h rn rd =
+    let sz = size.val in
+    let op = opc.val in
+    let rmCode = cond (nat_ltb sz 2) rm4.val (cond m 16 0 + rm4.val) in
+    let rmReg = VReg-ofBits5 (ofNat 5 rmCode) in
+    let idx =
+      cond (nat_ltb sz 2) (cond h 4 0 + cond l 2 0 + cond m 1 0)
+        (cond (nat_eqb sz 2) (cond h 2 0 + cond l 1 0) (cond h 1 0)) in
+    let isFp = cond u (nat_eqb op 9) (nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9) in
+    cond isFp
+      (let fmt = cond (nat_eqb sz 0) half (cond (nat_eqb sz 2) single double) in
+        execVecElemFp cpu word q fmt u op rmReg idx rn rd)
+      let esize = vecElemWidth size in
+        let isWiden =
+          nat_eqb op 2
+          || nat_eqb op 3
+          || nat_eqb op 6
+          || nat_eqb op 7
+          || nat_eqb op 10
+          || nat_eqb op 11 in
+        cond isWiden (execVecElemIntWiden word q u esize op rmReg idx rn rd)
+          (execVecElemIntSame word q u esize op rmReg idx rn rd)
+
+-- =============================================================================
+-- Class 3: `asimdshf` (28 shift-by-immediate & fixed-point FP/FP16 conversions)
+-- =============================================================================
+
+unfoldable pub mapVecIntFixedToFp : (totalW : ℕ) (fmt : FloatFormat)
+    → ℕ
+    → Fpcr
+    → Bool
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+mapVecIntFixedToFp totalW half fbits fpcr uns x =
+    mapList (cond uns (ucvtfFixed half fbits fpcr) (scvtfFixed half fbits fpcr))
+      (unpackLanes totalW 16 x)
+mapVecIntFixedToFp totalW single fbits fpcr uns x =
+    mapList (cond uns (ucvtfFixed single fbits fpcr) (scvtfFixed single fbits fpcr))
+      (unpackLanes totalW 32 x)
+mapVecIntFixedToFp totalW double fbits fpcr uns x =
+    mapList (cond uns (ucvtfFixed double fbits fpcr) (scvtfFixed double fbits fpcr))
+      (unpackLanes totalW 64 x)
+
+unfoldable pub mapVecFpToIntFixed : (totalW : ℕ) (fmt : FloatFormat)
+    → ℕ
+    → Fpcr
+    → Bool
+    → Bits totalW
+    → List (FloatResult (FloatBits fmt))
+mapVecFpToIntFixed totalW half fbits fpcr uns x =
+    mapList (cond uns (fcvtzuFixed half 16 fbits fpcr) (fcvtzsFixed half 16 fbits fpcr))
+      (unpackFpLanes totalW half x)
+mapVecFpToIntFixed totalW single fbits fpcr uns x =
+    mapList (cond uns (fcvtzuFixed single 32 fbits fpcr) (fcvtzsFixed single 32 fbits fpcr))
+      (unpackFpLanes totalW single x)
+mapVecFpToIntFixed totalW double fbits fpcr uns x =
+    mapList (cond uns (fcvtzuFixed double 64 fbits fpcr) (fcvtzsFixed double 64 fbits fpcr))
+      (unpackFpLanes totalW double x)
+
+unfoldable pub execVecShfFixedFp :
+    CpuModel → Bits 32 → Bool → Bool → FloatFormat → ℕ → ℕ → VReg → VReg → Sem (Unit {0})
+execVecShfFixedFp cpu word false u fmt fbits op rn rd = withFpEnv cpu word λ fpcrSv.
+    readVecLo64 rn >>= λ vn. readVecLo64 rd >>= λ vd.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let lanes =
+      cond (nat_eqb op 28) (mapVecIntFixedToFp 64 fmt fbits fpcrSv.0 u vn.0)
+        (mapVecFpToIntFixed 64 fmt fbits fpcrSv.0 u vn.0) in
+    commitVecFpFmt 64 fmt cpu fpcrSv.0 vd.0 vd.1 lanes depView λ r vw. writeVecScalar rd (sval r vw)
+execVecShfFixedFp cpu word true u fmt fbits op rn rd = withFpEnv cpu word λ fpcrSv.
+    readVec rn >>= λ vn. readVec rd >>= λ vd.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let lanes =
+      cond (nat_eqb op 28) (mapVecIntFixedToFp 128 fmt fbits fpcrSv.0 u vn.0)
+        (mapVecFpToIntFixed 128 fmt fbits fpcrSv.0 u vn.0) in
+    commitVecFpFmt 128 fmt cpu fpcrSv.0 vd.0 vd.1 lanes depView λ r vw. writeVec rd (sval r vw)
+
+unfoldable pub evalVecShfRegPlain :
+    (totalW esize : ℕ) → Bool → ℕ → ℕ → ℕ → Bits totalW → Bits totalW → Bits totalW
+evalVecShfRegPlain totalW esize u op rshift lshift vd vn =
+    cond (nat_eqb op 0)
+      (cond u (vecUshrImm totalW esize vn rshift) (vecSshrImm totalW esize vn rshift))
+      (cond (nat_eqb op 2)
+        (vecAdd totalW esize vd
+          (cond u (vecUshrImm totalW esize vn rshift) (vecSshrImm totalW esize vn rshift)))
+        (cond (nat_eqb op 4)
+          (cond u (vecUrshrImm totalW esize vn rshift) (vecSrshrImm totalW esize vn rshift))
+          (cond (nat_eqb op 6)
+            (vecAdd totalW esize vd
+              (cond u (vecUrshrImm totalW esize vn rshift) (vecSrshrImm totalW esize vn rshift)))
+            (cond (nat_eqb op 8)
+              (zipLanes totalW esize
+                (λ d a.
+                  let mask = allOnes esize >>> rshift in (d &&& bitNot mask) ||| (a >>> rshift))
+                vd vn)
+              (cond u
+                (zipLanes totalW esize
+                  (λ d a.
+                    let mask = allOnes esize <<< lshift in (d &&& bitNot mask) ||| (a <<< lshift))
+                  vd vn)
+                (mapLanes totalW esize (λ a. a <<< lshift) vn))))))
+
+unfoldable pub evalVecShfRegSat :
+    (totalW esize : ℕ) → Bool → ℕ → ℕ → Bits totalW → Bits totalW × Bool
+evalVecShfRegSat totalW esize u op lshift vn =
+    cond (nat_eqb op 12) (vecSqshluImm totalW esize vn lshift) (
+      cond u
+        (mapLanesSat totalW esize (λ a. unsignedSatQ esize (of_nat (shift_left a.val lshift))) vn)
+        (mapLanesSat totalW esize (λ a. signedSatQ esize (mulPow2Int (toInt a) lshift)) vn))
+
+unfoldable pub execVecShfReg : Bits 32 → Bool → Bool → ℕ → ℕ → ℕ → ℕ → VReg → VReg → Sem (Unit {0})
+execVecShfReg word false u esize op rshift lshift rn rd =
+    let isSat = nat_eqb op 12 || nat_eqb op 14 in
+    let readsVd = nat_eqb op 2 || nat_eqb op 6 || nat_eqb op 8 || (u && nat_eqb op 10) in
+    withFpEnabled word (
+      readVecLo64 rn >>= λ vn.
+      cond isSat (writeVec64WithQc rd (evalVecShfRegSat 64 esize u op lshift vn.0) vn.1) (
+        cond readsVd
+          (readVecLo64 rd >>= λ vd.
+            writeVecScalar rd (
+              sval (evalVecShfRegPlain 64 esize u op rshift lshift vd.0 vn.0) (joinView vd.1 vn.1)))
+          (writeVecScalar rd
+            (sval (evalVecShfRegPlain 64 esize u op rshift lshift (ofNat 64 0) vn.0) vn.1))))
+execVecShfReg word true u esize op rshift lshift rn rd =
+    let isSat = nat_eqb op 12 || nat_eqb op 14 in
+    let readsVd = nat_eqb op 2 || nat_eqb op 6 || nat_eqb op 8 || (u && nat_eqb op 10) in
+    withFpEnabled word (
+      readVec rn >>= λ vn.
+      cond isSat (writeVecWithQc rd (evalVecShfRegSat 128 esize u op lshift vn.0) vn.1) (
+        cond readsVd
+          (readVec rd >>= λ vd.
+            writeVec rd (
+              sval (evalVecShfRegPlain 128 esize u op rshift lshift vd.0 vn.0)
+                (joinView vd.1 vn.1)))
+          (writeVec rd
+            (sval (evalVecShfRegPlain 128 esize u op rshift lshift (ofNat 128 0) vn.0) vn.1))))
+
+unfoldable pub execVecShfNarrow : Bits 32 → Bool → Bool → ℕ → ℕ → ℕ → VReg → VReg → Sem (Unit {0})
+execVecShfNarrow word q u esize op rshift rn rd =
+    let srcW = 2 * esize in
+    withFpEnabled word (
+      readVec rn >>= λ vn.
+      cond (not u && (nat_eqb op 16 || nat_eqb op 17))
+        (let res =
+            cond (nat_eqb op 16) (vecShrn srcW esize vn.0 rshift)
+              (vecRshrn srcW esize vn.0 rshift) in
+          writeVecPart64 q rd res vn.1)
+        let res =
+            cond u
+              (cond (nat_eqb op 16) (vecSqshrun srcW esize vn.0 rshift) (
+                cond (nat_eqb op 17) (vecSqrshrun srcW esize vn.0 rshift) (
+                  cond (nat_eqb op 18) (vecUqshrn srcW esize vn.0 rshift)
+                    (vecUqrshrn srcW esize vn.0 rshift))))
+              (cond (nat_eqb op 18) (vecSqshrn srcW esize vn.0 rshift)
+                (vecSqrshrn srcW esize vn.0 rshift)) in
+          writeVecPart64 q rd res.0 vn.1 >> accumulateQc res.1 vn.1)
+
+unfoldable pub execVecShf :
+    CpuModel → Bits 32 → Bool → Bool → Bits 4 → Bits 3 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execVecShf cpu word q u immh immb opc rn rd =
+    let ih = immh.val in
+    let imm7 = ih * 8 + immb.val in
+    let op = opc.val in
+    let esize = cond (nat_ltb ih 2) 8 (cond (nat_ltb ih 4) 16 (cond (nat_ltb ih 8) 32 64)) in
+    let rshift = 2 * esize - imm7 in
+    let lshift = imm7 - esize in
+    cond (nat_eqb op 28 || nat_eqb op 31)
+      (let fmt = cond (nat_ltb ih 4) half (cond (nat_ltb ih 8) single double) in
+        execVecShfFixedFp cpu word q u fmt rshift op rn rd)
+      (cond (nat_eqb op 20)
+        (let dstW = 2 * esize in
+          withFpEnabled word (
+            readVecPart64 q rn >>= λ vn64.
+            let res =
+              mapLanesCast 64 128 esize dstW (λ a. (cond u (zext dstW a) (sext dstW a)) <<< lshift)
+                vn64.0 in
+            writeVec rd (sval res vn64.1)))
+        (cond (nat_ltb op 16) (execVecShfReg word q u esize op rshift lshift rn rd)
+          (execVecShfNarrow word q u esize op rshift rn rd)))
+
+-- =============================================================================
+-- Class 4: `asimdimm` (16 modified immediate ops: `MOVI`/`ORR`/`MVNI`/`BIC`/`FMOV`)
+-- =============================================================================
+
+unfoldable pub execVecImm :
+    Bits 32 → Bool → Bool → Bits 3 → Bits 4 → Bool → Bits 5 → VReg → Sem (Unit {0})
+execVecImm word q op abc cmode o2 defgh rd =
+    let imm8 = ofNat 8 (shift_left abc.val 5 + defgh.val) in
+    let cm = cmode.val in
+    let isOrrBic = not o2 && nat_ltb cm 12 && nat_eqb (bit_and cm 1) 1 in
+    let isMvni = not o2 && op && nat_ltb cm 14 && not isOrrBic in
+    let imm64 = cond o2 (rep16x4 (vfpExpandImm half imm8).val) (advSimdExpandImm op cmode imm8) in
+    let imm128 =
+      cond o2 (ofNat 128 (bit_or imm64.val (shift_left imm64.val 64)))
+        (advSimdExpandImm128 op cmode imm8) in
+    withFpEnabled word (
+      cond q
+        (cond isOrrBic
+          (readVec rd >>= λ vd.
+            let res = cond op (vecBic vd.0 imm128) (vecOrr vd.0 imm128) in
+            writeVec rd (sval res vd.1))
+          let res = cond isMvni (vecNot imm128) imm128 in writeVec rd (pureVal res))
+        (cond isOrrBic
+          (readVecLo64 rd >>= λ vd.
+            let res = cond op (vecBic vd.0 imm64) (vecOrr vd.0 imm64) in
+            writeVecScalar rd (sval res vd.1))
+          let res = cond isMvni (vecNot imm64) imm64 in writeVecScalar rd (pureVal res)))
+
+-- =============================================================================
+-- Class 5: `asimdins` (8 copy/insert ops: `DUP`, `SMOV`/`UMOV`, partial-lane `INS`)
+-- =============================================================================
+
+unfoldable pub execVecIns :
+    Bits 32 → Bool → Bool → Bits 5 → Bits 4 → Bits 5 → Bits 5 → Sem (Unit {0})
+execVecIns word q op imm5 imm4 rn rd =
+    let lo4 = bit_and imm5.val 15 in
+    let lsb =
+      cond (nat_eqb (bit_and lo4 1) 1) 0
+        (cond (nat_eqb (bit_and lo4 2) 2) 1 (cond (nat_eqb (bit_and lo4 4) 4) 2 3)) in
+    let esize = shift_left 8 lsb in
+    let dstIdx = shift_right imm5.val (lsb + 1) in
+    let i4 = imm4.val in
+    withFpEnabled word (
+      cond op
+        -- `INS Vd.Ts[dstIdx], Vn.Ts[srcIdx]`: preserves other lanes & joins `max` into `views.vec[rd]`
+        (let srcIdx = shift_right i4 lsb in
+          let vnReg = VReg-ofBits5 rn in
+          let vdReg = VReg-ofBits5 rd in
+          readVec vnReg >>= λ vn.
+          updateVecLane vdReg (λ old. vecInsElem esize old dstIdx vn.0 srcIdx) vn.1)
+        (cond (nat_eqb i4 0)
+          -- `DUP Vd.T, Vn.Ts[dstIdx]`
+          (let vnReg = VReg-ofBits5 rn in
+            let vdReg = VReg-ofBits5 rd in
+            readVec vnReg >>= λ vn.
+            cond q (writeVec vdReg (sval (vecDupElem 128 esize vn.0 dstIdx) vn.1))
+              (writeVecScalar vdReg (sval (vecDupElem 64 esize vn.0 dstIdx) vn.1)))
+          (cond (nat_eqb i4 1)
+            -- `DUP Vd.T, Rn`
+            (let vdReg = VReg-ofBits5 rd in
+              readXZr rn >>= λ xn.
+              let el = slice 0 esize xn.0 in
+              cond q (writeVec vdReg (sval (dupLane 128 esize el) xn.1))
+                (writeVecScalar vdReg (sval (dupLane 64 esize el) xn.1)))
+            (cond (nat_eqb i4 3)
+              -- `INS Vd.Ts[dstIdx], Rn`: preserves other lanes & joins `max` into `views.vec[rd]`
+              (let vdReg = VReg-ofBits5 rd in
+                readXZr rn >>= λ xn.
+                updateVecLane vdReg (λ old. vecInsGeneral esize old dstIdx xn.0) xn.1)
+              (cond (nat_eqb i4 5)
+                -- `SMOV Wd/Xd, Vn.Ts[dstIdx]`
+                (let vnReg = VReg-ofBits5 rn in
+                  readVec vnReg >>= λ vn.
+                  let el = getLane esize vn.0 dstIdx in
+                  cond q (writeXZr rd (sval (sext 64 el) vn.1))
+                    (writeWZr rd (sval (sext 32 el) vn.1)))
+                -- `UMOV Wd/Xd, Vn.Ts[dstIdx]`
+                let vnReg = VReg-ofBits5 rn in
+                  readVec vnReg >>= λ vn.
+                  let el = getLane esize vn.0 dstIdx in
+                  cond q (writeXZr rd (sval (zext 64 el) vn.1))
+                    (writeWZr rd (sval (zext 32 el) vn.1)))))))
+
+-- =============================================================================
+-- Classes 6, 7, 8: `asimdperm` (`UZP`/`TRN`/`ZIP`), `asimdext` (`EXT`), `asimdtbl` (`TBL`/`TBX`)
+-- =============================================================================
+
+unfoldable pub evalVecPerm : (totalW esize : ℕ) → ℕ → Bits totalW → Bits totalW → Bits totalW
+evalVecPerm totalW esize op vn vm = cond (nat_eqb op 1) (vecUzp1 totalW esize vn vm) (
+    cond (nat_eqb op 2) (vecTrn1 totalW esize vn vm) (
+      cond (nat_eqb op 3) (vecZip1 totalW esize vn vm) (
+        cond (nat_eqb op 5) (vecUzp2 totalW esize vn vm)
+          (cond (nat_eqb op 6) (vecTrn2 totalW esize vn vm) (vecZip2 totalW esize vn vm)))))
+
+unfoldable pub execVecPerm : Bits 32 → Bool → Bits 2 → VReg → Bits 3 → VReg → VReg → Sem (Unit {0})
+execVecPerm word false size rm opc rn rd =
+    let esize = vecElemWidth size in
+    withFpEnabled word (
+      readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+      writeVecScalar rd (sval (evalVecPerm 64 esize opc.val vn.0 vm.0) (joinView vn.1 vm.1)))
+execVecPerm word true size rm opc rn rd =
+    let esize = vecElemWidth size in
+    withFpEnabled word (
+      readVec rn >>= λ vn. readVec rm >>= λ vm.
+      writeVec rd (sval (evalVecPerm 128 esize opc.val vn.0 vm.0) (joinView vn.1 vm.1)))
+
+unfoldable pub execVecExt : Bits 32 → Bool → VReg → Bits 4 → VReg → VReg → Sem (Unit {0})
+execVecExt word false rm imm4 rn rd = withFpEnabled word (
+    readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+    writeVecScalar rd (sval (vecExt 64 vn.0 vm.0 imm4.val) (joinView vn.1 vm.1)))
+execVecExt word true rm imm4 rn rd = withFpEnabled word (
+    readVec rn >>= λ vn.
+    readVec rm >>= λ vm. writeVec rd (sval (vecExt 128 vn.0 vm.0 imm4.val) (joinView vn.1 vm.1)))
+
+unfoldable pub readTblRegsAux : ℕ → ℕ → View → Sem (List (Bits 128) × View)
+readTblRegsAux _ natZero vw = ret ([], vw)
+readTblRegsAux idx (suc k) vw = readVec (VReg-ofBits5 (ofNat 5 (idx % 32))) >>= λ vr.
+    readTblRegsAux (suc idx) k (joinView vw vr.1) >>= λ rest. ret (vr.0 ∷ rest.0, rest.1)
+
+unfoldable pub execVecTbl : Bits 32 → Bool → VReg → Bits 2 → Bool → VReg → VReg → Sem (Unit {0})
+execVecTbl word false rm len op rn rd = withFpEnabled word (
+    readTblRegsAux (VReg-toNat rn) (suc len.val) zeroView >>= λ tbl. readVecLo64 rm >>= λ vm.
+    let baseView = joinView tbl.1 vm.1 in
+    cond op
+      (readVecLo64 rd >>= λ vd.
+        writeVecScalar rd (sval (vecTbx 64 vd.0 tbl.0 vm.0) (joinView baseView vd.1)))
+      (writeVecScalar rd (sval (vecTbl 64 tbl.0 vm.0) baseView)))
+execVecTbl word true rm len op rn rd = withFpEnabled word (
+    readTblRegsAux (VReg-toNat rn) (suc len.val) zeroView >>= λ tbl. readVec rm >>= λ vm.
+    let baseView = joinView tbl.1 vm.1 in
+    cond op
+      (readVec rd >>= λ vd.
+        writeVec rd (sval (vecTbx 128 vd.0 tbl.0 vm.0) (joinView baseView vd.1)))
+      (writeVec rd (sval (vecTbl 128 tbl.0 vm.0) baseView)))
+
+-- =============================================================================
+-- Top-level AdvSIMD vector lane EL0 dispatcher
+-- =============================================================================
+
+unfoldable pub execVecLane : CpuModel → Bits 32 → VecLane → Sem (Unit {0})
+execVecLane _ w (vecDiff q u sz rm opc rn rd) = execVecDiff w q u sz rm opc rn rd
+execVecLane cpu w (vecElem q u sz l m rm4 opc h rn rd) =
+    execVecElem cpu w q u sz l m rm4 opc h rn rd
+execVecLane cpu w (vecShf q u immh immb opc rn rd) = execVecShf cpu w q u immh immb opc rn rd
+execVecLane _ w (vecImm q op abc cmode o2 defgh rd) = execVecImm w q op abc cmode o2 defgh rd
+execVecLane _ w (vecIns q op imm5 imm4 rn rd) = execVecIns w q op imm5 imm4 rn rd
+execVecLane _ w (vecPerm q sz rm opc rn rd) = execVecPerm w q sz rm opc rn rd
+execVecLane _ w (instrVecExt q rm imm4 rn rd) = execVecExt w q rm imm4 rn rd
+execVecLane _ w (instrVecTbl q rm len op rn rd) = execVecTbl w q rm len op rn rd

@@ -1,0 +1,195 @@
+-- Arm's bit-exact floating-point and unsigned integer reciprocal / reciprocal-square-root
+-- estimates (`FRECPE`, `FRSQRTE`, `URECPE`, `URSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`, `FMULX`)
+-- using Arm's exact 8-bit integer formulas with zero ChipResult error-bound curves.
+
+from AArch64.Arith.FloatArith use fneg
+from AArch64.Arith.Ieee use
+    FloatBits, FloatFormat, FloatResult, addUnpacked, bias, defaultNan, emaxInt, eminInt, floorDiv2,
+    fpFinite, fpFzEnabled, fpInf, fpInfBits, fpZero, fpZeroBits, fracBits, isUnpackedInf,
+    isUnpackedZero, isqrt, maxExp, mkFzResult, mkResult, mulExactProduct, mulUnpacked,
+    overflowResult, pack, processNaN1, processNaNs, unpack, unpackNat, withFlags, xorBool
+from AArch64.Base.Bits use Bits, allOnes, ofNat32
+from AArch64.State.FpControl use Fpcr, flagDzc, flagIoc, flagUfc, orFlags
+from Prim.Native.Nat use bit_and, log2, shift_left, shift_right, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Int use down, ltb as int_ltb, neg_of_nat, of_nat, up, ℤ, ◌+◌ as ◌+ᵢ◌, ◌-◌ as ◌-ᵢ◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Option use none, some
+
+-- Exact Arm ARM `RecipEstimate(a)` for 9-bit normalized `a ∈ [256, 511]`, returning `r ∈ [256, 511]`.
+unfoldable pub recipEstimate : ℕ → ℕ
+recipEstimate a = let q = a * 2 + 1 in let b = 524288 / q in shift_right (b + 1) 1
+
+-- Exact Arm ARM `RecipSqrtEstimate(a)` for `a ∈ [128, 511]`, returning `r ∈ [256, 511]`.
+-- Uses `isqrt ((2^28 - 1) / aa)` which equals the exact largest `b` with `aa * b^2 < 2^28`.
+unfoldable pub recipSqrtEstimate : ℕ → ℕ
+recipSqrtEstimate a =
+    let aa = cond (nat_ltb a 256) (a * 2 + 1) (shift_left (shift_left (shift_right a 1) 1 + 1) 1) in
+    let b = isqrt (268435455 / aa) in shift_right (b + 1) 1
+
+-- Extract top `n` significant bits of positive `sig` (`floor(sig * 2^(n - 1) / 2^(log2 sig))`).
+unfoldable pub normTopBits : ℕ → ℕ → ℕ
+normTopBits n sig =
+    let l = log2 sig in
+    let target = n - 1 in
+    cond (nat_leb target l) (shift_right sig (l - target)) (shift_left sig (target - l))
+
+unfoldable pub intIsOdd : ℤ → Bool
+intIsOdd z = nat_eqb (bit_and (up z + down z) 1) 1
+
+-- ARMv8.2-A `FPRecipEstimate` (`FRECPE`).
+unfoldable pub frecpe : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frecpe fmt fpcr x =
+    let ux = unpack fmt fpcr true x in
+    elim (processNaN1 fmt fpcr ux.val) [
+      | some r ↦ withFlags ux.flags r
+      | none ↦ elim ux.val [
+        | fpZero s ↦ mkResult (fpInfBits fmt s) (orFlags ux.flags flagDzc)
+        | fpInf s ↦ mkResult (fpZeroBits fmt s) ux.flags
+        | fpFinite s sig exp ↦
+            let k = of_nat (log2 sig) +ᵢ exp in
+            let resExp = neg_of_nat 1 -ᵢ k in
+            cond (int_ltb (emaxInt fmt) resExp)
+              (withFlags ux.flags (overflowResult fmt fpcr.rmode s))
+              (cond (int_ltb resExp (eminInt fmt))
+                (cond (fpFzEnabled fmt fpcr true)
+                  (mkFzResult (fpZeroBits fmt s) (orFlags ux.flags flagUfc))
+                  let est = recipEstimate (normTopBits 9 sig) in
+                    let fb = fracBits fmt in
+                    let frac =
+                      cond (int_ltb resExp (eminInt fmt -ᵢ of_nat 1)) (shift_left est (fb - 10))
+                        (shift_left est (fb - 9)) in
+                    mkResult (pack fmt s 0 frac) ux.flags)
+                let est = recipEstimate (normTopBits 9 sig) in
+                  let biasedExp = up (resExp +ᵢ of_nat (bias fmt)) in
+                  let frac = shift_left (est - 256) (fracBits fmt - 8) in
+                  mkResult (pack fmt s biasedExp frac) ux.flags)
+        | _ ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+      ]
+    ]
+
+-- ARMv8.2-A `FPRecipSqrtEstimate` (`FRSQRTE`).
+unfoldable pub frsqrte : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frsqrte fmt fpcr x =
+    let ux = unpack fmt fpcr true x in
+    elim (processNaN1 fmt fpcr ux.val) [
+      | some r ↦ withFlags ux.flags r
+      | none ↦ elim ux.val [
+        | fpZero s ↦ mkResult (fpInfBits fmt s) (orFlags ux.flags flagDzc)
+        | fpInf false ↦ mkResult (fpZeroBits fmt false) ux.flags
+        | fpInf true ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+        | fpFinite true _ _ ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+        | fpFinite false sig exp ↦
+            let k = of_nat (log2 sig) +ᵢ exp in
+            let scaled = cond (intIsOdd k) (normTopBits 9 sig) (normTopBits 8 sig) in
+            let est = recipSqrtEstimate scaled in
+            let resExp = neg_of_nat 1 -ᵢ floorDiv2 k in
+            let biasedExp = up (resExp +ᵢ of_nat (bias fmt)) in
+            let frac = shift_left (est - 256) (fracBits fmt - 8) in
+            mkResult (pack fmt false biasedExp frac) ux.flags
+        | _ ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+      ]
+    ]
+
+-- ARMv8.2-A `UnsignedRecipEstimate` (`URECPE`, 32-bit lane).
+unfoldable pub urecpe : Bits 32 → Bits 32
+urecpe x =
+    cond (nat_eqb (shift_right x.val 31) 0) (allOnes 32)
+      (ofNat32 (shift_left (recipEstimate (shift_right x.val 23)) 23))
+
+-- ARMv8.2-A `UnsignedRSqrtEstimate` (`URSQRTE`, 32-bit lane).
+unfoldable pub ursqrte : Bits 32 → Bits 32
+ursqrte x =
+    cond (nat_eqb (shift_right x.val 30) 0) (allOnes 32)
+      (ofNat32 (shift_left (recipSqrtEstimate (shift_right x.val 23)) 23))
+
+-- ARMv8.2-A `FPRecipStepFused` (`FRECPS`: fused `2.0 - op1 * op2`, with `0 * Inf -> +2.0`).
+-- Negates `op1` (`fneg`, flipping sign bit even on NaNs) BEFORE `unpack` / `processNaNs`.
+unfoldable pub frecps :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+frecps fmt fpcr x y =
+    let ux = unpack fmt fpcr true (fneg fmt x) in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦
+          let isZeroInf =
+            (isUnpackedZero ux.val && isUnpackedInf uy.val)
+            || (isUnpackedInf ux.val && isUnpackedZero uy.val) in
+          cond isZeroInf (mkResult (pack fmt false (bias fmt + 1) 0) inFl)
+            (elim (mulExactProduct ux.val uy.val) [
+              | none ↦ mkResult (pack fmt false (bias fmt + 1) 0) inFl
+              | some prod ↦
+                  withFlags inFl
+                    (addUnpacked fmt fpcr fpcr.rmode (fpFinite false 1 (of_nat 1)) prod)
+            ])
+    ]
+
+-- ARMv8.2-A `FPRSqrtStepFused` (`FRSQRTS`: fused `(3.0 - op1 * op2) / 2.0`, with `0 * Inf -> +1.5`).
+-- Negates `op1` (`fneg`, flipping sign bit even on NaNs) BEFORE `unpack` / `processNaNs`.
+unfoldable pub frsqrts :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+frsqrts fmt fpcr x y =
+    let ux = unpack fmt fpcr true (fneg fmt x) in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    let onePointFive = pack fmt false (bias fmt) (shift_left 1 (fracBits fmt - 1)) in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦
+          let isZeroInf =
+            (isUnpackedZero ux.val && isUnpackedInf uy.val)
+            || (isUnpackedInf ux.val && isUnpackedZero uy.val) in
+          cond isZeroInf (mkResult onePointFive inFl) (elim (mulExactProduct ux.val uy.val) [
+            | none ↦ mkResult onePointFive inFl
+            | some prod ↦ elim prod [
+              | fpInf s ↦ mkResult (fpInfBits fmt s) inFl
+              | fpZero _ ↦ mkResult onePointFive inFl
+              | fpFinite s m e ↦ withFlags inFl (
+                  addUnpacked fmt fpcr fpcr.rmode (fpFinite false 3 (neg_of_nat 1))
+                    (fpFinite s m (e -ᵢ of_nat 1)))
+              | _ ↦ mkResult (defaultNan fmt) (orFlags inFl flagIoc)
+            ]
+          ])
+    ]
+
+-- ARMv8.2-A `FPRecipX` (`FRECPX`).
+unfoldable pub frecpx : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frecpx fmt fpcr x =
+    let ux = unpack fmt fpcr true x in
+    elim (processNaN1 fmt fpcr ux.val) [
+      | some r ↦ withFlags ux.flags r
+      | none ↦ elim ux.val [
+        | fpZero s ↦ mkResult (pack fmt s (maxExp fmt - 1) 0) ux.flags
+        | fpInf s ↦ mkResult (fpZeroBits fmt s) ux.flags
+        | fpFinite s _ _ ↦
+            let me = maxExp fmt in
+            let rawExp = bit_and (shift_right (unpackNat fmt x) (fracBits fmt)) me in
+            let resExp = cond (nat_eqb rawExp 0) (me - 1) (me - rawExp) in
+            mkResult (pack fmt s resExp 0) ux.flags
+        | _ ↦ mkResult (defaultNan fmt) (orFlags ux.flags flagIoc)
+      ]
+    ]
+
+-- ARMv8.2-A `FPMulX` (`FMULX`: IEEE multiply except `±0 * ±Inf -> ±2.0` without `IOC`).
+unfoldable pub fmulx :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fmulx fmt fpcr x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ elim ux.val [
+        | fpZero s1 ↦ elim uy.val [
+          | fpInf s2 ↦ mkResult (pack fmt (xorBool s1 s2) (bias fmt + 1) 0) inFl
+          | _ ↦ withFlags inFl (mulUnpacked fmt fpcr fpcr.rmode ux.val uy.val)
+        ]
+        | fpInf s1 ↦ elim uy.val [
+          | fpZero s2 ↦ mkResult (pack fmt (xorBool s1 s2) (bias fmt + 1) 0) inFl
+          | _ ↦ withFlags inFl (mulUnpacked fmt fpcr fpcr.rmode ux.val uy.val)
+        ]
+        | _ ↦ withFlags inFl (mulUnpacked fmt fpcr fpcr.rmode ux.val uy.val)
+      ]
+    ]

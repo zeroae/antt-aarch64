@@ -1,0 +1,341 @@
+-- ARMv8.2-A EL0 view-propagating execution semantics for all 9 scalar floating-point
+-- Encoding Classes (`floatdp1`, `floatdp2`, `floatdp3`, `floatcmp`, `floatccmp`, `floatsel`,
+-- `floatimm`, `float2int`, `float2fix`; `FEAT_FP` and optional `FEAT_FP16`, ADR-0001-010).
+
+from AArch64.Arith.Convert use
+    fcvtzsFixed, fcvtzuFixed, fpToSigned, fpToUnsigned, scvtf, scvtfFixed, ucvtf, ucvtfFixed
+from AArch64.Arith.FloatArith use
+    fabs, fadd, fcsel, fdiv, fmadd, fmax, fmaxnm, fmin, fminnm, fmov, fmsub, fmul, fneg, fnmadd,
+    fnmsub, fnmul, fsqrt, fsub
+from AArch64.Arith.FloatCompare use fccmp, fcmp, fcmpZero
+from AArch64.Arith.FloatLane use
+    fcvt, frinta, frinti, frintm, frintn, frintp, frintx, frintz, vfpExpandImm
+from AArch64.Arith.Ieee use
+    FloatBits, FloatFormat, FloatResult, double, half, mkResult, packNat, single, unpackNat
+from AArch64.Base.Bits use Bits, mask64, ofNat, ofNat64
+from AArch64.Base.Size use Width, w32, w64
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.FpSimd.FloatEnv use commitScalarFp, withFpEnabled, withFpEnv
+from AArch64.Insn.Sem use
+    SVal, Sem, checkCond, lift1, mapSem, pureVal, readRegZr, readVec, readWZr, readXZr, sval,
+    updateVecLane, writeFlags, writeRegZr, writeVecScalar, writeWZr, writeXZr, ◌>>=◌
+from AArch64.State.Flags use Flags-ofBits4
+from AArch64.State.FpControl use
+    Fpcr, RoundMode, negInf, noFlags, posInf, tiesAway, tiesEven, towardZero
+from AArch64.State.RegFile use VReg, joinView
+from AArch64.Syntax.Instr use
+    Fp1SrcOp, Fp2SrcOp, Fp3SrcOp, FpToIntRm, FpType, ScalarFp, floatCcmp, floatCmp, floatCvt,
+    floatDp1, floatDp2, floatDp3, floatImm, floatSel, floatToInt, floatToIntFix, fmovFtoI, fmovItoF,
+    fmovTopFtoI, fmovTopItoF, fpAbs, fpAdd, fpD, fpDiv, fpH, fpMadd, fpMax, fpMaxnm, fpMin, fpMinnm,
+    fpMov, fpMsub, fpMul, fpNeg, fpNmadd, fpNmsub, fpNmul, fpRintA, fpRintI, fpRintM, fpRintN,
+    fpRintP, fpRintX, fpRintZ, fpRmA, fpRmM, fpRmN, fpRmP, fpRmZ, fpS, fpSqrt, fpSub, intToFloat,
+    intToFloatFix
+from AArch64.Syntax.Operand use RegOrZr
+from Prim.Native.Nat use bit_and, bit_or, shift_left, shift_right, ◌-◌
+from std.Bool use Bool, cond
+
+-- Map AST precision selector to exact-rational IEEE-754 format.
+unfoldable pub fpTypeToFormat : FpType → FloatFormat
+fpTypeToFormat fpH = half
+fpTypeToFormat fpS = single
+fpTypeToFormat fpD = double
+
+unfoldable pub fpToIntRmToRoundMode : FpToIntRm → RoundMode
+fpToIntRmToRoundMode fpRmN = tiesEven
+fpToIntRmToRoundMode fpRmP = posInf
+fpToIntRmToRoundMode fpRmM = negInf
+fpToIntRmToRoundMode fpRmZ = towardZero
+fpToIntRmToRoundMode fpRmA = tiesAway
+
+-- Read the low `16`/`32`/`64` bits of `VReg`, carrying its Dependency View.
+unfoldable pub readScalarFloat : (fmt : FloatFormat) → VReg → Sem (SVal (FloatBits fmt))
+readScalarFloat half v = mapSem (lift1 λ x. ofNat 16 x.val) (readVec v)
+readScalarFloat single v = mapSem (lift1 λ x. ofNat 32 x.val) (readVec v)
+readScalarFloat double v = mapSem (lift1 λ x. ofNat 64 x.val) (readVec v)
+
+-- Write scalar `H`/`S`/`D` result, zeroing upper bits `[127:N]` and replacing `views.vec[vd]`.
+unfoldable pub writeScalarFloat : (fmt : FloatFormat) → VReg → SVal (FloatBits fmt) → Sem (Unit {0})
+writeScalarFloat half vd sv = writeVecScalar vd sv
+writeScalarFloat single vd sv = writeVecScalar vd sv
+writeScalarFloat double vd sv = writeVecScalar vd sv
+
+-- =============================================================================
+-- Class 1: `floatdp1` (pure bit-level `FMOV`/`FABS`/`FNEG`, IEEE `FSQRT`/`FRINT*`, `FCVT`)
+-- =============================================================================
+
+unfoldable pub evalFp1Ieee :
+    (fmt : FloatFormat) → Fp1SrcOp → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+evalFp1Ieee fmt fpMov _ x = mkResult (fmov fmt x) noFlags
+evalFp1Ieee fmt fpAbs _ x = mkResult (fabs fmt x) noFlags
+evalFp1Ieee fmt fpNeg _ x = mkResult (fneg fmt x) noFlags
+evalFp1Ieee fmt fpSqrt fpcr x = fsqrt fmt fpcr x
+evalFp1Ieee fmt fpRintN fpcr x = frintn fmt fpcr x
+evalFp1Ieee fmt fpRintP fpcr x = frintp fmt fpcr x
+evalFp1Ieee fmt fpRintM fpcr x = frintm fmt fpcr x
+evalFp1Ieee fmt fpRintZ fpcr x = frintz fmt fpcr x
+evalFp1Ieee fmt fpRintA fpcr x = frinta fmt fpcr x
+evalFp1Ieee fmt fpRintX fpcr x = frintx fmt fpcr x
+evalFp1Ieee fmt fpRintI fpcr x = frinti fmt fpcr x
+
+unfoldable pub execFloatDp1 : CpuModel → Bits 32 → FpType → Fp1SrcOp → VReg → VReg → Sem (Unit {0})
+execFloatDp1 _ word ty fpMov rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word
+      (readScalarFloat fmt rn >>= λ vn. writeScalarFloat fmt rd (lift1 (fmov fmt) vn))
+execFloatDp1 _ word ty fpAbs rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word
+      (readScalarFloat fmt rn >>= λ vn. writeScalarFloat fmt rd (lift1 (fabs fmt) vn))
+execFloatDp1 _ word ty fpNeg rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word
+      (readScalarFloat fmt rn >>= λ vn. writeScalarFloat fmt rd (lift1 (fneg fmt) vn))
+execFloatDp1 cpu word ty op rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res = evalFp1Ieee fmt op fpcrSv.0 vn.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+
+-- Cross-precision `FCVT`: honors `FPCR.AHP = 1` for half<->single/double, ignores `FPCR.FZ16`.
+unfoldable pub execFloatCvt : CpuModel → Bits 32 → FpType → FpType → VReg → VReg → Sem (Unit {0})
+execFloatCvt cpu word src dst rn rd =
+    let srcFmt = fpTypeToFormat src in
+    let dstFmt = fpTypeToFormat dst in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat srcFmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res = fcvt srcFmt dstFmt fpcrSv.0 vn.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat dstFmt rd (sval v depView)
+
+-- =============================================================================
+-- Class 2: `floatdp2` (`FMUL`, `FDIV`, `FADD`, `FSUB`, `FMAX`, `FMIN`, `FMAXNM`, `FMINNM`, `FNMUL`)
+-- =============================================================================
+
+unfoldable pub evalFp2 : (fmt : FloatFormat)
+    → Fp2SrcOp
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+evalFp2 fmt fpMul fpcr x y = fmul fmt fpcr x y
+evalFp2 fmt fpDiv fpcr x y = fdiv fmt fpcr x y
+evalFp2 fmt fpAdd fpcr x y = fadd fmt fpcr x y
+evalFp2 fmt fpSub fpcr x y = fsub fmt fpcr x y
+evalFp2 fmt fpMax fpcr x y = fmax fmt fpcr x y
+evalFp2 fmt fpMin fpcr x y = fmin fmt fpcr x y
+evalFp2 fmt fpMaxnm fpcr x y = fmaxnm fmt fpcr x y
+evalFp2 fmt fpMinnm fpcr x y = fminnm fmt fpcr x y
+evalFp2 fmt fpNmul fpcr x y = fnmul fmt fpcr x y
+
+unfoldable pub execFloatDp2 :
+    CpuModel → Bits 32 → FpType → Fp2SrcOp → VReg → VReg → VReg → Sem (Unit {0})
+execFloatDp2 cpu word ty op rm rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn. readScalarFloat fmt rm >>= λ vm.
+    let depView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let res = evalFp2 fmt op fpcrSv.0 vn.0 vm.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+
+-- =============================================================================
+-- Class 3: `floatdp3` (`FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`: `Vd = ±Va ± Vn * Vm`)
+-- =============================================================================
+
+unfoldable pub evalFp3 : (fmt : FloatFormat)
+    → Fp3SrcOp
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+evalFp3 fmt fpMadd fpcr va vn vm = fmadd fmt fpcr va vn vm
+evalFp3 fmt fpMsub fpcr va vn vm = fmsub fmt fpcr va vn vm
+evalFp3 fmt fpNmadd fpcr va vn vm = fnmadd fmt fpcr va vn vm
+evalFp3 fmt fpNmsub fpcr va vn vm = fnmsub fmt fpcr va vn vm
+
+unfoldable pub execFloatDp3 :
+    CpuModel → Bits 32 → FpType → Fp3SrcOp → VReg → VReg → VReg → VReg → Sem (Unit {0})
+execFloatDp3 cpu word ty op rm ra rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn. readScalarFloat fmt rm >>= λ vm.
+    readScalarFloat fmt ra >>= λ va.
+    let depView = joinView (joinView (joinView vn.1 vm.1) va.1) fpcrSv.1 in
+    let res = evalFp3 fmt op fpcrSv.0 va.0 vn.0 vm.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+
+-- =============================================================================
+-- Classes 4 & 5: `floatcmp` (`FCMP`/`FCMPE`) and `floatccmp` (`FCCMP`/`FCCMPE`)
+-- =============================================================================
+
+unfoldable pub execFloatCmp :
+    CpuModel → Bits 32 → FpType → Bool → Bool → VReg → VReg → Sem (Unit {0})
+execFloatCmp cpu word ty signalAll cmpZero rm rn =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    cond cmpZero
+      (let depView = joinView vn.1 fpcrSv.1 in
+        let res = fcmpZero fmt fpcrSv.0 signalAll vn.0 in
+        commitScalarFp cpu fpcrSv.0 res depView λ fl. writeFlags (sval fl depView))
+      (readScalarFloat fmt rm >>= λ vm.
+        let depView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+        let res = fcmp fmt fpcrSv.0 signalAll vn.0 vm.0 in
+        commitScalarFp cpu fpcrSv.0 res depView λ fl. writeFlags (sval fl depView))
+
+unfoldable pub execFloatCcmp :
+    CpuModel → Bits 32 → FpType → Bool → VReg → Bits 4 → VReg → Bits 4 → Sem (Unit {0})
+execFloatCcmp cpu word ty signalAll rm condCode rn nzcv =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn. readScalarFloat fmt rm >>= λ vm.
+    checkCond condCode >>= λ cv.
+    let depView = joinView (joinView (joinView vn.1 vm.1) cv.1) fpcrSv.1 in
+    let res = fccmp fmt fpcrSv.0 signalAll cv.0 (Flags-ofBits4 nzcv) vn.0 vm.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ fl. writeFlags (sval fl depView)
+
+-- =============================================================================
+-- Classes 6 & 7: `floatsel` (pure bit-level `FCSEL`) and `floatimm` (`FMOV #imm8`)
+-- =============================================================================
+
+unfoldable pub execFloatSel : Bits 32 → FpType → VReg → Bits 4 → VReg → VReg → Sem (Unit {0})
+execFloatSel word ty rm condCode rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word (
+      readScalarFloat fmt rn >>= λ vn. readScalarFloat fmt rm >>= λ vm. checkCond condCode >>= λ cv.
+      let depView = joinView (joinView vn.1 vm.1) cv.1 in
+      writeScalarFloat fmt rd (sval (fcsel fmt cv.0 vn.0 vm.0) depView))
+
+unfoldable pub execFloatImm : Bits 32 → FpType → Bits 8 → VReg → Sem (Unit {0})
+execFloatImm word ty imm8 rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word (writeScalarFloat fmt rd (pureVal (vfpExpandImm fmt imm8)))
+
+-- =============================================================================
+-- Class 8: `float2int` (conversions + pure bit-level GPR<->FP `FMOV` + top-half `D[1]`)
+-- =============================================================================
+
+unfoldable pub execFloatToInt :
+    CpuModel → Bits 32 → Width → FpType → FpToIntRm → Bool → VReg → RegOrZr → Sem (Unit {0})
+execFloatToInt cpu word w32 ty rm unsigned rn rd =
+    let fmt = fpTypeToFormat ty in
+    let rmode = fpToIntRmToRoundMode rm in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (fpToUnsigned fmt 32 fpcrSv.0 rmode vn.0)
+        (fpToSigned fmt 32 fpcrSv.0 rmode vn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeWZr rd.code (sval v depView)
+execFloatToInt cpu word w64 ty rm unsigned rn rd =
+    let fmt = fpTypeToFormat ty in
+    let rmode = fpToIntRmToRoundMode rm in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (fpToUnsigned fmt 64 fpcrSv.0 rmode vn.0)
+        (fpToSigned fmt 64 fpcrSv.0 rmode vn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeXZr rd.code (sval v depView)
+
+unfoldable pub execIntToFloat :
+    CpuModel → Bits 32 → Width → FpType → Bool → RegOrZr → VReg → Sem (Unit {0})
+execIntToFloat cpu word w32 ty unsigned rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readWZr rn.code >>= λ wn.
+    let depView = joinView wn.1 fpcrSv.1 in
+    let res = cond unsigned (ucvtf fmt fpcrSv.0 wn.0) (scvtf fmt fpcrSv.0 wn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+execIntToFloat cpu word w64 ty unsigned rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnv cpu word λ fpcrSv. readXZr rn.code >>= λ xn.
+    let depView = joinView xn.1 fpcrSv.1 in
+    let res = cond unsigned (ucvtf fmt fpcrSv.0 xn.0) (scvtf fmt fpcrSv.0 xn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+
+-- Pure bit-level GPR <- FP `FMOV` (`Wd<-Sn`, `Xd<-Dn`, `Wd/Xd<-Hn`).
+unfoldable pub execFmovFtoI : Bits 32 → Width → FpType → VReg → RegOrZr → Sem (Unit {0})
+execFmovFtoI word sf ty rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word (
+      readScalarFloat fmt rn >>= λ vn.
+      writeRegZr sf rd.code (sval (ofNat64 (unpackNat fmt vn.0)) vn.1))
+
+-- Pure bit-level FP <- GPR `FMOV` (`Sd<-Wn`, `Dd<-Xn`, `Hd<-Wn/Xn`): zeroes upper bits & replaces view.
+unfoldable pub execFmovItoF : Bits 32 → Width → FpType → RegOrZr → VReg → Sem (Unit {0})
+execFmovItoF word sf ty rn rd =
+    let fmt = fpTypeToFormat ty in
+    withFpEnabled word
+      (readRegZr sf rn.code >>= λ xn. writeScalarFloat fmt rd (sval (packNat fmt xn.0.val) xn.1))
+
+-- Pure bit-level `FMOV Xd, Vn.D[1]` (reads bits `[127:64]`).
+unfoldable pub execFmovTopFtoI : Bits 32 → VReg → RegOrZr → Sem (Unit {0})
+execFmovTopFtoI word rn rd =
+    withFpEnabled word
+      (readVec rn >>= λ vn. writeXZr rd.code (sval (ofNat64 (shift_right vn.0.val 64)) vn.1))
+
+-- Pure bit-level `FMOV Vd.D[1], Xn`: preserves bits `[63:0]` and joins `max` on `views.vec[rd]`.
+unfoldable pub execFmovTopItoF : Bits 32 → RegOrZr → VReg → Sem (Unit {0})
+execFmovTopItoF word rn rd = withFpEnabled word (
+    readXZr rn.code >>= λ xn.
+    updateVecLane rd (λ old. ofNat 128 (bit_or (bit_and old.val mask64) (shift_left xn.0.val 64)))
+      xn.1)
+
+-- =============================================================================
+-- Class 9: `float2fix` (`SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU` fixed-point, `fbits = 64 - scale`)
+-- =============================================================================
+
+unfoldable pub execFloatToIntFix :
+    CpuModel → Bits 32 → Width → FpType → Bool → Bits 6 → VReg → RegOrZr → Sem (Unit {0})
+execFloatToIntFix cpu word w32 ty unsigned scale rn rd =
+    let fmt = fpTypeToFormat ty in
+    let fbits = 64 - scale.val in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (fcvtzuFixed fmt 32 fbits fpcrSv.0 vn.0)
+        (fcvtzsFixed fmt 32 fbits fpcrSv.0 vn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeWZr rd.code (sval v depView)
+execFloatToIntFix cpu word w64 ty unsigned scale rn rd =
+    let fmt = fpTypeToFormat ty in
+    let fbits = 64 - scale.val in
+    withFpEnv cpu word λ fpcrSv. readScalarFloat fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (fcvtzuFixed fmt 64 fbits fpcrSv.0 vn.0)
+        (fcvtzsFixed fmt 64 fbits fpcrSv.0 vn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeXZr rd.code (sval v depView)
+
+unfoldable pub execIntToFloatFix :
+    CpuModel → Bits 32 → Width → FpType → Bool → Bits 6 → RegOrZr → VReg → Sem (Unit {0})
+execIntToFloatFix cpu word w32 ty unsigned scale rn rd =
+    let fmt = fpTypeToFormat ty in
+    let fbits = 64 - scale.val in
+    withFpEnv cpu word λ fpcrSv. readWZr rn.code >>= λ wn.
+    let depView = joinView wn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (ucvtfFixed fmt fbits fpcrSv.0 wn.0) (scvtfFixed fmt fbits fpcrSv.0 wn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+execIntToFloatFix cpu word w64 ty unsigned scale rn rd =
+    let fmt = fpTypeToFormat ty in
+    let fbits = 64 - scale.val in
+    withFpEnv cpu word λ fpcrSv. readXZr rn.code >>= λ xn.
+    let depView = joinView xn.1 fpcrSv.1 in
+    let res =
+      cond unsigned (ucvtfFixed fmt fbits fpcrSv.0 xn.0) (scvtfFixed fmt fbits fpcrSv.0 xn.0) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFloat fmt rd (sval v depView)
+
+-- Top-level scalar FP EL0 instruction dispatcher.
+unfoldable pub execScalarFp : CpuModel → Bits 32 → ScalarFp → Sem (Unit {0})
+execScalarFp cpu w (floatDp1 ty op rn rd) = execFloatDp1 cpu w ty op rn rd
+execScalarFp cpu w (floatCvt src dst rn rd) = execFloatCvt cpu w src dst rn rd
+execScalarFp cpu w (floatDp2 ty op rm rn rd) = execFloatDp2 cpu w ty op rm rn rd
+execScalarFp cpu w (floatDp3 ty op rm ra rn rd) = execFloatDp3 cpu w ty op rm ra rn rd
+execScalarFp cpu w (floatCmp ty sig cmpZ rm rn) = execFloatCmp cpu w ty sig cmpZ rm rn
+execScalarFp cpu w (floatCcmp ty sig rm cc rn nzcv) = execFloatCcmp cpu w ty sig rm cc rn nzcv
+execScalarFp _ w (floatSel ty rm cc rn rd) = execFloatSel w ty rm cc rn rd
+execScalarFp _ w (floatImm ty imm8 rd) = execFloatImm w ty imm8 rd
+execScalarFp cpu w (floatToInt sf ty rm uns rn rd) = execFloatToInt cpu w sf ty rm uns rn rd
+execScalarFp cpu w (intToFloat sf ty uns rn rd) = execIntToFloat cpu w sf ty uns rn rd
+execScalarFp _ w (fmovFtoI sf ty rn rd) = execFmovFtoI w sf ty rn rd
+execScalarFp _ w (fmovItoF sf ty rn rd) = execFmovItoF w sf ty rn rd
+execScalarFp _ w (fmovTopFtoI rn rd) = execFmovTopFtoI w rn rd
+execScalarFp _ w (fmovTopItoF rn rd) = execFmovTopItoF w rn rd
+execScalarFp cpu w (floatToIntFix sf ty uns scale rn rd) =
+    execFloatToIntFix cpu w sf ty uns scale rn rd
+execScalarFp cpu w (intToFloatFix sf ty uns scale rn rd) =
+    execIntToFloatFix cpu w sf ty uns scale rn rd

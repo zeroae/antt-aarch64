@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Production Tier 1 native AArch64 Differential Harness for AArch64 AnTT model.
 
-Executes deterministic vectors across all implemented EL0 A64 Encoding Classes
-(25 integer/branch/system classes via `AArch64.Proofs.Unfold.Int` and 18
-load/store, pair, exclusive, ordered, FEAT_LSE atomic, barrier, and EL0
-cache-maintenance classes via `AArch64.Proofs.Unfold.Mem`) plus multi-instruction
-snippets up to 1,000 instructions on native AArch64 Linux silicon (W^X JIT +
-zero-reserved-GPR `fmov d0, x0` trampoline + isolated guard-paged scratch arena)
-and verifies exact register and modified-memory-byte equality against
-`AArch64.Isa.instructionCycle` via sharded `antt check -j N --no-advice` (`refl`)
-with a warm `ANTT_CACHE_DIR` and minimal `antt nf --whole` failure dumps.
+Executes deterministic vectors across all 82 implemented ARMv8.2-A Encoding Classes
+(25 integer/branch/system classes via `AArch64.Proofs.Unfold.Int`, 18 load/store,
+pair, exclusive, ordered, FEAT_LSE atomic, barrier, and EL0 cache-maintenance classes
+via `AArch64.Proofs.Unfold.Mem`, and 33 FP/AdvSIMD data-processing + FP/AdvSIMD
+load/store & structure classes via `AArch64.Proofs.Unfold.FpSimd`) plus
+multi-instruction snippets up to 1,000 instructions on native AArch64 Linux silicon
+(W^X JIT + PC-relative `ldr x0, .+8` trampoline preserving `V0`–`V31`/`FPCR`/`FPSR`
+with zero clobbered GPRs or SIMD registers + isolated guard-paged scratch arena)
+and verifies exact register, `V0`–`V31`/`FPCR`/`FPSR`, and modified-memory-byte
+equality against `AArch64.Isa.instructionCycle` via sharded
+`antt check -j N --no-advice` (`refl`) with a warm `ANTT_CACHE_DIR` and minimal
+`antt nf --whole` failure dumps.
 
 Usage:
-    python3 tools/diff-harness/run.py                 # full int+mem classes + snippets + benchmark
-    python3 tools/diff-harness/run.py --ci            # CI gate (full int+mem + 1000-insn + inject-failure)
+    python3 tools/diff-harness/run.py                 # full int+mem+fpsimd classes + snippets + benchmark
+    python3 tools/diff-harness/run.py --ci            # CI gate (all 82 classes + 1000-insn + inject-failure)
     python3 tools/diff-harness/run.py --quick         # fast smoke run
     python3 tools/diff-harness/run.py --inject-failure  # verify non-zero exit + nf dump
 """
@@ -51,6 +54,16 @@ from corpus import (  # noqa: E402
     build_mem_corpus,
     build_mem_snippet_case,
     build_snippet_case,
+)
+from corpus_fpsimd import (  # noqa: E402
+    ALL_FPSIMD_DP_CLASSES,
+    ALL_FPSIMD_MEM_CLASSES,
+    FP16_ONLY_CLASSES,
+    build_fpsimd_corpus,
+    build_fpsimd_mem_corpus,
+    build_fpsimd_snippet_case,
+    build_xml_simd_cases,
+    detect_host_features,
 )
 
 MemDiff = List[Tuple[int, int]]
@@ -169,6 +182,10 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
             ]
         )
         parts.extend(f"{v:x}" for v in c.pre.x)
+        send_vec = c.uses_fp or any(c.pre.v)
+        if send_vec:
+            parts.append("V")
+            parts.extend(f"{v:x}" for v in c.pre.v)
         if c.uses_mem:
             parts.extend(["M", str(c.lit_delta), f"{c.lit_val:x}", str(len(c.arena_regs))])
             for reg_idx, off in c.arena_regs:
@@ -196,12 +213,10 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
     outs: List[MemExpected] = []
     for c, line in zip(cases, raw_lines):
         toks = line.split()
-        if not c.uses_mem:
-            if len(toks) != 38:
-                raise RuntimeError(f"Unexpected native_exec tokens ({len(toks)}): {line}")
-        else:
-            if len(toks) < 42 or toks[38] != "M":
-                raise RuntimeError(f"Expected M suffix from native_exec: {line}")
+        send_vec = c.uses_fp or any(c.pre.v)
+        pos = 38
+        if len(toks) < pos:
+            raise RuntimeError(f"Unexpected native_exec tokens ({len(toks)}): {line}")
 
         pc_in = int(toks[0], 16)
         c.pre.pc = pc_in
@@ -216,12 +231,21 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
         fpsr_out = int(toks[6], 16)
         xs_out = [int(toks[7 + i], 16) for i in range(31)]
 
+        vs_out = [0] * 32
+        if send_vec:
+            if len(toks) < pos + 33 or toks[pos] != "V":
+                raise RuntimeError(f"Expected V section from native_exec: {line}")
+            vs_out = [int(toks[pos + 1 + i], 16) for i in range(32)]
+            pos += 33
+
         mem_diff: MemDiff = []
         if c.uses_mem:
-            arena_base = int(toks[39], 16)
-            host_dczid = int(toks[40], 16)
-            n_diff = int(toks[41], 10)
-            if len(toks) != 42 + 2 * n_diff:
+            if len(toks) < pos + 4 or toks[pos] != "M":
+                raise RuntimeError(f"Expected M suffix from native_exec: {line}")
+            arena_base = int(toks[pos + 1], 16)
+            host_dczid = int(toks[pos + 2], 16)
+            n_diff = int(toks[pos + 3], 10)
+            if len(toks) != pos + 4 + 2 * n_diff:
                 raise RuntimeError(f"Unexpected native_exec diff count ({n_diff}): {line}")
             c.arena_base = arena_base
             c.host_dczid = host_dczid
@@ -232,9 +256,12 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
                 else:
                     c.pre.sp = addr
             mem_diff = [
-                (int(toks[42 + 2 * i], 10), int(toks[43 + 2 * i], 16))
+                (int(toks[pos + 4 + 2 * i], 10), int(toks[pos + 5 + 2 * i], 16))
                 for i in range(n_diff)
             ]
+        else:
+            if len(toks) != pos:
+                raise RuntimeError(f"Unexpected trailing native_exec tokens ({len(toks)} != {pos}): {line}")
 
         reg_out = RegState(
             flags=flags_out,
@@ -244,6 +271,7 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
             x=xs_out,
             fpcr=fpcr_out,
             fpsr=fpsr_out,
+            v=vs_out,
         )
         outs.append((reg_out, mem_diff))
     return outs, dt
@@ -267,14 +295,14 @@ def run_native_mem_batch(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], 
 DRIVER_ANTT = """-- Generated Tier 1 Differential Harness driver over AArch64.Isa.instructionCycle
 -- (unfolding AArch64.Proofs.Unfold.Int for pure-integer/branch/system shards).
 
-from AArch64.Base.Bits use Bits, ofNat, ofNat32, ofNat64, zeroBits
+from AArch64.Base.Bits use Bits, ofNat, ofNat32, ofNat64
 from AArch64.Config.CpuModel use CpuModel-baseline
 from AArch64.Isa use instructionCycle
 from AArch64.Machine.Prog use Prog, done, exit, step
 from AArch64.Machine.Request use Exit, barrier, branch, clearExcl, fetch, translate
 from AArch64.Proofs.Unfold.Int use int
 from AArch64.State.Flags use Flags
-from AArch64.State.RegFile use GprMap, GprMap-map, VecMap-const
+from AArch64.State.RegFile use GprMap, GprMap-map, VecMap, VecMap-map
 from AArch64.State.Regs use Regs, initRegs
 from AArch64.State.SystemRegs use el0SystemRegs
 from AArch64.State.Translation use normal, ok as trOk
@@ -292,6 +320,7 @@ pub record DiffSnap : Type 0 where
   pub fpcr : ℕ
   pub fpsr : ℕ
   pub gpr : GprMap ℕ
+  pub vec : VecMap ℕ
 
 pub data CycleRaw : Type 0 where
   rawOk : Regs → CycleRaw
@@ -309,7 +338,7 @@ snapToRegs s = initRegs (record {
   pc = ofNat64 s.pc;
   sp = ofNat64 s.sp;
   gpr = GprMap-map ofNat64 s.gpr;
-  vec = VecMap-const (zeroBits 128);
+  vec = VecMap-map (ofNat 128) s.vec;
   fpcr = ofNat64 s.fpcr;
   fpsr = ofNat64 s.fpsr;
   tpidr_el0 = ofNat64 s.tpidr_el0;
@@ -324,6 +353,7 @@ regsToSnap r = record {
   fpcr = r.user.fpcr.val;
   fpsr = r.user.fpsr.val;
   gpr = GprMap-map (λ b. b.val) r.user.gpr;
+  vec = VecMap-map (λ b. b.val) r.user.vec;
 }
 
 unfoldable pub driveCycle : Bits 32 → Prog Regs → CycleRaw
@@ -406,7 +436,7 @@ unfoldable pub baseContents : ℕ → ℕ → ℕ → Contents
 baseContents arenaBase litAddr litVal = ofFn (λ a.
     cond (nat_leb arenaBase a && nat_ltb a (arenaBase + 4096))
       (initArenaByte (a - arenaBase))
-      (cond (not (nat_eqb litAddr 0) && nat_leb litAddr a && nat_ltb a (litAddr + 8))
+      (cond (not (nat_eqb litAddr 0) && nat_leb litAddr a && nat_ltb a (litAddr + 16))
         (ofNat 8 (shift_right litVal (8 * (a - litAddr))))
         (ofNat 8 0)))
 
@@ -520,6 +550,73 @@ pub unfolding diffMemAll = (mem, snapToRegs, regsToSnap, initArenaByte, baseCont
     runMemSnap)
 """
 
+FPSIMD_DRIVER_ANTT = """-- Generated Tier 1 Differential Harness FP/AdvSIMD driver over AArch64.Isa.instructionCycle
+-- (unfolding AArch64.Proofs.Unfold.FpSimd for scalar FP, AdvSIMD vector/scalar, and FP/SIMD load/store).
+
+from AArch64.Base.Bits use ofNat32, ofNat64
+from AArch64.Config.CpuModel use CpuModel, CpuModel-baseline, IdRegs-baseline
+from AArch64.Config.DecodeConfig use DecodeConfig-baseline
+from AArch64.Isa use instructionCycle
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
+from AArch64.State.Regs use Regs
+from DiffRun.Driver use
+    CycleRaw, DiffOutcome, DiffSnap, diffExit, diffOk, diffUnexpected, driveCycle, rawExit, rawOk,
+    rawUnexpected, regsToSnap, snapToRegs
+from DiffRun.MemDriver use
+    MemDiffOutcome, MemExecState, addAddrs, applyInit, baseContents, collectDiff, driveMemCycle,
+    findOob, initArenaByte, insertSortedNat, memDiffExit, memDiffOk, memDiffOob, memDiffUnexpected,
+    memRawExit, memRawOk, memRawUnexpected, runMemWordsRaw
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+unfoldable pub mkFpCpu : Bool → ℕ → CpuModel
+mkFpCpu hasFp16 dczid = record CpuModel-baseline {
+  decode = record DecodeConfig-baseline { fp16 = hasFp16 };
+  idRegs = record IdRegs-baseline { dczid_el0 = ofNat64 dczid };
+}
+
+unfoldable pub runFpWordsRaw : CpuModel → List ℕ → Regs → CycleRaw
+runFpWordsRaw _ [] r = rawOk r
+runFpWordsRaw cpu (w ∷ ws) r = elim (driveCycle (ofNat32 w) (instructionCycle cpu r)) [
+  | rawOk r' ↦ runFpWordsRaw cpu ws r'
+  | rawExit ex ↦ rawExit ex
+  | rawUnexpected ↦ rawUnexpected
+]
+
+unfoldable pub runFpSnap : Bool → List ℕ → DiffSnap → DiffOutcome
+runFpSnap hasFp16 ws s = elim (runFpWordsRaw (mkFpCpu hasFp16 4) ws (snapToRegs s)) [
+  | rawOk r' ↦ diffOk (regsToSnap r')
+  | rawExit ex ↦ diffExit ex
+  | rawUnexpected ↦ diffUnexpected
+]
+
+unfoldable pub runFpMemSnap :
+    Bool → ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ) → List ℕ → DiffSnap → MemDiffOutcome
+runFpMemSnap hasFp16 dczid arenaBase litAddr litVal memInit ws s =
+    let initC = applyInit arenaBase memInit (baseContents arenaBase litAddr litVal) in
+    let st0 : MemExecState = record {
+      regs = snapToRegs s;
+      mem = initC;
+      xcl = none;
+      dirty = [];
+    } in
+    elim (runMemWordsRaw (mkFpCpu hasFp16 dczid) ws st0) [
+      | memRawOk st' ↦
+          elim (findOob arenaBase st'.dirty) [
+            | some badAddr ↦ memDiffOob badAddr
+            | none ↦ memDiffOk (regsToSnap st'.regs) (collectDiff arenaBase initC st'.mem st'.dirty)
+          ]
+      | memRawExit ex ↦ memDiffExit ex
+      | memRawUnexpected ↦ memDiffUnexpected
+    ]
+
+pub unfolding diffFpAll = (fpsimd, snapToRegs, regsToSnap, driveCycle, initArenaByte,
+    baseContents, applyInit, insertSortedNat, addAddrs, findOob, collectDiff, driveMemCycle,
+    mkFpCpu, runFpWordsRaw, runFpSnap, runMemWordsRaw, runFpMemSnap)
+"""
+
 
 def fmt_bool(b: bool) -> str:
     return "true" if b else "false"
@@ -528,12 +625,18 @@ def fmt_bool(b: bool) -> str:
 def fmt_snap(st: RegState) -> str:
     n, z, c, v = st.flags_tuple()
     gpr_fields = "; ".join(f"x{i} = {st.x[i]}" for i in range(31))
+    if any(st.v):
+        vec_fields = "; ".join(f"v{i} = {st.v[i]}" for i in range(32))
+        vec_expr = f"record {{ {vec_fields} }}"
+    else:
+        vec_expr = "VecMap-const 0"
     return (
         f"record {{ "
         f"flags = record {{ n = {fmt_bool(n)}; z = {fmt_bool(z)}; c = {fmt_bool(c)}; v = {fmt_bool(v)} }}; "
         f"pc = {st.pc}; sp = {st.sp}; tpidr_el0 = {st.tpidr_el0}; "
         f"fpcr = {st.fpcr}; fpsr = {st.fpsr}; "
-        f"gpr = record {{ {gpr_fields} }} }}"
+        f"gpr = record {{ {gpr_fields} }}; "
+        f"vec = {vec_expr} }}"
     )
 
 
@@ -557,13 +660,30 @@ def fmt_mem_call(c: TestCase) -> str:
     )
 
 
+def fmt_fp_mem_call(c: TestCase, has_fp16: bool) -> str:
+    lit_addr = ((c.pre.pc + c.lit_delta) & MASK64) if c.lit_delta != 0 else 0
+    return (
+        f"runFpMemSnap {fmt_bool(has_fp16)} {c.host_dczid} {c.arena_base} {lit_addr} {c.lit_val} "
+        f"{fmt_pair_list(c.mem_init)} {fmt_word_list(c.words)} ({fmt_snap(c.pre)})"
+    )
+
+
+def _with_vec_const_import(header: str, body: str) -> str:
+    if "VecMap-const" in body:
+        return "from AArch64.State.RegFile use VecMap-const\n" + header + body
+    return header + body
+
+
 def setup_run_project(
     lib_dir: Path,
     shard_names: Sequence[str],
     all_mod: str | None = "All",
     include_mem_driver: bool = False,
+    include_fp_driver: bool = False,
     extra_mods: Sequence[str] = (),
 ) -> Path:
+    if include_fp_driver:
+        include_mem_driver = True
     src_dir = RUN_PROJ_DIR / "Run"
     src_dir.mkdir(parents=True, exist_ok=True)
 
@@ -593,7 +713,12 @@ def setup_run_project(
         if not mem_driver_path.exists() or mem_driver_path.read_text() != MEM_DRIVER_ANTT:
             mem_driver_path.write_text(MEM_DRIVER_ANTT)
 
-    keep = {"Lib.antt", "Driver.antt", "MemDriver.antt"}
+    fp_driver_path = src_dir / "FpSimdDriver.antt"
+    if include_fp_driver:
+        if not fp_driver_path.exists() or fp_driver_path.read_text() != FPSIMD_DRIVER_ANTT:
+            fp_driver_path.write_text(FPSIMD_DRIVER_ANTT)
+
+    keep = {"Lib.antt", "Driver.antt", "MemDriver.antt", "FpSimdDriver.antt"}
     if all_mod:
         keep.add(f"{all_mod}.antt")
     keep |= {f"{m}.antt" for m in shard_names}
@@ -605,6 +730,8 @@ def setup_run_project(
     lib_lines = ["-- Generated Differential Harness batch root", "pub mod Driver"]
     if include_mem_driver:
         lib_lines.append("pub mod MemDriver")
+    if include_fp_driver:
+        lib_lines.append("pub mod FpSimdDriver")
     for name in shard_names:
         lib_lines.append(f"pub mod {name}")
     if shard_names and all_mod:
@@ -634,17 +761,17 @@ def emit_refl_shards(
         "from std.Path use refl, ◌≡◌\n\n"
     )
     for s_idx, idxs in enumerate(buckets):
-        lines = [header]
+        body_lines: List[str] = []
         for idx in idxs:
             c = cases[idx]
             exp = expected[idx]
-            lines.append(
+            body_lines.append(
                 f"t{idx} : runSnap {fmt_word_list(c.words)} ({fmt_snap(c.pre)}) ≡ diffOk ({fmt_snap(exp)})\n"
                 f"unfolding diffAll\n"
                 f"t{idx} = refl\n\n"
             )
-        lines.append("pub done : Unit {0}\ndone = tt\n")
-        (src_dir / f"S{s_idx}.antt").write_text("".join(lines))
+        body_lines.append("pub done : Unit {0}\ndone = tt\n")
+        (src_dir / f"S{s_idx}.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
 
     all_lines = ["from std.List use List, [], ◌∷◌"]
     all_lines.extend(f"from DiffRun.S{i} use done as d{i}" for i in range(num_shards))
@@ -674,17 +801,17 @@ def emit_mem_refl_shards(
         "from std.Path use refl, ◌≡◌\n\n"
     )
     for s_idx, idxs in enumerate(buckets):
-        lines = [header]
+        body_lines: List[str] = []
         for idx in idxs:
             c = cases[idx]
             exp_regs, exp_diff = expected[idx]
-            lines.append(
+            body_lines.append(
                 f"t{idx} : {fmt_mem_call(c)} ≡ memDiffOk ({fmt_snap(exp_regs)}) {fmt_pair_list(exp_diff)}\n"
                 f"unfolding diffMemAll\n"
                 f"t{idx} = refl\n\n"
             )
-        lines.append("pub done : Unit {0}\ndone = tt\n")
-        (src_dir / f"M{s_idx}.antt").write_text("".join(lines))
+        body_lines.append("pub done : Unit {0}\ndone = tt\n")
+        (src_dir / f"M{s_idx}.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
 
     all_lines = ["from std.List use List, [], ◌∷◌"]
     all_lines.extend(f"from DiffRun.M{i} use done as d{i}" for i in range(num_shards))
@@ -692,6 +819,90 @@ def emit_mem_refl_shards(
     all_lines.append("pub allDone : List (Unit {0})")
     all_lines.append("allDone = [ " + ", ".join(f"d{i}" for i in range(num_shards)) + " ]")
     (src_dir / "MemAll.antt").write_text("\n".join(all_lines) + "\n")
+    return shard_names
+
+
+def emit_fp_refl_shards(
+    src_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[RegState],
+    has_fp16: bool,
+    num_shards: int,
+) -> List[str]:
+    num_shards = max(1, min(num_shards, len(cases)))
+    shard_names = [f"F{i}" for i in range(num_shards)]
+    buckets: List[List[int]] = [[] for _ in range(num_shards)]
+    for idx in range(len(cases)):
+        buckets[idx % num_shards].append(idx)
+
+    header = (
+        "from DiffRun.Driver use diffOk\n"
+        "from DiffRun.FpSimdDriver use diffFpAll, runFpSnap\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n"
+        "from std.Path use refl, ◌≡◌\n\n"
+    )
+    for s_idx, idxs in enumerate(buckets):
+        body_lines: List[str] = []
+        for idx in idxs:
+            c = cases[idx]
+            exp = expected[idx]
+            body_lines.append(
+                f"t{idx} : runFpSnap {fmt_bool(has_fp16)} {fmt_word_list(c.words)} ({fmt_snap(c.pre)}) ≡ diffOk ({fmt_snap(exp)})\n"
+                f"unfolding diffFpAll\n"
+                f"t{idx} = refl\n\n"
+            )
+        body_lines.append("pub done : Unit {0}\ndone = tt\n")
+        (src_dir / f"F{s_idx}.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
+
+    all_lines = ["from std.List use List, [], ◌∷◌"]
+    all_lines.extend(f"from DiffRun.F{i} use done as d{i}" for i in range(num_shards))
+    all_lines.append("")
+    all_lines.append("pub allDone : List (Unit {0})")
+    all_lines.append("allDone = [ " + ", ".join(f"d{i}" for i in range(num_shards)) + " ]")
+    (src_dir / "FpAll.antt").write_text("\n".join(all_lines) + "\n")
+    return shard_names
+
+
+def emit_fp_mem_refl_shards(
+    src_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[MemExpected],
+    has_fp16: bool,
+    num_shards: int,
+) -> List[str]:
+    num_shards = max(1, min(num_shards, len(cases)))
+    shard_names = [f"FM{i}" for i in range(num_shards)]
+    buckets: List[List[int]] = [[] for _ in range(num_shards)]
+    for idx in range(len(cases)):
+        buckets[idx % num_shards].append(idx)
+
+    header = (
+        "from DiffRun.FpSimdDriver use diffFpAll, runFpMemSnap\n"
+        "from DiffRun.MemDriver use memDiffOk\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n"
+        "from std.Path use refl, ◌≡◌\n\n"
+    )
+    for s_idx, idxs in enumerate(buckets):
+        body_lines: List[str] = []
+        for idx in idxs:
+            c = cases[idx]
+            exp_regs, exp_diff = expected[idx]
+            body_lines.append(
+                f"t{idx} : {fmt_fp_mem_call(c, has_fp16)} ≡ memDiffOk ({fmt_snap(exp_regs)}) {fmt_pair_list(exp_diff)}\n"
+                f"unfolding diffFpAll\n"
+                f"t{idx} = refl\n\n"
+            )
+        body_lines.append("pub done : Unit {0}\ndone = tt\n")
+        (src_dir / f"FM{s_idx}.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
+
+    all_lines = ["from std.List use List, [], ◌∷◌"]
+    all_lines.extend(f"from DiffRun.FM{i} use done as d{i}" for i in range(num_shards))
+    all_lines.append("")
+    all_lines.append("pub allDone : List (Unit {0})")
+    all_lines.append("allDone = [ " + ", ".join(f"d{i}" for i in range(num_shards)) + " ]")
+    (src_dir / "FpMemAll.antt").write_text("\n".join(all_lines) + "\n")
     return shard_names
 
 
@@ -706,7 +917,7 @@ def run_sharded_check(
 ) -> Tuple[int, float, str]:
     num_shards = max(1, min(num_shards, len(cases)))
     shard_names = [f"S{i}" for i in range(num_shards)]
-    src_dir = setup_run_project(lib_dir, shard_names, all_mod="All", include_mem_driver=False)
+    src_dir = setup_run_project(lib_dir, shard_names, all_mod="All", include_mem_driver=False, include_fp_driver=False)
     emit_refl_shards(src_dir, cases, expected, num_shards)
 
     cmd = [str(antt_bin), "check", "-j", str(jobs), "--no-advice", "Run/All.antt"]
@@ -727,10 +938,54 @@ def run_sharded_mem_check(
 ) -> Tuple[int, float, str]:
     num_shards = max(1, min(num_shards, len(cases)))
     shard_names = [f"M{i}" for i in range(num_shards)]
-    src_dir = setup_run_project(lib_dir, shard_names, all_mod="MemAll", include_mem_driver=True)
+    src_dir = setup_run_project(lib_dir, shard_names, all_mod="MemAll", include_mem_driver=True, include_fp_driver=False)
     emit_mem_refl_shards(src_dir, cases, expected, num_shards)
 
     cmd = [str(antt_bin), "check", "-j", str(jobs), "--no-advice", "Run/MemAll.antt"]
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
+    dt = time.perf_counter() - t0
+    return res.returncode, dt, res.stdout + res.stderr
+
+
+def run_sharded_fp_check(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[RegState],
+    has_fp16: bool,
+    num_shards: int,
+    jobs: int,
+) -> Tuple[int, float, str]:
+    num_shards = max(1, min(num_shards, len(cases)))
+    shard_names = [f"F{i}" for i in range(num_shards)]
+    src_dir = setup_run_project(lib_dir, shard_names, all_mod="FpAll", include_fp_driver=True)
+    emit_fp_refl_shards(src_dir, cases, expected, has_fp16, num_shards)
+
+    cmd = [str(antt_bin), "check", "-j", str(jobs), "--no-advice", "Run/FpAll.antt"]
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
+    dt = time.perf_counter() - t0
+    return res.returncode, dt, res.stdout + res.stderr
+
+
+def run_sharded_fp_mem_check(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[MemExpected],
+    has_fp16: bool,
+    num_shards: int,
+    jobs: int,
+) -> Tuple[int, float, str]:
+    num_shards = max(1, min(num_shards, len(cases)))
+    shard_names = [f"FM{i}" for i in range(num_shards)]
+    src_dir = setup_run_project(lib_dir, shard_names, all_mod="FpMemAll", include_fp_driver=True)
+    emit_fp_mem_refl_shards(src_dir, cases, expected, has_fp16, num_shards)
+
+    cmd = [str(antt_bin), "check", "-j", str(jobs), "--no-advice", "Run/FpMemAll.antt"]
     t0 = time.perf_counter()
     res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
     dt = time.perf_counter() - t0
@@ -761,18 +1016,19 @@ def dump_nf_failures(
     print(f"Failing case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
     src_dir = setup_run_project(lib_dir, shard_names=[], all_mod=None, extra_mods=["NfFail"])
 
-    lines = [
-        "from DiffRun.Driver use DiffOutcome, runSnap\n",
-        "from std.Bool use false, true\n",
-        "from std.List use [], ◌∷◌\n\n",
-    ]
+    header = (
+        "from DiffRun.Driver use DiffOutcome, runSnap\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n\n"
+    )
+    body_lines: List[str] = []
     for fid in fail_ids:
         c = cases[fid]
-        lines.append(
+        body_lines.append(
             f"pub f{fid} : DiffOutcome\n"
             f"f{fid} = runSnap {fmt_word_list(c.words)} ({fmt_snap(c.pre)})\n\n"
         )
-    (src_dir / "NfFail.antt").write_text("".join(lines))
+    (src_dir / "NfFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
 
     dumped: List[str] = []
     for fid in fail_ids[:16]:
@@ -820,18 +1076,19 @@ def dump_mem_nf_failures(
         lib_dir, shard_names=[], all_mod=None, include_mem_driver=True, extra_mods=["NfMemFail"]
     )
 
-    lines = [
-        "from DiffRun.MemDriver use MemDiffOutcome, runMemSnap\n",
-        "from std.Bool use false, true\n",
-        "from std.List use [], ◌∷◌\n\n",
-    ]
+    header = (
+        "from DiffRun.MemDriver use MemDiffOutcome, runMemSnap\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n\n"
+    )
+    body_lines: List[str] = []
     for fid in fail_ids:
         c = cases[fid]
-        lines.append(
+        body_lines.append(
             f"pub f{fid} : MemDiffOutcome\n"
             f"f{fid} = {fmt_mem_call(c)}\n\n"
         )
-    (src_dir / "NfMemFail.antt").write_text("".join(lines))
+    (src_dir / "NfMemFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
 
     dumped: List[str] = []
     for fid in fail_ids[:16]:
@@ -857,6 +1114,162 @@ def dump_mem_nf_failures(
     if len(fail_ids) > 16:
         print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
     return dumped
+
+
+def dump_fp_nf_failures(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[RegState],
+    has_fp16: bool,
+    check_output: str,
+) -> List[str]:
+    """Minimal `antt nf --whole` failure dump for any failing FP/AdvSIMD `t<id>` declaration."""
+    fail_ids = parse_failing_ids(check_output)
+    print("\n=== DIFFERENTIAL FP/ADVSIMD MISMATCH DETECTED ===", file=sys.stderr)
+    if not fail_ids:
+        print("Could not extract failing `t<id>` from `antt check` output:", file=sys.stderr)
+        print(check_output[-2000:], file=sys.stderr)
+        return []
+
+    print(f"Failing fp case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
+    src_dir = setup_run_project(
+        lib_dir, shard_names=[], all_mod=None, include_fp_driver=True, extra_mods=["NfFpFail"]
+    )
+
+    header = (
+        "from DiffRun.Driver use DiffOutcome\n"
+        "from DiffRun.FpSimdDriver use runFpSnap\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n\n"
+    )
+    body_lines: List[str] = []
+    for fid in fail_ids:
+        c = cases[fid]
+        body_lines.append(
+            f"pub f{fid} : DiffOutcome\n"
+            f"f{fid} = runFpSnap {fmt_bool(has_fp16)} {fmt_word_list(c.words)} ({fmt_snap(c.pre)})\n\n"
+        )
+    (src_dir / "NfFpFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
+
+    dumped: List[str] = []
+    for fid in fail_ids[:16]:
+        c = cases[fid]
+        exp = expected[fid]
+        print(
+            f"\n--- FP Failure t{fid} ({c.enc_class}: {c.name}) ---\n"
+            f"  desc    : {c.desc}\n"
+            f"  words   : {' '.join(f'0x{w:08x}' for w in c.words)}\n"
+            f"  fpcr/sr : pre=({c.pre.fpcr:#x}, {c.pre.fpsr:#x}) silicon=({exp.fpcr:#x}, {exp.fpsr:#x})\n"
+            f"  silicon : {fmt_snap(exp)}",
+            file=sys.stderr,
+        )
+        decl_name = f"f{fid}"
+        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFpFail.antt", decl_name]
+        res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
+        out_text = (res.stdout or res.stderr).strip()
+        print(f"  model (`antt nf --whole Run/NfFpFail.antt {decl_name}`, exit={res.returncode}):", file=sys.stderr)
+        print(out_text, file=sys.stderr)
+        if res.returncode == 0 and ("diffOk" in out_text or "diffExit" in out_text):
+            dumped.append(decl_name)
+    if len(fail_ids) > 16:
+        print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
+    return dumped
+
+
+def dump_fp_mem_nf_failures(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    cases: Sequence[TestCase],
+    expected: Sequence[MemExpected],
+    has_fp16: bool,
+    check_output: str,
+) -> List[str]:
+    """Minimal `antt nf --whole` failure dump for any failing FP/AdvSIMD memory/structure `t<id>`."""
+    fail_ids = parse_failing_ids(check_output)
+    print("\n=== DIFFERENTIAL FP/ADVSIMD MEMORY MISMATCH DETECTED ===", file=sys.stderr)
+    if not fail_ids:
+        print("Could not extract failing `t<id>` from `antt check` output:", file=sys.stderr)
+        print(check_output[-2000:], file=sys.stderr)
+        return []
+
+    print(f"Failing fp-mem case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
+    src_dir = setup_run_project(
+        lib_dir, shard_names=[], all_mod=None, include_fp_driver=True, extra_mods=["NfFpMemFail"]
+    )
+
+    header = (
+        "from DiffRun.FpSimdDriver use runFpMemSnap\n"
+        "from DiffRun.MemDriver use MemDiffOutcome\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n\n"
+    )
+    body_lines: List[str] = []
+    for fid in fail_ids:
+        c = cases[fid]
+        body_lines.append(
+            f"pub f{fid} : MemDiffOutcome\n"
+            f"f{fid} = {fmt_fp_mem_call(c, has_fp16)}\n\n"
+        )
+    (src_dir / "NfFpMemFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
+
+    dumped: List[str] = []
+    for fid in fail_ids[:16]:
+        c = cases[fid]
+        exp_regs, exp_diff = expected[fid]
+        print(
+            f"\n--- FP Mem Failure t{fid} ({c.enc_class}: {c.name}) ---\n"
+            f"  desc         : {c.desc}\n"
+            f"  words        : {' '.join(f'0x{w:08x}' for w in c.words)}\n"
+            f"  arena_base   : {c.arena_base:#x}\n"
+            f"  silicon regs : {fmt_snap(exp_regs)}\n"
+            f"  silicon mem  : {fmt_pair_list(exp_diff)}",
+            file=sys.stderr,
+        )
+        decl_name = f"f{fid}"
+        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFpMemFail.antt", decl_name]
+        res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
+        out_text = (res.stdout or res.stderr).strip()
+        print(f"  model (`antt nf --whole Run/NfFpMemFail.antt {decl_name}`, exit={res.returncode}):", file=sys.stderr)
+        print(out_text, file=sys.stderr)
+        if res.returncode == 0 and ("memDiffOk" in out_text or "memDiffExit" in out_text or "memDiffOob" in out_text):
+            dumped.append(decl_name)
+    if len(fail_ids) > 16:
+        print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
+    return dumped
+
+
+def run_inject_fp_failure_gate(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    seed: int,
+    has_fp16: bool,
+    shards: int,
+    jobs: int,
+) -> Tuple[bool, str]:
+    """Verify a corrupted V0 upper bit and FPSR bit in an FP/AdvSIMD shard trigger
+    `antt check` failure and dump `diffOk` via `antt nf --whole`."""
+    cases = build_fpsimd_corpus(seed=seed, quick=True, has_fp16=has_fp16)[:8]
+    expected, _ = run_native_batch(cases)
+    expected[2].v[0] ^= 1 << 97
+    expected[5].fpsr ^= 0x10
+    rc, dt, out = run_sharded_fp_check(
+        antt_bin, lib_dir, cache_dir, cases, expected, has_fp16, min(shards, 4), min(jobs, 4)
+    )
+    summary = f"Injected 2 FP mismatches (V0/FPSR) at [2, 5] -> antt check exited {rc} in {dt*1000:.1f} ms"
+    if rc == 0:
+        return False, f"{summary}; ERROR: injected FP mismatch unexpectedly passed!"
+    fail_ids = parse_failing_ids(out)
+    if fail_ids != [2, 5]:
+        print(out[-2000:], file=sys.stderr)
+        return False, f"{summary}; ERROR: expected failing IDs [2, 5], got {fail_ids}"
+    dumped = dump_fp_nf_failures(antt_bin, lib_dir, cache_dir, cases, expected, has_fp16, out)
+    if dumped != ["f2", "f5"]:
+        return False, f"{summary}; ERROR: expected nf dumps ['f2', 'f5'], got {dumped}"
+    return True, summary
 
 
 def run_inject_failure_gate(
@@ -932,16 +1345,18 @@ def run_report_single(
 ) -> Tuple[int, float, dict | None, str]:
     """Run `antt report` on a single integer case to measure exact elab/kernel step counts."""
     src_dir = setup_run_project(lib_dir, shard_names=[], all_mod=None, extra_mods=["Bench"])
-    bench_src = (
+    header = (
         "from DiffRun.Driver use diffAll, diffOk, runSnap\n"
         "from std.Bool use false, true\n"
         "from std.List use [], ◌∷◌\n"
         "from std.Path use refl, ◌≡◌\n\n"
+    )
+    body = (
         f"pub t0 : runSnap {fmt_word_list(case.words)} ({fmt_snap(case.pre)}) ≡ diffOk ({fmt_snap(exp)})\n"
         "unfolding diffAll\n"
         "t0 = refl\n"
     )
-    (src_dir / "Bench.antt").write_text(bench_src)
+    (src_dir / "Bench.antt").write_text(_with_vec_const_import(header, body))
     cmd = [str(antt_bin), "report", "Run/Bench.antt"]
     t0 = time.perf_counter()
     res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
@@ -966,17 +1381,57 @@ def run_report_mem_single(
         lib_dir, shard_names=[], all_mod=None, include_mem_driver=True, extra_mods=["MemBench"]
     )
     exp_regs, exp_diff = exp
-    bench_src = (
+    header = (
         "from DiffRun.MemDriver use diffMemAll, memDiffOk, runMemSnap\n"
         "from std.Bool use false, true\n"
         "from std.List use [], ◌∷◌\n"
         "from std.Path use refl, ◌≡◌\n\n"
+    )
+    body = (
         f"pub t0 : {fmt_mem_call(case)} ≡ memDiffOk ({fmt_snap(exp_regs)}) {fmt_pair_list(exp_diff)}\n"
         "unfolding diffMemAll\n"
         "t0 = refl\n"
     )
-    (src_dir / "MemBench.antt").write_text(bench_src)
+    (src_dir / "MemBench.antt").write_text(_with_vec_const_import(header, body))
     cmd = [str(antt_bin), "report", "Run/MemBench.antt"]
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
+    dt = time.perf_counter() - t0
+    parsed = None
+    try:
+        parsed = json.loads(res.stdout.strip())
+    except Exception:
+        pass
+    return res.returncode, dt, parsed, res.stdout + res.stderr
+
+
+def run_report_fp_mem_single(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    case: TestCase,
+    exp: MemExpected,
+    has_fp16: bool,
+) -> Tuple[int, float, dict | None, str]:
+    """Run `antt report` on a single FP/AdvSIMD memory snippet under `AArch64.Proofs.Unfold.FpSimd`."""
+    src_dir = setup_run_project(
+        lib_dir, shard_names=[], all_mod=None, include_fp_driver=True, extra_mods=["FpMemBench"]
+    )
+    exp_regs, exp_diff = exp
+    header = (
+        "from DiffRun.FpSimdDriver use diffFpAll, runFpMemSnap\n"
+        "from DiffRun.MemDriver use memDiffOk\n"
+        "from std.Bool use false, true\n"
+        "from std.List use [], ◌∷◌\n"
+        "from std.Path use refl, ◌≡◌\n\n"
+    )
+    body = (
+        f"pub t0 : {fmt_fp_mem_call(case, has_fp16)} ≡ memDiffOk ({fmt_snap(exp_regs)}) {fmt_pair_list(exp_diff)}\n"
+        "unfolding diffFpAll\n"
+        "t0 = refl\n"
+    )
+    (src_dir / "FpMemBench.antt").write_text(_with_vec_const_import(header, body))
+    cmd = [str(antt_bin), "report", "Run/FpMemBench.antt"]
     t0 = time.perf_counter()
     res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
     dt = time.perf_counter() - t0
@@ -997,9 +1452,14 @@ def main() -> int:
     parser.add_argument(
         "--ci",
         action="store_true",
-        help="CI gate mode: full int+mem class corpus + 1000-insn snippet + inject-failure self-checks",
+        help="CI gate mode: full int+mem+fpsimd class corpus + 1000-insn snippet + inject-failure self-checks",
     )
     parser.add_argument("--quick", action="store_true", help="Fast smoke mode (reduced vectors, snippets up to 100)")
+    parser.add_argument(
+        "--xml-vectors",
+        action="store_true",
+        help="Also validate ALL valid simd_dp encodings from tools/a64-spec/emit_vectors.py (requires cached XML)",
+    )
     parser.add_argument("--seed", type=int, default=0xA64_2026, help="Deterministic PRNG seed")
     parser.add_argument("--shards", type=int, default=0, help="Shard count (default: min(nproc, 16))")
     parser.add_argument("--jobs", type=int, default=0, help="Parallel antt jobs (default: nproc)")
@@ -1014,6 +1474,8 @@ def main() -> int:
     nproc = os.cpu_count() or 4
     jobs = args.jobs or nproc
     shards = args.shards or min(nproc, 16)
+    host_feats = detect_host_features()
+    has_fp16 = host_feats["fp16"]
 
     antt_bin, lib_dir = resolve_antt_binary()
     cache_dir = resolve_cache_dir()
@@ -1024,6 +1486,10 @@ def main() -> int:
     print(f"  AnTT binary : {antt_bin}")
     print(f"  Cache dir   : {cache_dir}")
     print(f"  Shards/Jobs : {shards} / {jobs}")
+    print(
+        f"  Host SIMD   : fp={host_feats['fp']} asimd={host_feats['asimd']} "
+        f"fp16={has_fp16} rdm={host_feats['rdm']}"
+    )
 
     if args.inject_failure:
         ok, msg = run_inject_failure_gate(antt_bin, lib_dir, cache_dir, args.seed, shards, jobs)
@@ -1060,10 +1526,76 @@ def main() -> int:
         f"| 0 mismatches"
     )
 
-    # 3. Multi-instruction straight-line snippets scaling up to 1,000 instructions + mixed memory snippet
+    # 3. Deterministic FP & AdvSIMD register corpus (Unfold.FpSimd)
+    fp_cases = build_fpsimd_corpus(seed=args.seed ^ 0xF919, quick=args.quick, has_fp16=has_fp16)
+    fp_expected, dt_fnat = run_native_batch(fp_cases)
+    rc_f, dt_fantt, out_f = run_sharded_fp_check(
+        antt_bin, lib_dir, cache_dir, fp_cases, fp_expected, has_fp16, shards, jobs
+    )
+    if rc_f != 0:
+        dump_fp_nf_failures(antt_bin, lib_dir, cache_dir, fp_cases, fp_expected, has_fp16, out_f)
+        return 1
+    active_fp_classes = len(ALL_FPSIMD_DP_CLASSES) - (0 if has_fp16 else len(FP16_ONLY_CLASSES))
+    print(
+        f"  FP/SIMD DP  : {len(fp_cases)} vectors across {active_fp_classes} Encoding Classes (Unfold.FpSimd) "
+        f"| native {dt_fnat*1000:.1f} ms | antt {dt_fantt*1000:.1f} ms ({len(fp_cases)/dt_fantt:,.0f} cases/s) "
+        f"| 0 mismatches"
+    )
+
+    # 4. Deterministic FP & AdvSIMD Load/Store & Structure corpus (Unfold.FpSimd)
+    fp_mem_cases = build_fpsimd_mem_corpus(seed=args.seed ^ 0xF950, quick=args.quick)
+    fp_mem_expected, dt_fmnat = run_native_mem_batch(fp_mem_cases)
+    rc_fm, dt_fmantt, out_fm = run_sharded_fp_mem_check(
+        antt_bin, lib_dir, cache_dir, fp_mem_cases, fp_mem_expected, has_fp16, shards, jobs
+    )
+    if rc_fm != 0:
+        dump_fp_mem_nf_failures(
+            antt_bin, lib_dir, cache_dir, fp_mem_cases, fp_mem_expected, has_fp16, out_fm
+        )
+        return 1
+    print(
+        f"  FP/SIMD Mem : {len(fp_mem_cases)} vectors across {len(ALL_FPSIMD_MEM_CLASSES)} groups/classes (Unfold.FpSimd) "
+        f"| native {dt_fmnat*1000:.1f} ms | antt {dt_fmantt*1000:.1f} ms ({len(fp_mem_cases)/dt_fmantt:,.0f} cases/s) "
+        f"| 0 mismatches"
+    )
+
+    # Optional: validate ALL silicon-valid live independent `emit_vectors.py` simd_dp encodings!
+    if args.xml_vectors:
+        raw_xml_cases = build_xml_simd_cases(seed=args.seed, has_fp16=has_fp16)
+        xml_cases: List[TestCase] = []
+
+        def _filter_valid_xml(lo: int, hi: int) -> None:
+            try:
+                run_native_batch(raw_xml_cases[lo:hi])
+                xml_cases.extend(raw_xml_cases[lo:hi])
+            except RuntimeError:
+                if hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    _filter_valid_xml(lo, mid)
+                    _filter_valid_xml(mid, hi)
+
+        _filter_valid_xml(0, len(raw_xml_cases))
+        xml_expected, dt_xnat = run_native_batch(xml_cases)
+        rc_x, dt_xantt, out_x = run_sharded_fp_check(
+            antt_bin, lib_dir, cache_dir, xml_cases, xml_expected, has_fp16, shards, jobs
+        )
+        if rc_x != 0:
+            dump_fp_nf_failures(
+                antt_bin, lib_dir, cache_dir, xml_cases, xml_expected, has_fp16, out_x
+            )
+            return 1
+        print(
+            f"  XML simd_dp : {len(xml_cases)}/{len(raw_xml_cases)} silicon-valid Arm XML vectors (Unfold.FpSimd) "
+            f"| native {dt_xnat*1000:.1f} ms | antt {dt_xantt*1000:.1f} ms ({len(xml_cases)/dt_xantt:,.0f} cases/s) "
+            f"| 0 mismatches"
+        )
+
+    # 5. Multi-instruction straight-line snippets scaling up to 1,000 instructions + mixed mem & FP/SIMD snippets
     snip_lens = [1, 10, 50, 100] if args.quick else [1, 10, 50, 100, 250, 500, 1000]
     mem_snip = build_mem_snippet_case(seed=args.seed ^ 0x5E18)
     mem_snip_exp, dt_msn = run_native_mem_batch([mem_snip])
+    fp_snip = build_fpsimd_snippet_case(seed=args.seed ^ 0xF919, has_fp16=has_fp16)
+    fp_snip_exp, dt_fsn = run_native_mem_batch([fp_snip])
     if args.no_benchmark:
         snip_cases = [build_snippet_case(k, args.seed) for k in snip_lens]
         snip_exp, dt_sn = run_native_batch(snip_cases)
@@ -1079,9 +1611,17 @@ def main() -> int:
         if rc_ms != 0:
             dump_mem_nf_failures(antt_bin, lib_dir, cache_dir, [mem_snip], mem_snip_exp, out_ms)
             return 1
+        rc_fs, dt_fsa, out_fs = run_sharded_fp_mem_check(
+            antt_bin, lib_dir, cache_dir, [fp_snip], fp_snip_exp, has_fp16, 1, min(jobs, 4)
+        )
+        if rc_fs != 0:
+            dump_fp_mem_nf_failures(
+                antt_bin, lib_dir, cache_dir, [fp_snip], fp_snip_exp, has_fp16, out_fs
+            )
+            return 1
         print(
-            f"  Snippets    : {snip_lens} + mem({len(mem_snip.words)}) "
-            f"| native {(dt_sn+dt_msn)*1000:.1f} ms | antt {(dt_sa+dt_msa)*1000:.1f} ms | 0 mismatches"
+            f"  Snippets    : {snip_lens} + mem({len(mem_snip.words)}) + fpsimd({len(fp_snip.words)}) "
+            f"| native {(dt_sn+dt_msn+dt_fsn)*1000:.1f} ms | antt {(dt_sa+dt_msa+dt_fsa)*1000:.1f} ms | 0 mismatches"
         )
     else:
         print("\n--- Multi-Instruction Snippet Scaling & Polymorphic RegFile Benchmark (`antt report`) ---")
@@ -1140,13 +1680,39 @@ def main() -> int:
             f"  {'mem' + str(mlen):>6} {dt_msn*1000:10.2f} {dt_mrep*1000:9.1f} {es:>10} {ks:>11} "
             f"{k_per:>11} {pct:>9} {peak_k:>10} {'PASS':>8}"
         )
+        # Also report mixed FP/AdvSIMD snippet under Unfold.FpSimd
+        rc_fs, dt_frep, frep, fraw = run_report_fp_mem_single(
+            antt_bin, lib_dir, cache_dir, fp_snip, fp_snip_exp[0], has_fp16
+        )
+        if rc_fs != 0:
+            print(f"  fp({len(fp_snip.words)}) FAILED (rc={rc_fs}):\n{fraw[-1000:]}", file=sys.stderr)
+            dump_fp_mem_nf_failures(
+                antt_bin, lib_dir, cache_dir, [fp_snip], fp_snip_exp, has_fp16, "in `t0`"
+            )
+            return 1
+        es = ks = k_per = pct = peak_k = "?"
+        flen = len(fp_snip.words)
+        if frep and "counters" in frep:
+            c = frep["counters"]
+            e_val = int(c["elab_steps"])
+            k_val = int(c["kernel_steps"])
+            pk = int(c["kernel_peak_bytes"])
+            es = f"{e_val:,}"
+            ks = f"{k_val:,}"
+            k_per = f"{k_val / flen:,.1f}"
+            pct = f"{k_val / 50_000_000 * 100:.3f}%"
+            peak_k = f"{pk / 1024:.1f} KiB" if pk < 1024 * 1024 else f"{pk / (1024 * 1024):.2f} MiB"
+        print(
+            f"  {'fp' + str(flen):>6} {dt_fsn*1000:10.2f} {dt_frep*1000:9.1f} {es:>10} {ks:>11} "
+            f"{k_per:>11} {pct:>9} {peak_k:>10} {'PASS':>8}"
+        )
         if last_steps_per_insn is not None:
             print(
                 f"  Baseline comparison: {last_steps_per_insn:,.1f} kernel steps/insn at {last_k} insns "
                 f"(vs Prototype #11 raw-ℕ baseline ~60-92 kernel steps/insn; full AArch64.Isa + Codec + Bits + Views)"
             )
 
-    # 4. In --ci mode, verify both register & memory-byte failure-injection self-checks!
+    # 6. In --ci mode, verify register, memory-byte, AND FP/AdvSIMD failure-injection self-checks!
     if args.ci:
         ok, msg = run_inject_failure_gate(antt_bin, lib_dir, cache_dir, args.seed, shards, jobs)
         if not ok:
@@ -1158,12 +1724,18 @@ def main() -> int:
         if not ok_m:
             print(f"FAIL: --ci inject-mem-failure gate failed: {msg_m}", file=sys.stderr)
             return 2
+        ok_f, msg_f = run_inject_fp_failure_gate(
+            antt_bin, lib_dir, cache_dir, args.seed ^ 0xF919, has_fp16, shards, jobs
+        )
+        if not ok_f:
+            print(f"FAIL: --ci inject-fp-failure gate failed: {msg_f}", file=sys.stderr)
+            return 2
         print(
             f"  CI self-check: PASS ({msg}; verified failing IDs [5, 19] and nf dumps f5, f19; "
-            f"mem check: {msg_m})"
+            f"mem check: {msg_m}; fp check: {msg_f})"
         )
 
-    total_classes = len(ALL_EL0_CLASSES) + len(ALL_MEM_CLASSES)
+    total_classes = len(ALL_EL0_CLASSES) + len(ALL_MEM_CLASSES) + active_fp_classes + 4
     print(f"\nPASS: 0 mismatches across all {total_classes} Encoding Classes and snippets.")
     return 0
 

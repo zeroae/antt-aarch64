@@ -1,0 +1,1689 @@
+-- Single-source 32-bit Codec for all 10 ARMv8.2-A AdvSIMD scalar data-processing Encoding Classes:
+-- `asisdsame`, `asisdsamefp16`, `asisdsame2` (`FEAT_RDM`), `asisdmisc`, `asisdmiscfp16`,
+-- `asisddiff`, `asisdelem`, `asisdshf`, `asisdone`, `asisdpair`
+-- (`b31 = 0, b30 = 1, b28 = 1`, ADR-0001-005). Optional ARMv8.2-A crypto encodings
+-- (`FEAT_SHA1`/`FEAT_SHA256`) are excluded here and routed to `DecodeResult.unmodelled` in
+-- `AArch64.Decode`.
+
+from AArch64.Base.Bits use Bits, eqb, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner, ignoreL,
+    ignoreL_bijective, iso, pair, pair_bijective, pair_dec_some, pair_ignoreL_const_tag, partialIso,
+    partialIso_bijective, partialIso_dec_raw, splitHi, splitLo
+from AArch64.Codec.FpSimdScalarFp use vregCodec, vregCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use advsimd as featAdvSimd, fp16 as featFp16, rdm as featRdm
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.State.RegFile use VReg
+from AArch64.Syntax.Instr use
+    ScalarSimd, scDiff, scElem, scMisc, scMiscFp16, scOne, scPair, scSame, scSame2Rdm, scSameFp16,
+    scShf
+from Prim.Native.Nat use bit_and, shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Feature gates and ARMv8.2-A opcode / shape validity predicates
+-- =============================================================================
+
+-- Feature gates:
+-- - `asisdsamefp16` / `asisdmiscfp16`: `advsimd && fp16`.
+-- - `asisdsame2`: `advsimd && rdm`.
+-- - `asisdelem`: FP16 (`size = 00`) requires `advsimd && fp16`; `SQRDMLAH`/`SQRDMLSH`
+--   (`U = 1, opc ∈ {13, 15}`) requires `advsimd && rdm`; others require `advsimd`.
+-- - `asisdshf`: fixed-point FP16 (`opc ∈ {28, 31}, immh ∈ {2, 3}`) requires `advsimd && fp16`;
+--   others require `advsimd`.
+-- - `asisdpair`: FP16 pairwise (`U = 0, opc ∈ {12, 13, 15}`) requires `advsimd && fp16`;
+--   others require `advsimd`.
+-- - `asisdsame`, `asisdmisc`, `asisddiff`, `asisdone`: `advsimd`.
+unfoldable pub scalarSimdEnabled : DecodeConfig → ScalarSimd → Bool
+scalarSimdEnabled cfg (scSame _ _ _ _ _ _) = cfg.advsimd
+scalarSimdEnabled cfg (scSameFp16 _ _ _ _ _ _) = cfg.advsimd && cfg.fp16
+scalarSimdEnabled cfg (scSame2Rdm _ _ _ _ _) = cfg.advsimd && cfg.rdm
+scalarSimdEnabled cfg (scMisc _ _ _ _ _) = cfg.advsimd
+scalarSimdEnabled cfg (scMiscFp16 _ _ _ _ _) = cfg.advsimd && cfg.fp16
+scalarSimdEnabled cfg (scDiff _ _ _ _ _) = cfg.advsimd
+scalarSimdEnabled cfg (scElem u size _ _ _ opc _ _ _) =
+    cond (nat_eqb size.val 0) (cfg.advsimd && cfg.fp16)
+      (cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (cfg.advsimd && cfg.rdm) cfg.advsimd)
+scalarSimdEnabled cfg (scShf _ immh _ opc _ _) =
+    cond ((nat_eqb opc.val 28 || nat_eqb opc.val 31) && (nat_eqb immh.val 2 || nat_eqb immh.val 3))
+      (cfg.advsimd && cfg.fp16) cfg.advsimd
+scalarSimdEnabled cfg (scOne _ _ _) = cfg.advsimd
+scalarSimdEnabled cfg (scPair u _ opc _ _) =
+    cond (not u && (nat_eqb opc.val 12 || nat_eqb opc.val 13 || nat_eqb opc.val 15))
+      (cfg.advsimd && cfg.fp16) cfg.advsimd
+
+-- Shared 9-entry scalar FP three-same opcode table (`asisdsame` FP and `asisdsamefp16`).
+unfoldable pub scFpSameOpValid : Bool → Bool → ℕ → Bool
+scFpSameOpValid false false opc3 = nat_eqb opc3 3 || nat_eqb opc3 4 || nat_eqb opc3 7
+scFpSameOpValid false true opc3 = nat_eqb opc3 7
+scFpSameOpValid true false opc3 = nat_eqb opc3 4 || nat_eqb opc3 5
+scFpSameOpValid true true opc3 = nat_eqb opc3 2 || nat_eqb opc3 4 || nat_eqb opc3 5
+
+-- Shared 20-entry scalar FP two-register miscellaneous opcode table (`asisdmisc` FP & `asisdmiscfp16`).
+unfoldable pub scFpMiscOpValid : Bool → Bool → ℕ → Bool
+scFpMiscOpValid false false op = nat_eqb op 26 || nat_eqb op 27 || nat_eqb op 28 || nat_eqb op 29
+scFpMiscOpValid false true op =
+    nat_eqb op 12
+    || nat_eqb op 13
+    || nat_eqb op 14
+    || nat_eqb op 26
+    || nat_eqb op 27
+    || nat_eqb op 29
+    || nat_eqb op 31
+scFpMiscOpValid true false op = nat_eqb op 26 || nat_eqb op 27 || nat_eqb op 28 || nat_eqb op 29
+scFpMiscOpValid true true op =
+    nat_eqb op 12 || nat_eqb op 13 || nat_eqb op 26 || nat_eqb op 27 || nat_eqb op 29
+
+-- Class 1: `asisdsame` (31 baseline entries: 22 integer + 9 FP32/FP64).
+unfoldable pub scSameValid : Bool → Bits 2 → Bits 5 → Bool
+scSameValid u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    cond (nat_ltb op 24)
+      (cond (nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9 || nat_eqb op 11) true (
+        cond
+          (nat_eqb op 6
+            || nat_eqb op 7
+            || nat_eqb op 8
+            || nat_eqb op 10
+            || nat_eqb op 16
+            || nat_eqb op 17)
+          (nat_eqb sz 3) (cond (nat_eqb op 22) (nat_eqb sz 1 || nat_eqb sz 2) false)))
+      (scFpSameOpValid u (nat_eqb (shift_right sz 1) 1) (op - 24))
+
+-- Class 2: `asisdsamefp16` (9 baseline entries).
+unfoldable pub scSameFp16Valid : Bool → Bool → Bits 3 → Bool
+scSameFp16Valid u a opc3 = scFpSameOpValid u a opc3.val
+
+-- Class 3: `asisdsame2` (`FEAT_RDM`: `SQRDMLAH`/`SQRDMLSH`, `size ∈ {01, 10}`).
+unfoldable pub scSame2RdmValid : Bits 2 → Bool
+scSame2RdmValid size = nat_eqb size.val 1 || nat_eqb size.val 2
+
+-- Class 4: `asisdmisc` (35 baseline entries: 11 int + 4 narrowing + 20 FP32/FP64).
+unfoldable pub scMiscValid : Bool → Bits 2 → Bits 5 → Bool
+scMiscValid u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    let a = nat_eqb (shift_right sz 1) 1 in
+    cond (nat_ltb op 12)
+      (cond (nat_eqb op 3 || nat_eqb op 7) true (
+        cond (nat_eqb op 8 || nat_eqb op 9 || nat_eqb op 11) (nat_eqb sz 3)
+          (cond (nat_eqb op 10) (not u && nat_eqb sz 3) false)))
+      (cond (nat_ltb op 16) (scFpMiscOpValid u a op) (
+        cond (nat_ltb op 24)
+          (cond (nat_eqb op 18) (u && nat_ltb sz 3)
+            (cond (nat_eqb op 20) (nat_ltb sz 3) (cond (nat_eqb op 22) (u && nat_eqb sz 1) false)))
+          (scFpMiscOpValid u a op)))
+
+-- Class 5: `asisdmiscfp16` (20 baseline entries).
+unfoldable pub scMiscFp16Valid : Bool → Bool → Bits 5 → Bool
+scMiscFp16Valid u a opc = scFpMiscOpValid u a opc.val
+
+-- Class 6: `asisddiff` (3 baseline entries: `SQDMLAL`/`SQDMLSL`/`SQDMULL`, `size ∈ {01, 10}`).
+unfoldable pub scDiffValid : Bits 2 → Bits 4 → Bool
+scDiffValid size opc =
+    (nat_eqb size.val 1 || nat_eqb size.val 2)
+    && (nat_eqb opc.val 9 || nat_eqb opc.val 11 || nat_eqb opc.val 13)
+
+-- Class 7: `asisdelem` (15 baseline entries: 8 FP/FP16 + 5 int + 2 `FEAT_RDM`).
+unfoldable pub scElemValid : Bool → Bits 2 → Bool → Bits 4 → Bool
+scElemValid u size l opc =
+    let sz = size.val in
+    let op = opc.val in
+    let isHS = nat_eqb sz 1 || nat_eqb sz 2 in
+    let fpOk = nat_eqb sz 0 || nat_eqb sz 2 || (nat_eqb sz 3 && not l) in
+    cond u (cond (nat_eqb op 9) fpOk (cond (nat_eqb op 13 || nat_eqb op 15) isHS false)) (
+      cond (nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9) fpOk (
+        cond (nat_eqb op 3 || nat_eqb op 7 || nat_eqb op 11 || nat_eqb op 12 || nat_eqb op 13) isHS
+          false))
+
+-- Class 8: `asisdshf` (24 baseline entries; `immh` rules per Arm ASL).
+unfoldable pub scShfValid : Bool → Bits 4 → Bits 5 → Bool
+scShfValid u immh opc =
+    let ih = immh.val in
+    let op = opc.val in
+    let nz = not (nat_eqb ih 0) in
+    let is64 = not (nat_ltb ih 8) in
+    let nwOk = nz && nat_ltb ih 8 in
+    cond (nat_eqb op 0 || nat_eqb op 2 || nat_eqb op 4 || nat_eqb op 6 || nat_eqb op 10) is64 (
+      cond (nat_eqb op 8) (u && is64) (
+        cond (nat_eqb op 12) (u && nz) (
+          cond (nat_eqb op 14) nz (
+            cond (nat_eqb op 16 || nat_eqb op 17) (u && nwOk) (
+              cond (nat_eqb op 18 || nat_eqb op 19) nwOk
+                (cond (nat_eqb op 28 || nat_eqb op 31) (not (nat_ltb ih 2)) false))))))
+
+-- Class 9: `asisdone` (`DUP` scalar element; `imm5[3:0] != 0000`).
+unfoldable pub scOneValid : Bits 5 → Bool
+scOneValid imm5 = not (nat_eqb (bit_and imm5.val 15) 0)
+
+-- Class 10: `asisdpair` (11 baseline entries: `ADDP`, `FADDP`/`FMAXP`/`FMINP`/`FMAXNMP`/`FMINNMP`).
+unfoldable pub scPairValid : Bool → Bits 2 → Bits 5 → Bool
+scPairValid u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    cond (nat_eqb op 27) (not u && nat_eqb sz 3) (
+      cond (nat_eqb op 12 || nat_eqb op 15) (u || nat_eqb sz 0 || nat_eqb sz 2)
+        (cond (nat_eqb op 13) (cond u (nat_ltb sz 2) (nat_eqb sz 0)) false))
+
+-- =============================================================================
+-- Single-source 32-bit BitCodecs for all 10 classes
+-- =============================================================================
+
+-- Class 1: `asisdsame`
+-- 01[31:30] U[29] 11110[28:24] size[23:22] 1[21] Rm[20:16] opc[15:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev ScSameRaw : Type 0
+ScSameRaw = Bool × (Bits 2 × (VReg × (Bits 5 × (VReg × VReg))))
+
+unfoldable pub scSameLayout : BitCodec 32 ScSameRaw
+scSameLayout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (30 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 1 (1 # 1)) (
+            pair vregCodec
+              (pair (bitsCodec 5) (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec))))))))
+
+unfoldable pub scSameIsValid : ScalarSimd → Bool
+scSameIsValid (scSame u size opc _ _ _) = scSameValid u size opc
+scSameIsValid _ = false
+
+unfoldable pub scSameTo : ScSameRaw → Option ScalarSimd
+scSameTo (u, (size, (rm, (opc, (rn, rd))))) = some (scSame u size opc rm rn rd)
+
+unfoldable pub scSameFrom : ScalarSimd → Option ScSameRaw
+scSameFrom (scSame u size opc rm rn rd) = some (u, (size, (rm, (opc, (rn, rd)))))
+scSameFrom _ = none
+
+unfoldable pub scSameCodec : BitCodec 32 ScalarSimd
+scSameCodec = guard scSameIsValid (partialIso scSameLayout scSameTo scSameFrom)
+
+pub scSameLayout_bijective : Bijective scSameLayout
+unfolding scSameLayout
+scSameLayout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (30 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+            pair_bijective vregCodec_bijective (
+              pair_bijective (bitsCodec_bijective 5) (
+                ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                  (pair_bijective vregCodec_bijective vregCodec_bijective))))))))
+
+pub scSameCodec_bijective : Bijective scSameCodec
+unfolding scSameCodec scSameTo scSameFrom
+scSameCodec_bijective = guard_bijective (partialIso_bijective scSameLayout_bijective tf)
+  where
+    tf : (r : ScSameRaw) (s : ScalarSimd) → (scSameTo r ≡ some s) ↔ (scSameFrom s ≡ some r)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 2: `asisdsamefp16`
+-- 01[31:30] U[29] 11110[28:24] a[23] 10[22:21] Rm[20:16] 00[15:14] opc3[13:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev ScSameFp16Raw : Type 0
+ScSameFp16Raw = Bool × (Bool × (VReg × (Bits 3 × (VReg × VReg))))
+
+unfoldable pub scSameFp16Layout : BitCodec 32 ScSameFp16Raw
+scSameFp16Layout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (30 # 5)) (
+        pair boolCodec (
+          ignoreL (constCodec 2 (2 # 2)) (
+            pair vregCodec (
+              ignoreL (constCodec 2 (0 # 2)) (
+                pair (bitsCodec 3)
+                  (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))))
+
+unfoldable pub scSameFp16IsValid : ScalarSimd → Bool
+scSameFp16IsValid (scSameFp16 u a opc3 _ _ _) = scSameFp16Valid u a opc3
+scSameFp16IsValid _ = false
+
+unfoldable pub scSameFp16To : ScSameFp16Raw → Option ScalarSimd
+scSameFp16To (u, (a, (rm, (opc3, (rn, rd))))) = some (scSameFp16 u a opc3 rm rn rd)
+
+unfoldable pub scSameFp16From : ScalarSimd → Option ScSameFp16Raw
+scSameFp16From (scSameFp16 u a opc3 rm rn rd) = some (u, (a, (rm, (opc3, (rn, rd)))))
+scSameFp16From _ = none
+
+unfoldable pub scSameFp16Codec : BitCodec 32 ScalarSimd
+scSameFp16Codec = guard scSameFp16IsValid (partialIso scSameFp16Layout scSameFp16To scSameFp16From)
+
+pub scSameFp16Layout_bijective : Bijective scSameFp16Layout
+unfolding scSameFp16Layout
+scSameFp16Layout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (30 # 5)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 2 (2 # 2)) (
+            pair_bijective vregCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 2 (0 # 2)) (
+                pair_bijective (bitsCodec_bijective 3) (
+                  ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                    (pair_bijective vregCodec_bijective vregCodec_bijective)))))))))
+
+pub scSameFp16Codec_bijective : Bijective scSameFp16Codec
+unfolding scSameFp16Codec scSameFp16To scSameFp16From
+scSameFp16Codec_bijective = guard_bijective (partialIso_bijective scSameFp16Layout_bijective tf)
+  where
+    tf : (r : ScSameFp16Raw) (s : ScalarSimd)
+        → (scSameFp16To r ≡ some s) ↔ (scSameFp16From s ≡ some r)
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 3: `asisdsame2` (`FEAT_RDM`: `SQRDMLAH`/`SQRDMLSH`)
+-- 01111110[31:24] size[23:22] 0[21] Rm[20:16] 1000[15:12] sub[11] 1[10] Rn[9:5] Rd[4:0]
+abbrev ScSame2RdmRaw : Type 0
+ScSame2RdmRaw = Bits 2 × (VReg × (Bool × (VReg × VReg)))
+
+unfoldable pub scSame2RdmLayout : BitCodec 32 ScSame2RdmRaw
+scSame2RdmLayout = ignoreL (constCodec 8 (126 # 8)) (
+    pair (bitsCodec 2) (
+      ignoreL (constCodec 1 (0 # 1)) (
+        pair vregCodec (
+          ignoreL (constCodec 4 (8 # 4))
+            (pair boolCodec (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub scSame2RdmIsValid : ScalarSimd → Bool
+scSame2RdmIsValid (scSame2Rdm _ size _ _ _) = scSame2RdmValid size
+scSame2RdmIsValid _ = false
+
+unfoldable pub scSame2RdmTo : ScSame2RdmRaw → Option ScalarSimd
+scSame2RdmTo (size, (rm, (sub, (rn, rd)))) = some (scSame2Rdm sub size rm rn rd)
+
+unfoldable pub scSame2RdmFrom : ScalarSimd → Option ScSame2RdmRaw
+scSame2RdmFrom (scSame2Rdm sub size rm rn rd) = some (size, (rm, (sub, (rn, rd))))
+scSame2RdmFrom _ = none
+
+unfoldable pub scSame2RdmCodec : BitCodec 32 ScalarSimd
+scSame2RdmCodec = guard scSame2RdmIsValid (partialIso scSame2RdmLayout scSame2RdmTo scSame2RdmFrom)
+
+pub scSame2RdmLayout_bijective : Bijective scSame2RdmLayout
+unfolding scSame2RdmLayout
+scSame2RdmLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (126 # 8)) (
+    pair_bijective (bitsCodec_bijective 2) (
+      ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+        pair_bijective vregCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 4 (8 # 4)) (
+            pair_bijective boolCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub scSame2RdmCodec_bijective : Bijective scSame2RdmCodec
+unfolding scSame2RdmCodec scSame2RdmTo scSame2RdmFrom
+scSame2RdmCodec_bijective = guard_bijective (partialIso_bijective scSame2RdmLayout_bijective tf)
+  where
+    tf : (r : ScSame2RdmRaw) (s : ScalarSimd)
+        → (scSame2RdmTo r ≡ some s) ↔ (scSame2RdmFrom s ≡ some r)
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 4: `asisdmisc`
+-- 01[31:30] U[29] 11110[28:24] size[23:22] 10000[21:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev ScMiscRaw : Type 0
+ScMiscRaw = Bool × (Bits 2 × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub scMiscLayout : BitCodec 32 ScMiscRaw
+scMiscLayout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (30 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 5 (16 # 5))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub scMiscIsValid : ScalarSimd → Bool
+scMiscIsValid (scMisc u size opc _ _) = scMiscValid u size opc
+scMiscIsValid _ = false
+
+unfoldable pub scMiscTo : ScMiscRaw → Option ScalarSimd
+scMiscTo (u, (size, (opc, (rn, rd)))) = some (scMisc u size opc rn rd)
+
+unfoldable pub scMiscFrom : ScalarSimd → Option ScMiscRaw
+scMiscFrom (scMisc u size opc rn rd) = some (u, (size, (opc, (rn, rd))))
+scMiscFrom _ = none
+
+unfoldable pub scMiscCodec : BitCodec 32 ScalarSimd
+scMiscCodec = guard scMiscIsValid (partialIso scMiscLayout scMiscTo scMiscFrom)
+
+pub scMiscLayout_bijective : Bijective scMiscLayout
+unfolding scMiscLayout
+scMiscLayout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (30 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 5 (16 # 5)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub scMiscCodec_bijective : Bijective scMiscCodec
+unfolding scMiscCodec scMiscTo scMiscFrom
+scMiscCodec_bijective = guard_bijective (partialIso_bijective scMiscLayout_bijective tf)
+  where
+    tf : (r : ScMiscRaw) (s : ScalarSimd) → (scMiscTo r ≡ some s) ↔ (scMiscFrom s ≡ some r)
+    tf _ (scMisc _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 5: `asisdmiscfp16`
+-- 01[31:30] U[29] 11110[28:24] a[23] 111100[22:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev ScMiscFp16Raw : Type 0
+ScMiscFp16Raw = Bool × (Bool × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub scMiscFp16Layout : BitCodec 32 ScMiscFp16Raw
+scMiscFp16Layout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (30 # 5)) (
+        pair boolCodec (
+          ignoreL (constCodec 6 (60 # 6))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub scMiscFp16IsValid : ScalarSimd → Bool
+scMiscFp16IsValid (scMiscFp16 u a opc _ _) = scMiscFp16Valid u a opc
+scMiscFp16IsValid _ = false
+
+unfoldable pub scMiscFp16To : ScMiscFp16Raw → Option ScalarSimd
+scMiscFp16To (u, (a, (opc, (rn, rd)))) = some (scMiscFp16 u a opc rn rd)
+
+unfoldable pub scMiscFp16From : ScalarSimd → Option ScMiscFp16Raw
+scMiscFp16From (scMiscFp16 u a opc rn rd) = some (u, (a, (opc, (rn, rd))))
+scMiscFp16From _ = none
+
+unfoldable pub scMiscFp16Codec : BitCodec 32 ScalarSimd
+scMiscFp16Codec = guard scMiscFp16IsValid (partialIso scMiscFp16Layout scMiscFp16To scMiscFp16From)
+
+pub scMiscFp16Layout_bijective : Bijective scMiscFp16Layout
+unfolding scMiscFp16Layout
+scMiscFp16Layout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (30 # 5)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 6 (60 # 6)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub scMiscFp16Codec_bijective : Bijective scMiscFp16Codec
+unfolding scMiscFp16Codec scMiscFp16To scMiscFp16From
+scMiscFp16Codec_bijective = guard_bijective (partialIso_bijective scMiscFp16Layout_bijective tf)
+  where
+    tf : (r : ScMiscFp16Raw) (s : ScalarSimd)
+        → (scMiscFp16To r ≡ some s) ↔ (scMiscFp16From s ≡ some r)
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 6: `asisddiff`
+-- 01011110[31:24] size[23:22] 1[21] Rm[20:16] opc[15:12] 00[11:10] Rn[9:5] Rd[4:0]
+abbrev ScDiffRaw : Type 0
+ScDiffRaw = Bits 2 × (VReg × (Bits 4 × (VReg × VReg)))
+
+unfoldable pub scDiffLayout : BitCodec 32 ScDiffRaw
+scDiffLayout = ignoreL (constCodec 8 (94 # 8)) (
+    pair (bitsCodec 2) (
+      ignoreL (constCodec 1 (1 # 1)) (
+        pair vregCodec
+          (pair (bitsCodec 4) (ignoreL (constCodec 2 (0 # 2)) (pair vregCodec vregCodec))))))
+
+unfoldable pub scDiffIsValid : ScalarSimd → Bool
+scDiffIsValid (scDiff size _ opc _ _) = scDiffValid size opc
+scDiffIsValid _ = false
+
+unfoldable pub scDiffTo : ScDiffRaw → Option ScalarSimd
+scDiffTo (size, (rm, (opc, (rn, rd)))) = some (scDiff size rm opc rn rd)
+
+unfoldable pub scDiffFrom : ScalarSimd → Option ScDiffRaw
+scDiffFrom (scDiff size rm opc rn rd) = some (size, (rm, (opc, (rn, rd))))
+scDiffFrom _ = none
+
+unfoldable pub scDiffCodec : BitCodec 32 ScalarSimd
+scDiffCodec = guard scDiffIsValid (partialIso scDiffLayout scDiffTo scDiffFrom)
+
+pub scDiffLayout_bijective : Bijective scDiffLayout
+unfolding scDiffLayout
+scDiffLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (94 # 8)) (
+    pair_bijective (bitsCodec_bijective 2) (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective vregCodec_bijective (
+          pair_bijective (bitsCodec_bijective 4) (
+            ignoreL_bijective (constCodec_bijective 2 (0 # 2))
+              (pair_bijective vregCodec_bijective vregCodec_bijective))))))
+
+pub scDiffCodec_bijective : Bijective scDiffCodec
+unfolding scDiffCodec scDiffTo scDiffFrom
+scDiffCodec_bijective = guard_bijective (partialIso_bijective scDiffLayout_bijective tf)
+  where
+    tf : (r : ScDiffRaw) (s : ScalarSimd) → (scDiffTo r ≡ some s) ↔ (scDiffFrom s ≡ some r)
+    tf _ (scDiff _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 7: `asisdelem`
+-- 01[31:30] U[29] 11111[28:24] size[23:22] L[21] M[20] Rm4[19:16] opc[15:12] H[11] 0[10] Rn[9:5] Rd[4:0]
+abbrev ScElemRaw : Type 0
+ScElemRaw = Bool × (Bits 2 × (Bool × (Bool × (Bits 4 × (Bits 4 × (Bool × (VReg × VReg)))))))
+
+unfoldable pub scElemLayout : BitCodec 32 ScElemRaw
+scElemLayout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (31 # 5)) (
+        pair (bitsCodec 2) (
+          pair boolCodec (
+            pair boolCodec (
+              pair (bitsCodec 4) (
+                pair (bitsCodec 4) (
+                  pair boolCodec (ignoreL (constCodec 1 (0 # 1)) (pair vregCodec vregCodec))))))))))
+
+unfoldable pub scElemIsValid : ScalarSimd → Bool
+scElemIsValid (scElem u size l _ _ opc _ _ _) = scElemValid u size l opc
+scElemIsValid _ = false
+
+unfoldable pub scElemTo : ScElemRaw → Option ScalarSimd
+scElemTo (u, (size, (l, (m, (rm4, (opc, (h, (rn, rd)))))))) =
+    some (scElem u size l m rm4 opc h rn rd)
+
+unfoldable pub scElemFrom : ScalarSimd → Option ScElemRaw
+scElemFrom (scElem u size l m rm4 opc h rn rd) =
+    some (u, (size, (l, (m, (rm4, (opc, (h, (rn, rd))))))))
+scElemFrom _ = none
+
+unfoldable pub scElemCodec : BitCodec 32 ScalarSimd
+scElemCodec = guard scElemIsValid (partialIso scElemLayout scElemTo scElemFrom)
+
+pub scElemLayout_bijective : Bijective scElemLayout
+unfolding scElemLayout
+scElemLayout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (31 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          pair_bijective boolCodec_bijective (
+            pair_bijective boolCodec_bijective (
+              pair_bijective (bitsCodec_bijective 4) (
+                pair_bijective (bitsCodec_bijective 4) (
+                  pair_bijective boolCodec_bijective (
+                    ignoreL_bijective (constCodec_bijective 1 (0 # 1))
+                      (pair_bijective vregCodec_bijective vregCodec_bijective))))))))))
+
+pub scElemCodec_bijective : Bijective scElemCodec
+unfolding scElemCodec scElemTo scElemFrom
+scElemCodec_bijective = guard_bijective (partialIso_bijective scElemLayout_bijective tf)
+  where
+    tf : (r : ScElemRaw) (s : ScalarSimd) → (scElemTo r ≡ some s) ↔ (scElemFrom s ≡ some r)
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 8: `asisdshf`
+-- 01[31:30] U[29] 111110[28:23] immh[22:19] immb[18:16] opc[15:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev ScShfRaw : Type 0
+ScShfRaw = Bool × (Bits 4 × (Bits 3 × (Bits 5 × (VReg × VReg))))
+
+unfoldable pub scShfLayout : BitCodec 32 ScShfRaw
+scShfLayout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 6 (62 # 6)) (
+        pair (bitsCodec 4) (
+          pair (bitsCodec 3)
+            (pair (bitsCodec 5) (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub scShfIsValid : ScalarSimd → Bool
+scShfIsValid (scShf u immh _ opc _ _) = scShfValid u immh opc
+scShfIsValid _ = false
+
+unfoldable pub scShfTo : ScShfRaw → Option ScalarSimd
+scShfTo (u, (immh, (immb, (opc, (rn, rd))))) = some (scShf u immh immb opc rn rd)
+
+unfoldable pub scShfFrom : ScalarSimd → Option ScShfRaw
+scShfFrom (scShf u immh immb opc rn rd) = some (u, (immh, (immb, (opc, (rn, rd)))))
+scShfFrom _ = none
+
+unfoldable pub scShfCodec : BitCodec 32 ScalarSimd
+scShfCodec = guard scShfIsValid (partialIso scShfLayout scShfTo scShfFrom)
+
+pub scShfLayout_bijective : Bijective scShfLayout
+unfolding scShfLayout
+scShfLayout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 6 (62 # 6)) (
+        pair_bijective (bitsCodec_bijective 4) (
+          pair_bijective (bitsCodec_bijective 3) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub scShfCodec_bijective : Bijective scShfCodec
+unfolding scShfCodec scShfTo scShfFrom
+scShfCodec_bijective = guard_bijective (partialIso_bijective scShfLayout_bijective tf)
+  where
+    tf : (r : ScShfRaw) (s : ScalarSimd) → (scShfTo r ≡ some s) ↔ (scShfFrom s ≡ some r)
+    tf _ (scShf _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 9: `asisdone` (`DUP` scalar element)
+-- 01011110000[31:21] imm5[20:16] 000001[15:10] Rn[9:5] Rd[4:0]
+abbrev ScOneRaw : Type 0
+ScOneRaw = Bits 5 × (VReg × VReg)
+
+unfoldable pub scOneLayout : BitCodec 32 ScOneRaw
+scOneLayout =
+    ignoreL (constCodec 11 (752 # 11))
+      (pair (bitsCodec 5) (ignoreL (constCodec 6 (1 # 6)) (pair vregCodec vregCodec)))
+
+unfoldable pub scOneIsValid : ScalarSimd → Bool
+scOneIsValid (scOne imm5 _ _) = scOneValid imm5
+scOneIsValid _ = false
+
+unfoldable pub scOneTo : ScOneRaw → Option ScalarSimd
+scOneTo (imm5, (rn, rd)) = some (scOne imm5 rn rd)
+
+unfoldable pub scOneFrom : ScalarSimd → Option ScOneRaw
+scOneFrom (scOne imm5 rn rd) = some (imm5, (rn, rd))
+scOneFrom _ = none
+
+unfoldable pub scOneCodec : BitCodec 32 ScalarSimd
+scOneCodec = guard scOneIsValid (partialIso scOneLayout scOneTo scOneFrom)
+
+pub scOneLayout_bijective : Bijective scOneLayout
+unfolding scOneLayout
+scOneLayout_bijective = ignoreL_bijective (constCodec_bijective 11 (752 # 11)) (
+    pair_bijective (bitsCodec_bijective 5) (
+      ignoreL_bijective (constCodec_bijective 6 (1 # 6))
+        (pair_bijective vregCodec_bijective vregCodec_bijective)))
+
+pub scOneCodec_bijective : Bijective scOneCodec
+unfolding scOneCodec scOneTo scOneFrom
+scOneCodec_bijective = guard_bijective (partialIso_bijective scOneLayout_bijective tf)
+  where
+    tf : (r : ScOneRaw) (s : ScalarSimd) → (scOneTo r ≡ some s) ↔ (scOneFrom s ≡ some r)
+    tf _ (scOne _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scPair _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 10: `asisdpair`
+-- 01[31:30] U[29] 11110[28:24] size[23:22] 11000[21:17] opc[16:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev ScPairRaw : Type 0
+ScPairRaw = Bool × (Bits 2 × (Bits 5 × (VReg × VReg)))
+
+unfoldable pub scPairLayout : BitCodec 32 ScPairRaw
+scPairLayout = ignoreL (constCodec 2 (1 # 2)) (
+    pair boolCodec (
+      ignoreL (constCodec 5 (30 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 5 (24 # 5))
+            (pair (bitsCodec 5) (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub scPairIsValid : ScalarSimd → Bool
+scPairIsValid (scPair u size opc _ _) = scPairValid u size opc
+scPairIsValid _ = false
+
+unfoldable pub scPairTo : ScPairRaw → Option ScalarSimd
+scPairTo (u, (size, (opc, (rn, rd)))) = some (scPair u size opc rn rd)
+
+unfoldable pub scPairFrom : ScalarSimd → Option ScPairRaw
+scPairFrom (scPair u size opc rn rd) = some (u, (size, (opc, (rn, rd))))
+scPairFrom _ = none
+
+unfoldable pub scPairCodec : BitCodec 32 ScalarSimd
+scPairCodec = guard scPairIsValid (partialIso scPairLayout scPairTo scPairFrom)
+
+pub scPairLayout_bijective : Bijective scPairLayout
+unfolding scPairLayout
+scPairLayout_bijective = ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (30 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 5 (24 # 5)) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub scPairCodec_bijective : Bijective scPairCodec
+unfolding scPairCodec scPairTo scPairFrom
+scPairCodec_bijective = guard_bijective (partialIso_bijective scPairLayout_bijective tf)
+  where
+    tf : (r : ScPairRaw) (s : ScalarSimd) → (scPairTo r ≡ some s) ↔ (scPairFrom s ≡ some r)
+    tf _ (scPair _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (scSame _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSameFp16 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scSame2Rdm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMisc _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scMiscFp16 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scDiff _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scElem _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scShf _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (scOne _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level dispatch (`decodeScalarSimd`, `encodeScalarSimd`)
+-- =============================================================================
+
+-- Compact tag witness proving `w` is disjoint from `isCryptoOp15` (`FEAT_SHA1`/`FEAT_SHA256`).
+abbrev pub ScalarSimdOp15Tag : Bits 32 → Type 0
+ScalarSimdOp15Tag w =
+    ((bitsAt 24 1 w).val ≡ 1)
+    ⊎ ((bitsAt 10 1 w).val ≡ 1)
+    ⊎ (((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 10 2 w).val ≡ 0))
+    ⊎ (((bitsAt 21 1 w).val ≡ 1)
+        × (((bitsAt 17 4 w).val ≡ 0) ⊎ ((bitsAt 17 4 w).val ≡ 8) ⊎ ((bitsAt 17 4 w).val ≡ 12)))
+
+unfoldable pub decodeScalarSimdRaw : Bits 32 → Option ScalarSimd
+decodeScalarSimdRaw w =
+    let b24 = (bitsAt 24 1 w).val in
+    let b22 = (bitsAt 22 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
+    let b11 = (bitsAt 11 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    cond (nat_eqb b24 1) (cond (nat_eqb b10 0) (scElemCodec.dec w) (scShfCodec.dec w)) (
+      cond (nat_eqb b21 1)
+        (cond (nat_eqb b10 1) (scSameCodec.dec w) (
+          cond (nat_eqb b11 0) (scDiffCodec.dec w) (
+            cond (nat_eqb b20_17 0) (scMiscCodec.dec w)
+              (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w)))))
+        (cond (nat_eqb b15 1) (scSame2RdmCodec.dec w)
+          (cond (nat_eqb b22 1) (scSameFp16Codec.dec w) (scOneCodec.dec w))))
+
+unfoldable pub encodeScalarSimdRaw : ScalarSimd → Option (Bits 32)
+encodeScalarSimdRaw (scSame u sz opc rm rn rd) = scSameCodec.enc (scSame u sz opc rm rn rd)
+encodeScalarSimdRaw (scSameFp16 u a opc3 rm rn rd) =
+    scSameFp16Codec.enc (scSameFp16 u a opc3 rm rn rd)
+encodeScalarSimdRaw (scSame2Rdm sub sz rm rn rd) = scSame2RdmCodec.enc (scSame2Rdm sub sz rm rn rd)
+encodeScalarSimdRaw (scMisc u sz opc rn rd) = scMiscCodec.enc (scMisc u sz opc rn rd)
+encodeScalarSimdRaw (scMiscFp16 u a opc rn rd) = scMiscFp16Codec.enc (scMiscFp16 u a opc rn rd)
+encodeScalarSimdRaw (scDiff sz rm opc rn rd) = scDiffCodec.enc (scDiff sz rm opc rn rd)
+encodeScalarSimdRaw (scElem u sz l m rm4 opc h rn rd) =
+    scElemCodec.enc (scElem u sz l m rm4 opc h rn rd)
+encodeScalarSimdRaw (scShf u immh immb opc rn rd) = scShfCodec.enc (scShf u immh immb opc rn rd)
+encodeScalarSimdRaw (scOne imm5 rn rd) = scOneCodec.enc (scOne imm5 rn rd)
+encodeScalarSimdRaw (scPair u sz opc rn rd) = scPairCodec.enc (scPair u sz opc rn rd)
+
+unfoldable pub decodeScalarSimd : DecodeConfig → Bits 32 → Option ScalarSimd
+decodeScalarSimd cfg w = elim (decodeScalarSimdRaw w) [
+  | none ↦ none
+  | some s ↦ cond (scalarSimdEnabled cfg s) (some s) none
+]
+
+unfoldable pub encodeScalarSimd : DecodeConfig → ScalarSimd → Option (Bits 32)
+encodeScalarSimd cfg s = cond (scalarSimdEnabled cfg s) (encodeScalarSimdRaw s) none
+
+-- =============================================================================
+-- Zero-axiom bijection and feature-monotonicity proofs
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {lo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) lo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {lo = lo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) lo).dec w
+        → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) lo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let ds = pair_dec_some {hi = constCodec m tag} {lo = lo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ c. cond c (some tt) none ≡ some p.0 → eqb s tag ≡ c → s ≡ tag} (eqb s tag)
+            (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) ds.0 refl in
+        let eqb_p : p.1 ≡ b = cc h' in (htag, rw (← eqb_p) ds.1))
+      h refl
+
+-- Bit-slice extraction helpers for tag lemmas.
+b30_from_hi2 : {w : Bits 32} → splitHi 2 30 w ≡ 1 # 2 → (bitsAt 30 1 w).val ≡ 1
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+b30_from_hi2 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right w.val 30 ≡ 1 = cc h in
+    let s1 = shift_right-div w.val 30 in rw s1 (grind (h0, s1, hw))
+
+tag28_24 : {k : ℕ} {w : Bits 32}
+    → ofNat 5 (shift_right (splitLo 2 30 w).val 24) ≡ ofNat 5 k
+    → ((bitsAt 25 4 w).val ≡ k % 32 / 2) × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt splitLo ofNat toNat
+tag28_24 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824) 24 % 32 ≡ k % 32 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824) 24 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+tag28_23_62 : {w : Bits 32}
+    → ofNat 6 (shift_right (splitLo 2 30 w).val 23) ≡ 62 # 6
+    → ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag28_23_62 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824) 23 % 64 ≡ 62 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824) 23 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+tag31_24 : {k : ℕ} {w : Bits 32}
+    → splitHi 8 24 w ≡ ofNat 8 k
+    → ((bitsAt 30 1 w).val ≡ k % 256 / 64 % 2)
+      × ((bitsAt 25 4 w).val ≡ k % 256 / 2 % 16)
+      × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt splitHi ofNat toNat
+tag31_24 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right w.val 24 ≡ k % 256 = cc h in
+    let s1 = shift_right-div w.val 24 in
+    let s2 = shift_right-div w.val 30 in
+    let s3 = shift_right-div w.val 25 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s1 (grind (h0, s1, hw)))
+
+tag31_21_752 : {w : Bits 32}
+    → splitHi 11 21 w ≡ 752 # 11
+    → ((bitsAt 30 1 w).val ≡ 1)
+      × ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+tag31_21_752 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right w.val 21 ≡ 752 = cc h in
+    let s1 = shift_right-div w.val 21 in
+    let s2 = shift_right-div w.val 30 in
+    let s3 = shift_right-div w.val 25 in
+    let s4 = shift_right-div w.val 24 in
+    let s5 = shift_right-div w.val 22 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)),
+      rw s5 (grind (h0, s1, hw)), rw s1 (grind (h0, s1, hw)))
+
+b21_from_same : {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))) ≡ 1 # 1
+    → (bitsAt 21 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_same {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 4194304) 21 ≡ 1 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+b10_from_same : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 5 11 (
+          splitLo 5 16
+            (splitLo 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_same {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 2048) 10
+        ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 2048)
+        10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b22_21_from_sameFp16 : {w : Bits 32}
+    → splitHi 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))) ≡ 2 # 2
+    → ((bitsAt 22 1 w).val ≡ 1) × ((bitsAt 21 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b22_21_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 8388608) 21 ≡ 2 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 8388608) 21 in
+    let s2 = shift_right-div w.val 22 in
+    let s3 = shift_right-div w.val 21 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b15_from_sameFp16 : {w : Bits 32}
+    → splitHi 2 14
+        (splitLo 5 16 (splitLo 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w))))))
+      ≡ 0 # 2
+    → (bitsAt 15 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 2097152 % 65536) 14
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 2097152 % 65536) 14 in
+    let s2 = shift_right-div w.val 15 in rw s2 (grind (h0, s1, hw))
+
+b10_from_sameFp16 : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 3 11 (
+          splitLo 2 14 (
+            splitLo 5 16
+              (splitLo 2 21 (splitLo 1 23 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w))))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_sameFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 2097152 % 65536 % 16384 % 2048) 10
+        ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 2097152 % 65536 % 16384 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b21_from_hi8 : {k : ℕ} {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 8 24 w)) ≡ ofNat 1 k
+    → (bitsAt 21 1 w).val ≡ k % 2
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_from_hi8 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 16777216 % 4194304) 21 ≡ k % 2 = cc h in
+    let s1 = shift_right-div (w.val % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+b15_from_rdm : {w : Bits 32}
+    → splitHi 4 12 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 8 # 4
+    → (bitsAt 15 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_from_rdm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536) 12 ≡ 8 = cc h in
+    let s1 = shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 65536) 12 in
+    let s2 = shift_right-div w.val 15 in rw s2 (grind (h0, s1, hw))
+
+b10_from_rdm : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 1 11 (splitLo 4 12 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_rdm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096 % 2048) 10 ≡ 1 =
+      cc h in
+    let s1 = shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b21_17_from_miscPair : {k : ℕ} {w : Bits 32}
+    → splitHi 5 17 (splitLo 2 22 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))) ≡ ofNat 5 k
+    → ((bitsAt 21 1 w).val ≡ k % 32 / 16) × ((bitsAt 17 4 w).val ≡ k % 16)
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_17_from_miscPair {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 4194304) 17 ≡ k % 32 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 4194304) 17 in
+    let s2 = shift_right-div w.val 21 in
+    let s3 = shift_right-div w.val 17 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b11_10_from_miscPair : {w : Bits 32}
+    → splitHi 2 10
+        (splitLo 5 12 (splitLo 5 17 (splitLo 2 22 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w))))))
+      ≡ 2 # 2
+    → ((bitsAt 11 1 w).val ≡ 1) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_miscPair {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 131072 % 4096) 10
+        ≡ 2 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 131072 % 4096) 10 in
+    let s2 = shift_right-div w.val 11 in
+    let s3 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b21_17_from_miscFp16 : {w : Bits 32}
+    → splitHi 6 17 (splitLo 1 23 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))) ≡ 60 # 6
+    → ((bitsAt 21 1 w).val ≡ 1) × ((bitsAt 17 4 w).val ≡ 12)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_17_from_miscFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 8388608) 17 ≡ 60 = cc h in
+    let s1 = shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 8388608) 17 in
+    let s2 = shift_right-div w.val 21 in
+    let s3 = shift_right-div w.val 17 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b11_10_from_miscFp16 : {w : Bits 32}
+    → splitHi 2 10
+        (splitLo 5 12 (splitLo 6 17 (splitLo 1 23 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w))))))
+      ≡ 2 # 2
+    → ((bitsAt 11 1 w).val ≡ 1) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_miscFp16 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 131072 % 4096) 10
+        ≡ 2 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 1073741824 % 536870912 % 16777216 % 8388608 % 131072 % 4096) 10 in
+    let s2 = shift_right-div w.val 11 in
+    let s3 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b11_10_from_diff : {w : Bits 32}
+    → splitHi 2 10 (splitLo 4 12 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))))
+      ≡ 0 # 2
+    → ((bitsAt 10 2 w).val ≡ 0) × ((bitsAt 11 1 w).val ≡ 0) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_diff {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10 ≡ 0 = cc h in
+    let s1 = shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10 in
+    let s2 = shift_right-div w.val 10 in
+    let s3 = shift_right-div w.val 11 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s2 (grind (h0, s1, hw)))
+
+b10_from_elem : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 1 11 (
+          splitLo 4 12 (
+            splitLo 4 16 (
+              splitLo 1 20
+                (splitLo 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 1 29 (splitLo 2 30 w)))))))))
+      ≡ 0 # 1
+    → (bitsAt 10 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_elem {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 2097152 % 1048576 % 65536 % 4096
+            % 2048)
+          10
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 1073741824 % 536870912 % 16777216 % 4194304 % 2097152 % 1048576 % 65536 % 4096
+          % 2048)
+        10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b10_from_shf : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 5 11 (splitLo 3 16 (splitLo 4 19 (splitLo 6 23 (splitLo 1 29 (splitLo 2 30 w))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_shf {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 1073741824 % 536870912 % 8388608 % 524288 % 65536 % 2048) 10 ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 1073741824 % 536870912 % 8388608 % 524288 % 65536 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b15_10_from_one : {w : Bits 32}
+    → splitHi 6 10 (splitLo 5 16 (splitLo 11 21 w)) ≡ 1 # 6
+    → ((bitsAt 15 1 w).val ≡ 0) × ((bitsAt 10 1 w).val ≡ 1)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_10_from_one {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2097152 % 65536) 10 ≡ 1 = cc h in
+    let s1 = shift_right-div (w.val % 2097152 % 65536) 10 in
+    let s2 = shift_right-div w.val 15 in
+    let s3 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+-- Per-class tag lemmas proving `op0 = 15`, `b30 = 1`, `ScalarSimdOp15Tag w`, and internal dispatch.
+scSame_tag : {w : Bits 32} {s : ScalarSimd}
+    → scSameCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 1)
+unfolding scSameCodec scSameLayout ◌#◌
+scSame_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scSameLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 30} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = ignoreL_const_dec d6.1 in
+    let hb21 = b21_from_same d4.0 in
+    let hb10 = b10_from_same d7.0 in (tHi.0, hb30, inr (inl hb10), tHi.1, hb21, hb10)
+
+scSameFp16_tag : {w : Bits 32} {s : ScalarSimd}
+    → scSameFp16Codec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 15 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 1)
+unfolding scSameFp16Codec scSameFp16Layout ◌#◌
+scSameFp16_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scSameFp16Layout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 30} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = ignoreL_const_dec d7.1 in
+    let t22 = b22_21_from_sameFp16 d4.0 in
+    let hb15 = b15_from_sameFp16 d6.0 in
+    let hb10 = b10_from_sameFp16 d8.0 in (tHi.0, hb30, inr (inl hb10), tHi.1, t22.1, hb15, t22.0)
+
+scSame2Rdm_tag : {w : Bits 32} {s : ScalarSimd}
+    → scSame2RdmCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 15 1 w).val ≡ 1)
+unfolding scSame2RdmCodec scSame2RdmLayout ◌#◌
+scSame2Rdm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scSame2RdmLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag31_24 {k = 126} d0.0 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb21 = b21_from_hi8 {k = 0} d2.0 in
+    let hb15 = b15_from_rdm d4.0 in
+    let hb10 = b10_from_rdm d6.0 in (tHi.1, tHi.0, inr (inl hb10), tHi.2, hb21, hb15)
+
+scMisc_tag : {w : Bits 32} {s : ScalarSimd}
+    → scMiscCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 1)
+      × ((bitsAt 17 4 w).val ≡ 0)
+unfolding scMiscCodec scMiscLayout ◌#◌
+scMisc_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scMiscLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 30} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t21 = b21_17_from_miscPair {k = 16} d4.0 in
+    let t10 = b11_10_from_miscPair d6.0 in
+    (tHi.0, hb30, inr (inr (inr (t21.0, inl t21.1))), tHi.1, t21.0, t10.1, t10.0, t21.1)
+
+scMiscFp16_tag : {w : Bits 32} {s : ScalarSimd}
+    → scMiscFp16Codec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 1)
+      × ((bitsAt 17 4 w).val ≡ 12)
+unfolding scMiscFp16Codec scMiscFp16Layout ◌#◌
+scMiscFp16_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scMiscFp16Layout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 30} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t21 = b21_17_from_miscFp16 d4.0 in
+    let t10 = b11_10_from_miscFp16 d6.0 in
+    (tHi.0, hb30, inr (inr (inr (t21.0, inr (inr t21.1)))), tHi.1, t21.0, t10.1, t10.0, t21.1)
+
+scDiff_tag : {w : Bits 32} {s : ScalarSimd}
+    → scDiffCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 0)
+unfolding scDiffCodec scDiffLayout ◌#◌
+scDiff_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scDiffLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag31_24 {k = 94} d0.0 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let hb21 = b21_from_hi8 {k = 1} d2.0 in
+    let t10 = b11_10_from_diff d5.0 in
+    (tHi.1, tHi.0, inr (inr (inl (hb21, t10.0))), tHi.2, hb21, t10.2, t10.1)
+
+scElem_tag : {w : Bits 32} {s : ScalarSimd}
+    → scElemCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+unfolding scElemCodec scElemLayout ◌#◌
+scElem_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scElemLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 31} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = pair_dec_some d7.1 in
+    let d9 = ignoreL_const_dec d8.1 in
+    let hb10 = b10_from_elem d9.0 in (tHi.0, hb30, inl tHi.1, tHi.1, hb10)
+
+scShf_tag : {w : Bits 32} {s : ScalarSimd}
+    → scShfCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 1)
+unfolding scShfCodec scShfLayout ◌#◌
+scShf_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scShfLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_23_62 (pair_ignoreL_const_tag {hi = 1} {mid = 6} {lo = 23} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb10 = b10_from_shf d6.0 in (tHi.0, hb30, inl tHi.1, tHi.1, hb10)
+
+scOne_tag : {w : Bits 32} {s : ScalarSimd}
+    → scOneCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 15 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 0)
+unfolding scOneCodec scOneLayout ◌#◌
+scOne_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scOneLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag31_21_752 d0.0 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let t15 = b15_10_from_one d2.0 in (tHi.1, tHi.0, inr (inl t15.1), tHi.2, tHi.4, t15.0, tHi.3)
+
+scPair_tag : {w : Bits 32} {s : ScalarSimd}
+    → scPairCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 1)
+      × ((bitsAt 17 4 w).val ≡ 8)
+unfolding scPairCodec scPairLayout ◌#◌
+scPair_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = scPairLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb30 = b30_from_hi2 d0.0 in
+    let tHi = tag28_24 {k = 30} (pair_ignoreL_const_tag {hi = 1} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let t21 = b21_17_from_miscPair {k = 24} d4.0 in
+    let t10 = b11_10_from_miscPair d6.0 in
+    (tHi.0, hb30, inr (inr (inr (t21.0, inr (inl t21.1)))), tHi.1, t21.0, t10.1, t10.0, t21.1)
+
+-- Raw forward bijection lifts.
+liftSame :
+    {w : Bits 32} (s : ScalarSimd) → scSameCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scSameCodec guard scSameIsValid encodeScalarSimdRaw
+liftSame (scSame _ _ _ _ _ _) h = h
+liftSame _ h = absurd (cc h)
+
+liftSameFp16 :
+    {w : Bits 32} (s : ScalarSimd) → scSameFp16Codec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scSameFp16Codec guard scSameFp16IsValid encodeScalarSimdRaw
+liftSameFp16 (scSameFp16 _ _ _ _ _ _) h = h
+liftSameFp16 _ h = absurd (cc h)
+
+liftSame2Rdm :
+    {w : Bits 32} (s : ScalarSimd) → scSame2RdmCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scSame2RdmCodec guard scSame2RdmIsValid encodeScalarSimdRaw
+liftSame2Rdm (scSame2Rdm _ _ _ _ _) h = h
+liftSame2Rdm _ h = absurd (cc h)
+
+liftMisc :
+    {w : Bits 32} (s : ScalarSimd) → scMiscCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scMiscCodec guard scMiscIsValid encodeScalarSimdRaw
+liftMisc (scMisc _ _ _ _ _) h = h
+liftMisc _ h = absurd (cc h)
+
+liftMiscFp16 :
+    {w : Bits 32} (s : ScalarSimd) → scMiscFp16Codec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scMiscFp16Codec guard scMiscFp16IsValid encodeScalarSimdRaw
+liftMiscFp16 (scMiscFp16 _ _ _ _ _) h = h
+liftMiscFp16 _ h = absurd (cc h)
+
+liftDiff :
+    {w : Bits 32} (s : ScalarSimd) → scDiffCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scDiffCodec guard scDiffIsValid encodeScalarSimdRaw
+liftDiff (scDiff _ _ _ _ _) h = h
+liftDiff _ h = absurd (cc h)
+
+liftElem :
+    {w : Bits 32} (s : ScalarSimd) → scElemCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scElemCodec guard scElemIsValid encodeScalarSimdRaw
+liftElem (scElem _ _ _ _ _ _ _ _ _) h = h
+liftElem _ h = absurd (cc h)
+
+liftShf :
+    {w : Bits 32} (s : ScalarSimd) → scShfCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scShfCodec guard scShfIsValid encodeScalarSimdRaw
+liftShf (scShf _ _ _ _ _ _) h = h
+liftShf _ h = absurd (cc h)
+
+liftOne :
+    {w : Bits 32} (s : ScalarSimd) → scOneCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scOneCodec guard scOneIsValid encodeScalarSimdRaw
+liftOne (scOne _ _ _) h = h
+liftOne _ h = absurd (cc h)
+
+liftPair :
+    {w : Bits 32} (s : ScalarSimd) → scPairCodec.enc s ≡ some w → encodeScalarSimdRaw s ≡ some w
+unfolding scPairCodec guard scPairIsValid encodeScalarSimdRaw
+liftPair (scPair _ _ _ _ _) h = h
+liftPair _ h = absurd (cc h)
+
+pub decodeScalarSimdRaw_encodes :
+    (w : Bits 32) (s : ScalarSimd) → decodeScalarSimdRaw w ≡ some s → encodeScalarSimdRaw s ≡ some w
+unfolding decodeScalarSimdRaw
+decodeScalarSimdRaw_encodes w s h0 =
+    let b24 = (bitsAt 24 1 w).val in
+    let b22 = (bitsAt 22 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b15 = (bitsAt 15 1 w).val in
+    let b11 = (bitsAt 11 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    let finish : (c : BitCodec 32 ScalarSimd)
+        → Bijective c
+        → c.dec w ≡ some s
+        → ((x : ScalarSimd) → c.enc x ≡ some w → encodeScalarSimdRaw x ≡ some w)
+        → encodeScalarSimdRaw s ≡ some w =
+      λ c bij hd lift. lift s ((bij w s).0 hd) in
+    by_cases
+      {P = λ c24.
+        cond c24 (cond (nat_eqb b10 0) (scElemCodec.dec w) (scShfCodec.dec w)) (
+            cond (nat_eqb b21 1)
+              (cond (nat_eqb b10 1) (scSameCodec.dec w) (
+                cond (nat_eqb b11 0) (scDiffCodec.dec w) (
+                  cond (nat_eqb b20_17 0) (scMiscCodec.dec w)
+                    (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w)))))
+              (cond (nat_eqb b15 1) (scSame2RdmCodec.dec w)
+                (cond (nat_eqb b22 1) (scSameFp16Codec.dec w) (scOneCodec.dec w))))
+          ≡ some s
+        → encodeScalarSimdRaw s ≡ some w}
+      (nat_eqb b24 1)
+      (λ _ h1.
+        by_cases
+          {P = λ c10.
+            cond c10 (scElemCodec.dec w) (scShfCodec.dec w) ≡ some s
+            → encodeScalarSimdRaw s ≡ some w}
+          (nat_eqb b10 0) (λ _ hd. finish scElemCodec scElemCodec_bijective hd liftElem)
+          (λ _ hd. finish scShfCodec scShfCodec_bijective hd liftShf) h1)
+      (λ _ h1.
+        by_cases
+          {P = λ c21.
+            cond c21
+                (cond (nat_eqb b10 1) (scSameCodec.dec w) (
+                  cond (nat_eqb b11 0) (scDiffCodec.dec w) (
+                    cond (nat_eqb b20_17 0) (scMiscCodec.dec w)
+                      (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w)))))
+                (cond (nat_eqb b15 1) (scSame2RdmCodec.dec w)
+                  (cond (nat_eqb b22 1) (scSameFp16Codec.dec w) (scOneCodec.dec w)))
+              ≡ some s
+            → encodeScalarSimdRaw s ≡ some w}
+          (nat_eqb b21 1)
+          (λ _ h2.
+            by_cases
+              {P = λ c10.
+                cond c10 (scSameCodec.dec w) (
+                    cond (nat_eqb b11 0) (scDiffCodec.dec w) (
+                      cond (nat_eqb b20_17 0) (scMiscCodec.dec w)
+                        (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w))))
+                  ≡ some s
+                → encodeScalarSimdRaw s ≡ some w}
+              (nat_eqb b10 1) (λ _ hd. finish scSameCodec scSameCodec_bijective hd liftSame)
+              (λ _ h3.
+                by_cases
+                  {P = λ c11.
+                    cond c11 (scDiffCodec.dec w) (
+                        cond (nat_eqb b20_17 0) (scMiscCodec.dec w)
+                          (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w)))
+                      ≡ some s
+                    → encodeScalarSimdRaw s ≡ some w}
+                  (nat_eqb b11 0) (λ _ hd. finish scDiffCodec scDiffCodec_bijective hd liftDiff)
+                  (λ _ h4.
+                    by_cases
+                      {P = λ c0.
+                        cond c0 (scMiscCodec.dec w)
+                            (cond (nat_eqb b20_17 8) (scPairCodec.dec w) (scMiscFp16Codec.dec w))
+                          ≡ some s
+                        → encodeScalarSimdRaw s ≡ some w}
+                      (nat_eqb b20_17 0)
+                      (λ _ hd. finish scMiscCodec scMiscCodec_bijective hd liftMisc)
+                      (λ _ h5.
+                        by_cases
+                          {P = λ c8.
+                            cond c8 (scPairCodec.dec w) (scMiscFp16Codec.dec w) ≡ some s
+                            → encodeScalarSimdRaw s ≡ some w}
+                          (nat_eqb b20_17 8)
+                          (λ _ hd. finish scPairCodec scPairCodec_bijective hd liftPair)
+                          (λ _ hd. finish scMiscFp16Codec scMiscFp16Codec_bijective hd liftMiscFp16)
+                          h5)
+                      h4)
+                  h3)
+              h2)
+          (λ _ h2.
+            by_cases
+              {P = λ c15.
+                cond c15 (scSame2RdmCodec.dec w)
+                    (cond (nat_eqb b22 1) (scSameFp16Codec.dec w) (scOneCodec.dec w))
+                  ≡ some s
+                → encodeScalarSimdRaw s ≡ some w}
+              (nat_eqb b15 1)
+              (λ _ hd. finish scSame2RdmCodec scSame2RdmCodec_bijective hd liftSame2Rdm)
+              (λ _ h3.
+                by_cases
+                  {P = λ c22.
+                    cond c22 (scSameFp16Codec.dec w) (scOneCodec.dec w) ≡ some s
+                    → encodeScalarSimdRaw s ≡ some w}
+                  (nat_eqb b22 1)
+                  (λ _ hd. finish scSameFp16Codec scSameFp16Codec_bijective hd liftSameFp16)
+                  (λ _ hd. finish scOneCodec scOneCodec_bijective hd liftOne) h3)
+              h2)
+          h1)
+      h0
+
+pub encodeScalarSimdRaw_decodes : (s : ScalarSimd) (w : Bits 32)
+    → encodeScalarSimdRaw s ≡ some w
+    → (decodeScalarSimdRaw w ≡ some s)
+      × ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+unfolding decodeScalarSimdRaw encodeScalarSimdRaw
+encodeScalarSimdRaw_decodes (scSame u sz opc rm rn rd) w h =
+    let hd = (scSameCodec_bijective w (scSame u sz opc rm rn rd)).1 h in
+    let t = scSame_tag hd in (rw (t.3, t.4, t.5, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scSameFp16 u a opc3 rm rn rd) w h =
+    let hd = (scSameFp16Codec_bijective w (scSameFp16 u a opc3 rm rn rd)).1 h in
+    let t = scSameFp16_tag hd in (rw (t.3, t.4, t.5, t.6, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scSame2Rdm sub sz rm rn rd) w h =
+    let hd = (scSame2RdmCodec_bijective w (scSame2Rdm sub sz rm rn rd)).1 h in
+    let t = scSame2Rdm_tag hd in (rw (t.3, t.4, t.5, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scMisc u sz opc rn rd) w h =
+    let hd = (scMiscCodec_bijective w (scMisc u sz opc rn rd)).1 h in
+    let t = scMisc_tag hd in (rw (t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scMiscFp16 u a opc rn rd) w h =
+    let hd = (scMiscFp16Codec_bijective w (scMiscFp16 u a opc rn rd)).1 h in
+    let t = scMiscFp16_tag hd in (rw (t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scDiff sz rm opc rn rd) w h =
+    let hd = (scDiffCodec_bijective w (scDiff sz rm opc rn rd)).1 h in
+    let t = scDiff_tag hd in (rw (t.3, t.4, t.5, t.6, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scElem u sz l m rm4 opc hbit rn rd) w h =
+    let hd = (scElemCodec_bijective w (scElem u sz l m rm4 opc hbit rn rd)).1 h in
+    let t = scElem_tag hd in (rw (t.3, t.4, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scShf u immh immb opc rn rd) w h =
+    let hd = (scShfCodec_bijective w (scShf u immh immb opc rn rd)).1 h in
+    let t = scShf_tag hd in (rw (t.3, t.4, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scOne imm5 rn rd) w h =
+    let hd = (scOneCodec_bijective w (scOne imm5 rn rd)).1 h in
+    let t = scOne_tag hd in (rw (t.3, t.4, t.5, t.6, hd) refl, t.0, t.1, t.2)
+encodeScalarSimdRaw_decodes (scPair u sz opc rn rd) w h =
+    let hd = (scPairCodec_bijective w (scPair u sz opc rn rd)).1 h in
+    let t = scPair_tag hd in (rw (t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1, t.2)
+
+-- Feature-gated group-level theorems exported to `AArch64.Proofs.Encode`.
+pub decodeScalarSimd_encodes : (cfg : DecodeConfig) (w : Bits 32) (s : ScalarSimd)
+    → decodeScalarSimd cfg w ≡ some s
+    → encodeScalarSimd cfg s ≡ some w
+unfolding decodeScalarSimd encodeScalarSimd
+decodeScalarSimd_encodes cfg w s h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (scalarSimdEnabled cfg x) (some x) none ] ≡ some s
+        → o ≡ decodeScalarSimdRaw w
+        → cond (scalarSimdEnabled cfg s) (encodeScalarSimdRaw s) none ≡ some w}
+      (decodeScalarSimdRaw w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases
+          {P = λ b.
+            cond b (some x) none ≡ some s
+            → scalarSimdEnabled cfg x ≡ b
+            → cond (scalarSimdEnabled cfg s) (encodeScalarSimdRaw s) none ≡ some w}
+          (scalarSimdEnabled cfg x)
+          (λ _ hs hen.
+            let eq : x ≡ s = cc hs in
+            let henS : scalarSimdEnabled cfg s ≡ true = rw (← eq) hen in
+            let hraw : decodeScalarSimdRaw w ≡ some s = rw (← eq) (sym heq) in
+            rw henS (decodeScalarSimdRaw_encodes w s hraw))
+          (λ _ hs _. absurd (cc hs)) h' refl)
+      h refl
+
+pub encodeScalarSimd_decodes : (cfg : DecodeConfig) (s : ScalarSimd) (w : Bits 32)
+    → encodeScalarSimd cfg s ≡ some w
+    → (decodeScalarSimd cfg w ≡ some s)
+      × ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 1)
+      × ScalarSimdOp15Tag w
+unfolding decodeScalarSimd encodeScalarSimd
+encodeScalarSimd_decodes cfg s w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeScalarSimdRaw s) none ≡ some w
+        → scalarSimdEnabled cfg s ≡ b
+        → (elim (decodeScalarSimdRaw w) [
+          | none ↦ none
+          | some x ↦ cond (scalarSimdEnabled cfg x) (some x) none
+        ]
+            ≡ some s)
+          × ((bitsAt 25 4 w).val ≡ 15)
+          × ((bitsAt 30 1 w).val ≡ 1)
+          × ScalarSimdOp15Tag w}
+      (scalarSimdEnabled cfg s)
+      (λ _ hraw hen.
+        let res = encodeScalarSimdRaw_decodes s w hraw in
+        (rw (res.0, hen) refl, res.1, res.2, res.3))
+      (λ _ hraw _. absurd (cc hraw)) h refl
+
+scalarSimdEnabled_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (s : ScalarSimd) → scalarSimdEnabled c₁ s ≡ true
+    → scalarSimdEnabled c₂ s ≡ true
+unfolding scalarSimdEnabled DecodeConfig-has
+scalarSimdEnabled_extends ext (scSame _ _ _ _ _ _) h = ext featAdvSimd h
+scalarSimdEnabled_extends {c₁} {c₂} ext (scSameFp16 _ _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hF : c₁.fp16 ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl
+scalarSimdEnabled_extends {c₁} {c₂} ext (scSame2Rdm _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hR : c₁.rdm ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hR2 : c₂.rdm ≡ true = ext featRdm hR in rw (hA2, hR2) refl
+scalarSimdEnabled_extends ext (scMisc _ _ _ _ _) h = ext featAdvSimd h
+scalarSimdEnabled_extends {c₁} {c₂} ext (scMiscFp16 _ _ _ _ _) h =
+    let hA : c₁.advsimd ≡ true = grind h in
+    let hF : c₁.fp16 ≡ true = grind h in
+    let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+    let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl
+scalarSimdEnabled_extends ext (scDiff _ _ _ _ _) h = ext featAdvSimd h
+scalarSimdEnabled_extends {c₁} {c₂} ext (scElem u size _ _ _ opc _ _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) (
+            cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (c₁.advsimd && c₁.rdm)
+              c₁.advsimd)
+          ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) (
+            cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (c₂.advsimd && c₂.rdm)
+              c₂.advsimd)
+          ≡ true}
+      (nat_eqb size.val 0)
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'.
+        by_cases
+          {P = λ isRdm.
+            cond isRdm (c₁.advsimd && c₁.rdm) c₁.advsimd ≡ true
+            → cond isRdm (c₂.advsimd && c₂.rdm) c₂.advsimd ≡ true}
+          (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15))
+          (λ _ h''.
+            let hA : c₁.advsimd ≡ true = grind h'' in
+            let hR : c₁.rdm ≡ true = grind h'' in
+            let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+            let hR2 : c₂.rdm ≡ true = ext featRdm hR in rw (hA2, hR2) refl)
+          (λ _ h''. ext featAdvSimd h'') h')
+      h
+scalarSimdEnabled_extends {c₁} {c₂} ext (scShf _ immh _ opc _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) c₁.advsimd ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) c₂.advsimd ≡ true}
+      ((nat_eqb opc.val 28 || nat_eqb opc.val 31) && (nat_eqb immh.val 2 || nat_eqb immh.val 3))
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'. ext featAdvSimd h') h
+scalarSimdEnabled_extends ext (scOne _ _ _) h = ext featAdvSimd h
+scalarSimdEnabled_extends {c₁} {c₂} ext (scPair u _ opc _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) c₁.advsimd ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) c₂.advsimd ≡ true}
+      (not u && (nat_eqb opc.val 12 || nat_eqb opc.val 13 || nat_eqb opc.val 15))
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'. ext featAdvSimd h') h
+
+pub encodeScalarSimd_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (s : ScalarSimd) (w : Bits 32) → encodeScalarSimd c₁ s ≡ some w
+    → encodeScalarSimd c₂ s ≡ some w
+unfolding encodeScalarSimd
+encodeScalarSimd_extends {c₁} {c₂} ext s w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeScalarSimdRaw s) none ≡ some w
+        → scalarSimdEnabled c₁ s ≡ b
+        → cond (scalarSimdEnabled c₂ s) (encodeScalarSimdRaw s) none ≡ some w}
+      (scalarSimdEnabled c₁ s)
+      (λ _ hraw hen1. let hen2 = scalarSimdEnabled_extends ext s hen1 in rw hen2 hraw)
+      (λ _ hraw _. absurd (cc hraw)) h refl

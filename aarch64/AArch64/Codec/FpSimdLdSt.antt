@@ -1,0 +1,2148 @@
+-- Single-source 32-bit Codec for all 14 ARMv8.2-A FP/AdvSIMD Load/Store Encoding Classes
+-- (ADR-0001-005/010):
+--   * 10 `V = 1` SIMD&FP classes (`ldst_pos`, `ldst_unscaled`, `ldst_immpost`, `ldst_immpre`,
+--     `ldst_regoff`, `loadlit`, `ldstnapair_offs`, `ldstpair_post`, `ldstpair_off`, `ldstpair_pre`)
+--     gated on `cfg.fp || cfg.advsimd`.
+--   * 4 AdvSIMD structure classes (`asisdlse`, `asisdlsep`, `asisdlso`, `asisdlsop`) gated on
+--     `cfg.advsimd`.
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, DecodeResult, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec,
+    boolCodec_bijective, constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner,
+    ignoreL, ignoreL_bijective, iso, ok, optionToDecodeResult, pair, pair_bijective, pair_dec_some,
+    pair_ignoreL_const_tag, partialIso, partialIso_bijective, partialIso_dec_raw, regSpCodec,
+    regSpCodec_bijective, regZrCodec, regZrCodec_bijective, splitHi, splitLo, undefined
+from AArch64.Codec.FpSimdScalarFp use vregCodec, vregCodec_bijective
+from AArch64.Codec.LdSt use
+    pairModeCodec, pairModeCodec_bijective, regOffExtendCodec, regOffExtendCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use advsimd, fp
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.State.RegFile use VReg
+from AArch64.Syntax.Instr use
+    FpLdStImmMode, FpLdStOp, FpLoadLitOp, FpPairOp, FpSimdLdSt, Instr, PairMode, RegOffExtend,
+    SimdStructMultOp, fpLdStImm, fpLdStPair, fpLdStPos, fpLdStReg, fpLitD, fpLitQ, fpLitS,
+    fpLoadLit, fpLsLdrB, fpLsLdrD, fpLsLdrH, fpLsLdrQ, fpLsLdrS, fpLsPostIdx, fpLsPreIdx, fpLsStrB,
+    fpLsStrD, fpLsStrH, fpLsStrQ, fpLsStrS, fpLsUnscaled, fpPairLdpD, fpPairLdpQ, fpPairLdpS,
+    fpPairStpD, fpPairStpQ, fpPairStpS, fpSimd, fpSimdLdSt, simdStructMult, simdStructMultPost,
+    simdStructSingle, simdStructSinglePost, smLdSt1x1, smLdSt1x2, smLdSt1x3, smLdSt1x4, smLdSt2,
+    smLdSt3, smLdSt4
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- =============================================================================
+-- Enum codecs
+-- =============================================================================
+
+-- Single SIMD&FP `(size[31:30], opc[23:22])` <-> `FpLdStOp` (10 valid of 16 combinations).
+unfoldable pub fpLdStOpTo : Bits 2 → Bits 2 → Option FpLdStOp
+fpLdStOpTo sz opc =
+    let s = sz.val in
+    let o = opc.val in
+    cond (nat_ltb s 2)
+      (cond (nat_eqb s 0)
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some fpLsStrB) (some fpLsLdrB))
+          (cond (nat_eqb o 2) (some fpLsStrQ) (some fpLsLdrQ)))
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some fpLsStrH) (some fpLsLdrH)) none))
+      (cond (nat_eqb s 2)
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some fpLsStrS) (some fpLsLdrS)) none)
+        (cond (nat_ltb o 2) (cond (nat_eqb o 0) (some fpLsStrD) (some fpLsLdrD)) none))
+
+unfoldable pub fpLdStOpFrom : FpLdStOp → Bits 2 × Bits 2
+fpLdStOpFrom fpLsStrB = (0 # 2, 0 # 2)
+fpLdStOpFrom fpLsLdrB = (0 # 2, 1 # 2)
+fpLdStOpFrom fpLsStrQ = (0 # 2, 2 # 2)
+fpLdStOpFrom fpLsLdrQ = (0 # 2, 3 # 2)
+fpLdStOpFrom fpLsStrH = (1 # 2, 0 # 2)
+fpLdStOpFrom fpLsLdrH = (1 # 2, 1 # 2)
+fpLdStOpFrom fpLsStrS = (2 # 2, 0 # 2)
+fpLdStOpFrom fpLsLdrS = (2 # 2, 1 # 2)
+fpLdStOpFrom fpLsStrD = (3 # 2, 0 # 2)
+fpLdStOpFrom fpLsLdrD = (3 # 2, 1 # 2)
+
+fpLdStOp_bijective : (sz opc : Bits 2) (op : FpLdStOp)
+    → (fpLdStOpTo sz opc ≡ some op) ↔ (fpLdStOpFrom op ≡ (sz, opc))
+unfolding fpLdStOpTo fpLdStOpFrom ofNat toNat ◌#◌
+fpLdStOp_bijective sz opc fpLsStrB =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsLdrB =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsStrQ =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 2 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 2 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsLdrQ =
+    (λ h.
+        let hs : sz.val ≡ 0 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 3 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 0 # 2 = sym (cc h) in let ho : opc ≡ 3 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsStrH =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsLdrH =
+    (λ h.
+        let hs : sz.val ≡ 1 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 1 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsStrS =
+    (λ h.
+        let hs : sz.val ≡ 2 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 2 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsLdrS =
+    (λ h.
+        let hs : sz.val ≡ 2 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 2 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsStrD =
+    (λ h.
+        let hs : sz.val ≡ 3 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 0 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 3 # 2 = sym (cc h) in let ho : opc ≡ 0 # 2 = sym (cc h) in rw (hs, ho) refl)
+fpLdStOp_bijective sz opc fpLsLdrD =
+    (λ h.
+        let hs : sz.val ≡ 3 = grind (h, toNat_lt sz, toNat_lt opc) in
+        let ho : opc.val ≡ 1 = grind (h, hs, toNat_lt opc) in rw (ext hs, ext ho) refl,
+      λ h.
+        let hs : sz ≡ 3 # 2 = sym (cc h) in let ho : opc ≡ 1 # 2 = sym (cc h) in rw (hs, ho) refl)
+
+-- 9-bit immediate mode for `V = 1`: 00=unscaled, 01=post, 11=pre (10=unpriv is unallocated).
+unfoldable pub fpLdStImmModeTo : Bits 2 → Option FpLdStImmMode
+fpLdStImmModeTo x =
+    cond (nat_eqb x.val 0) (some fpLsUnscaled)
+      (cond (nat_eqb x.val 1) (some fpLsPostIdx) (cond (nat_eqb x.val 3) (some fpLsPreIdx) none))
+
+unfoldable pub fpLdStImmModeFrom : FpLdStImmMode → Option (Bits 2)
+fpLdStImmModeFrom fpLsUnscaled = some (0 # 2)
+fpLdStImmModeFrom fpLsPostIdx = some (1 # 2)
+fpLdStImmModeFrom fpLsPreIdx = some (3 # 2)
+
+unfoldable pub fpLdStImmModeCodec : BitCodec 2 FpLdStImmMode
+fpLdStImmModeCodec = partialIso (bitsCodec 2) fpLdStImmModeTo fpLdStImmModeFrom
+
+pub fpLdStImmModeCodec_bijective : Bijective fpLdStImmModeCodec
+unfolding fpLdStImmModeCodec fpLdStImmModeTo fpLdStImmModeFrom ofNat toNat ◌#◌
+fpLdStImmModeCodec_bijective = partialIso_bijective (bitsCodec_bijective 2) tf
+  where
+    tf : (x : Bits 2) (m : FpLdStImmMode)
+        → (fpLdStImmModeTo x ≡ some m) ↔ (fpLdStImmModeFrom m ≡ some x)
+    tf x fpLsUnscaled = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpLsPostIdx = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpLsPreIdx = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- SIMD&FP literal load `opc[31:30]`: 00=S, 01=D, 10=Q (11 unallocated).
+unfoldable pub fpLoadLitOpTo : Bits 2 → Option FpLoadLitOp
+fpLoadLitOpTo x =
+    cond (nat_eqb x.val 0) (some fpLitS)
+      (cond (nat_eqb x.val 1) (some fpLitD) (cond (nat_eqb x.val 2) (some fpLitQ) none))
+
+unfoldable pub fpLoadLitOpFrom : FpLoadLitOp → Option (Bits 2)
+fpLoadLitOpFrom fpLitS = some (0 # 2)
+fpLoadLitOpFrom fpLitD = some (1 # 2)
+fpLoadLitOpFrom fpLitQ = some (2 # 2)
+
+unfoldable pub fpLoadLitOpCodec : BitCodec 2 FpLoadLitOp
+fpLoadLitOpCodec = partialIso (bitsCodec 2) fpLoadLitOpTo fpLoadLitOpFrom
+
+pub fpLoadLitOpCodec_bijective : Bijective fpLoadLitOpCodec
+unfolding fpLoadLitOpCodec fpLoadLitOpTo fpLoadLitOpFrom ofNat toNat ◌#◌
+fpLoadLitOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 2) tf
+  where
+    tf : (x : Bits 2) (op : FpLoadLitOp)
+        → (fpLoadLitOpTo x ≡ some op) ↔ (fpLoadLitOpFrom op ≡ some x)
+    tf x fpLitS = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpLitD = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpLitQ = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- SIMD&FP pair `(opc[31:30], L[22])` <-> `FpPairOp` (6 valid of 8 combinations in ARMv8.2-A).
+unfoldable pub fpPairOpTo : Bits 2 → Bool → Option FpPairOp
+fpPairOpTo opc l = cond (nat_eqb opc.val 0) (some (cond l fpPairLdpS fpPairStpS)) (
+    cond (nat_eqb opc.val 1) (some (cond l fpPairLdpD fpPairStpD))
+      (cond (nat_eqb opc.val 2) (some (cond l fpPairLdpQ fpPairStpQ)) none))
+
+unfoldable pub fpPairOpFrom : FpPairOp → Bits 2 × Bool
+fpPairOpFrom fpPairStpS = (0 # 2, false)
+fpPairOpFrom fpPairLdpS = (0 # 2, true)
+fpPairOpFrom fpPairStpD = (1 # 2, false)
+fpPairOpFrom fpPairLdpD = (1 # 2, true)
+fpPairOpFrom fpPairStpQ = (2 # 2, false)
+fpPairOpFrom fpPairLdpQ = (2 # 2, true)
+
+fpPairOp_bijective : (opc : Bits 2) (l : Bool) (op : FpPairOp)
+    → (fpPairOpTo opc l ≡ some op) ↔ (fpPairOpFrom op ≡ (opc, l))
+unfolding fpPairOpTo fpPairOpFrom ofNat toNat ◌#◌
+fpPairOp_bijective opc l fpPairStpS =
+    (λ h.
+        let ho : opc.val ≡ 0 = grind (h, toNat_lt opc) in
+        let hl : l ≡ false = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 0 # 2 = sym (cc h) in let hl : l ≡ false = sym (cc h) in rw (ho, hl) refl)
+fpPairOp_bijective opc l fpPairLdpS =
+    (λ h.
+        let ho : opc.val ≡ 0 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 0 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+fpPairOp_bijective opc l fpPairStpD =
+    (λ h.
+        let ho : opc.val ≡ 1 = grind (h, toNat_lt opc) in
+        let hl : l ≡ false = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 1 # 2 = sym (cc h) in let hl : l ≡ false = sym (cc h) in rw (ho, hl) refl)
+fpPairOp_bijective opc l fpPairLdpD =
+    (λ h.
+        let ho : opc.val ≡ 1 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 1 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+fpPairOp_bijective opc l fpPairStpQ =
+    (λ h.
+        let ho : opc.val ≡ 2 = grind (h, toNat_lt opc) in
+        let hl : l ≡ false = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 2 # 2 = sym (cc h) in let hl : l ≡ false = sym (cc h) in rw (ho, hl) refl)
+fpPairOp_bijective opc l fpPairLdpQ =
+    (λ h.
+        let ho : opc.val ≡ 2 = grind (h, toNat_lt opc) in
+        let hl : l ≡ true = grind (h, ho) in rw (ext ho, hl) refl,
+      λ h. let ho : opc ≡ 2 # 2 = sym (cc h) in let hl : l ≡ true = sym (cc h) in rw (ho, hl) refl)
+
+-- AdvSIMD multi-element structure `opcode[15:12]` <-> `SimdStructMultOp` (7 valid of 16).
+unfoldable pub simdStructMultOpTo : Bits 4 → Option SimdStructMultOp
+simdStructMultOpTo x =
+    let v = x.val in
+    cond (nat_eqb v 0) (some smLdSt4) (
+      cond (nat_eqb v 2) (some smLdSt1x4) (
+        cond (nat_eqb v 4) (some smLdSt3) (
+          cond (nat_eqb v 6) (some smLdSt1x3) (
+            cond (nat_eqb v 7) (some smLdSt1x1)
+              (cond (nat_eqb v 8) (some smLdSt2) (cond (nat_eqb v 10) (some smLdSt1x2) none))))))
+
+unfoldable pub simdStructMultOpFrom : SimdStructMultOp → Option (Bits 4)
+simdStructMultOpFrom smLdSt4 = some (0 # 4)
+simdStructMultOpFrom smLdSt1x4 = some (2 # 4)
+simdStructMultOpFrom smLdSt3 = some (4 # 4)
+simdStructMultOpFrom smLdSt1x3 = some (6 # 4)
+simdStructMultOpFrom smLdSt1x1 = some (7 # 4)
+simdStructMultOpFrom smLdSt2 = some (8 # 4)
+simdStructMultOpFrom smLdSt1x2 = some (10 # 4)
+
+unfoldable pub simdStructMultOpCodec : BitCodec 4 SimdStructMultOp
+simdStructMultOpCodec = partialIso (bitsCodec 4) simdStructMultOpTo simdStructMultOpFrom
+
+pub simdStructMultOpCodec_bijective : Bijective simdStructMultOpCodec
+unfolding simdStructMultOpCodec simdStructMultOpTo simdStructMultOpFrom ofNat toNat ◌#◌
+simdStructMultOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 4) tf
+  where
+    tf : (x : Bits 4) (op : SimdStructMultOp)
+        → (simdStructMultOpTo x ≡ some op) ↔ (simdStructMultOpFrom op ≡ some x)
+    tf x smLdSt4 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt1x4 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt3 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt1x3 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt1x1 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt2 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x smLdSt1x2 = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- =============================================================================
+-- Class 1: `ldst_pos` (V=1) — size[31:30] 111101[29:24] opc[23:22] imm12[21:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev FpLdStPosRaw : Type 0
+FpLdStPosRaw = Bits 2 × (Bits 2 × (Bits 12 × (RegOrSp × VReg)))
+
+unfoldable pub fpLdStPosLayout : BitCodec 32 FpLdStPosRaw
+fpLdStPosLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (61 # 6))
+      (pair (bitsCodec 2) (pair (bitsCodec 12) (pair regSpCodec vregCodec))))
+
+unfoldable pub fpLdStPosTo : FpLdStPosRaw → Option FpSimdLdSt
+fpLdStPosTo (sz, (opc, (imm12, (rn, rt)))) = elim (fpLdStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (fpLdStPos op imm12 rn rt)
+]
+
+unfoldable pub fpLdStPosFrom : FpSimdLdSt → Option FpLdStPosRaw
+fpLdStPosFrom (fpLdStPos op imm12 rn rt) =
+    let p = fpLdStOpFrom op in some (p.0, (p.1, (imm12, (rn, rt))))
+fpLdStPosFrom _ = none
+
+unfoldable pub fpLdStPosCodec : BitCodec 32 FpSimdLdSt
+fpLdStPosCodec = partialIso fpLdStPosLayout fpLdStPosTo fpLdStPosFrom
+
+pub fpLdStPosLayout_bijective : Bijective fpLdStPosLayout
+unfolding fpLdStPosLayout
+fpLdStPosLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (61 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        pair_bijective (bitsCodec_bijective 12)
+          (pair_bijective regSpCodec_bijective vregCodec_bijective))))
+
+pub fpLdStPosCodec_bijective : Bijective fpLdStPosCodec
+unfolding fpLdStPosCodec fpLdStPosTo fpLdStPosFrom
+fpLdStPosCodec_bijective = partialIso_bijective fpLdStPosLayout_bijective tf
+  where
+    tf : (r : FpLdStPosRaw) (i : FpSimdLdSt) → (fpLdStPosTo r ≡ some i) ↔ (fpLdStPosFrom i ≡ some r)
+    tf (sz, (opc, (imm12, (rn, rt)))) (fpLdStPos op' imm12' rn' rt') = (fwd, bwd)
+      where
+        fwd :
+            elim (fpLdStOpTo sz opc) [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+              ≡ some (fpLdStPos op' imm12' rn' rt')
+            → ◌≡◌ {A = Option FpLdStPosRaw}
+                (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm12', (rn', rt')))))
+                (some (sz, (opc, (imm12, (rn, rt)))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (fpLdStPos op' imm12' rn' rt')
+                → o ≡ fpLdStOpTo sz opc
+                → ◌≡◌ {A = Option FpLdStPosRaw}
+                    (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm12', (rn', rt')))))
+                    (some (sz, (opc, (imm12, (rn, rt)))))}
+              (fpLdStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let himm : imm12 ≡ imm12' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : fpLdStOpFrom op' ≡ (sz, opc) =
+                  (fpLdStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (fpLdStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (fpLdStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, himm, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option FpLdStPosRaw}
+              (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm12', (rn', rt')))))
+              (some (sz, (opc, (imm12, (rn, rt)))))
+            → elim (fpLdStOpTo sz opc) [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+              ≡ some (fpLdStPos op' imm12' rn' rt')
+        bwd h =
+            let h0 : (fpLdStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (fpLdStOpFrom op').1 ≡ opc = cc h in
+            let himm : imm12' ≡ imm12 = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : fpLdStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : fpLdStOpTo sz opc ≡ some op' = (fpLdStOp_bijective sz opc op').1 hp in
+            rw (hto, himm, hrn, hrt) refl
+    tf (sz, (opc, (imm12, (rn, rt)))) (fpLdStImm a b c d e) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (fpLdStImm a b c d e)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (fpLdStReg a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (fpLdStReg a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (fpLoadLit a b c) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (fpLoadLit a b c)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (fpLdStPair a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (fpLdStPair a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (simdStructMult a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (simdStructMult a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (simdStructMultPost a b c d e f g) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (simdStructMultPost a b c d e f g)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (simdStructSingle a b c d e f g j) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (simdStructSingle a b c d e f g j)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm12, (rn, rt)))) (simdStructSinglePost a b c d e f g j k) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPos op imm12 rn rt) ]
+                  ≡ some (simdStructSinglePost a b c d e f g j k)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Classes 2–4: `ldst_unscaled`, `ldst_immpost`, `ldst_immpre` (V=1)
+-- size[31:30] 111100[29:24] opc[23:22] 0[21] imm9[20:12] mode[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev FpLdStImmRaw : Type 0
+FpLdStImmRaw = Bits 2 × (Bits 2 × (Bits 9 × (FpLdStImmMode × (RegOrSp × VReg))))
+
+unfoldable pub fpLdStImmLayout : BitCodec 32 FpLdStImmRaw
+fpLdStImmLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (60 # 6)) (
+      pair (bitsCodec 2) (
+        ignoreL (constCodec 1 (0 # 1))
+          (pair (bitsCodec 9) (pair fpLdStImmModeCodec (pair regSpCodec vregCodec))))))
+
+unfoldable pub fpLdStImmTo : FpLdStImmRaw → Option FpSimdLdSt
+fpLdStImmTo (sz, (opc, (imm9, (mode, (rn, rt))))) = elim (fpLdStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (fpLdStImm op mode imm9 rn rt)
+]
+
+unfoldable pub fpLdStImmFrom : FpSimdLdSt → Option FpLdStImmRaw
+fpLdStImmFrom (fpLdStImm op mode imm9 rn rt) =
+    let p = fpLdStOpFrom op in some (p.0, (p.1, (imm9, (mode, (rn, rt)))))
+fpLdStImmFrom _ = none
+
+unfoldable pub fpLdStImmCodec : BitCodec 32 FpSimdLdSt
+fpLdStImmCodec = partialIso fpLdStImmLayout fpLdStImmTo fpLdStImmFrom
+
+pub fpLdStImmLayout_bijective : Bijective fpLdStImmLayout
+unfolding fpLdStImmLayout
+fpLdStImmLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (60 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+          pair_bijective (bitsCodec_bijective 9) (
+            pair_bijective fpLdStImmModeCodec_bijective
+              (pair_bijective regSpCodec_bijective vregCodec_bijective))))))
+
+pub fpLdStImmCodec_bijective : Bijective fpLdStImmCodec
+unfolding fpLdStImmCodec fpLdStImmTo fpLdStImmFrom
+fpLdStImmCodec_bijective = partialIso_bijective fpLdStImmLayout_bijective tf
+  where
+    tf : (r : FpLdStImmRaw) (i : FpSimdLdSt) → (fpLdStImmTo r ≡ some i) ↔ (fpLdStImmFrom i ≡ some r)
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (fpLdStImm op' mode' imm9' rn' rt') = (fwd, bwd)
+      where
+        fwd :
+            elim (fpLdStOpTo sz opc) [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+              ≡ some (fpLdStImm op' mode' imm9' rn' rt')
+            → ◌≡◌ {A = Option FpLdStImmRaw}
+                (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+                (some (sz, (opc, (imm9, (mode, (rn, rt))))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (fpLdStImm op' mode' imm9' rn' rt')
+                → o ≡ fpLdStOpTo sz opc
+                → ◌≡◌ {A = Option FpLdStImmRaw}
+                    (some
+                      ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+                    (some (sz, (opc, (imm9, (mode, (rn, rt))))))}
+              (fpLdStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hmode : mode ≡ mode' = cc h' in
+                let himm : imm9 ≡ imm9' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : fpLdStOpFrom op' ≡ (sz, opc) =
+                  (fpLdStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (fpLdStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (fpLdStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, himm, hmode, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option FpLdStImmRaw}
+              (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, (imm9', (mode', (rn', rt'))))))
+              (some (sz, (opc, (imm9, (mode, (rn, rt))))))
+            → elim (fpLdStOpTo sz opc) [
+              | none ↦ none
+              | some op ↦ some (fpLdStImm op mode imm9 rn rt)
+            ]
+              ≡ some (fpLdStImm op' mode' imm9' rn' rt')
+        bwd h =
+            let h0 : (fpLdStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (fpLdStOpFrom op').1 ≡ opc = cc h in
+            let himm : imm9' ≡ imm9 = cc h in
+            let hmode : mode' ≡ mode = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : fpLdStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : fpLdStOpTo sz opc ≡ some op' = (fpLdStOp_bijective sz opc op').1 hp in
+            rw (hto, hmode, himm, hrn, hrt) refl
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (fpLdStPos a b c d) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (fpLdStPos a b c d)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (fpLdStReg a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (fpLdStReg a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (fpLoadLit a b c) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (fpLoadLit a b c)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (fpLdStPair a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (fpLdStPair a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (simdStructMult a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (simdStructMult a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (simdStructMultPost a b c d e f g) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (simdStructMultPost a b c d e f g)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (simdStructSingle a b c d e f g j) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (simdStructSingle a b c d e f g j)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, (imm9, (mode, (rn, rt))))) (simdStructSinglePost a b c d e f g j k) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStImm op mode imm9 rn rt) ]
+                  ≡ some (simdStructSinglePost a b c d e f g j k)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 5: `ldst_regoff` (V=1)
+-- size[31:30] 111100[29:24] opc[23:22] 1[21] Rm[20:16] opt[15:13] S[12] 10[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev FpLdStRegRaw : Type 0
+FpLdStRegRaw = Bits 2 × (Bits 2 × ((RegOrZr × (RegOffExtend × Bool)) × (RegOrSp × VReg)))
+
+unfoldable pub fpLdStRegLayout : BitCodec 32 FpLdStRegRaw
+fpLdStRegLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 6 (60 # 6)) (
+      pair (bitsCodec 2) (
+        ignoreL (constCodec 1 (1 # 1)) (
+          pair (pair regZrCodec (pair regOffExtendCodec boolCodec))
+            (ignoreL (constCodec 2 (2 # 2)) (pair regSpCodec vregCodec))))))
+
+unfoldable pub fpLdStRegTo : FpLdStRegRaw → Option FpSimdLdSt
+fpLdStRegTo (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) = elim (fpLdStOpTo sz opc) [
+  | none ↦ none
+  | some op ↦ some (fpLdStReg op rm extTy scale rn rt)
+]
+
+unfoldable pub fpLdStRegFrom : FpSimdLdSt → Option FpLdStRegRaw
+fpLdStRegFrom (fpLdStReg op rm extTy scale rn rt) =
+    let p = fpLdStOpFrom op in some (p.0, (p.1, ((rm, (extTy, scale)), (rn, rt))))
+fpLdStRegFrom _ = none
+
+unfoldable pub fpLdStRegCodec : BitCodec 32 FpSimdLdSt
+fpLdStRegCodec = partialIso fpLdStRegLayout fpLdStRegTo fpLdStRegFrom
+
+pub fpLdStRegLayout_bijective : Bijective fpLdStRegLayout
+unfolding fpLdStRegLayout
+fpLdStRegLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 6 (60 # 6)) (
+      pair_bijective (bitsCodec_bijective 2) (
+        ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+          pair_bijective
+            (pair_bijective regZrCodec_bijective
+              (pair_bijective regOffExtendCodec_bijective boolCodec_bijective))
+            (ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+              (pair_bijective regSpCodec_bijective vregCodec_bijective))))))
+
+pub fpLdStRegCodec_bijective : Bijective fpLdStRegCodec
+unfolding fpLdStRegCodec fpLdStRegTo fpLdStRegFrom
+fpLdStRegCodec_bijective = partialIso_bijective fpLdStRegLayout_bijective tf
+  where
+    tf : (r : FpLdStRegRaw) (i : FpSimdLdSt) → (fpLdStRegTo r ≡ some i) ↔ (fpLdStRegFrom i ≡ some r)
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (fpLdStReg op' rm' extTy' scale' rn' rt') =
+        (fwd, bwd)
+      where
+        fwd :
+            elim (fpLdStOpTo sz opc) [
+              | none ↦ none
+              | some op ↦ some (fpLdStReg op rm extTy scale rn rt)
+            ]
+              ≡ some (fpLdStReg op' rm' extTy' scale' rn' rt')
+            → ◌≡◌ {A = Option FpLdStRegRaw}
+                (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, ((rm', (extTy', scale')), (rn',
+                  rt')))))
+                (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (fpLdStReg op' rm' extTy' scale' rn' rt')
+                → o ≡ fpLdStOpTo sz opc
+                → ◌≡◌ {A = Option FpLdStRegRaw}
+                    (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, ((rm', (extTy', scale')),
+                      (rn', rt')))))
+                    (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))}
+              (fpLdStOpTo sz opc) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hrm : rm ≡ rm' = cc h' in
+                let hext : extTy ≡ extTy' = cc h' in
+                let hsc : scale ≡ scale' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : fpLdStOpFrom op' ≡ (sz, opc) =
+                  (fpLdStOp_bijective sz opc op').0 (sym heq ∙ ap some hop) in
+                let h0 : (fpLdStOpFrom op').0 ≡ sz = ap (λ p. p.0) hp in
+                let h1 : (fpLdStOpFrom op').1 ≡ opc = ap (λ p. p.1) hp in
+                rw (h0, h1, hrm, hext, hsc, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option FpLdStRegRaw}
+              (some ((fpLdStOpFrom op').0, ((fpLdStOpFrom op').1, ((rm', (extTy', scale')), (rn',
+                rt')))))
+              (some (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))))
+            → elim (fpLdStOpTo sz opc) [
+              | none ↦ none
+              | some op ↦ some (fpLdStReg op rm extTy scale rn rt)
+            ]
+              ≡ some (fpLdStReg op' rm' extTy' scale' rn' rt')
+        bwd h =
+            let h0 : (fpLdStOpFrom op').0 ≡ sz = cc h in
+            let h1 : (fpLdStOpFrom op').1 ≡ opc = cc h in
+            let hrm : rm' ≡ rm = cc h in
+            let hext : extTy' ≡ extTy = cc h in
+            let hsc : scale' ≡ scale = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : fpLdStOpFrom op' ≡ (sz, opc) = λ k. (h0 k, h1 k) in
+            let hto : fpLdStOpTo sz opc ≡ some op' = (fpLdStOp_bijective sz opc op').1 hp in
+            rw (hto, hrm, hext, hsc, hrn, hrt) refl
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (fpLdStPos a b c d) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (fpLdStPos a b c d)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (fpLdStImm a b c d e) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (fpLdStImm a b c d e)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (fpLoadLit a b c) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (fpLoadLit a b c)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (fpLdStPair a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (fpLdStPair a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (simdStructMult a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (simdStructMult a b c d e f)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (simdStructMultPost a b c d e f g) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (simdStructMultPost a b c d e f g)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (simdStructSingle a b c d e f g j) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (simdStructSingle a b c d e f g j)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (sz, (opc, ((rm, (extTy, scale)), (rn, rt)))) (simdStructSinglePost a b c d e f g j k) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStReg op rm extTy scale rn rt) ]
+                  ≡ some (simdStructSinglePost a b c d e f g j k)
+                → ⊥}
+              (fpLdStOpTo sz opc) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 6: `loadlit` (V=1) — opc[31:30] 011100[29:24] imm19[23:5] Rt[4:0]
+-- =============================================================================
+
+abbrev FpLoadLitRaw : Type 0
+FpLoadLitRaw = FpLoadLitOp × (Bits 19 × VReg)
+
+unfoldable pub fpLoadLitLayout : BitCodec 32 FpLoadLitRaw
+fpLoadLitLayout =
+    pair fpLoadLitOpCodec (ignoreL (constCodec 6 (28 # 6)) (pair (bitsCodec 19) vregCodec))
+
+unfoldable pub fpLoadLitTo : FpLoadLitRaw → Option FpSimdLdSt
+fpLoadLitTo (op, (imm19, rt)) = some (fpLoadLit op imm19 rt)
+
+unfoldable pub fpLoadLitFrom : FpSimdLdSt → Option FpLoadLitRaw
+fpLoadLitFrom (fpLoadLit op imm19 rt) = some (op, (imm19, rt))
+fpLoadLitFrom _ = none
+
+unfoldable pub fpLoadLitCodec : BitCodec 32 FpSimdLdSt
+fpLoadLitCodec = partialIso fpLoadLitLayout fpLoadLitTo fpLoadLitFrom
+
+pub fpLoadLitLayout_bijective : Bijective fpLoadLitLayout
+unfolding fpLoadLitLayout
+fpLoadLitLayout_bijective = pair_bijective fpLoadLitOpCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 6 (28 # 6))
+      (pair_bijective (bitsCodec_bijective 19) vregCodec_bijective))
+
+pub fpLoadLitCodec_bijective : Bijective fpLoadLitCodec
+unfolding fpLoadLitCodec fpLoadLitTo fpLoadLitFrom
+fpLoadLitCodec_bijective = partialIso_bijective fpLoadLitLayout_bijective tf
+  where
+    tf : (r : FpLoadLitRaw) (i : FpSimdLdSt) → (fpLoadLitTo r ≡ some i) ↔ (fpLoadLitFrom i ≡ some r)
+    tf _ (fpLoadLit _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (fpLdStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMult _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMultPost _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSingle _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Classes 7–10: `ldstnapair_offs`, `ldstpair_post`, `ldstpair_off`, `ldstpair_pre` (V=1)
+-- opc[31:30] 10110[29:25] mode[24:23] L[22] imm7[21:15] Rt2[14:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev FpLdStPairRaw : Type 0
+FpLdStPairRaw = Bits 2 × (PairMode × (Bool × (Bits 7 × (VReg × (RegOrSp × VReg)))))
+
+unfoldable pub fpLdStPairLayout : BitCodec 32 FpLdStPairRaw
+fpLdStPairLayout = pair (bitsCodec 2) (
+    ignoreL (constCodec 5 (22 # 5)) (
+      pair pairModeCodec
+        (pair boolCodec (pair (bitsCodec 7) (pair vregCodec (pair regSpCodec vregCodec))))))
+
+unfoldable pub fpLdStPairTo : FpLdStPairRaw → Option FpSimdLdSt
+fpLdStPairTo (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) = elim (fpPairOpTo opc l) [
+  | none ↦ none
+  | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt)
+]
+
+unfoldable pub fpLdStPairFrom : FpSimdLdSt → Option FpLdStPairRaw
+fpLdStPairFrom (fpLdStPair op mode imm7 rt2 rn rt) =
+    let p = fpPairOpFrom op in some (p.0, (mode, (p.1, (imm7, (rt2, (rn, rt))))))
+fpLdStPairFrom _ = none
+
+unfoldable pub fpLdStPairCodec : BitCodec 32 FpSimdLdSt
+fpLdStPairCodec = partialIso fpLdStPairLayout fpLdStPairTo fpLdStPairFrom
+
+pub fpLdStPairLayout_bijective : Bijective fpLdStPairLayout
+unfolding fpLdStPairLayout
+fpLdStPairLayout_bijective = pair_bijective (bitsCodec_bijective 2) (
+    ignoreL_bijective (constCodec_bijective 5 (22 # 5)) (
+      pair_bijective pairModeCodec_bijective (
+        pair_bijective boolCodec_bijective (
+          pair_bijective (bitsCodec_bijective 7) (
+            pair_bijective vregCodec_bijective
+              (pair_bijective regSpCodec_bijective vregCodec_bijective))))))
+
+pub fpLdStPairCodec_bijective : Bijective fpLdStPairCodec
+unfolding fpLdStPairCodec fpLdStPairTo fpLdStPairFrom
+fpLdStPairCodec_bijective = partialIso_bijective fpLdStPairLayout_bijective tf
+  where
+    tf : (r : FpLdStPairRaw) (i : FpSimdLdSt)
+        → (fpLdStPairTo r ≡ some i) ↔ (fpLdStPairFrom i ≡ some r)
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (fpLdStPair op' mode' imm7' rt2' rn' rt') =
+        (fwd, bwd)
+      where
+        fwd :
+            elim (fpPairOpTo opc l) [
+              | none ↦ none
+              | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt)
+            ]
+              ≡ some (fpLdStPair op' mode' imm7' rt2' rn' rt')
+            → ◌≡◌ {A = Option FpLdStPairRaw}
+                (some ((fpPairOpFrom op').0, (mode', ((fpPairOpFrom op').1, (imm7', (rt2', (rn',
+                  rt')))))))
+                (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))
+        fwd h =
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (fpLdStPair op' mode' imm7' rt2' rn' rt')
+                → o ≡ fpPairOpTo opc l
+                → ◌≡◌ {A = Option FpLdStPairRaw}
+                    (some ((fpPairOpFrom op').0, (mode', ((fpPairOpFrom op').1, (imm7', (rt2', (rn',
+                      rt')))))))
+                    (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))}
+              (fpPairOpTo opc l) (λ _ h' _. absurd (cc h'))
+              (λ op _ h' heq.
+                let hop : op ≡ op' = cc h' in
+                let hmode : mode ≡ mode' = cc h' in
+                let himm : imm7 ≡ imm7' = cc h' in
+                let hrt2 : rt2 ≡ rt2' = cc h' in
+                let hrn : rn ≡ rn' = cc h' in
+                let hrt : rt ≡ rt' = cc h' in
+                let hp : fpPairOpFrom op' ≡ (opc, l) =
+                  (fpPairOp_bijective opc l op').0 (sym heq ∙ ap some hop) in
+                let h0 : (fpPairOpFrom op').0 ≡ opc = ap (λ p. p.0) hp in
+                let h1 : (fpPairOpFrom op').1 ≡ l = ap (λ p. p.1) hp in
+                rw (h0, hmode, h1, himm, hrt2, hrn, hrt) refl)
+              h refl
+
+        bwd :
+            ◌≡◌ {A = Option FpLdStPairRaw}
+              (some ((fpPairOpFrom op').0, (mode', ((fpPairOpFrom op').1, (imm7', (rt2', (rn',
+                rt')))))))
+              (some (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))))
+            → elim (fpPairOpTo opc l) [
+              | none ↦ none
+              | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt)
+            ]
+              ≡ some (fpLdStPair op' mode' imm7' rt2' rn' rt')
+        bwd h =
+            let h0 : (fpPairOpFrom op').0 ≡ opc = cc h in
+            let hmode : mode' ≡ mode = cc h in
+            let h1 : (fpPairOpFrom op').1 ≡ l = cc h in
+            let himm : imm7' ≡ imm7 = cc h in
+            let hrt2 : rt2' ≡ rt2 = cc h in
+            let hrn : rn' ≡ rn = cc h in
+            let hrt : rt' ≡ rt = cc h in
+            let hp : fpPairOpFrom op' ≡ (opc, l) = λ k. (h0 k, h1 k) in
+            let hto : fpPairOpTo opc l ≡ some op' = (fpPairOp_bijective opc l op').1 hp in
+            rw (hto, hmode, himm, hrt2, hrn, hrt) refl
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (fpLdStPos a b c d) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (fpLdStPos a b c d)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (fpLdStImm a b c d e) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (fpLdStImm a b c d e)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (fpLdStReg a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (fpLdStReg a b c d e f)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (fpLoadLit a b c) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (fpLoadLit a b c)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (simdStructMult a b c d e f) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (simdStructMult a b c d e f)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (simdStructMultPost a b c d e f g) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (simdStructMultPost a b c d e f g)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (simdStructSingle a b c d e f g j) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (simdStructSingle a b c d e f g j)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+    tf (opc, (mode, (l, (imm7, (rt2, (rn, rt)))))) (simdStructSinglePost a b c d e f g j k) =
+        (λ h. absurd (
+            by_option
+              {P = λ o.
+                elim o [ none ↦ none | some op ↦ some (fpLdStPair op mode imm7 rt2 rn rt) ]
+                  ≡ some (simdStructSinglePost a b c d e f g j k)
+                → ⊥}
+              (fpPairOpTo opc l) (λ _ h'. cc h') (λ _ _ h'. cc h') h),
+          λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 11: `asisdlse` (AdvSIMD multi-element structure, no post-index)
+-- 0[31] Q[30] 0011000[29:23] L[22] 000000[21:16] opcode[15:12] size[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+-- `.1D` (`size == 11 && Q == 0`) is only permitted with `LD1`/`ST1` (`selem == 1`).
+unfoldable pub simdMultOpIsSelem1 : SimdStructMultOp → Bool
+simdMultOpIsSelem1 smLdSt1x1 = true
+simdMultOpIsSelem1 smLdSt1x2 = true
+simdMultOpIsSelem1 smLdSt1x3 = true
+simdMultOpIsSelem1 smLdSt1x4 = true
+simdMultOpIsSelem1 _ = false
+
+unfoldable pub simdMultValid : Bool → SimdStructMultOp → Bits 2 → Bool
+simdMultValid q op sz = q || not (nat_eqb sz.val 3) || simdMultOpIsSelem1 op
+
+abbrev SimdMultRaw : Type 0
+SimdMultRaw = Bool × (Bool × (SimdStructMultOp × (Bits 2 × (RegOrSp × VReg))))
+
+unfoldable pub simdMultLayout : BitCodec 32 SimdMultRaw
+simdMultLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 7 (24 # 7)) (
+        pair boolCodec (
+          ignoreL (constCodec 6 (0 # 6))
+            (pair simdStructMultOpCodec (pair (bitsCodec 2) (pair regSpCodec vregCodec)))))))
+
+unfoldable pub simdMultToUnchecked : SimdMultRaw → Option FpSimdLdSt
+simdMultToUnchecked (q, (l, (op, (sz, (rn, rt))))) = some (simdStructMult q l op sz rn rt)
+
+unfoldable pub simdMultFromUnchecked : FpSimdLdSt → Option SimdMultRaw
+simdMultFromUnchecked (simdStructMult q l op sz rn rt) = some (q, (l, (op, (sz, (rn, rt)))))
+simdMultFromUnchecked _ = none
+
+unfoldable pub simdMultIsValid : FpSimdLdSt → Bool
+simdMultIsValid (simdStructMult q _ op sz _ _) = simdMultValid q op sz
+simdMultIsValid _ = false
+
+unfoldable pub simdMultCodec : BitCodec 32 FpSimdLdSt
+simdMultCodec =
+    guard simdMultIsValid (partialIso simdMultLayout simdMultToUnchecked simdMultFromUnchecked)
+
+pub simdMultLayout_bijective : Bijective simdMultLayout
+unfolding simdMultLayout
+simdMultLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 7 (24 # 7)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 6 (0 # 6)) (
+            pair_bijective simdStructMultOpCodec_bijective (
+              pair_bijective (bitsCodec_bijective 2)
+                (pair_bijective regSpCodec_bijective vregCodec_bijective)))))))
+
+pub simdMultCodec_bijective : Bijective simdMultCodec
+unfolding simdMultCodec simdMultToUnchecked simdMultFromUnchecked
+simdMultCodec_bijective = guard_bijective (partialIso_bijective simdMultLayout_bijective tf)
+  where
+    tf : (r : SimdMultRaw) (i : FpSimdLdSt)
+        → (simdMultToUnchecked r ≡ some i) ↔ (simdMultFromUnchecked i ≡ some r)
+    tf _ (simdStructMult _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (fpLdStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLoadLit _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMultPost _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSingle _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 12: `asisdlsep` (AdvSIMD multi-element structure, post-indexed)
+-- 0[31] Q[30] 0011001[29:23] L[22] 0[21] Rm[20:16] opcode[15:12] size[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev SimdMultPostRaw : Type 0
+SimdMultPostRaw = Bool × (Bool × (RegOrZr × (SimdStructMultOp × (Bits 2 × (RegOrSp × VReg)))))
+
+unfoldable pub simdMultPostLayout : BitCodec 32 SimdMultPostRaw
+simdMultPostLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 7 (25 # 7)) (
+        pair boolCodec (
+          ignoreL (constCodec 1 (0 # 1)) (
+            pair regZrCodec
+              (pair simdStructMultOpCodec (pair (bitsCodec 2) (pair regSpCodec vregCodec))))))))
+
+unfoldable pub simdMultPostToUnchecked : SimdMultPostRaw → Option FpSimdLdSt
+simdMultPostToUnchecked (q, (l, (rm, (op, (sz, (rn, rt)))))) =
+    some (simdStructMultPost q l rm op sz rn rt)
+
+unfoldable pub simdMultPostFromUnchecked : FpSimdLdSt → Option SimdMultPostRaw
+simdMultPostFromUnchecked (simdStructMultPost q l rm op sz rn rt) =
+    some (q, (l, (rm, (op, (sz, (rn, rt))))))
+simdMultPostFromUnchecked _ = none
+
+unfoldable pub simdMultPostIsValid : FpSimdLdSt → Bool
+simdMultPostIsValid (simdStructMultPost q _ _ op sz _ _) = simdMultValid q op sz
+simdMultPostIsValid _ = false
+
+unfoldable pub simdMultPostCodec : BitCodec 32 FpSimdLdSt
+simdMultPostCodec =
+    guard simdMultPostIsValid
+      (partialIso simdMultPostLayout simdMultPostToUnchecked simdMultPostFromUnchecked)
+
+pub simdMultPostLayout_bijective : Bijective simdMultPostLayout
+unfolding simdMultPostLayout
+simdMultPostLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 7 (25 # 7)) (
+        pair_bijective boolCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective regZrCodec_bijective (
+              pair_bijective simdStructMultOpCodec_bijective (
+                pair_bijective (bitsCodec_bijective 2)
+                  (pair_bijective regSpCodec_bijective vregCodec_bijective))))))))
+
+pub simdMultPostCodec_bijective : Bijective simdMultPostCodec
+unfolding simdMultPostCodec simdMultPostToUnchecked simdMultPostFromUnchecked
+simdMultPostCodec_bijective = guard_bijective (partialIso_bijective simdMultPostLayout_bijective tf)
+  where
+    tf : (r : SimdMultPostRaw) (i : FpSimdLdSt)
+        → (simdMultPostToUnchecked r ≡ some i) ↔ (simdMultPostFromUnchecked i ≡ some r)
+    tf _ (simdStructMultPost _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (fpLdStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLoadLit _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMult _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSingle _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 13: `asisdlso` (AdvSIMD single-element structure & replicate, no post-index)
+-- 0[31] Q[30] 0011010[29:23] L[22] R[21] 00000[20:16] opcode[15:13] S[12] size[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+-- Exact ARMv8.2-A decode validity for `asisdlso` and `asisdlsop`:
+--   * `opcode[2:1] = 00` (B): always valid
+--   * `opcode[2:1] = 01` (H): requires `size[0] == 0`
+--   * `opcode[2:1] = 10` (S/D): requires `size[1] == 0` and `(size[0] == 0 || S == 0)`
+--   * `opcode[2:1] = 11` (LD*R): requires `L == 1 && S == 0`
+unfoldable pub simdSingleValid : Bool → Bits 3 → Bool → Bits 2 → Bool
+simdSingleValid l opc s sz =
+    let sc = opc.val / 2 in
+    cond (nat_eqb sc 0) true (
+      cond (nat_eqb sc 1) (nat_eqb (sz.val % 2) 0)
+        (cond (nat_eqb sc 2) (nat_ltb sz.val 2 && (nat_eqb sz.val 0 || not s)) (l && not s)))
+
+abbrev SimdSingleRaw : Type 0
+SimdSingleRaw = Bool × (Bool × (Bool × (Bits 3 × (Bool × (Bits 2 × (RegOrSp × VReg))))))
+
+unfoldable pub simdSingleLayout : BitCodec 32 SimdSingleRaw
+simdSingleLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 7 (26 # 7)) (
+        pair boolCodec (
+          pair boolCodec (
+            ignoreL (constCodec 5 (0 # 5)) (
+              pair (bitsCodec 3)
+                (pair boolCodec (pair (bitsCodec 2) (pair regSpCodec vregCodec)))))))))
+
+unfoldable pub simdSingleToUnchecked : SimdSingleRaw → Option FpSimdLdSt
+simdSingleToUnchecked (q, (l, (r, (opc, (s, (sz, (rn, rt))))))) =
+    some (simdStructSingle q l r opc s sz rn rt)
+
+unfoldable pub simdSingleFromUnchecked : FpSimdLdSt → Option SimdSingleRaw
+simdSingleFromUnchecked (simdStructSingle q l r opc s sz rn rt) =
+    some (q, (l, (r, (opc, (s, (sz, (rn, rt)))))))
+simdSingleFromUnchecked _ = none
+
+unfoldable pub simdSingleIsValid : FpSimdLdSt → Bool
+simdSingleIsValid (simdStructSingle _ l _ opc s sz _ _) = simdSingleValid l opc s sz
+simdSingleIsValid _ = false
+
+unfoldable pub simdSingleCodec : BitCodec 32 FpSimdLdSt
+simdSingleCodec =
+    guard simdSingleIsValid
+      (partialIso simdSingleLayout simdSingleToUnchecked simdSingleFromUnchecked)
+
+pub simdSingleLayout_bijective : Bijective simdSingleLayout
+unfolding simdSingleLayout
+simdSingleLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 7 (26 # 7)) (
+        pair_bijective boolCodec_bijective (
+          pair_bijective boolCodec_bijective (
+            ignoreL_bijective (constCodec_bijective 5 (0 # 5)) (
+              pair_bijective (bitsCodec_bijective 3) (
+                pair_bijective boolCodec_bijective (
+                  pair_bijective (bitsCodec_bijective 2)
+                    (pair_bijective regSpCodec_bijective vregCodec_bijective)))))))))
+
+pub simdSingleCodec_bijective : Bijective simdSingleCodec
+unfolding simdSingleCodec simdSingleToUnchecked simdSingleFromUnchecked
+simdSingleCodec_bijective = guard_bijective (partialIso_bijective simdSingleLayout_bijective tf)
+  where
+    tf : (r : SimdSingleRaw) (i : FpSimdLdSt)
+        → (simdSingleToUnchecked r ≡ some i) ↔ (simdSingleFromUnchecked i ≡ some r)
+    tf _ (simdStructSingle _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (fpLdStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLoadLit _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMult _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMultPost _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 14: `asisdlsop` (AdvSIMD single-element structure & replicate, post-indexed)
+-- 0[31] Q[30] 0011011[29:23] L[22] R[21] Rm[20:16] opcode[15:13] S[12] size[11:10] Rn[9:5] Rt[4:0]
+-- =============================================================================
+
+abbrev SimdSinglePostRaw : Type 0
+SimdSinglePostRaw =
+    Bool × (Bool × (Bool × (RegOrZr × (Bits 3 × (Bool × (Bits 2 × (RegOrSp × VReg)))))))
+
+unfoldable pub simdSinglePostLayout : BitCodec 32 SimdSinglePostRaw
+simdSinglePostLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 7 (27 # 7)) (
+        pair boolCodec (
+          pair boolCodec (
+            pair regZrCodec (
+              pair (bitsCodec 3)
+                (pair boolCodec (pair (bitsCodec 2) (pair regSpCodec vregCodec)))))))))
+
+unfoldable pub simdSinglePostToUnchecked : SimdSinglePostRaw → Option FpSimdLdSt
+simdSinglePostToUnchecked (q, (l, (r, (rm, (opc, (s, (sz, (rn, rt)))))))) =
+    some (simdStructSinglePost q l r rm opc s sz rn rt)
+
+unfoldable pub simdSinglePostFromUnchecked : FpSimdLdSt → Option SimdSinglePostRaw
+simdSinglePostFromUnchecked (simdStructSinglePost q l r rm opc s sz rn rt) =
+    some (q, (l, (r, (rm, (opc, (s, (sz, (rn, rt))))))))
+simdSinglePostFromUnchecked _ = none
+
+unfoldable pub simdSinglePostIsValid : FpSimdLdSt → Bool
+simdSinglePostIsValid (simdStructSinglePost _ l _ _ opc s sz _ _) = simdSingleValid l opc s sz
+simdSinglePostIsValid _ = false
+
+unfoldable pub simdSinglePostCodec : BitCodec 32 FpSimdLdSt
+simdSinglePostCodec =
+    guard simdSinglePostIsValid
+      (partialIso simdSinglePostLayout simdSinglePostToUnchecked simdSinglePostFromUnchecked)
+
+pub simdSinglePostLayout_bijective : Bijective simdSinglePostLayout
+unfolding simdSinglePostLayout
+simdSinglePostLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 7 (27 # 7)) (
+        pair_bijective boolCodec_bijective (
+          pair_bijective boolCodec_bijective (
+            pair_bijective regZrCodec_bijective (
+              pair_bijective (bitsCodec_bijective 3) (
+                pair_bijective boolCodec_bijective (
+                  pair_bijective (bitsCodec_bijective 2)
+                    (pair_bijective regSpCodec_bijective vregCodec_bijective)))))))))
+
+pub simdSinglePostCodec_bijective : Bijective simdSinglePostCodec
+unfolding simdSinglePostCodec simdSinglePostToUnchecked simdSinglePostFromUnchecked
+simdSinglePostCodec_bijective =
+    guard_bijective (partialIso_bijective simdSinglePostLayout_bijective tf)
+  where
+    tf : (r : SimdSinglePostRaw) (i : FpSimdLdSt)
+        → (simdSinglePostToUnchecked r ≡ some i) ↔ (simdSinglePostFromUnchecked i ≡ some r)
+    tf _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (fpLdStPos _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStImm _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStReg _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLoadLit _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fpLdStPair _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMult _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructMultPost _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (simdStructSingle _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level FP/AdvSIMD Load/Store decode & encode dispatch (`op0 = 6`, `op0 = 14`)
+-- =============================================================================
+
+unfoldable pub wrapFpSimdLdSt : FpSimdLdSt → Instr
+wrapFpSimdLdSt ls = fpSimd (fpSimdLdSt ls)
+
+-- SIMD&FP `op0 = 6` (`0110`, `V = 1`, `b28 = 0`):
+--   * `b29 = 1`: SIMD&FP pair (`ldstnapair_offs`, `ldstpair_*`), gated on `cfg.fp || cfg.advsimd`.
+--   * `b29 = 0`: AdvSIMD structures (`asisdlse`, `asisdlsep`, `asisdlso`, `asisdlsop`), gated on
+--     `cfg.advsimd`.
+unfoldable pub decodeFpSimdLdStOp6 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdLdStOp6 cfg w =
+    cond (nat_eqb (bitsAt 29 1 w).val 1)
+      (cond (cfg.fp || cfg.advsimd) (optionToDecodeResult wrapFpSimdLdSt (fpLdStPairCodec.dec w))
+        undefined)
+      (cond cfg.advsimd
+        (let b24 = (bitsAt 24 1 w).val in
+          let b23 = (bitsAt 23 1 w).val in
+          cond (nat_eqb b24 0)
+            (cond (nat_eqb b23 0) (optionToDecodeResult wrapFpSimdLdSt (simdMultCodec.dec w))
+              (optionToDecodeResult wrapFpSimdLdSt (simdMultPostCodec.dec w)))
+            (cond (nat_eqb b23 0) (optionToDecodeResult wrapFpSimdLdSt (simdSingleCodec.dec w))
+              (optionToDecodeResult wrapFpSimdLdSt (simdSinglePostCodec.dec w))))
+        undefined)
+
+-- SIMD&FP `op0 = 14` (`1110`, `V = 1`, `b28 = 1`):
+--   * `b29 = 0, b24 = 0`: SIMD&FP literal (`loadlit`)
+--   * `b29 = 1, b24 = 1`: SIMD&FP unsigned offset (`ldst_pos`)
+--   * `b29 = 1, b24 = 0, b21 = 0`: SIMD&FP unscaled/pre/post (`ldst_unscaled`, `ldst_immpost`, `ldst_immpre`)
+--   * `b29 = 1, b24 = 0, b21 = 1`: SIMD&FP register offset (`ldst_regoff`)
+-- All gated on `cfg.fp || cfg.advsimd`.
+unfoldable pub decodeFpSimdLdStOp14 : DecodeConfig → Bits 32 → DecodeResult
+decodeFpSimdLdStOp14 cfg w =
+    cond (cfg.fp || cfg.advsimd)
+      (let b29 = (bitsAt 29 1 w).val in
+        let b24 = (bitsAt 24 1 w).val in
+        cond (nat_eqb b29 0)
+          (cond (nat_eqb b24 0) (optionToDecodeResult wrapFpSimdLdSt (fpLoadLitCodec.dec w))
+            undefined)
+          (cond (nat_eqb b24 1) (optionToDecodeResult wrapFpSimdLdSt (fpLdStPosCodec.dec w)) (
+            cond (nat_eqb (bitsAt 21 1 w).val 0)
+              (optionToDecodeResult wrapFpSimdLdSt (fpLdStImmCodec.dec w))
+              (optionToDecodeResult wrapFpSimdLdSt (fpLdStRegCodec.dec w)))))
+      undefined
+
+unfoldable pub encodeFpSimdLdSt : DecodeConfig → FpSimdLdSt → Option (Bits 32)
+encodeFpSimdLdSt cfg (fpLdStPos op imm12 rn rt) =
+    cond (cfg.fp || cfg.advsimd) (fpLdStPosCodec.enc (fpLdStPos op imm12 rn rt)) none
+encodeFpSimdLdSt cfg (fpLdStImm op mode imm9 rn rt) =
+    cond (cfg.fp || cfg.advsimd) (fpLdStImmCodec.enc (fpLdStImm op mode imm9 rn rt)) none
+encodeFpSimdLdSt cfg (fpLdStReg op rm extTy scale rn rt) =
+    cond (cfg.fp || cfg.advsimd) (fpLdStRegCodec.enc (fpLdStReg op rm extTy scale rn rt)) none
+encodeFpSimdLdSt cfg (fpLoadLit op imm19 rt) =
+    cond (cfg.fp || cfg.advsimd) (fpLoadLitCodec.enc (fpLoadLit op imm19 rt)) none
+encodeFpSimdLdSt cfg (fpLdStPair op mode imm7 rt2 rn rt) =
+    cond (cfg.fp || cfg.advsimd) (fpLdStPairCodec.enc (fpLdStPair op mode imm7 rt2 rn rt)) none
+encodeFpSimdLdSt cfg (simdStructMult q l op sz rn rt) =
+    cond cfg.advsimd (simdMultCodec.enc (simdStructMult q l op sz rn rt)) none
+encodeFpSimdLdSt cfg (simdStructMultPost q l rm op sz rn rt) =
+    cond cfg.advsimd (simdMultPostCodec.enc (simdStructMultPost q l rm op sz rn rt)) none
+encodeFpSimdLdSt cfg (simdStructSingle q l r opc s sz rn rt) =
+    cond cfg.advsimd (simdSingleCodec.enc (simdStructSingle q l r opc s sz rn rt)) none
+encodeFpSimdLdSt cfg (simdStructSinglePost q l r rm opc s sz rn rt) =
+    cond cfg.advsimd (simdSinglePostCodec.enc (simdStructSinglePost q l r rm opc s sz rn rt)) none
+
+-- =============================================================================
+-- Tag extraction helpers and group-level bijection + monotonicity theorems
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {cLo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) cLo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {cLo = cLo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) cLo).dec w
+        → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let d = pair_dec_some {hi = constCodec m tag} {lo = cLo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ b'. cond b' (some tt) none ≡ some p.0 → eqb s tag ≡ b' → s ≡ tag}
+            (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.0 refl in
+        let hb : p.1 ≡ b = cc h' in (htag, rw (← hb) d.1))
+      h refl
+
+tag24_6_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 6 (shift_right w.val 24) ≡ ofNat 6 k
+    → ((bitsAt 25 4 w).val ≡ (k / 2) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 32) % 2)
+      × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag24_6_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 24 % 64 ≡ k % 64 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, h24)), rw h29 (grind (hv, h24)), rw h24 (grind hv))
+
+tag25_5_to_fields : {w : Bits 32} {k : ℕ}
+    → ofNat 5 (shift_right w.val 25) ≡ ofNat 5 k
+    → ((bitsAt 25 4 w).val ≡ k % 16) × ((bitsAt 29 1 w).val ≡ (k / 16) % 2)
+unfolding bitsAt ofNat toNat
+tag25_5_to_fields {w = w} {k = k} h =
+    let hv : shift_right w.val 25 % 32 ≡ k % 32 = ap toNat h in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind hv), rw h29 (grind (hv, h25)))
+
+tag23_7_from_lo31 : {w : Bits 32} {k : ℕ}
+    → ofNat 7 (shift_right (w.val % 2147483648) 23) ≡ ofNat 7 k
+    → ((bitsAt 25 4 w).val ≡ (k / 4) % 16)
+      × ((bitsAt 29 1 w).val ≡ (k / 64) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 2) % 2)
+      × ((bitsAt 23 1 w).val ≡ k % 2)
+unfolding bitsAt ofNat toNat
+tag23_7_from_lo31 {w = w} {k = k} h =
+    let hv : shift_right (w.val % 2147483648) 23 % 128 ≡ k % 128 = ap toNat h in
+    let hsh0 : shift_right (w.val % 2147483648) 23 ≡ w.val % 2147483648 / 8388608 =
+      shift_right-div (w.val % 2147483648) 23 in
+    let h23 : shift_right w.val 23 ≡ w.val / 8388608 = shift_right-div w.val 23 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h29 : shift_right w.val 29 ≡ w.val / 536870912 = shift_right-div w.val 29 in
+    (rw h25 (grind (hv, hsh0)), rw h29 (grind (hv, hsh0)), rw h24 (grind (hv, hsh0)),
+      rw h23 (grind (hv, hsh0)))
+
+fpLdStPos_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → fpLdStPosCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 14) × ((bitsAt 29 1 w).val ≡ 1) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding fpLdStPosCodec fpLdStPosLayout ◌#◌
+fpLdStPos_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fpLdStPosLayout} h in
+    tag24_6_to_fields {k = 61} (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1)
+
+fpLoadLit_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → fpLoadLitCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 14) × ((bitsAt 29 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding fpLoadLitCodec fpLoadLitLayout ◌#◌
+fpLoadLit_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fpLoadLitLayout} h in
+    tag24_6_to_fields {k = 28} (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1)
+
+fpLdStPair_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → fpLdStPairCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 6) × ((bitsAt 29 1 w).val ≡ 1)
+unfolding fpLdStPairCodec fpLdStPairLayout ◌#◌
+fpLdStPair_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fpLdStPairLayout} h in
+    tag25_5_to_fields {k = 22} (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 25} raw.1)
+
+fpLdStImm_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → fpLdStImmCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 14)
+      × ((bitsAt 29 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding fpLdStImmCodec fpLdStImmLayout bitsAt splitLo ofNat toNat ◌#◌
+fpLdStImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fpLdStImmLayout} h in
+    let t24 =
+      tag24_6_to_fields {w = w} {k = 60}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1) in
+    let d1 = pair_dec_some {hi = bitsCodec 2} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 16777216) 21 % 2 ≡ 0 = ap toNat h21Raw in
+    let hs1 : shift_right (w.val % 1073741824 % 16777216) 21
+        ≡ w.val % 1073741824 % 16777216 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 16777216) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    (t24.0, t24.1, t24.2, rw hs2 (grind (hv21, hs1)))
+
+fpLdStReg_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → fpLdStRegCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 14)
+      × ((bitsAt 29 1 w).val ≡ 1)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+unfolding fpLdStRegCodec fpLdStRegLayout bitsAt splitLo ofNat toNat ◌#◌
+fpLdStReg_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fpLdStRegLayout} h in
+    let t24 =
+      tag24_6_to_fields {w = w} {k = 60}
+        (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 24} raw.1) in
+    let d1 = pair_dec_some {hi = bitsCodec 2} raw.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let h21Raw = pair_ignoreL_const_tag {hi = 2} {mid = 1} {lo = 21} d2.1 in
+    let hv21 : shift_right (w.val % 1073741824 % 16777216) 21 % 2 ≡ 1 = ap toNat h21Raw in
+    let hs1 : shift_right (w.val % 1073741824 % 16777216) 21
+        ≡ w.val % 1073741824 % 16777216 / 2097152 =
+      shift_right-div (w.val % 1073741824 % 16777216) 21 in
+    let hs2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    (t24.0, t24.1, t24.2, rw hs2 (grind (hv21, hs1)))
+
+simdMult_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → simdMultCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 6)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 0)
+unfolding simdMultCodec simdMultLayout splitLo ofNat ◌#◌
+simdMult_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = simdMultLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    tag23_7_from_lo31 {w = w} {k = 24} (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 23} d0.1)
+
+simdMultPost_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → simdMultPostCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 6)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 23 1 w).val ≡ 1)
+unfolding simdMultPostCodec simdMultPostLayout splitLo ofNat ◌#◌
+simdMultPost_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = simdMultPostLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    tag23_7_from_lo31 {w = w} {k = 25} (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 23} d0.1)
+
+simdSingle_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → simdSingleCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 6)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 23 1 w).val ≡ 0)
+unfolding simdSingleCodec simdSingleLayout splitLo ofNat ◌#◌
+simdSingle_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = simdSingleLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    tag23_7_from_lo31 {w = w} {k = 26} (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 23} d0.1)
+
+simdSinglePost_tag : {w : Bits 32} {i : FpSimdLdSt}
+    → simdSinglePostCodec.dec w ≡ some i
+    → ((bitsAt 25 4 w).val ≡ 6)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 23 1 w).val ≡ 1)
+unfolding simdSinglePostCodec simdSinglePostLayout splitLo ofNat ◌#◌
+simdSinglePost_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = simdSinglePostLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    tag23_7_from_lo31 {w = w} {k = 27} (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 23} d0.1)
+
+-- Per-class `.enc` agreement with `encodeFpSimdLdSt`.
+fpLdStPos_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → (cfg.fp || cfg.advsimd) ≡ true
+    → fpLdStPosCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt fpLdStPosCodec partialIso fpLdStPosFrom
+fpLdStPos_enc_eq _ (fpLdStPos _ _ _ _) _ hgate h = rw hgate h
+fpLdStPos_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPos_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+fpLdStImm_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → (cfg.fp || cfg.advsimd) ≡ true
+    → fpLdStImmCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt fpLdStImmCodec partialIso fpLdStImmFrom
+fpLdStImm_enc_eq _ (fpLdStImm _ _ _ _ _) _ hgate h = rw hgate h
+fpLdStImm_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStImm_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+fpLdStReg_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → (cfg.fp || cfg.advsimd) ≡ true
+    → fpLdStRegCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt fpLdStRegCodec partialIso fpLdStRegFrom
+fpLdStReg_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ hgate h = rw hgate h
+fpLdStReg_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStReg_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+fpLoadLit_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → (cfg.fp || cfg.advsimd) ≡ true
+    → fpLoadLitCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt fpLoadLitCodec partialIso fpLoadLitFrom
+fpLoadLit_enc_eq _ (fpLoadLit _ _ _) _ hgate h = rw hgate h
+fpLoadLit_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLoadLit_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+fpLdStPair_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → (cfg.fp || cfg.advsimd) ≡ true
+    → fpLdStPairCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt fpLdStPairCodec partialIso fpLdStPairFrom
+fpLdStPair_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ hgate h = rw hgate h
+fpLdStPair_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+fpLdStPair_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+simdMult_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → cfg.advsimd ≡ true
+    → simdMultCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt simdMultCodec guard simdMultIsValid
+simdMult_enc_eq _ (simdStructMult _ _ _ _ _ _) _ hgate h = rw hgate h
+simdMult_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMult_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+simdMultPost_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → cfg.advsimd ≡ true
+    → simdMultPostCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt simdMultPostCodec guard simdMultPostIsValid
+simdMultPost_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ hgate h = rw hgate h
+simdMultPost_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdMultPost_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+simdSingle_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → cfg.advsimd ≡ true
+    → simdSingleCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt simdSingleCodec guard simdSingleIsValid
+simdSingle_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ hgate h = rw hgate h
+simdSingle_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSingle_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+simdSinglePost_enc_eq : (cfg : DecodeConfig) (i : FpSimdLdSt) (w : Bits 32)
+    → cfg.advsimd ≡ true
+    → simdSinglePostCodec.enc i ≡ some w
+    → encodeFpSimdLdSt cfg i ≡ some w
+unfolding encodeFpSimdLdSt simdSinglePostCodec guard simdSinglePostIsValid
+simdSinglePost_enc_eq _ (simdStructSinglePost _ _ _ _ _ _ _ _ _) _ hgate h = rw hgate h
+simdSinglePost_enc_eq _ (fpLdStPos _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (fpLdStImm _ _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (fpLdStReg _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (fpLoadLit _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (fpLdStPair _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (simdStructMult _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (simdStructMultPost _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+simdSinglePost_enc_eq _ (simdStructSingle _ _ _ _ _ _ _ _) _ _ h = absurd (cc h)
+
+-- Forward round-trip proofs for `op0 = 6` and `op0 = 14`.
+pub decodeFpSimdLdStOp6_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeFpSimdLdStOp6 cfg w ≡ ok i
+    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)
+unfolding decodeFpSimdLdStOp6 optionToDecodeResult wrapFpSimdLdSt
+decodeFpSimdLdStOp6_encodes cfg w i h0 =
+    by_cases
+      {P = λ b29.
+        cond b29
+            (cond (cfg.fp || cfg.advsimd)
+              (optionToDecodeResult wrapFpSimdLdSt (fpLdStPairCodec.dec w)) undefined)
+            (cond cfg.advsimd
+              (let b24 = (bitsAt 24 1 w).val in
+                let b23 = (bitsAt 23 1 w).val in
+                cond (nat_eqb b24 0)
+                  (cond (nat_eqb b23 0) (optionToDecodeResult wrapFpSimdLdSt (simdMultCodec.dec w))
+                    (optionToDecodeResult wrapFpSimdLdSt (simdMultPostCodec.dec w)))
+                  (cond (nat_eqb b23 0)
+                    (optionToDecodeResult wrapFpSimdLdSt (simdSingleCodec.dec w))
+                    (optionToDecodeResult wrapFpSimdLdSt (simdSinglePostCodec.dec w))))
+              undefined)
+          ≡ ok i
+        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)}
+      (nat_eqb (bitsAt 29 1 w).val 1)
+      (λ _ h29.
+        by_cases
+          {P = λ hg.
+            cond hg (optionToDecodeResult wrapFpSimdLdSt (fpLdStPairCodec.dec w)) undefined ≡ ok i
+            → (cfg.fp || cfg.advsimd) ≡ hg
+            → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)}
+          (cfg.fp || cfg.advsimd)
+          (λ _ h hgate.
+            by_option
+              {P = λ o.
+                optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                → o ≡ fpLdStPairCodec.dec w
+                → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                  × (encodeFpSimdLdSt cfg ls ≡ some w)}
+              (fpLdStPairCodec.dec w) (λ _ h' _. absurd (cc h'))
+              (λ ls _ h' heq. (ls, sym (cc h'),
+                fpLdStPair_enc_eq cfg ls w hgate ((fpLdStPairCodec_bijective w ls).0 (sym heq))))
+              h refl)
+          (λ _ h _. absurd (cc h)) h29 refl)
+      (λ _ h29.
+        by_cases
+          {P = λ hg.
+            cond hg
+                (let b24 = (bitsAt 24 1 w).val in
+                  let b23 = (bitsAt 23 1 w).val in
+                  cond (nat_eqb b24 0)
+                    (cond (nat_eqb b23 0)
+                      (optionToDecodeResult wrapFpSimdLdSt (simdMultCodec.dec w))
+                      (optionToDecodeResult wrapFpSimdLdSt (simdMultPostCodec.dec w)))
+                    (cond (nat_eqb b23 0)
+                      (optionToDecodeResult wrapFpSimdLdSt (simdSingleCodec.dec w))
+                      (optionToDecodeResult wrapFpSimdLdSt (simdSinglePostCodec.dec w))))
+                undefined
+              ≡ ok i
+            → cfg.advsimd ≡ hg
+            → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)}
+          cfg.advsimd
+          (λ _ h hgate.
+            let b24 = (bitsAt 24 1 w).val in
+            let b23 = (bitsAt 23 1 w).val in
+            by_cases
+              {P = λ c24.
+                cond c24
+                    (cond (nat_eqb b23 0)
+                      (optionToDecodeResult wrapFpSimdLdSt (simdMultCodec.dec w))
+                      (optionToDecodeResult wrapFpSimdLdSt (simdMultPostCodec.dec w)))
+                    (cond (nat_eqb b23 0)
+                      (optionToDecodeResult wrapFpSimdLdSt (simdSingleCodec.dec w))
+                      (optionToDecodeResult wrapFpSimdLdSt (simdSinglePostCodec.dec w)))
+                  ≡ ok i
+                → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                  × (encodeFpSimdLdSt cfg ls ≡ some w)}
+              (nat_eqb b24 0)
+              (λ _ h24.
+                by_cases
+                  {P = λ c23.
+                    cond c23 (optionToDecodeResult wrapFpSimdLdSt (simdMultCodec.dec w))
+                        (optionToDecodeResult wrapFpSimdLdSt (simdMultPostCodec.dec w))
+                      ≡ ok i
+                    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                      × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                  (nat_eqb b23 0)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ simdMultCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (simdMultCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        simdMult_enc_eq cfg ls w hgate
+                          ((simdMultCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ simdMultPostCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (simdMultPostCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        simdMultPost_enc_eq cfg ls w hgate
+                          ((simdMultPostCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  h24)
+              (λ _ h24.
+                by_cases
+                  {P = λ c23.
+                    cond c23 (optionToDecodeResult wrapFpSimdLdSt (simdSingleCodec.dec w))
+                        (optionToDecodeResult wrapFpSimdLdSt (simdSinglePostCodec.dec w))
+                      ≡ ok i
+                    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                      × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                  (nat_eqb b23 0)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ simdSingleCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (simdSingleCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        simdSingle_enc_eq cfg ls w hgate
+                          ((simdSingleCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ simdSinglePostCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (simdSinglePostCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        simdSinglePost_enc_eq cfg ls w hgate
+                          ((simdSinglePostCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  h24)
+              h)
+          (λ _ h _. absurd (cc h)) h29 refl)
+      h0
+
+pub decodeFpSimdLdStOp14_encodes : (cfg : DecodeConfig) (w : Bits 32) (i : Instr)
+    → decodeFpSimdLdStOp14 cfg w ≡ ok i
+    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)
+unfolding decodeFpSimdLdStOp14 optionToDecodeResult wrapFpSimdLdSt
+decodeFpSimdLdStOp14_encodes cfg w i h0 =
+    by_cases
+      {P = λ hg.
+        cond hg
+            (let b29 = (bitsAt 29 1 w).val in
+              let b24 = (bitsAt 24 1 w).val in
+              cond (nat_eqb b29 0)
+                (cond (nat_eqb b24 0) (optionToDecodeResult wrapFpSimdLdSt (fpLoadLitCodec.dec w))
+                  undefined)
+                (cond (nat_eqb b24 1) (optionToDecodeResult wrapFpSimdLdSt (fpLdStPosCodec.dec w)) (
+                  cond (nat_eqb (bitsAt 21 1 w).val 0)
+                    (optionToDecodeResult wrapFpSimdLdSt (fpLdStImmCodec.dec w))
+                    (optionToDecodeResult wrapFpSimdLdSt (fpLdStRegCodec.dec w)))))
+            undefined
+          ≡ ok i
+        → (cfg.fp || cfg.advsimd) ≡ hg
+        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hgate.
+        let b29 = (bitsAt 29 1 w).val in
+        let b24 = (bitsAt 24 1 w).val in
+        by_cases
+          {P = λ c29.
+            cond c29
+                (cond (nat_eqb b24 0) (optionToDecodeResult wrapFpSimdLdSt (fpLoadLitCodec.dec w))
+                  undefined)
+                (cond (nat_eqb b24 1) (optionToDecodeResult wrapFpSimdLdSt (fpLdStPosCodec.dec w)) (
+                  cond (nat_eqb (bitsAt 21 1 w).val 0)
+                    (optionToDecodeResult wrapFpSimdLdSt (fpLdStImmCodec.dec w))
+                    (optionToDecodeResult wrapFpSimdLdSt (fpLdStRegCodec.dec w))))
+              ≡ ok i
+            → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls)) × (encodeFpSimdLdSt cfg ls ≡ some w)}
+          (nat_eqb b29 0)
+          (λ _ h29.
+            by_cases
+              {P = λ c24.
+                cond c24 (optionToDecodeResult wrapFpSimdLdSt (fpLoadLitCodec.dec w)) undefined
+                  ≡ ok i
+                → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                  × (encodeFpSimdLdSt cfg ls ≡ some w)}
+              (nat_eqb b24 0)
+              (λ _ h'.
+                by_option
+                  {P = λ o.
+                    optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                    → o ≡ fpLoadLitCodec.dec w
+                    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                      × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                  (fpLoadLitCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                  (λ ls _ h'' heq. (ls, sym (cc h''),
+                    fpLoadLit_enc_eq cfg ls w hgate ((fpLoadLitCodec_bijective w ls).0 (sym heq))))
+                  h' refl)
+              (λ _ h'. absurd (cc h')) h29)
+          (λ _ h29.
+            by_cases
+              {P = λ c24.
+                cond c24 (optionToDecodeResult wrapFpSimdLdSt (fpLdStPosCodec.dec w)) (
+                    cond (nat_eqb (bitsAt 21 1 w).val 0)
+                      (optionToDecodeResult wrapFpSimdLdSt (fpLdStImmCodec.dec w))
+                      (optionToDecodeResult wrapFpSimdLdSt (fpLdStRegCodec.dec w)))
+                  ≡ ok i
+                → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                  × (encodeFpSimdLdSt cfg ls ≡ some w)}
+              (nat_eqb b24 1)
+              (λ _ h'.
+                by_option
+                  {P = λ o.
+                    optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                    → o ≡ fpLdStPosCodec.dec w
+                    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                      × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                  (fpLdStPosCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                  (λ ls _ h'' heq. (ls, sym (cc h''),
+                    fpLdStPos_enc_eq cfg ls w hgate ((fpLdStPosCodec_bijective w ls).0 (sym heq))))
+                  h' refl)
+              (λ _ h24.
+                by_cases
+                  {P = λ c21.
+                    cond c21 (optionToDecodeResult wrapFpSimdLdSt (fpLdStImmCodec.dec w))
+                        (optionToDecodeResult wrapFpSimdLdSt (fpLdStRegCodec.dec w))
+                      ≡ ok i
+                    → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                      × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                  (nat_eqb (bitsAt 21 1 w).val 0)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ fpLdStImmCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (fpLdStImmCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        fpLdStImm_enc_eq cfg ls w hgate
+                          ((fpLdStImmCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  (λ _ h'.
+                    by_option
+                      {P = λ o.
+                        optionToDecodeResult wrapFpSimdLdSt o ≡ ok i
+                        → o ≡ fpLdStRegCodec.dec w
+                        → (ls : FpSimdLdSt) × (i ≡ fpSimd (fpSimdLdSt ls))
+                          × (encodeFpSimdLdSt cfg ls ≡ some w)}
+                      (fpLdStRegCodec.dec w) (λ _ h'' _. absurd (cc h''))
+                      (λ ls _ h'' heq. (ls, sym (cc h''),
+                        fpLdStReg_enc_eq cfg ls w hgate
+                          ((fpLdStRegCodec_bijective w ls).0 (sym heq))))
+                      h' refl)
+                  h24)
+              h29)
+          h)
+      (λ _ h _. absurd (cc h)) h0 refl
+
+-- Backward round-trip proof for `encodeFpSimdLdSt`.
+pub encodeFpSimdLdSt_decodes : (cfg : DecodeConfig) (ls : FpSimdLdSt) (w : Bits 32)
+    → encodeFpSimdLdSt cfg ls ≡ some w
+    → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt ls))))
+      ⊎ (((bitsAt 25 4 w).val ≡ 14) × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt ls))))
+unfolding encodeFpSimdLdSt decodeFpSimdLdStOp6 decodeFpSimdLdStOp14 optionToDecodeResult
+    wrapFpSimdLdSt
+encodeFpSimdLdSt_decodes cfg (fpLdStPos op imm12 rn rt) w h0 =
+    let i = fpLdStPos op imm12 rn rt in
+    by_cases
+      {P = λ b.
+        cond b (fpLdStPosCodec.enc i) none ≡ some w
+        → (cfg.fp || cfg.advsimd) ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hg.
+        let hd = (fpLdStPosCodec_bijective w i).1 h in
+        let t = fpLdStPos_tag hd in inr (t.0, rw (hg, t.1, t.2, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (fpLdStImm op mode imm9 rn rt) w h0 =
+    let i = fpLdStImm op mode imm9 rn rt in
+    by_cases
+      {P = λ b.
+        cond b (fpLdStImmCodec.enc i) none ≡ some w
+        → (cfg.fp || cfg.advsimd) ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hg.
+        let hd = (fpLdStImmCodec_bijective w i).1 h in
+        let t = fpLdStImm_tag hd in inr (t.0, rw (hg, t.1, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (fpLdStReg op rm extTy scale rn rt) w h0 =
+    let i = fpLdStReg op rm extTy scale rn rt in
+    by_cases
+      {P = λ b.
+        cond b (fpLdStRegCodec.enc i) none ≡ some w
+        → (cfg.fp || cfg.advsimd) ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hg.
+        let hd = (fpLdStRegCodec_bijective w i).1 h in
+        let t = fpLdStReg_tag hd in inr (t.0, rw (hg, t.1, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (fpLoadLit op imm19 rt) w h0 =
+    let i = fpLoadLit op imm19 rt in
+    by_cases
+      {P = λ b.
+        cond b (fpLoadLitCodec.enc i) none ≡ some w
+        → (cfg.fp || cfg.advsimd) ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hg.
+        let hd = (fpLoadLitCodec_bijective w i).1 h in
+        let t = fpLoadLit_tag hd in inr (t.0, rw (hg, t.1, t.2, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (fpLdStPair op mode imm7 rt2 rn rt) w h0 =
+    let i = fpLdStPair op mode imm7 rt2 rn rt in
+    by_cases
+      {P = λ b.
+        cond b (fpLdStPairCodec.enc i) none ≡ some w
+        → (cfg.fp || cfg.advsimd) ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      (cfg.fp || cfg.advsimd)
+      (λ _ h hg.
+        let hd = (fpLdStPairCodec_bijective w i).1 h in
+        let t = fpLdStPair_tag hd in inl (t.0, rw (t.1, hg, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (simdStructMult q l op sz rn rt) w h0 =
+    let i = simdStructMult q l op sz rn rt in
+    by_cases
+      {P = λ b.
+        cond b (simdMultCodec.enc i) none ≡ some w
+        → cfg.advsimd ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      cfg.advsimd
+      (λ _ h hg.
+        let hd = (simdMultCodec_bijective w i).1 h in
+        let t = simdMult_tag hd in inl (t.0, rw (t.1, hg, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (simdStructMultPost q l rm op sz rn rt) w h0 =
+    let i = simdStructMultPost q l rm op sz rn rt in
+    by_cases
+      {P = λ b.
+        cond b (simdMultPostCodec.enc i) none ≡ some w
+        → cfg.advsimd ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      cfg.advsimd
+      (λ _ h hg.
+        let hd = (simdMultPostCodec_bijective w i).1 h in
+        let t = simdMultPost_tag hd in inl (t.0, rw (t.1, hg, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (simdStructSingle q l r opc s sz rn rt) w h0 =
+    let i = simdStructSingle q l r opc s sz rn rt in
+    by_cases
+      {P = λ b.
+        cond b (simdSingleCodec.enc i) none ≡ some w
+        → cfg.advsimd ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      cfg.advsimd
+      (λ _ h hg.
+        let hd = (simdSingleCodec_bijective w i).1 h in
+        let t = simdSingle_tag hd in inl (t.0, rw (t.1, hg, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+encodeFpSimdLdSt_decodes cfg (simdStructSinglePost q l r rm opc s sz rn rt) w h0 =
+    let i = simdStructSinglePost q l r rm opc s sz rn rt in
+    by_cases
+      {P = λ b.
+        cond b (simdSinglePostCodec.enc i) none ≡ some w
+        → cfg.advsimd ≡ b
+        → (((bitsAt 25 4 w).val ≡ 6) × (decodeFpSimdLdStOp6 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))
+          ⊎ (((bitsAt 25 4 w).val ≡ 14)
+              × (decodeFpSimdLdStOp14 cfg w ≡ ok (fpSimd (fpSimdLdSt i))))}
+      cfg.advsimd
+      (λ _ h hg.
+        let hd = (simdSinglePostCodec_bijective w i).1 h in
+        let t = simdSinglePost_tag hd in inl (t.0, rw (t.1, hg, t.2, t.3, hd) refl))
+      (λ _ h _. absurd (cc h)) h0 refl
+
+-- Feature monotonicity helpers and theorem for `encodeFpSimdLdSt`.
+fpOrAdvSimd_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (c₁.fp || c₁.advsimd) ≡ true
+    → (c₂.fp || c₂.advsimd) ≡ true
+unfolding DecodeConfig-has
+fpOrAdvSimd_extends {c₁ = c₁} {c₂ = c₂} ext h =
+    by_cases {P = λ b. (b || c₁.advsimd) ≡ true → c₁.fp ≡ b → (c₂.fp || c₂.advsimd) ≡ true} c₁.fp
+      (λ _ _ hfp. let h2 : c₂.fp ≡ true = ext fp hfp in rw h2 refl)
+      (λ _ hor _.
+        let hadv : c₁.advsimd ≡ true = hor in
+        let h2 : c₂.advsimd ≡ true = ext advsimd hadv in rw h2 grind)
+      h refl
+
+advSimd_extends :
+    {c₁ c₂ : DecodeConfig} → DecodeConfig-Extends c₁ c₂ → c₁.advsimd ≡ true → c₂.advsimd ≡ true
+unfolding DecodeConfig-has
+advSimd_extends ext h = ext advsimd h
+
+pub encodeFpSimdLdSt_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (ls : FpSimdLdSt) (w : Bits 32) → encodeFpSimdLdSt c₁ ls ≡ some w
+    → encodeFpSimdLdSt c₂ ls ≡ some w
+unfolding encodeFpSimdLdSt
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (fpLdStPos op imm12 rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (fpLdStPosCodec.enc (fpLdStPos op imm12 rn rt)) none ≡ some w
+        → (c₁.fp || c₁.advsimd) ≡ b
+        → cond (c₂.fp || c₂.advsimd) (fpLdStPosCodec.enc (fpLdStPos op imm12 rn rt)) none ≡ some w}
+      (c₁.fp || c₁.advsimd) (λ _ h' hg. rw (fpOrAdvSimd_extends ext hg) h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (fpLdStImm op mode imm9 rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (fpLdStImmCodec.enc (fpLdStImm op mode imm9 rn rt)) none ≡ some w
+        → (c₁.fp || c₁.advsimd) ≡ b
+        → cond (c₂.fp || c₂.advsimd) (fpLdStImmCodec.enc (fpLdStImm op mode imm9 rn rt)) none
+          ≡ some w}
+      (c₁.fp || c₁.advsimd) (λ _ h' hg. rw (fpOrAdvSimd_extends ext hg) h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (fpLdStReg op rm extTy scale rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (fpLdStRegCodec.enc (fpLdStReg op rm extTy scale rn rt)) none ≡ some w
+        → (c₁.fp || c₁.advsimd) ≡ b
+        → cond (c₂.fp || c₂.advsimd) (fpLdStRegCodec.enc (fpLdStReg op rm extTy scale rn rt)) none
+          ≡ some w}
+      (c₁.fp || c₁.advsimd) (λ _ h' hg. rw (fpOrAdvSimd_extends ext hg) h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (fpLoadLit op imm19 rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (fpLoadLitCodec.enc (fpLoadLit op imm19 rt)) none ≡ some w
+        → (c₁.fp || c₁.advsimd) ≡ b
+        → cond (c₂.fp || c₂.advsimd) (fpLoadLitCodec.enc (fpLoadLit op imm19 rt)) none ≡ some w}
+      (c₁.fp || c₁.advsimd) (λ _ h' hg. rw (fpOrAdvSimd_extends ext hg) h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (fpLdStPair op mode imm7 rt2 rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (fpLdStPairCodec.enc (fpLdStPair op mode imm7 rt2 rn rt)) none ≡ some w
+        → (c₁.fp || c₁.advsimd) ≡ b
+        → cond (c₂.fp || c₂.advsimd) (fpLdStPairCodec.enc (fpLdStPair op mode imm7 rt2 rn rt)) none
+          ≡ some w}
+      (c₁.fp || c₁.advsimd) (λ _ h' hg. rw (fpOrAdvSimd_extends ext hg) h')
+      (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (simdStructMult q l op sz rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (simdMultCodec.enc (simdStructMult q l op sz rn rt)) none ≡ some w
+        → c₁.advsimd ≡ b
+        → cond c₂.advsimd (simdMultCodec.enc (simdStructMult q l op sz rn rt)) none ≡ some w}
+      c₁.advsimd (λ _ h' hg. rw (advSimd_extends ext hg) h') (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (simdStructMultPost q l rm op sz rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (simdMultPostCodec.enc (simdStructMultPost q l rm op sz rn rt)) none ≡ some w
+        → c₁.advsimd ≡ b
+        → cond c₂.advsimd (simdMultPostCodec.enc (simdStructMultPost q l rm op sz rn rt)) none
+          ≡ some w}
+      c₁.advsimd (λ _ h' hg. rw (advSimd_extends ext hg) h') (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (simdStructSingle q l r opc s sz rn rt) w h =
+    by_cases
+      {P = λ b.
+        cond b (simdSingleCodec.enc (simdStructSingle q l r opc s sz rn rt)) none ≡ some w
+        → c₁.advsimd ≡ b
+        → cond c₂.advsimd (simdSingleCodec.enc (simdStructSingle q l r opc s sz rn rt)) none
+          ≡ some w}
+      c₁.advsimd (λ _ h' hg. rw (advSimd_extends ext hg) h') (λ _ h' _. absurd (cc h')) h refl
+encodeFpSimdLdSt_extends {c₁ = c₁} {c₂ = c₂} ext (simdStructSinglePost q l r rm opc s sz rn rt) w
+      h =
+    by_cases
+      {P = λ b.
+        cond b (simdSinglePostCodec.enc (simdStructSinglePost q l r rm opc s sz rn rt)) none
+          ≡ some w
+        → c₁.advsimd ≡ b
+        → cond c₂.advsimd (simdSinglePostCodec.enc (simdStructSinglePost q l r rm opc s sz rn rt))
+            none
+          ≡ some w}
+      c₁.advsimd (λ _ h' hg. rw (advSimd_extends ext hg) h') (λ _ h' _. absurd (cc h')) h refl

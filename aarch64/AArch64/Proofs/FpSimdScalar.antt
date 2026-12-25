@@ -1,0 +1,517 @@
+-- Concrete refl verification for all 9 ARMv8.2-A scalar FP Encoding Classes
+-- (`floatdp1`, `floatdp2`, `floatdp3`, `floatcmp`, `floatccmp`, `floatsel`, `floatimm`,
+-- `float2int`, `float2fix`):
+-- bijective codec round-trips, `FEAT_FP` / `FEAT_FP16` gating (including baseline `FCVT`
+-- half<->single/double), pure bit-level `FMOV`/`FNEG`/`FABS`/`FCSEL`, IEEE-754 arithmetic,
+-- `FPCR.{RMode,DN,FZ,FZ16,AHP}`, `FPSR` accumulation, `CPACR_EL1.FPEN` and `cpu.fpTraps`
+-- exception handling, `PSTATE.NZCV` updates, scalar `Dependency View` replacement, and
+-- `max`-join on top-half `FMOV Vd.D[1], Xn`.
+
+use AArch64.Base.Address as Addr
+from AArch64.Base.Bits use Bits, ofNat, ◌#◌
+use AArch64.Base.Size as Size
+use AArch64.Base.Table as Table
+use AArch64.Config.CpuModel as CpuModel
+use AArch64.Config.DecodeConfig as DecodeConfig
+use AArch64.Config.Feature as Feature
+use AArch64.Decode as Decode
+use AArch64.Encode as Encode
+use AArch64.Insn.ExecUnit as ExecUnit
+use AArch64.Isa as Isa
+use AArch64.Machine.Prog as Prog
+use AArch64.Machine.Request as Req
+use AArch64.Proofs.Isa as ProofsIsa
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
+use AArch64.State.Exception as Exc
+use AArch64.State.RegFile as RegFile
+use AArch64.State.Regs as Regs
+use AArch64.State.SystemRegs as SysRegs
+use AArch64.State.Translation as Trans
+use AArch64.Syntax.Alias as Alias
+use AArch64.Syntax.Instr as Instr
+use AArch64.Syntax.Operand as Operand
+from Prim.Native.Nat use shift_left, ◌*◌, ◌+◌
+from native.List use length
+from std.Bool use false, true
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Local cycle driver (proofs under `Proofs/` stay shut per ADR-0001-011).
+pub driveOne : Trans.Translation → Option (Bits 32) → Prog.Prog Regs.Regs → ProofsIsa.CycleOutcome
+driveOne _ _ (Prog.done r) = ProofsIsa.outDone r
+driveOne _ _ (Prog.exit ex) = ProofsIsa.outExit ex
+driveOne tr mf (Prog.step (Req.translate _ _ _) k) = driveOne tr mf (k tr)
+driveOne tr (some w) (Prog.step (Req.fetch loc) k) =
+    driveOne tr (some w) (k (some (ofNat (8 * length loc) w.val)))
+driveOne tr none (Prog.step (Req.fetch _) k) = driveOne tr none (k none)
+driveOne _ _ (Prog.step _ _) = ProofsIsa.outUnexpected
+
+pub runWord : CpuModel.CpuModel → Bits 32 → Regs.Regs → ProofsIsa.CycleOutcome
+runWord cpu w r =
+    driveOne (Trans.ok (Addr.contiguous r.user.pc.val 4) Trans.normal) (some w)
+      (Isa.instructionCycle cpu r)
+
+-- =============================================================================
+-- Slice 1: Bijective codec checks, feature gates, and non-canonical rejections
+-- =============================================================================
+
+pub scalar_fp_codec_and_gates_check :
+    let cfg = DecodeConfig.DecodeConfig-baseline in
+    let cfgFp16 = DecodeConfig.DecodeConfig-withFeature cfg Feature.fp16 true in
+    let cfgNoFp = DecodeConfig.DecodeConfig-withFeature cfgFp16 Feature.fp false in
+    let x0 = Operand.regZr (0 # 5) in
+    let x1 = Operand.regZr (1 # 5) in
+    let v0 = RegFile.v0 in
+    let v1 = RegFile.v1 in
+    let v2 = RegFile.v2 in
+    let v3 = RegFile.v3 in
+    -- Representative instructions across all 9 scalar FP Encoding Classes
+    let iFmovS = Alias.fmov Instr.fpS v0 v1 in
+    let iFabsS = Alias.fabs Instr.fpS v0 v1 in
+    let iFnegS = Alias.fneg Instr.fpS v0 v1 in
+    let iFsqrtD = Alias.fsqrt Instr.fpD v0 v1 in
+    let iFcvtDs = Alias.fcvt Instr.fpD Instr.fpS v0 v1 in
+    let iFcvtHs = Alias.fcvt Instr.fpH Instr.fpS v0 v1 in
+    let iFcvtSh = Alias.fcvt Instr.fpS Instr.fpH v0 v1 in
+    let iFcvtDh = Alias.fcvt Instr.fpD Instr.fpH v0 v1 in
+    let iFrintxS = Alias.frintx Instr.fpS v0 v1 in
+    let iFaddS = Alias.fadd Instr.fpS v0 v1 v2 in
+    let iFaddH = Alias.fadd Instr.fpH v0 v1 v2 in
+    let iFsubD = Alias.fsub Instr.fpD v0 v1 v2 in
+    let iFnmulS = Alias.fnmul Instr.fpS v0 v1 v2 in
+    let iFmaddS = Alias.fmadd Instr.fpS v0 v1 v2 v3 in
+    let iFnmsubS = Alias.fnmsub Instr.fpS v0 v1 v2 v3 in
+    let iFcmpS = Alias.fcmp Instr.fpS v1 v2 in
+    let iFcmpZ = Alias.fcmpZero Instr.fpS v1 in
+    let iFcmpeS = Alias.fcmpe Instr.fpS v1 v2 in
+    let iFccmpS = Alias.fccmp Instr.fpS v1 v2 (5 # 4) Operand.condEq in
+    let iFccmpeD = Alias.fccmpe Instr.fpD v1 v2 (9 # 4) Operand.condNe in
+    let iFcselS = Alias.fcsel Instr.fpS v0 v1 v2 Operand.condEq in
+    let iFmovImmS = Alias.fmovImm Instr.fpS v0 (112 # 8) in
+    let iFmovImmH = Alias.fmovImm Instr.fpH v0 (112 # 8) in
+    let iFcvtzsW = Alias.fcvtzs Size.w32 Instr.fpS x0 v1 in
+    let iFcvtzuX = Alias.fcvtzu Size.w64 Instr.fpD x0 v1 in
+    let iScvtfS = Alias.scvtf Instr.fpS Size.w32 v0 x1 in
+    let iFmovWS = Alias.fmovToGpr Size.w32 Instr.fpS x0 v1 in
+    let iFmovSW = Alias.fmovFromGpr Instr.fpS Size.w32 v0 x1 in
+    let iFmovWH = Alias.fmovToGpr Size.w32 Instr.fpH x0 v1 in
+    let iFmovHX = Alias.fmovFromGpr Instr.fpH Size.w64 v0 x1 in
+    let iFmovTopGet = Alias.fmovTopToGpr x0 v1 in
+    let iFmovTopSet = Alias.fmovTopFromGpr v0 x1 in
+    let iScvtfFix = Alias.scvtfFix Instr.fpS Size.w32 v0 x1 2 in
+    let iFcvtzsFix = Alias.fcvtzsFix Size.w32 Instr.fpS x0 v1 2 in
+    let iFcvtzuFixD = Alias.fcvtzuFix Size.w64 Instr.fpD x0 v1 3 in
+    let iFcvtzsFixH = Alias.fcvtzsFix Size.w32 Instr.fpH x0 v1 1 in
+    -- Non-canonical AST rejections
+    let badCvtSame = Alias.fcvt Instr.fpS Instr.fpS v0 v1 in
+    let badFmovWD = Alias.fmovToGpr Size.w32 Instr.fpD x0 v1 in
+    let badFmovXS = Alias.fmovFromGpr Instr.fpS Size.w64 v0 x1 in
+    let badFix32 =
+      Instr.fpSimd (Instr.scalarFp (Instr.floatToIntFix Size.w32 Instr.fpS false (31 # 6) v1 x0)) in
+    -- 1) Encode/decode round-trips across all 9 classes
+    (Encode.encode cfg iFmovS ≡ some (505430048 # 32))
+    × (Decode.decode cfg (505430048 # 32) ≡ Decode.ok iFmovS)
+    × (Encode.encode cfg iFabsS ≡ some (505462816 # 32))
+    × (Encode.encode cfg iFnegS ≡ some (505495584 # 32))
+    × (Encode.encode cfg iFsqrtD ≡ some (509722656 # 32))
+    × (Encode.encode cfg iFcvtDs ≡ some (505593888 # 32))
+    × (Encode.encode cfg iFcvtHs ≡ some (505659424 # 32))
+    × (Encode.encode cfg iFcvtSh ≡ some (518144032 # 32))
+    × (Decode.decode cfg (518144032 # 32) ≡ Decode.ok iFcvtSh)
+    × (Encode.encode cfg iFcvtDh ≡ some (518176800 # 32))
+    × (Encode.encode cfg iFrintxS ≡ some (505888800 # 32))
+    × (Encode.encode cfg iFaddS ≡ some (505554976 # 32))
+    × (Encode.encode cfg iFsubD ≡ some (509753376 # 32))
+    × (Encode.encode cfg iFnmulS ≡ some (505579552 # 32))
+    × (Encode.encode cfg iFmaddS ≡ some (520227872 # 32))
+    × (Encode.encode cfg iFnmsubS ≡ some (522357792 # 32))
+    × (Encode.encode cfg iFcmpS ≡ some (505552928 # 32))
+    × (Encode.encode cfg iFcmpZ ≡ some (505421864 # 32))
+    × (Encode.encode cfg iFcmpeS ≡ some (505552944 # 32))
+    × (Encode.encode cfg iFccmpS ≡ some (505545765 # 32))
+    × (Encode.encode cfg iFccmpeD ≡ some (509744185 # 32))
+    × (Encode.encode cfg iFcselS ≡ some (505547808 # 32))
+    × (Encode.encode cfg iFmovImmS ≡ some (506335232 # 32))
+    × (Encode.encode cfg iFcvtzsW ≡ some (506986528 # 32))
+    × (Encode.encode cfg iFcvtzuX ≡ some (2658730016 # 32))
+    × (Encode.encode cfg iScvtfS ≡ some (505544736 # 32))
+    × (Encode.encode cfg iFmovWS ≡ some (505806880 # 32))
+    × (Encode.encode cfg iFmovSW ≡ some (505872416 # 32))
+    × (Encode.encode cfg iFmovTopGet ≡ some (2662203424 # 32))
+    × (Encode.encode cfg iFmovTopSet ≡ some (2662268960 # 32))
+    × (Encode.encode cfg iScvtfFix ≡ some (503511072 # 32))
+    × (Encode.encode cfg iFcvtzsFix ≡ some (504952864 # 32))
+    × (Encode.encode cfg iFcvtzuFixD ≡ some (2656695328 # 32))
+    -- 2) FEAT_FP16 gated on `cfg.fp && cfg.fp16`; baseline `FCVT` half<->single/double under `cfg.fp`
+    × (Decode.decode cfg (518137888 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgFp16 (518137888 # 32) ≡ Decode.ok iFaddH)
+    × (Decode.decode cfgNoFp (518137888 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfg (518918144 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgFp16 (518918144 # 32) ≡ Decode.ok iFmovImmH)
+    × (Decode.decode cfg (518389792 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgFp16 (518389792 # 32) ≡ Decode.ok iFmovWH)
+    × (Decode.decode cfgFp16 (2665938976 # 32) ≡ Decode.ok iFmovHX)
+    × (Decode.decode cfg (517536800 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgFp16 (517536800 # 32) ≡ Decode.ok iFcvtzsFixH)
+    × (Decode.decode cfgNoFp (518144032 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfgNoFp (505554976 # 32) ≡ Decode.undefined)
+    -- 3) Non-canonical rejections & ExecUnit classification
+    × (Encode.encode cfg badCvtSame ≡ none)
+    × (Encode.encode cfg badFmovWD ≡ none)
+    × (Encode.encode cfg badFmovXS ≡ none)
+    × (Encode.encode cfg badFix32 ≡ none)
+    × (Decode.decode cfg (504921120 # 32) ≡ Decode.undefined)
+    × (ExecUnit.Instr-unit iFaddS ≡ ExecUnit.euFp)
+    × (ExecUnit.Instr-unit iFcvtzsFix ≡ ExecUnit.euFp)
+unfolding fpsimd
+scalar_fp_codec_and_gates_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 2: Pure bit-level ops, Dependency Views, and CPACR_EL1.FPEN access trap
+-- =============================================================================
+
+pub scalar_fp_bitops_views_and_fpen_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let cpuFp16 = record cpu {
+      decode = DecodeConfig.DecodeConfig-withFeature cpu.decode Feature.fp16 true;
+    } in
+    let u0 = record Regs.zeroUserRegs { pc = 4096 # 64 } in
+    let r0 = Regs.initRegs u0 SysRegs.el0SystemRegs in
+    -- Seed V0 with high garbage + high view (20), V1 with sNaN (0x7f800005) + view 4,
+    -- V2 with -2.5f (0xc0200000 = 3223322624) + view 7, X1 = 0x1122334455667788 with view 9.
+    let sNaN32 = 2139095045 # 128 in
+    let negSNaN32 = 4286578693 # 128 in
+    let v0Seed = ofNat 128 (shift_left 12345 64 + 987654321) in
+    let rSeed : Regs.Regs = record r0 {
+      user = record u0 {
+        flags = record { n = false; z = true; c = false; v = false };
+        gpr = RegFile.GprMap-set u0.gpr RegFile.x1 (1234605616436508552 # 64);
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set
+                (RegFile.VecMap-set u0.vec RegFile.v0 v0Seed)
+                RegFile.v1
+                (ofNat 128 (shift_left 999 64 + sNaN32.val)))
+              RegFile.v2
+              (3223322624 # 128);
+      };
+      views = record Regs.zeroViews {
+        flags = 3;
+        gpr = RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x1 9;
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set
+                (RegFile.VecMap-set Regs.zeroViews.vec RegFile.v0 20)
+                RegFile.v1 4)
+              RegFile.v2 7;
+      };
+    } in
+    -- 1) `FMOV S0, S1` preserves sNaN bit-for-bit, zeroes upper 96 bits, replaces view 20 -> 4, FPSR=0.
+    let oFmov = runWord cpu (505430048 # 32) rSeed in
+    let expFmov : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 sNaN32;
+      };
+      views = record rSeed.views { vec = RegFile.VecMap-set rSeed.views.vec RegFile.v0 4 };
+    } in
+    -- 2) `FNEG S0, S1` flips sign bit of sNaN without quieting or raising IOC.
+    let oFneg = runWord cpu (505495584 # 32) rSeed in
+    let expFneg : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 negSNaN32;
+      };
+      views = record rSeed.views { vec = RegFile.VecMap-set rSeed.views.vec RegFile.v0 4 };
+    } in
+    -- 3) `FABS S0, S2` clears sign bit of -2.5f -> +2.5f (1075838976), replaces view 20 -> 7.
+    let oFabs = runWord cpu (505462848 # 32) rSeed in
+    let expFabs : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 (1075838976 # 128);
+      };
+      views = record rSeed.views { vec = RegFile.VecMap-set rSeed.views.vec RegFile.v0 7 };
+    } in
+    -- 4) `FCSEL S0, S1, S2, EQ` (Z=1 -> selects S1 = sNaN without quieting, view = max(4,7,3) = 7).
+    let oFcsel = runWord cpu (505547808 # 32) rSeed in
+    let expFcsel : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 sNaN32;
+      };
+      views = record rSeed.views { vec = RegFile.VecMap-set rSeed.views.vec RegFile.v0 7 };
+    } in
+    -- 5) `FMOV S0, #1.0` (`0x70` -> `0x3f800000 = 1065353216`), zeroes upper bits, replaces view 20 -> 0.
+    let oFmovImm = runWord cpu (506335232 # 32) rSeed in
+    let expFmovImm : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 (1065353216 # 128);
+      };
+      views = record rSeed.views { vec = RegFile.VecMap-set rSeed.views.vec RegFile.v0 0 };
+    } in
+    -- 6) `FMOV V0.D[1], X1` preserves lower 64 bits (987654321) and joins `max(20, 9) = 20`.
+    let oTopSetLo = runWord cpu (2662268960 # 32) rSeed in
+    let expTopVal = ofNat 128 (shift_left 1234605616436508552 64 + 987654321) in
+    let expTopSetLo : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeed.user.vec RegFile.v0 expTopVal;
+      };
+    } in
+    -- 7) `FMOV V0.D[1], X1` when `views.gpr[x1] = 25 > 20` joins `max(20, 25) = 25`.
+    let rSeedHi : Regs.Regs = record rSeed {
+      views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x1 25 };
+    } in
+    let oTopSetHi = runWord cpu (2662268960 # 32) rSeedHi in
+    let expTopSetHi : Regs.Regs = record rSeedHi {
+      user = record rSeedHi.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSeedHi.user.vec RegFile.v0 expTopVal;
+      };
+      views = record rSeedHi.views { vec = RegFile.VecMap-set rSeedHi.views.vec RegFile.v0 25 };
+    } in
+    -- 8) `FMOV X0, V1.D[1]` reads upper 64 bits (999) and carries view 4.
+    let oTopGet = runWord cpu (2662203424 # 32) rSeed in
+    let expTopGet : Regs.Regs = record rSeed {
+      user = record rSeed.user {
+        pc = 4100 # 64;
+        gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x0 (999 # 64);
+      };
+      views = record rSeed.views { gpr = RegFile.GprMap-set rSeed.views.gpr RegFile.x0 4 };
+    } in
+    -- 9) `CPACR_EL1.FPEN != 0b11` raises `Exception.fpAccessTrap word` even on pure bit-level `FMOV`.
+    let rDisabled : Regs.Regs = record rSeed { sys = record rSeed.sys { cpacr_el1 = 0 # 64 } } in
+    let oTrapFmov = runWord cpu (505430048 # 32) rDisabled in
+    let oTrapFaddH = runWord cpuFp16 (518137888 # 32) rDisabled in
+    (oFmov ≡ ProofsIsa.outDone expFmov)
+    × (oFneg ≡ ProofsIsa.outDone expFneg)
+    × (oFabs ≡ ProofsIsa.outDone expFabs)
+    × (oFcsel ≡ ProofsIsa.outDone expFcsel)
+    × (oFmovImm ≡ ProofsIsa.outDone expFmovImm)
+    × (oTopSetLo ≡ ProofsIsa.outDone expTopSetLo)
+    × (oTopSetHi ≡ ProofsIsa.outDone expTopSetHi)
+    × (oTopGet ≡ ProofsIsa.outDone expTopGet)
+    × (oTrapFmov ≡ ProofsIsa.outExit (Req.raise (Exc.fpAccessTrap (505430048 # 32))))
+    × (oTrapFaddH ≡ ProofsIsa.outExit (Req.raise (Exc.fpAccessTrap (518137888 # 32))))
+unfolding fpsimd runWord driveOne
+scalar_fp_bitops_views_and_fpen_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 3: IEEE-754 arithmetic, FMA, rounding, AHP FCVT, compares, conversions, and fpTraps
+-- =============================================================================
+
+pub scalar_fp_arith_and_cmp_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let cpuFp16 = record cpu {
+      decode = DecodeConfig.DecodeConfig-withFeature cpu.decode Feature.fp16 true;
+    } in
+    let u0 = record Regs.zeroUserRegs { pc = 4096 # 64 } in
+    let r0 = Regs.initRegs u0 SysRegs.el0SystemRegs in
+    -- V1 = 2.5f (1075838976), V2 = 1.5f (1069547520), V3 = 1.0f (1065353216)
+    let rArith : Regs.Regs = record r0 {
+      user = record u0 {
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set
+                (RegFile.VecMap-set u0.vec RegFile.v1 (1075838976 # 128))
+                RegFile.v2
+                (1069547520 # 128))
+              RegFile.v3
+              (1065353216 # 128);
+      };
+      views = record Regs.zeroViews {
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set (RegFile.VecMap-set Regs.zeroViews.vec RegFile.v1 5) RegFile.v2 8)
+              RegFile.v3 2;
+      };
+    } in
+    -- 1) `FADD S0, S1, S2` (2.5 + 1.5 = 4.0f = 1082130432, view = 8, FPSR = 0).
+    let oFadd = runWord cpu (505554976 # 32) rArith in
+    let expFadd : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rArith.user.vec RegFile.v0 (1082130432 # 128);
+      };
+      views = record rArith.views { vec = RegFile.VecMap-set rArith.views.vec RegFile.v0 8 };
+    } in
+    -- 2) `FMADD S0, S1, S2, S3` (1.0 + 2.5 * 1.5 = 4.75f = 0x40980000 = 1083703296).
+    let oFmadd = runWord cpu (520227872 # 32) rArith in
+    let expFmadd : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rArith.user.vec RegFile.v0 (1083703296 # 128);
+      };
+      views = record rArith.views { vec = RegFile.VecMap-set rArith.views.vec RegFile.v0 8 };
+    } in
+    -- 3) `FRINTX S0, S1` (2.5 -> 2.0f = 1073741824, sets IXC = 16 in FPSR).
+    let oFrintx = runWord cpu (505888800 # 32) rArith in
+    let expFrintx : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rArith.user.vec RegFile.v0 (1073741824 # 128);
+        fpsr = 16 # 64;
+      };
+      views = record rArith.views {
+        vec = RegFile.VecMap-set rArith.views.vec RegFile.v0 5;
+        fpsr = 5;
+      };
+    } in
+    -- 4) `FRINTI S0, S1` (2.5 -> 2.0f = 1073741824, does NOT set IXC).
+    let oFrinti = runWord cpu (505921568 # 32) rArith in
+    let expFrinti : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rArith.user.vec RegFile.v0 (1073741824 # 128);
+      };
+      views = record rArith.views { vec = RegFile.VecMap-set rArith.views.vec RegFile.v0 5 };
+    } in
+    -- 5) `FCMP S1, S2` (2.5 > 1.5 -> NZCV = 0010, view = 8).
+    let oFcmp = runWord cpu (505552928 # 32) rArith in
+    let expFcmp : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        flags = record { n = false; z = false; c = true; v = false };
+      };
+      views = record rArith.views { flags = 8 };
+    } in
+    -- 6) `FCCMP S1, S2, #5, EQ` when Z=0 (cond false -> writes NZCV = 0101 without raising flags).
+    let oFccmpFalse = runWord cpu (505545765 # 32) rArith in
+    let expFccmpFalse : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        flags = record { n = false; z = true; c = false; v = true };
+      };
+      views = record rArith.views { flags = 8 };
+    } in
+    -- 7) `FCVT S0, H1` with `FPCR.AHP = 1`: `0x7c00` (31744) is finite 65536.0f (1199570944), FPSR = 0.
+    let rAhp : Regs.Regs = record r0 {
+      user = record u0 {
+        fpcr = 67108864 # 64;
+        vec = RegFile.VecMap-set u0.vec RegFile.v1 (31744 # 128);
+      };
+    } in
+    let oFcvtAhp = runWord cpu (518144032 # 32) rAhp in
+    let expFcvtAhp : Regs.Regs = record rAhp {
+      user = record rAhp.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rAhp.user.vec RegFile.v0 (1199570944 # 128);
+      };
+    } in
+    -- 8) `FEAT_FP16` `FADD H0, H1, H2` (1.5h=15872 + 2.5h=16640 = 4.0h=17408).
+    let rFp16 : Regs.Regs = record r0 {
+      user = record u0 {
+        vec =
+            RegFile.VecMap-set
+              (RegFile.VecMap-set u0.vec RegFile.v1 (15872 # 128))
+              RegFile.v2
+              (16640 # 128);
+      };
+    } in
+    let oFaddH = runWord cpuFp16 (518137888 # 32) rFp16 in
+    let expFaddH : Regs.Regs = record rFp16 {
+      user = record rFp16.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rFp16.user.vec RegFile.v0 (17408 # 128);
+      };
+    } in
+    -- 9) `FCVTZS W0, S1, #2` (fixed-point: 2.5 * 2^2 = 10 -> W0 = 10, FPSR = 0).
+    let oFixF2i = runWord cpu (504952864 # 32) rArith in
+    let expFixF2i : Regs.Regs = record rArith {
+      user = record rArith.user {
+        pc = 4100 # 64;
+        gpr = RegFile.GprMap-set rArith.user.gpr RegFile.x0 (10 # 64);
+      };
+      views = record rArith.views { gpr = RegFile.GprMap-set rArith.views.gpr RegFile.x0 5 };
+    } in
+    -- 10) `SCVTF S0, W1, #2` (fixed-point: 10 / 2^2 = 2.5f = 1075838976).
+    let rFixIn : Regs.Regs = record r0 {
+      user = record u0 { gpr = RegFile.GprMap-set u0.gpr RegFile.x1 (10 # 64) };
+    } in
+    let oFixI2f = runWord cpu (503511072 # 32) rFixIn in
+    let expFixI2f : Regs.Regs = record rFixIn {
+      user = record rFixIn.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rFixIn.user.vec RegFile.v0 (1075838976 # 128);
+      };
+    } in
+    -- 11) `FSQRT D0, D1` (sqrt(9.0) = 3.0d = 4613937818241073152).
+    let rSqrt : Regs.Regs = record r0 {
+      user = record u0 { vec = RegFile.VecMap-set u0.vec RegFile.v1 (4621256167635550208 # 128) };
+    } in
+    let oSqrtD = runWord cpu (509722656 # 32) rSqrt in
+    let expSqrtD : Regs.Regs = record rSqrt {
+      user = record rSqrt.user {
+        pc = 4100 # 64;
+        vec = RegFile.VecMap-set rSqrt.user.vec RegFile.v0 (4613937818241073152 # 128);
+      };
+    } in
+    (oFadd ≡ ProofsIsa.outDone expFadd)
+    × (oFmadd ≡ ProofsIsa.outDone expFmadd)
+    × (oFrintx ≡ ProofsIsa.outDone expFrintx)
+    × (oFrinti ≡ ProofsIsa.outDone expFrinti)
+    × (oFcmp ≡ ProofsIsa.outDone expFcmp)
+    × (oFccmpFalse ≡ ProofsIsa.outDone expFccmpFalse)
+    × (oFcvtAhp ≡ ProofsIsa.outDone expFcvtAhp)
+    × (oFaddH ≡ ProofsIsa.outDone expFaddH)
+    × (oFixF2i ≡ ProofsIsa.outDone expFixF2i)
+    × (oFixI2f ≡ ProofsIsa.outDone expFixI2f)
+    × (oSqrtD ≡ ProofsIsa.outDone expSqrtD)
+unfolding fpsimd runWord driveOne
+scalar_fp_arith_and_cmp_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 4: Enabled `cpu.fpTraps` + `FPCR.IOE` raises `Exception.fpTrap` without writing dst/FPSR
+-- =============================================================================
+
+pub scalar_fp_traps_check :
+    let cpuTrap = record CpuModel.CpuModel-baseline {
+      fpTraps = Table.ofFn λ e. elim e [ CpuModel.ioc ↦ true | _ ↦ false ];
+    } in
+    let u0 = record Regs.zeroUserRegs {
+      pc = 4096 # 64;
+      -- Enable IOE (bit 8 = 256) in FPCR
+      fpcr = 256 # 64;
+      -- V1 = qNaN (2143289344), V2 = 1.0f (1065353216)
+      vec =
+          RegFile.VecMap-set
+            (RegFile.VecMap-set Regs.zeroUserRegs.vec RegFile.v1 (2143289344 # 128))
+            RegFile.v2
+            (1065353216 # 128);
+    } in
+    let rTrap = Regs.initRegs u0 SysRegs.el0SystemRegs in
+    -- `FCMPE S1, S2` (`0x1e222030 = 505552944`) signals IOC on qNaN -> queries `fpTrapSetsTfv`
+    -- and raises `Exception.fpTrap (TFV | IOF = 8388609)` without modifying NZCV or FPSR.
+    let prog = Isa.instructionCycle cpuTrap rTrap in
+    -- `FCMP S1, S2` (`0x1e222020 = 505552928`) does NOT signal IOC on qNaN -> sets NZCV=0011, FPSR=0.
+    let oQuietCmp = runWord cpuTrap (505552928 # 32) rTrap in
+    let expQuietCmp : Regs.Regs = record rTrap {
+      user = record rTrap.user {
+        pc = 4100 # 64;
+        flags = record { n = false; z = false; c = true; v = true };
+      };
+    } in
+    -- Helper driving translate + fetch + Choice.fpTrapSetsTfv = true:
+    let driveTrap : Prog.Prog Regs.Regs → ProofsIsa.CycleOutcome = λ p0. elim p0 [
+      | Prog.step (Req.translate va _ _) k1 ↦
+          elim (k1 (Trans.ok (Addr.contiguous va.val 4) Trans.normal)) [
+            | Prog.step (Req.fetch loc) k2 ↦ elim (k2 (some (ofNat (8 * length loc) 505552944))) [
+              | Prog.step (Req.choice _) k3 ↦ elim (k3 true) [
+                | Prog.exit ex ↦ ProofsIsa.outExit ex
+                | _ ↦ ProofsIsa.outUnexpected
+              ]
+              | _ ↦ ProofsIsa.outUnexpected
+            ]
+            | _ ↦ ProofsIsa.outUnexpected
+          ]
+      | _ ↦ ProofsIsa.outUnexpected
+    ] in
+    (oQuietCmp ≡ ProofsIsa.outDone expQuietCmp)
+    × (driveTrap prog ≡ ProofsIsa.outExit (Req.raise (Exc.fpTrap (8388609 # 25))))
+unfolding fpsimd runWord driveOne
+scalar_fp_traps_check = (refl, refl)

@@ -28,6 +28,7 @@ def compile_native_exec() -> Path:
 def run_native_one(
     words: list[int],
     x: list[int] | None = None,
+    v: list[int] | None = None,
     sp: int = 0xDEAD_BEEF_1234_5679,
     nzcv: int = 0,
     tpidr: int = 0x1122_3344_5566_7788,
@@ -47,7 +48,11 @@ def run_native_one(
     parts.extend(f"{w:08x}" for w in words)
     parts.extend([str(branch_delta), str(patch_reg), str(pc_align)])
     parts.extend([f"{nzcv & 0xF:x}", f"{sp:x}", f"{tpidr:x}", f"{fpcr:x}", f"{fpsr:x}"])
-    parts.extend(f"{v:x}" for v in xs)
+    parts.extend(f"{val:x}" for val in xs)
+    if v is not None:
+        assert len(v) == 32
+        parts.append("V")
+        parts.extend(f"{val:x}" for val in v)
     if mem:
         ar = arena_regs or []
         mi = mem_init or []
@@ -60,10 +65,8 @@ def run_native_one(
     payload = " ".join(parts) + "\n"
     res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True, check=True)
     toks = res.stdout.strip().split()
-    if not mem:
-        assert len(toks) == 38, f"expected 38 tokens, got {len(toks)}: {res.stdout!r}"
-    else:
-        assert len(toks) >= 42 and toks[38] == "M", f"expected M suffix, got: {res.stdout!r}"
+    pos = 38
+    assert len(toks) >= pos, f"expected >=38 tokens, got {len(toks)}: {res.stdout!r}"
     out = {
         "pc_in": int(toks[0], 16),
         "nzcv": int(toks[1], 16),
@@ -74,14 +77,21 @@ def run_native_one(
         "fpsr": int(toks[6], 16),
         "x": [int(toks[7 + i], 16) for i in range(31)],
     }
+    if v is not None:
+        assert len(toks) >= pos + 33 and toks[pos] == "V", f"expected V section at {pos}, got: {res.stdout!r}"
+        out["v"] = [int(toks[pos + 1 + i], 16) for i in range(32)]
+        pos += 33
     if mem:
-        out["arena_base"] = int(toks[39], 16)
-        out["dczid"] = int(toks[40], 16)
-        n_diff = int(toks[41], 10)
-        assert len(toks) == 42 + 2 * n_diff, f"bad diff count {n_diff} in {res.stdout!r}"
+        assert len(toks) >= pos + 4 and toks[pos] == "M", f"expected M suffix at {pos}, got: {res.stdout!r}"
+        out["arena_base"] = int(toks[pos + 1], 16)
+        out["dczid"] = int(toks[pos + 2], 16)
+        n_diff = int(toks[pos + 3], 10)
+        assert len(toks) == pos + 4 + 2 * n_diff, f"bad diff count {n_diff} in {res.stdout!r}"
         out["mem_diff"] = [
-            (int(toks[42 + 2 * i], 10), int(toks[43 + 2 * i], 16)) for i in range(n_diff)
+            (int(toks[pos + 4 + 2 * i], 10), int(toks[pos + 5 + 2 * i], 16)) for i in range(n_diff)
         ]
+    else:
+        assert len(toks) == pos, f"expected {pos} tokens, got {len(toks)}: {res.stdout!r}"
     return out
 
 
@@ -361,6 +371,53 @@ class TestNativeExec(unittest.TestCase):
         ]
         self.assertEqual(out_zva["mem_diff"], expected_zva)
 
+    def test_v0_to_v31_128bit_preservation_without_clobbering_d0_d1_or_gprs(self) -> None:
+        # NOP preserves all 32 128-bit V0..V31 (including V0/V1 upper+lower 64 bits!),
+        # all 31 GPRs X0..X30, unaligned SP, NZCV, TPIDR_EL0, FPCR, and FPSR simultaneously.
+        xs = [(0xCAFE_0000_0000_0000 ^ (i * 0x0123_4567_89AB_CDEF)) & MASK64 for i in range(31)]
+        vs = [
+            (((0xF00D_0000_0000_0000 + i * 0x1111_2222_3333_4444) & MASK64) << 64)
+            | ((0xBEEF_0000_0000_0000 + i * 0x5555_6666_7777_8888) & MASK64)
+            for i in range(32)
+        ]
+        out = run_native_one(
+            [0xD503201F],
+            x=xs,
+            v=vs,
+            sp=0xDEAD_BEEF_1234_5679,
+            nzcv=0xB,
+            tpidr=0xABCD_EF01_2345_6789,
+            fpcr=0x07C0_0000,
+            fpsr=0x0800_009F,
+        )
+        self.assertEqual(out["x"], xs)
+        self.assertEqual(out["v"], vs)
+        self.assertEqual(out["sp"], 0xDEAD_BEEF_1234_5679)
+        self.assertEqual(out["nzcv"], 0xB)
+        self.assertEqual(out["tpidr"], 0xABCD_EF01_2345_6789)
+        self.assertEqual(out["fpcr"], 0x07C0_0000)
+        self.assertEqual(out["fpsr"], 0x0800_009F)
+        self.assertEqual(out["pc_out"], out["pc_in"] + 4)
+
+    def test_fp_scalar_advsimd_vec_and_128bit_literal_load(self) -> None:
+        # 1. FADD D0, D1, D2 (0x1e622820): 1.5 (0x3ff8000000000000) + 2.25 (0x4002000000000000) = 3.75 (0x400e000000000000)
+        #    Also check V0 upper 64 bits get zeroed by scalar write, while V1..V31 remain intact.
+        vs = [0] * 32
+        vs[0] = (0xAAAA_BBBB_CCCC_DDDD << 64) | 0x1111_2222_3333_4444
+        vs[1] = (0xDEAD_BEEF_CAFE_BABE << 64) | 0x3FF8_0000_0000_0000
+        vs[2] = (0x1234_5678_9ABC_DEF0 << 64) | 0x4002_0000_0000_0000
+        out = run_native_one([0x1E622820], v=vs)
+        self.assertEqual(out["v"][0], 0x400E_0000_0000_0000)
+        self.assertEqual(out["v"][1], vs[1])
+        self.assertEqual(out["v"][2], vs[2])
+        self.assertEqual(out["fpsr"], 0)
+
+        # 2. LDR Q3, .+64 (0x9c000203): loads full 128-bit literal into V3
+        lit128 = (0x0123_4567_89AB_CDEF << 64) | 0xFEDC_BA98_7654_3210
+        out_lit = run_native_one([0x9C000203], v=[0] * 32, mem=True, lit_delta=64, lit_val=lit128)
+        self.assertEqual(out_lit["v"][3], lit128)
+        self.assertEqual(out_lit["mem_diff"], [])
+
     def test_scratch_arena_guard_page_traps_oob(self) -> None:
         # LDUR X1, [X0, #-8] (0xf85f8001) with X0 = arena_base + 0 hits lower PROT_NONE guard page -> SIGSEGV (139)
         parts = ["1", "f85f8001", "0", "-1", "0", "0", "0", "0", "0", "0"]
@@ -384,9 +441,11 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertIn("Unfold.Int", res.stdout)
         self.assertIn("Unfold.Mem", res.stdout)
+        self.assertIn("Unfold.FpSimd", res.stdout)
         self.assertIn("0 mismatches", res.stdout)
         self.assertIn("Steps/insn", res.stdout)
         self.assertIn("mem15", res.stdout)
+        self.assertIn("fp12", res.stdout)
         self.assertIn("Baseline comparison:", res.stdout)
 
     def test_ci_mode_full_classes_1000_insn_and_inject_failure_gate(self) -> None:
@@ -398,20 +457,53 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         self.assertIn("25 Encoding Classes (Unfold.Int)", res.stdout)
         self.assertIn("18 Encoding Classes (Unfold.Mem)", res.stdout)
+        self.assertIn("(Unfold.FpSimd)", res.stdout)
         self.assertIn("1000", res.stdout)
         self.assertIn("mem15", res.stdout)
+        self.assertIn("fp12", res.stdout)
         self.assertIn("CI self-check: PASS", res.stdout)
         self.assertIn("mem check:", res.stdout)
-        self.assertIn("0 mismatches across all 43 Encoding Classes", res.stdout)
+        self.assertIn("fp check:", res.stdout)
+        self.assertIn("PASS: 0 mismatches across all", res.stdout)
 
-    def test_unfold_int_and_unfold_mem_shard_separation(self) -> None:
+    def test_unfold_int_mem_and_fpsimd_shard_separation_and_diffsnap_order(self) -> None:
         if str(HERE) not in sys.path:
             sys.path.insert(0, str(HERE))
-        from run import DRIVER_ANTT, MEM_DRIVER_ANTT
+        from run import DRIVER_ANTT, FPSIMD_DRIVER_ANTT, MEM_DRIVER_ANTT
 
         self.assertIn("from AArch64.Proofs.Unfold.Int use int", DRIVER_ANTT)
         self.assertNotIn("AArch64.Proofs.Unfold.Mem", DRIVER_ANTT)
+        self.assertNotIn("AArch64.Proofs.Unfold.FpSimd", DRIVER_ANTT)
+
         self.assertIn("from AArch64.Proofs.Unfold.Mem use mem", MEM_DRIVER_ANTT)
+        self.assertNotIn("AArch64.Proofs.Unfold.FpSimd", MEM_DRIVER_ANTT)
+
+        self.assertIn("from AArch64.Proofs.Unfold.FpSimd use fpsimd", FPSIMD_DRIVER_ANTT)
+
+        # Keep flags/pc/sp first in DiffSnap, followed by tpidr_el0, fpcr, fpsr, gpr, vec.
+        snap_idx = DRIVER_ANTT.index("pub record DiffSnap")
+        snap_block = DRIVER_ANTT[snap_idx : snap_idx + 260]
+        self.assertIn("pub flags : Flags\n  pub pc : ℕ\n  pub sp : ℕ", snap_block)
+        self.assertIn("pub vec : VecMap ℕ", snap_block)
+
+    def test_fp_failure_injection_catches_corrupted_vreg_and_fpsr(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus_fpsimd import detect_host_features
+        from run import (
+            ensure_native_exec,
+            resolve_antt_binary,
+            resolve_cache_dir,
+            run_inject_fp_failure_gate,
+        )
+
+        antt_bin, lib_dir = resolve_antt_binary()
+        cache_dir = resolve_cache_dir()
+        ensure_native_exec()
+        has_fp16 = detect_host_features()["fp16"]
+        ok, msg = run_inject_fp_failure_gate(antt_bin, lib_dir, cache_dir, 0xA64_F919, has_fp16, 4, 4)
+        self.assertTrue(ok, msg)
+        self.assertIn("Injected 2 FP mismatches (V0/FPSR)", msg)
 
     def test_mem_failure_injection_catches_corrupted_arena_byte(self) -> None:
         if str(HERE) not in sys.path:

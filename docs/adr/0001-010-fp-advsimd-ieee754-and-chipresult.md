@@ -1,6 +1,6 @@
 # ARMv8.2-A IEEE-754 semantics, FPCR controls, and minimal ChipResult
 
-Status: Proposed
+Status: Accepted
 
 `AArch64.Arith.Ieee` mirrors `X86.Arith.Ieee`'s exact-rational `units` and single-rounding architecture (`half`, `single`, `double` over native `ℕ` `log2`/`sqrt`) for clean Rattle `refinement/model/floats` parity, while implementing ARMv8.2-A's silicon-verified IEEE-754 semantics—positive `defaultNan`, `sNaN`-over-`qNaN` propagation, `FPCR.DN`/`AHP`/`FZ`/`FZ16`, before-rounding tininess, saturating conversions, and bit-exact `FRECPE`/`FRSQRTE`—paired with `CpuModel.fpTraps` (defaulting to RAZ/WI) and a minimal 6-constructor `ChipResult` surface for genuine `CONSTRAINED UNPREDICTABLE` and `IMPLEMENTATION DEFINED` cases.
 

@@ -13,6 +13,7 @@ import random
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
+MASK128 = (1 << 128) - 1
 MASK64 = (1 << 64) - 1
 MASK32 = (1 << 32) - 1
 
@@ -58,6 +59,7 @@ class RegState:
     x: List[int]  # 31 elements: x0..x30
     fpcr: int = 0
     fpsr: int = 0
+    v: List[int] = field(default_factory=lambda: [0] * 32)  # 32 elements: v0..v31 (128-bit)
 
     def flags_tuple(self) -> Tuple[bool, bool, bool, bool]:
         return (
@@ -76,6 +78,7 @@ class RegState:
             x=list(self.x),
             fpcr=self.fpcr,
             fpsr=self.fpsr,
+            v=list(self.v),
         )
 
 
@@ -90,6 +93,7 @@ class TestCase:
     patch_reg: int = -1
     pc_align: int = 0
     uses_mem: bool = False
+    uses_fp: bool = False
     lit_delta: int = 0
     lit_val: int = 0
     arena_regs: List[Tuple[int, int]] = field(default_factory=list)

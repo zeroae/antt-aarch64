@@ -1,0 +1,2439 @@
+-- Single-source 32-bit Codec for all 9 ARMv8.2-A scalar floating-point Encoding Classes
+-- (`floatdp1`, `floatdp2`, `floatdp3`, `floatcmp`, `floatccmp`, `floatsel`, `floatimm`,
+-- `float2int`, `float2fix`; `FEAT_FP` and optional `FEAT_FP16`, ADR-0001-005).
+
+from AArch64.Base.Bits use Bits, eqb, ext, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Base.Size use Width, w32, w64
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner, ignoreL,
+    ignoreL_bijective, ignoreR, ignoreR_bijective, iso, iso_bijective, pair, pair_bijective,
+    pair_dec_some, pair_ignoreL_const_tag, partialIso, partialIso_bijective, partialIso_dec_raw,
+    regZrCodec, regZrCodec_bijective, splitHi, splitLo, widthCodec, widthCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use fp as featFp, fp16 as featFp16
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.State.RegFile use
+    VReg, VReg-ofBits5, VReg-ofBits5_toBits5, VReg-ofNat, VReg-toBits5, VReg-toNat
+from AArch64.Syntax.Instr use
+    Fp1SrcOp, Fp2SrcOp, Fp3SrcOp, FpToIntRm, FpType, ScalarFp, floatCcmp, floatCmp, floatCvt,
+    floatDp1, floatDp2, floatDp3, floatImm, floatSel, floatToInt, floatToIntFix, fmovFtoI, fmovItoF,
+    fmovTopFtoI, fmovTopItoF, fpAbs, fpAdd, fpD, fpDiv, fpH, fpMadd, fpMax, fpMaxnm, fpMin, fpMinnm,
+    fpMov, fpMsub, fpMul, fpNeg, fpNmadd, fpNmsub, fpNmul, fpRintA, fpRintI, fpRintM, fpRintN,
+    fpRintP, fpRintX, fpRintZ, fpRmA, fpRmM, fpRmN, fpRmP, fpRmZ, fpS, fpSqrt, fpSub, intToFloat,
+    intToFloatFix
+from AArch64.Syntax.Operand use RegOrZr
+from Prim.Native.Nat use shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Feature gates and primitive domain codecs
+-- =============================================================================
+
+unfoldable pub fpTypeEqb : FpType → FpType → Bool
+fpTypeEqb fpS fpS = true
+fpTypeEqb fpD fpD = true
+fpTypeEqb fpH fpH = true
+fpTypeEqb _ _ = false
+
+-- Feature gate: single/double require `FEAT_FP`; half-precision scalar ops require
+-- `FEAT_FP && FEAT_FP16` (baseline `FCVT` half<->single/double checks `cfg.fp` directly).
+unfoldable pub fpTypeEnabled : DecodeConfig → FpType → Bool
+fpTypeEnabled cfg fpS = cfg.fp
+fpTypeEnabled cfg fpD = cfg.fp
+fpTypeEnabled cfg fpH = cfg.fp && cfg.fp16
+
+unfoldable pub scalarFpEnabled : DecodeConfig → ScalarFp → Bool
+scalarFpEnabled cfg (floatDp1 ty _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatCvt _ _ _ _) = cfg.fp
+scalarFpEnabled cfg (floatDp2 ty _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatDp3 ty _ _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatCmp ty _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatCcmp ty _ _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatSel ty _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatImm ty _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (floatToInt _ ty _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (intToFloat _ ty _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (fmovFtoI _ ty _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (fmovItoF _ ty _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (fmovTopFtoI _ _) = cfg.fp
+scalarFpEnabled cfg (fmovTopItoF _ _) = cfg.fp
+scalarFpEnabled cfg (floatToIntFix _ ty _ _ _ _) = fpTypeEnabled cfg ty
+scalarFpEnabled cfg (intToFloatFix _ ty _ _ _ _) = fpTypeEnabled cfg ty
+
+-- 5-bit vector register codec (`V0..V31`).
+unfoldable pub vregCodec : BitCodec 5 VReg
+vregCodec = iso (bitsCodec 5) VReg-ofBits5 VReg-toBits5
+
+pub vregCodec_bijective : Bijective vregCodec
+unfolding vregCodec VReg-ofBits5 VReg-toBits5 VReg-ofNat VReg-toNat ofNat toNat
+vregCodec_bijective = iso_bijective (bitsCodec_bijective 5) toFrom VReg-ofBits5_toBits5
+  where
+    toFrom : (x : Bits 5) → ofNat 5 (VReg-toNat (VReg-ofNat x.val)) ≡ x
+    toFrom x = ext (grind (toNat_lt x))
+
+-- `ftype[23:22]` codec (`00=S`, `01=D`, `11=H`; `10` unallocated).
+unfoldable pub fpTypeTo : Bits 2 → Option FpType
+fpTypeTo x =
+    cond (nat_ltb x.val 2) (cond (nat_eqb x.val 0) (some fpS) (some fpD))
+      (cond (nat_eqb x.val 3) (some fpH) none)
+
+unfoldable pub fpTypeFrom : FpType → Option (Bits 2)
+fpTypeFrom fpS = some (0 # 2)
+fpTypeFrom fpD = some (1 # 2)
+fpTypeFrom fpH = some (3 # 2)
+
+unfoldable pub fpTypeCodec : BitCodec 2 FpType
+fpTypeCodec = partialIso (bitsCodec 2) fpTypeTo fpTypeFrom
+
+pub fpTypeCodec_bijective : Bijective fpTypeCodec
+unfolding fpTypeCodec fpTypeTo fpTypeFrom ofNat toNat ◌#◌
+fpTypeCodec_bijective = partialIso_bijective (bitsCodec_bijective 2) tf
+  where
+    tf : (x : Bits 2) (t : FpType) → (fpTypeTo x ≡ some t) ↔ (fpTypeFrom t ≡ some x)
+    tf x fpS = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpD = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpH = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- `floatdp1` 6-bit opcode codec (non-FCVT ops: `0..3`, `8..12`, `14`, `15`).
+unfoldable pub fp1SrcOpTo : Bits 6 → Option Fp1SrcOp
+fp1SrcOpTo x =
+    let v = x.val in
+    cond (nat_ltb v 4)
+      (cond (nat_ltb v 2) (cond (nat_eqb v 0) (some fpMov) (some fpAbs))
+        (cond (nat_eqb v 2) (some fpNeg) (some fpSqrt)))
+      (cond (nat_ltb v 8) none (
+        cond (nat_ltb v 12)
+          (cond (nat_ltb v 10) (cond (nat_eqb v 8) (some fpRintN) (some fpRintP))
+            (cond (nat_eqb v 10) (some fpRintM) (some fpRintZ)))
+          (cond (nat_eqb v 12) (some fpRintA)
+            (cond (nat_eqb v 14) (some fpRintX) (cond (nat_eqb v 15) (some fpRintI) none)))))
+
+unfoldable pub fp1SrcOpFrom : Fp1SrcOp → Option (Bits 6)
+fp1SrcOpFrom fpMov = some (0 # 6)
+fp1SrcOpFrom fpAbs = some (1 # 6)
+fp1SrcOpFrom fpNeg = some (2 # 6)
+fp1SrcOpFrom fpSqrt = some (3 # 6)
+fp1SrcOpFrom fpRintN = some (8 # 6)
+fp1SrcOpFrom fpRintP = some (9 # 6)
+fp1SrcOpFrom fpRintM = some (10 # 6)
+fp1SrcOpFrom fpRintZ = some (11 # 6)
+fp1SrcOpFrom fpRintA = some (12 # 6)
+fp1SrcOpFrom fpRintX = some (14 # 6)
+fp1SrcOpFrom fpRintI = some (15 # 6)
+
+unfoldable pub fp1SrcOpCodec : BitCodec 6 Fp1SrcOp
+fp1SrcOpCodec = partialIso (bitsCodec 6) fp1SrcOpTo fp1SrcOpFrom
+
+pub fp1SrcOpCodec_bijective : Bijective fp1SrcOpCodec
+unfolding fp1SrcOpCodec fp1SrcOpTo fp1SrcOpFrom ofNat toNat ◌#◌
+fp1SrcOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 6) tf
+  where
+    tf : (x : Bits 6) (op : Fp1SrcOp) → (fp1SrcOpTo x ≡ some op) ↔ (fp1SrcOpFrom op ≡ some x)
+    tf x fpMov = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpAbs = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpNeg = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpSqrt = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintN = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintP = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintM = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintZ = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintA = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintX = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpRintI = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- `floatdp2` 4-bit opcode codec (`0..8`).
+unfoldable pub fp2SrcOpTo : Bits 4 → Option Fp2SrcOp
+fp2SrcOpTo x =
+    let v = x.val in
+    cond (nat_ltb v 4)
+      (cond (nat_ltb v 2) (cond (nat_eqb v 0) (some fpMul) (some fpDiv))
+        (cond (nat_eqb v 2) (some fpAdd) (some fpSub)))
+      (cond (nat_ltb v 8)
+        (cond (nat_ltb v 6) (cond (nat_eqb v 4) (some fpMax) (some fpMin))
+          (cond (nat_eqb v 6) (some fpMaxnm) (some fpMinnm)))
+        (cond (nat_eqb v 8) (some fpNmul) none))
+
+unfoldable pub fp2SrcOpFrom : Fp2SrcOp → Option (Bits 4)
+fp2SrcOpFrom fpMul = some (0 # 4)
+fp2SrcOpFrom fpDiv = some (1 # 4)
+fp2SrcOpFrom fpAdd = some (2 # 4)
+fp2SrcOpFrom fpSub = some (3 # 4)
+fp2SrcOpFrom fpMax = some (4 # 4)
+fp2SrcOpFrom fpMin = some (5 # 4)
+fp2SrcOpFrom fpMaxnm = some (6 # 4)
+fp2SrcOpFrom fpMinnm = some (7 # 4)
+fp2SrcOpFrom fpNmul = some (8 # 4)
+
+unfoldable pub fp2SrcOpCodec : BitCodec 4 Fp2SrcOp
+fp2SrcOpCodec = partialIso (bitsCodec 4) fp2SrcOpTo fp2SrcOpFrom
+
+pub fp2SrcOpCodec_bijective : Bijective fp2SrcOpCodec
+unfolding fp2SrcOpCodec fp2SrcOpTo fp2SrcOpFrom ofNat toNat ◌#◌
+fp2SrcOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 4) tf
+  where
+    tf : (x : Bits 4) (op : Fp2SrcOp) → (fp2SrcOpTo x ≡ some op) ↔ (fp2SrcOpFrom op ≡ some x)
+    tf x fpMul = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpDiv = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpAdd = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpSub = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpMax = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpMin = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpMaxnm = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpMinnm = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x fpNmul = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- `floatdp3` `(o1, o0)` selector.
+unfoldable pub fp3SrcOpOfBools : Bool → Bool → Fp3SrcOp
+fp3SrcOpOfBools false false = fpMadd
+fp3SrcOpOfBools false true = fpMsub
+fp3SrcOpOfBools true false = fpNmadd
+fp3SrcOpOfBools true true = fpNmsub
+
+unfoldable pub fp3SrcOpToBools : Fp3SrcOp → Bool × Bool
+fp3SrcOpToBools fpMadd = (false, false)
+fp3SrcOpToBools fpMsub = (false, true)
+fp3SrcOpToBools fpNmadd = (true, false)
+fp3SrcOpToBools fpNmsub = (true, true)
+
+-- `float2int` 5-bit `(rmode[1:0], opcode[2:0])` codec for `FCVT{N,P,M,Z,A}{S,U}`.
+unfoldable pub fpToIntOpTo : Bits 5 → Option (FpToIntRm × Bool)
+fpToIntOpTo x =
+    let v = x.val in
+    cond (nat_ltb v 8)
+      (cond (nat_eqb v 0) (some (fpRmN, false)) (
+        cond (nat_eqb v 1) (some (fpRmN, true)) (
+          cond (nat_eqb v 4) (some (fpRmA, false)) (cond (nat_eqb v 5) (some (fpRmA, true)) none))))
+      (cond (nat_ltb v 16)
+        (cond (nat_eqb v 8) (some (fpRmP, false)) (cond (nat_eqb v 9) (some (fpRmP, true)) none))
+        (cond (nat_eqb v 16) (some (fpRmM, false)) (
+          cond (nat_eqb v 17) (some (fpRmM, true)) (
+            cond (nat_eqb v 24) (some (fpRmZ, false))
+              (cond (nat_eqb v 25) (some (fpRmZ, true)) none)))))
+
+unfoldable pub fpToIntOpFrom : FpToIntRm × Bool → Option (Bits 5)
+fpToIntOpFrom (fpRmN, false) = some (0 # 5)
+fpToIntOpFrom (fpRmN, true) = some (1 # 5)
+fpToIntOpFrom (fpRmA, false) = some (4 # 5)
+fpToIntOpFrom (fpRmA, true) = some (5 # 5)
+fpToIntOpFrom (fpRmP, false) = some (8 # 5)
+fpToIntOpFrom (fpRmP, true) = some (9 # 5)
+fpToIntOpFrom (fpRmM, false) = some (16 # 5)
+fpToIntOpFrom (fpRmM, true) = some (17 # 5)
+fpToIntOpFrom (fpRmZ, false) = some (24 # 5)
+fpToIntOpFrom (fpRmZ, true) = some (25 # 5)
+
+unfoldable pub fpToIntOpCodec : BitCodec 5 (FpToIntRm × Bool)
+fpToIntOpCodec = partialIso (bitsCodec 5) fpToIntOpTo fpToIntOpFrom
+
+pub fpToIntOpCodec_bijective : Bijective fpToIntOpCodec
+unfolding fpToIntOpCodec fpToIntOpTo fpToIntOpFrom ofNat toNat ◌#◌
+fpToIntOpCodec_bijective = partialIso_bijective (bitsCodec_bijective 5) tf
+  where
+    tf : (x : Bits 5) (p : FpToIntRm × Bool) → (fpToIntOpTo x ≡ some p) ↔ (fpToIntOpFrom p ≡ some x)
+    tf x (fpRmN, false) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmN, true) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmA, false) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmA, true) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmP, false) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmP, true) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmM, false) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmM, true) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmZ, false) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+    tf x (fpRmZ, true) = (λ h. ap some (ext (grind (h, toNat_lt x))), λ h. grind h)
+
+-- =============================================================================
+-- Class 1a: `floatdp1` (same-precision 1-source ops)
+-- 000_11110[31:24] ftype[23:22] 1[21] opcode[20:15] 10000[14:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatDp1Raw : Type 0
+FloatDp1Raw = FpType × (Fp1SrcOp × (VReg × VReg))
+
+unfoldable pub floatDp1Layout : BitCodec 32 FloatDp1Raw
+floatDp1Layout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1))
+        (pair fp1SrcOpCodec (ignoreL (constCodec 5 (16 # 5)) (pair vregCodec vregCodec)))))
+
+unfoldable pub floatDp1To : FloatDp1Raw → Option ScalarFp
+floatDp1To (ty, (op, (rn, rd))) = some (floatDp1 ty op rn rd)
+
+unfoldable pub floatDp1From : ScalarFp → Option FloatDp1Raw
+floatDp1From (floatDp1 ty op rn rd) = some (ty, (op, (rn, rd)))
+floatDp1From _ = none
+
+unfoldable pub floatDp1Codec : BitCodec 32 ScalarFp
+floatDp1Codec = partialIso floatDp1Layout floatDp1To floatDp1From
+
+pub floatDp1Layout_bijective : Bijective floatDp1Layout
+unfolding floatDp1Layout
+floatDp1Layout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective fp1SrcOpCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 5 (16 # 5))
+            (pair_bijective vregCodec_bijective vregCodec_bijective)))))
+
+pub floatDp1Codec_bijective : Bijective floatDp1Codec
+unfolding floatDp1Codec floatDp1To floatDp1From
+floatDp1Codec_bijective = partialIso_bijective floatDp1Layout_bijective tf
+  where
+    tf : (r : FloatDp1Raw) (i : ScalarFp) → (floatDp1To r ≡ some i) ↔ (floatDp1From i ≡ some r)
+    tf _ (floatDp1 _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 1b: `floatdp1` cross-precision `FCVT` (baseline `FEAT_FP` even for H<->S/D)
+-- 000_11110[31:24] src[23:22] 10001[21:17] dst[16:15] 10000[14:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatCvtRaw : Type 0
+FloatCvtRaw = FpType × (FpType × (VReg × VReg))
+
+unfoldable pub floatCvtLayout : BitCodec 32 FloatCvtRaw
+floatCvtLayout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 5 (17 # 5))
+        (pair fpTypeCodec (ignoreL (constCodec 5 (16 # 5)) (pair vregCodec vregCodec)))))
+
+unfoldable pub floatCvtIsValid : ScalarFp → Bool
+floatCvtIsValid (floatCvt src dst _ _) = not (fpTypeEqb src dst)
+floatCvtIsValid _ = false
+
+unfoldable pub floatCvtToUnchecked : FloatCvtRaw → Option ScalarFp
+floatCvtToUnchecked (src, (dst, (rn, rd))) = some (floatCvt src dst rn rd)
+
+unfoldable pub floatCvtFromUnchecked : ScalarFp → Option FloatCvtRaw
+floatCvtFromUnchecked (floatCvt src dst rn rd) = some (src, (dst, (rn, rd)))
+floatCvtFromUnchecked _ = none
+
+unfoldable pub floatCvtCodec : BitCodec 32 ScalarFp
+floatCvtCodec =
+    guard floatCvtIsValid (partialIso floatCvtLayout floatCvtToUnchecked floatCvtFromUnchecked)
+
+pub floatCvtLayout_bijective : Bijective floatCvtLayout
+unfolding floatCvtLayout
+floatCvtLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 5 (17 # 5)) (
+        pair_bijective fpTypeCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 5 (16 # 5))
+            (pair_bijective vregCodec_bijective vregCodec_bijective)))))
+
+pub floatCvtCodec_bijective : Bijective floatCvtCodec
+unfolding floatCvtCodec floatCvtToUnchecked floatCvtFromUnchecked
+floatCvtCodec_bijective = guard_bijective (partialIso_bijective floatCvtLayout_bijective tf)
+  where
+    tf : (r : FloatCvtRaw) (i : ScalarFp)
+        → (floatCvtToUnchecked r ≡ some i) ↔ (floatCvtFromUnchecked i ≡ some r)
+    tf _ (floatCvt _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 2: `floatdp2`
+-- 000_11110[31:24] ftype[23:22] 1[21] Rm[20:16] opcode[15:12] 10[11:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatDp2Raw : Type 0
+FloatDp2Raw = FpType × (VReg × (Fp2SrcOp × (VReg × VReg)))
+
+unfoldable pub floatDp2Layout : BitCodec 32 FloatDp2Raw
+floatDp2Layout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1)) (
+        pair vregCodec
+          (pair fp2SrcOpCodec (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec))))))
+
+unfoldable pub floatDp2To : FloatDp2Raw → Option ScalarFp
+floatDp2To (ty, (rm, (op, (rn, rd)))) = some (floatDp2 ty op rm rn rd)
+
+unfoldable pub floatDp2From : ScalarFp → Option FloatDp2Raw
+floatDp2From (floatDp2 ty op rm rn rd) = some (ty, (rm, (op, (rn, rd))))
+floatDp2From _ = none
+
+unfoldable pub floatDp2Codec : BitCodec 32 ScalarFp
+floatDp2Codec = partialIso floatDp2Layout floatDp2To floatDp2From
+
+pub floatDp2Layout_bijective : Bijective floatDp2Layout
+unfolding floatDp2Layout
+floatDp2Layout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective vregCodec_bijective (
+          pair_bijective fp2SrcOpCodec_bijective (
+            ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+              (pair_bijective vregCodec_bijective vregCodec_bijective))))))
+
+pub floatDp2Codec_bijective : Bijective floatDp2Codec
+unfolding floatDp2Codec floatDp2To floatDp2From
+floatDp2Codec_bijective = partialIso_bijective floatDp2Layout_bijective tf
+  where
+    tf : (r : FloatDp2Raw) (i : ScalarFp) → (floatDp2To r ≡ some i) ↔ (floatDp2From i ≡ some r)
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 3: `floatdp3`
+-- 000_11111[31:24] ftype[23:22] o1[21] Rm[20:16] o0[15] Ra[14:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatDp3Raw : Type 0
+FloatDp3Raw = FpType × (Bool × (VReg × (Bool × (VReg × (VReg × VReg)))))
+
+unfoldable pub floatDp3Layout : BitCodec 32 FloatDp3Raw
+floatDp3Layout = ignoreL (constCodec 8 (31 # 8)) (
+    pair fpTypeCodec (
+      pair boolCodec (pair vregCodec (pair boolCodec (pair vregCodec (pair vregCodec vregCodec))))))
+
+unfoldable pub floatDp3To : FloatDp3Raw → Option ScalarFp
+floatDp3To (ty, (o1, (rm, (o0, (ra, (rn, rd)))))) =
+    some (floatDp3 ty (fp3SrcOpOfBools o1 o0) rm ra rn rd)
+
+unfoldable pub floatDp3From : ScalarFp → Option FloatDp3Raw
+floatDp3From (floatDp3 ty op rm ra rn rd) =
+    let bs = fp3SrcOpToBools op in some (ty, (bs.0, (rm, (bs.1, (ra, (rn, rd))))))
+floatDp3From _ = none
+
+unfoldable pub floatDp3Codec : BitCodec 32 ScalarFp
+floatDp3Codec = partialIso floatDp3Layout floatDp3To floatDp3From
+
+pub floatDp3Layout_bijective : Bijective floatDp3Layout
+unfolding floatDp3Layout
+floatDp3Layout_bijective = ignoreL_bijective (constCodec_bijective 8 (31 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      pair_bijective boolCodec_bijective (
+        pair_bijective vregCodec_bijective (
+          pair_bijective boolCodec_bijective (
+            pair_bijective vregCodec_bijective
+              (pair_bijective vregCodec_bijective vregCodec_bijective))))))
+
+pub floatDp3Codec_bijective : Bijective floatDp3Codec
+unfolding floatDp3Codec floatDp3To floatDp3From fp3SrcOpOfBools fp3SrcOpToBools
+floatDp3Codec_bijective = partialIso_bijective floatDp3Layout_bijective tf
+  where
+    tf : (r : FloatDp3Raw) (i : ScalarFp) → (floatDp3To r ≡ some i) ↔ (floatDp3From i ≡ some r)
+    tf (ty, (false, (rm, (false, (ra, (rn, rd)))))) (floatDp3 _ fpMadd _ _ _ _) =
+        (λ h. cc h, λ h. cc h)
+    tf (ty, (false, (rm, (true, (ra, (rn, rd)))))) (floatDp3 _ fpMsub _ _ _ _) =
+        (λ h. cc h, λ h. cc h)
+    tf (ty, (true, (rm, (false, (ra, (rn, rd)))))) (floatDp3 _ fpNmadd _ _ _ _) =
+        (λ h. cc h, λ h. cc h)
+    tf (ty, (true, (rm, (true, (ra, (rn, rd)))))) (floatDp3 _ fpNmsub _ _ _ _) =
+        (λ h. cc h, λ h. cc h)
+    tf (_, (false, (_, (false, _)))) (floatDp3 _ fpMsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (false, (_, (false, _)))) (floatDp3 _ fpNmadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (false, (_, (false, _)))) (floatDp3 _ fpNmsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (false, (_, (true, _)))) (floatDp3 _ fpMadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (false, (_, (true, _)))) (floatDp3 _ fpNmadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (false, (_, (true, _)))) (floatDp3 _ fpNmsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (false, _)))) (floatDp3 _ fpMadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (false, _)))) (floatDp3 _ fpMsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (false, _)))) (floatDp3 _ fpNmsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (true, _)))) (floatDp3 _ fpMadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (true, _)))) (floatDp3 _ fpMsub _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf (_, (true, (_, (true, _)))) (floatDp3 _ fpNmadd _ _ _ _) =
+        (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 4: `floatcmp`
+-- 000_11110[31:24] ftype[23:22] 1[21] Rm[20:16] 001000[15:10] Rn[9:5] sig[4] z[3] 000[2:0]
+-- =============================================================================
+
+abbrev FloatCmpRaw : Type 0
+FloatCmpRaw = FpType × (VReg × (VReg × (Bool × Bool)))
+
+unfoldable pub floatCmpLayout : BitCodec 32 FloatCmpRaw
+floatCmpLayout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1)) (
+        pair vregCodec (
+          ignoreL (constCodec 6 (8 # 6))
+            (pair vregCodec (ignoreR (pair boolCodec boolCodec) (constCodec 3 (0 # 3))))))))
+
+unfoldable pub floatCmpTo : FloatCmpRaw → Option ScalarFp
+floatCmpTo (ty, (rm, (rn, (sig, cmpZ)))) = some (floatCmp ty sig cmpZ rm rn)
+
+unfoldable pub floatCmpFrom : ScalarFp → Option FloatCmpRaw
+floatCmpFrom (floatCmp ty sig cmpZ rm rn) = some (ty, (rm, (rn, (sig, cmpZ))))
+floatCmpFrom _ = none
+
+unfoldable pub floatCmpCodec : BitCodec 32 ScalarFp
+floatCmpCodec = partialIso floatCmpLayout floatCmpTo floatCmpFrom
+
+pub floatCmpLayout_bijective : Bijective floatCmpLayout
+unfolding floatCmpLayout
+floatCmpLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective vregCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 6 (8 # 6)) (
+            pair_bijective vregCodec_bijective (
+              ignoreR_bijective (pair_bijective boolCodec_bijective boolCodec_bijective)
+                (constCodec_bijective 3 (0 # 3))))))))
+
+pub floatCmpCodec_bijective : Bijective floatCmpCodec
+unfolding floatCmpCodec floatCmpTo floatCmpFrom
+floatCmpCodec_bijective = partialIso_bijective floatCmpLayout_bijective tf
+  where
+    tf : (r : FloatCmpRaw) (i : ScalarFp) → (floatCmpTo r ≡ some i) ↔ (floatCmpFrom i ≡ some r)
+    tf _ (floatCmp _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 5: `floatccmp`
+-- 000_11110[31:24] ftype[23:22] 1[21] Rm[20:16] cond[15:12] 01[11:10] Rn[9:5] sig[4] nzcv[3:0]
+-- =============================================================================
+
+abbrev FloatCcmpRaw : Type 0
+FloatCcmpRaw = FpType × (VReg × (Bits 4 × (VReg × (Bool × Bits 4))))
+
+unfoldable pub floatCcmpLayout : BitCodec 32 FloatCcmpRaw
+floatCcmpLayout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1)) (
+        pair vregCodec (
+          pair (bitsCodec 4)
+            (ignoreL (constCodec 2 (1 # 2)) (pair vregCodec (pair boolCodec (bitsCodec 4))))))))
+
+unfoldable pub floatCcmpTo : FloatCcmpRaw → Option ScalarFp
+floatCcmpTo (ty, (rm, (ccode, (rn, (sig, nzcv))))) = some (floatCcmp ty sig rm ccode rn nzcv)
+
+unfoldable pub floatCcmpFrom : ScalarFp → Option FloatCcmpRaw
+floatCcmpFrom (floatCcmp ty sig rm ccode rn nzcv) = some (ty, (rm, (ccode, (rn, (sig, nzcv)))))
+floatCcmpFrom _ = none
+
+unfoldable pub floatCcmpCodec : BitCodec 32 ScalarFp
+floatCcmpCodec = partialIso floatCcmpLayout floatCcmpTo floatCcmpFrom
+
+pub floatCcmpLayout_bijective : Bijective floatCcmpLayout
+unfolding floatCcmpLayout
+floatCcmpLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective vregCodec_bijective (
+          pair_bijective (bitsCodec_bijective 4) (
+            ignoreL_bijective (constCodec_bijective 2 (1 # 2)) (
+              pair_bijective vregCodec_bijective
+                (pair_bijective boolCodec_bijective (bitsCodec_bijective 4))))))))
+
+pub floatCcmpCodec_bijective : Bijective floatCcmpCodec
+unfolding floatCcmpCodec floatCcmpTo floatCcmpFrom
+floatCcmpCodec_bijective = partialIso_bijective floatCcmpLayout_bijective tf
+  where
+    tf : (r : FloatCcmpRaw) (i : ScalarFp) → (floatCcmpTo r ≡ some i) ↔ (floatCcmpFrom i ≡ some r)
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 6: `floatsel`
+-- 000_11110[31:24] ftype[23:22] 1[21] Rm[20:16] cond[15:12] 11[11:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatSelRaw : Type 0
+FloatSelRaw = FpType × (VReg × (Bits 4 × (VReg × VReg)))
+
+unfoldable pub floatSelLayout : BitCodec 32 FloatSelRaw
+floatSelLayout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1)) (
+        pair vregCodec
+          (pair (bitsCodec 4) (ignoreL (constCodec 2 (3 # 2)) (pair vregCodec vregCodec))))))
+
+unfoldable pub floatSelTo : FloatSelRaw → Option ScalarFp
+floatSelTo (ty, (rm, (ccode, (rn, rd)))) = some (floatSel ty rm ccode rn rd)
+
+unfoldable pub floatSelFrom : ScalarFp → Option FloatSelRaw
+floatSelFrom (floatSel ty rm ccode rn rd) = some (ty, (rm, (ccode, (rn, rd))))
+floatSelFrom _ = none
+
+unfoldable pub floatSelCodec : BitCodec 32 ScalarFp
+floatSelCodec = partialIso floatSelLayout floatSelTo floatSelFrom
+
+pub floatSelLayout_bijective : Bijective floatSelLayout
+unfolding floatSelLayout
+floatSelLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective vregCodec_bijective (
+          pair_bijective (bitsCodec_bijective 4) (
+            ignoreL_bijective (constCodec_bijective 2 (3 # 2))
+              (pair_bijective vregCodec_bijective vregCodec_bijective))))))
+
+pub floatSelCodec_bijective : Bijective floatSelCodec
+unfolding floatSelCodec floatSelTo floatSelFrom
+floatSelCodec_bijective = partialIso_bijective floatSelLayout_bijective tf
+  where
+    tf : (r : FloatSelRaw) (i : ScalarFp) → (floatSelTo r ≡ some i) ↔ (floatSelFrom i ≡ some r)
+    tf _ (floatSel _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 7: `floatimm`
+-- 000_11110[31:24] ftype[23:22] 1[21] imm8[20:13] 100_00000[12:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatImmRaw : Type 0
+FloatImmRaw = FpType × (Bits 8 × VReg)
+
+unfoldable pub floatImmLayout : BitCodec 32 FloatImmRaw
+floatImmLayout = ignoreL (constCodec 8 (30 # 8)) (
+    pair fpTypeCodec (
+      ignoreL (constCodec 1 (1 # 1))
+        (pair (bitsCodec 8) (ignoreL (constCodec 8 (128 # 8)) vregCodec))))
+
+unfoldable pub floatImmTo : FloatImmRaw → Option ScalarFp
+floatImmTo (ty, (imm8, rd)) = some (floatImm ty imm8 rd)
+
+unfoldable pub floatImmFrom : ScalarFp → Option FloatImmRaw
+floatImmFrom (floatImm ty imm8 rd) = some (ty, (imm8, rd))
+floatImmFrom _ = none
+
+unfoldable pub floatImmCodec : BitCodec 32 ScalarFp
+floatImmCodec = partialIso floatImmLayout floatImmTo floatImmFrom
+
+pub floatImmLayout_bijective : Bijective floatImmLayout
+unfolding floatImmLayout
+floatImmLayout_bijective = ignoreL_bijective (constCodec_bijective 8 (30 # 8)) (
+    pair_bijective fpTypeCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+        pair_bijective (bitsCodec_bijective 8)
+          (ignoreL_bijective (constCodec_bijective 8 (128 # 8)) vregCodec_bijective))))
+
+pub floatImmCodec_bijective : Bijective floatImmCodec
+unfolding floatImmCodec floatImmTo floatImmFrom
+floatImmCodec_bijective = partialIso_bijective floatImmLayout_bijective tf
+  where
+    tf : (r : FloatImmRaw) (i : ScalarFp) → (floatImmTo r ≡ some i) ↔ (floatImmFrom i ≡ some r)
+    tf _ (floatImm _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8a: `float2int` float -> integer (`FCVT{N,P,M,Z,A}{S,U}`)
+-- sf[31] 00_11110[30:24] ftype[23:22] 1[21] op5[20:16] 000000[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev FloatToIntRaw : Type 0
+FloatToIntRaw = Width × (FpType × ((FpToIntRm × Bool) × (VReg × RegOrZr)))
+
+unfoldable pub floatToIntLayout : BitCodec 32 FloatToIntRaw
+floatToIntLayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7)) (
+      pair fpTypeCodec (
+        ignoreL (constCodec 1 (1 # 1))
+          (pair fpToIntOpCodec (ignoreL (constCodec 6 (0 # 6)) (pair vregCodec regZrCodec))))))
+
+unfoldable pub floatToIntTo : FloatToIntRaw → Option ScalarFp
+floatToIntTo (sf, (ty, ((rm, uns), (rn, rd)))) = some (floatToInt sf ty rm uns rn rd)
+
+unfoldable pub floatToIntFrom : ScalarFp → Option FloatToIntRaw
+floatToIntFrom (floatToInt sf ty rm uns rn rd) = some (sf, (ty, ((rm, uns), (rn, rd))))
+floatToIntFrom _ = none
+
+unfoldable pub floatToIntCodec : BitCodec 32 ScalarFp
+floatToIntCodec = partialIso floatToIntLayout floatToIntTo floatToIntFrom
+
+pub floatToIntLayout_bijective : Bijective floatToIntLayout
+unfolding floatToIntLayout
+floatToIntLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+          pair_bijective fpToIntOpCodec_bijective (
+            ignoreL_bijective (constCodec_bijective 6 (0 # 6))
+              (pair_bijective vregCodec_bijective regZrCodec_bijective))))))
+
+pub floatToIntCodec_bijective : Bijective floatToIntCodec
+unfolding floatToIntCodec floatToIntTo floatToIntFrom
+floatToIntCodec_bijective = partialIso_bijective floatToIntLayout_bijective tf
+  where
+    tf :
+        (r : FloatToIntRaw) (i : ScalarFp) → (floatToIntTo r ≡ some i) ↔ (floatToIntFrom i ≡ some r)
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8b: `float2int` integer -> float (`SCVTF` / `UCVTF`)
+-- sf[31] 00_11110[30:24] ftype[23:22] 10001[21:17] uns[16] 000000[15:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+abbrev IntToFloatRaw : Type 0
+IntToFloatRaw = Width × (FpType × (Bool × (RegOrZr × VReg)))
+
+unfoldable pub intToFloatLayout : BitCodec 32 IntToFloatRaw
+intToFloatLayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7)) (
+      pair fpTypeCodec (
+        ignoreL (constCodec 5 (17 # 5))
+          (pair boolCodec (ignoreL (constCodec 6 (0 # 6)) (pair regZrCodec vregCodec))))))
+
+unfoldable pub intToFloatTo : IntToFloatRaw → Option ScalarFp
+intToFloatTo (sf, (ty, (uns, (rn, rd)))) = some (intToFloat sf ty uns rn rd)
+
+unfoldable pub intToFloatFrom : ScalarFp → Option IntToFloatRaw
+intToFloatFrom (intToFloat sf ty uns rn rd) = some (sf, (ty, (uns, (rn, rd))))
+intToFloatFrom _ = none
+
+unfoldable pub intToFloatCodec : BitCodec 32 ScalarFp
+intToFloatCodec = partialIso intToFloatLayout intToFloatTo intToFloatFrom
+
+pub intToFloatLayout_bijective : Bijective intToFloatLayout
+unfolding intToFloatLayout
+intToFloatLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 5 (17 # 5)) (
+          pair_bijective boolCodec_bijective (
+            ignoreL_bijective (constCodec_bijective 6 (0 # 6))
+              (pair_bijective regZrCodec_bijective vregCodec_bijective))))))
+
+pub intToFloatCodec_bijective : Bijective intToFloatCodec
+unfolding intToFloatCodec intToFloatTo intToFloatFrom
+intToFloatCodec_bijective = partialIso_bijective intToFloatLayout_bijective tf
+  where
+    tf :
+        (r : IntToFloatRaw) (i : ScalarFp) → (intToFloatTo r ≡ some i) ↔ (intToFloatFrom i ≡ some r)
+    tf _ (intToFloat _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8c/8d: `float2int` general `FMOV` GPR <-> FP (`W<->S`, `X<->D`, `W/X<->H`)
+-- sf[31] 00_11110[30:24] ftype[23:22] 100110/100111_000000[21:10] Rn[9:5] Rd[4:0]
+-- =============================================================================
+
+unfoldable pub fmovGenValid : Width → FpType → Bool
+fmovGenValid w32 fpS = true
+fmovGenValid w64 fpD = true
+fmovGenValid _ fpH = true
+fmovGenValid _ _ = false
+
+abbrev FmovFtoIRaw : Type 0
+FmovFtoIRaw = Width × (FpType × (VReg × RegOrZr))
+
+unfoldable pub fmovFtoILayout : BitCodec 32 FmovFtoIRaw
+fmovFtoILayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7))
+      (pair fpTypeCodec (ignoreL (constCodec 12 (2432 # 12)) (pair vregCodec regZrCodec))))
+
+unfoldable pub fmovFtoIIsValid : ScalarFp → Bool
+fmovFtoIIsValid (fmovFtoI sf ty _ _) = fmovGenValid sf ty
+fmovFtoIIsValid _ = false
+
+unfoldable pub fmovFtoIToUnchecked : FmovFtoIRaw → Option ScalarFp
+fmovFtoIToUnchecked (sf, (ty, (rn, rd))) = some (fmovFtoI sf ty rn rd)
+
+unfoldable pub fmovFtoIFromUnchecked : ScalarFp → Option FmovFtoIRaw
+fmovFtoIFromUnchecked (fmovFtoI sf ty rn rd) = some (sf, (ty, (rn, rd)))
+fmovFtoIFromUnchecked _ = none
+
+unfoldable pub fmovFtoICodec : BitCodec 32 ScalarFp
+fmovFtoICodec =
+    guard fmovFtoIIsValid (partialIso fmovFtoILayout fmovFtoIToUnchecked fmovFtoIFromUnchecked)
+
+pub fmovFtoILayout_bijective : Bijective fmovFtoILayout
+unfolding fmovFtoILayout
+fmovFtoILayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 12 (2432 # 12))
+          (pair_bijective vregCodec_bijective regZrCodec_bijective))))
+
+pub fmovFtoICodec_bijective : Bijective fmovFtoICodec
+unfolding fmovFtoICodec fmovFtoIToUnchecked fmovFtoIFromUnchecked
+fmovFtoICodec_bijective = guard_bijective (partialIso_bijective fmovFtoILayout_bijective tf)
+  where
+    tf : (r : FmovFtoIRaw) (i : ScalarFp)
+        → (fmovFtoIToUnchecked r ≡ some i) ↔ (fmovFtoIFromUnchecked i ≡ some r)
+    tf _ (fmovFtoI _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+abbrev FmovItoFRaw : Type 0
+FmovItoFRaw = Width × (FpType × (RegOrZr × VReg))
+
+unfoldable pub fmovItoFLayout : BitCodec 32 FmovItoFRaw
+fmovItoFLayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7))
+      (pair fpTypeCodec (ignoreL (constCodec 12 (2496 # 12)) (pair regZrCodec vregCodec))))
+
+unfoldable pub fmovItoFIsValid : ScalarFp → Bool
+fmovItoFIsValid (fmovItoF sf ty _ _) = fmovGenValid sf ty
+fmovItoFIsValid _ = false
+
+unfoldable pub fmovItoFToUnchecked : FmovItoFRaw → Option ScalarFp
+fmovItoFToUnchecked (sf, (ty, (rn, rd))) = some (fmovItoF sf ty rn rd)
+
+unfoldable pub fmovItoFFromUnchecked : ScalarFp → Option FmovItoFRaw
+fmovItoFFromUnchecked (fmovItoF sf ty rn rd) = some (sf, (ty, (rn, rd)))
+fmovItoFFromUnchecked _ = none
+
+unfoldable pub fmovItoFCodec : BitCodec 32 ScalarFp
+fmovItoFCodec =
+    guard fmovItoFIsValid (partialIso fmovItoFLayout fmovItoFToUnchecked fmovItoFFromUnchecked)
+
+pub fmovItoFLayout_bijective : Bijective fmovItoFLayout
+unfolding fmovItoFLayout
+fmovItoFLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 12 (2496 # 12))
+          (pair_bijective regZrCodec_bijective vregCodec_bijective))))
+
+pub fmovItoFCodec_bijective : Bijective fmovItoFCodec
+unfolding fmovItoFCodec fmovItoFToUnchecked fmovItoFFromUnchecked
+fmovItoFCodec_bijective = guard_bijective (partialIso_bijective fmovItoFLayout_bijective tf)
+  where
+    tf : (r : FmovItoFRaw) (i : ScalarFp)
+        → (fmovItoFToUnchecked r ≡ some i) ↔ (fmovItoFFromUnchecked i ≡ some r)
+    tf _ (fmovItoF _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 8e/8f: `float2int` top-half 64-bit `FMOV Xd, Vn.D[1]` / `FMOV Vd.D[1], Xn`
+-- 0x9eae0000 (`2599808 << 10`) and 0x9eaf0000 (`2599872 << 10`)
+-- =============================================================================
+
+abbrev FmovTopFtoIRaw : Type 0
+FmovTopFtoIRaw = VReg × RegOrZr
+
+unfoldable pub fmovTopFtoILayout : BitCodec 32 FmovTopFtoIRaw
+fmovTopFtoILayout = ignoreL (constCodec 22 (2599808 # 22)) (pair vregCodec regZrCodec)
+
+unfoldable pub fmovTopFtoITo : FmovTopFtoIRaw → Option ScalarFp
+fmovTopFtoITo (rn, rd) = some (fmovTopFtoI rn rd)
+
+unfoldable pub fmovTopFtoIFrom : ScalarFp → Option FmovTopFtoIRaw
+fmovTopFtoIFrom (fmovTopFtoI rn rd) = some (rn, rd)
+fmovTopFtoIFrom _ = none
+
+unfoldable pub fmovTopFtoICodec : BitCodec 32 ScalarFp
+fmovTopFtoICodec = partialIso fmovTopFtoILayout fmovTopFtoITo fmovTopFtoIFrom
+
+pub fmovTopFtoILayout_bijective : Bijective fmovTopFtoILayout
+unfolding fmovTopFtoILayout
+fmovTopFtoILayout_bijective =
+    ignoreL_bijective (constCodec_bijective 22 (2599808 # 22))
+      (pair_bijective vregCodec_bijective regZrCodec_bijective)
+
+pub fmovTopFtoICodec_bijective : Bijective fmovTopFtoICodec
+unfolding fmovTopFtoICodec fmovTopFtoITo fmovTopFtoIFrom
+fmovTopFtoICodec_bijective = partialIso_bijective fmovTopFtoILayout_bijective tf
+  where
+    tf : (r : FmovTopFtoIRaw) (i : ScalarFp)
+        → (fmovTopFtoITo r ≡ some i) ↔ (fmovTopFtoIFrom i ≡ some r)
+    tf _ (fmovTopFtoI _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+abbrev FmovTopItoFRaw : Type 0
+FmovTopItoFRaw = RegOrZr × VReg
+
+unfoldable pub fmovTopItoFLayout : BitCodec 32 FmovTopItoFRaw
+fmovTopItoFLayout = ignoreL (constCodec 22 (2599872 # 22)) (pair regZrCodec vregCodec)
+
+unfoldable pub fmovTopItoFTo : FmovTopItoFRaw → Option ScalarFp
+fmovTopItoFTo (rn, rd) = some (fmovTopItoF rn rd)
+
+unfoldable pub fmovTopItoFFrom : ScalarFp → Option FmovTopItoFRaw
+fmovTopItoFFrom (fmovTopItoF rn rd) = some (rn, rd)
+fmovTopItoFFrom _ = none
+
+unfoldable pub fmovTopItoFCodec : BitCodec 32 ScalarFp
+fmovTopItoFCodec = partialIso fmovTopItoFLayout fmovTopItoFTo fmovTopItoFFrom
+
+pub fmovTopItoFLayout_bijective : Bijective fmovTopItoFLayout
+unfolding fmovTopItoFLayout
+fmovTopItoFLayout_bijective =
+    ignoreL_bijective (constCodec_bijective 22 (2599872 # 22))
+      (pair_bijective regZrCodec_bijective vregCodec_bijective)
+
+pub fmovTopItoFCodec_bijective : Bijective fmovTopItoFCodec
+unfolding fmovTopItoFCodec fmovTopItoFTo fmovTopItoFFrom
+fmovTopItoFCodec_bijective = partialIso_bijective fmovTopItoFLayout_bijective tf
+  where
+    tf : (r : FmovTopItoFRaw) (i : ScalarFp)
+        → (fmovTopItoFTo r ≡ some i) ↔ (fmovTopItoFFrom i ≡ some r)
+    tf _ (fmovTopItoF _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Class 9a/9b: `float2fix` fixed-point conversions (`SCVTF`/`UCVTF` and `FCVTZS`/`FCVTZU`)
+-- ARMv8.2-A: when `sf == w32`, `scale[5]` must be `1` (`32 <= scale.val`, `fbits = 64 - scale`).
+-- =============================================================================
+
+unfoldable pub fixScaleValid : Width → Bits 6 → Bool
+fixScaleValid w32 scale = nat_leb 32 scale.val
+fixScaleValid w64 _ = true
+
+-- 9a: `FCVTZS` / `FCVTZU` (fixed-point, float -> int)
+-- sf[31] 00_11110[30:24] ftype[23:22] 01100[21:17] uns[16] scale[15:10] Rn[9:5] Rd[4:0]
+abbrev FloatToIntFixRaw : Type 0
+FloatToIntFixRaw = Width × (FpType × (Bool × (Bits 6 × (VReg × RegOrZr))))
+
+unfoldable pub floatToIntFixLayout : BitCodec 32 FloatToIntFixRaw
+floatToIntFixLayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7)) (
+      pair fpTypeCodec (
+        ignoreL (constCodec 5 (12 # 5))
+          (pair boolCodec (pair (bitsCodec 6) (pair vregCodec regZrCodec))))))
+
+unfoldable pub floatToIntFixIsValid : ScalarFp → Bool
+floatToIntFixIsValid (floatToIntFix sf _ _ scale _ _) = fixScaleValid sf scale
+floatToIntFixIsValid _ = false
+
+unfoldable pub floatToIntFixToUnchecked : FloatToIntFixRaw → Option ScalarFp
+floatToIntFixToUnchecked (sf, (ty, (uns, (scale, (rn, rd))))) =
+    some (floatToIntFix sf ty uns scale rn rd)
+
+unfoldable pub floatToIntFixFromUnchecked : ScalarFp → Option FloatToIntFixRaw
+floatToIntFixFromUnchecked (floatToIntFix sf ty uns scale rn rd) =
+    some (sf, (ty, (uns, (scale, (rn, rd)))))
+floatToIntFixFromUnchecked _ = none
+
+unfoldable pub floatToIntFixCodec : BitCodec 32 ScalarFp
+floatToIntFixCodec =
+    guard floatToIntFixIsValid
+      (partialIso floatToIntFixLayout floatToIntFixToUnchecked floatToIntFixFromUnchecked)
+
+pub floatToIntFixLayout_bijective : Bijective floatToIntFixLayout
+unfolding floatToIntFixLayout
+floatToIntFixLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 5 (12 # 5)) (
+          pair_bijective boolCodec_bijective (
+            pair_bijective (bitsCodec_bijective 6)
+              (pair_bijective vregCodec_bijective regZrCodec_bijective))))))
+
+pub floatToIntFixCodec_bijective : Bijective floatToIntFixCodec
+unfolding floatToIntFixCodec floatToIntFixToUnchecked floatToIntFixFromUnchecked
+floatToIntFixCodec_bijective =
+    guard_bijective (partialIso_bijective floatToIntFixLayout_bijective tf)
+  where
+    tf : (r : FloatToIntFixRaw) (i : ScalarFp)
+        → (floatToIntFixToUnchecked r ≡ some i) ↔ (floatToIntFixFromUnchecked i ≡ some r)
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- 9b: `SCVTF` / `UCVTF` (fixed-point, int -> float)
+-- sf[31] 00_11110[30:24] ftype[23:22] 00001[21:17] uns[16] scale[15:10] Rn[9:5] Rd[4:0]
+abbrev IntToFloatFixRaw : Type 0
+IntToFloatFixRaw = Width × (FpType × (Bool × (Bits 6 × (RegOrZr × VReg))))
+
+unfoldable pub intToFloatFixLayout : BitCodec 32 IntToFloatFixRaw
+intToFloatFixLayout = pair widthCodec (
+    ignoreL (constCodec 7 (30 # 7)) (
+      pair fpTypeCodec (
+        ignoreL (constCodec 5 (1 # 5))
+          (pair boolCodec (pair (bitsCodec 6) (pair regZrCodec vregCodec))))))
+
+unfoldable pub intToFloatFixIsValid : ScalarFp → Bool
+intToFloatFixIsValid (intToFloatFix sf _ _ scale _ _) = fixScaleValid sf scale
+intToFloatFixIsValid _ = false
+
+unfoldable pub intToFloatFixToUnchecked : IntToFloatFixRaw → Option ScalarFp
+intToFloatFixToUnchecked (sf, (ty, (uns, (scale, (rn, rd))))) =
+    some (intToFloatFix sf ty uns scale rn rd)
+
+unfoldable pub intToFloatFixFromUnchecked : ScalarFp → Option IntToFloatFixRaw
+intToFloatFixFromUnchecked (intToFloatFix sf ty uns scale rn rd) =
+    some (sf, (ty, (uns, (scale, (rn, rd)))))
+intToFloatFixFromUnchecked _ = none
+
+unfoldable pub intToFloatFixCodec : BitCodec 32 ScalarFp
+intToFloatFixCodec =
+    guard intToFloatFixIsValid
+      (partialIso intToFloatFixLayout intToFloatFixToUnchecked intToFloatFixFromUnchecked)
+
+pub intToFloatFixLayout_bijective : Bijective intToFloatFixLayout
+unfolding intToFloatFixLayout
+intToFloatFixLayout_bijective = pair_bijective widthCodec_bijective (
+    ignoreL_bijective (constCodec_bijective 7 (30 # 7)) (
+      pair_bijective fpTypeCodec_bijective (
+        ignoreL_bijective (constCodec_bijective 5 (1 # 5)) (
+          pair_bijective boolCodec_bijective (
+            pair_bijective (bitsCodec_bijective 6)
+              (pair_bijective regZrCodec_bijective vregCodec_bijective))))))
+
+pub intToFloatFixCodec_bijective : Bijective intToFloatFixCodec
+unfolding intToFloatFixCodec intToFloatFixToUnchecked intToFloatFixFromUnchecked
+intToFloatFixCodec_bijective =
+    guard_bijective (partialIso_bijective intToFloatFixLayout_bijective tf)
+  where
+    tf : (r : IntToFloatFixRaw) (i : ScalarFp)
+        → (intToFloatFixToUnchecked r ≡ some i) ↔ (intToFloatFixFromUnchecked i ≡ some r)
+    tf _ (intToFloatFix _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (floatDp1 _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCvt _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp2 _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatDp3 _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCmp _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatCcmp _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatSel _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatImm _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToInt _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (intToFloat _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovFtoI _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovItoF _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopFtoI _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (fmovTopItoF _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (floatToIntFix _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level Scalar FP decode / encode dispatch (with FEAT_FP and FEAT_FP16 gating)
+-- =============================================================================
+
+-- Raw (feature-ungated) orthogonal 9-class scalar FP decoder.
+unfoldable pub decodeScalarFpRaw : Bits 32 → Option ScalarFp
+decodeScalarFpRaw w =
+    let b24 = (bitsAt 24 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b20_16 = (bitsAt 16 5 w).val in
+    let b14_13 = (bitsAt 13 2 w).val in
+    let b12 = (bitsAt 12 1 w).val in
+    let b11_10 = (bitsAt 10 2 w).val in
+    cond (nat_eqb b24 1) (floatDp3Codec.dec w) (
+      cond (nat_eqb b21 0)
+        (cond (nat_eqb b20_17 1) (intToFloatFixCodec.dec w) (floatToIntFixCodec.dec w))
+        (cond (nat_eqb b11_10 1) (floatCcmpCodec.dec w) (
+          cond (nat_eqb b11_10 2) (floatDp2Codec.dec w) (
+            cond (nat_eqb b11_10 3) (floatSelCodec.dec w) (
+              cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                cond (nat_eqb b14_13 0)
+                  (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                    cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                      cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                        cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                          cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                            (floatToIntCodec.dec w))))))
+                  (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                    cond (nat_eqb b14_13 2)
+                      (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w) (floatDp1Codec.dec w))
+                      none))))))))
+
+unfoldable pub encodeScalarFpRaw : ScalarFp → Option (Bits 32)
+encodeScalarFpRaw (floatDp1 ty op rn rd) = floatDp1Codec.enc (floatDp1 ty op rn rd)
+encodeScalarFpRaw (floatCvt src dst rn rd) = floatCvtCodec.enc (floatCvt src dst rn rd)
+encodeScalarFpRaw (floatDp2 ty op rm rn rd) = floatDp2Codec.enc (floatDp2 ty op rm rn rd)
+encodeScalarFpRaw (floatDp3 ty op rm ra rn rd) = floatDp3Codec.enc (floatDp3 ty op rm ra rn rd)
+encodeScalarFpRaw (floatCmp ty sig cmpZ rm rn) = floatCmpCodec.enc (floatCmp ty sig cmpZ rm rn)
+encodeScalarFpRaw (floatCcmp ty sig rm cc rn nzcv) =
+    floatCcmpCodec.enc (floatCcmp ty sig rm cc rn nzcv)
+encodeScalarFpRaw (floatSel ty rm cc rn rd) = floatSelCodec.enc (floatSel ty rm cc rn rd)
+encodeScalarFpRaw (floatImm ty imm8 rd) = floatImmCodec.enc (floatImm ty imm8 rd)
+encodeScalarFpRaw (floatToInt sf ty rm uns rn rd) =
+    floatToIntCodec.enc (floatToInt sf ty rm uns rn rd)
+encodeScalarFpRaw (intToFloat sf ty uns rn rd) = intToFloatCodec.enc (intToFloat sf ty uns rn rd)
+encodeScalarFpRaw (fmovFtoI sf ty rn rd) = fmovFtoICodec.enc (fmovFtoI sf ty rn rd)
+encodeScalarFpRaw (fmovItoF sf ty rn rd) = fmovItoFCodec.enc (fmovItoF sf ty rn rd)
+encodeScalarFpRaw (fmovTopFtoI rn rd) = fmovTopFtoICodec.enc (fmovTopFtoI rn rd)
+encodeScalarFpRaw (fmovTopItoF rn rd) = fmovTopItoFCodec.enc (fmovTopItoF rn rd)
+encodeScalarFpRaw (floatToIntFix sf ty uns scale rn rd) =
+    floatToIntFixCodec.enc (floatToIntFix sf ty uns scale rn rd)
+encodeScalarFpRaw (intToFloatFix sf ty uns scale rn rd) =
+    intToFloatFixCodec.enc (intToFloatFix sf ty uns scale rn rd)
+
+-- Feature-gated scalar FP decoder and encoder.
+unfoldable pub decodeScalarFp : DecodeConfig → Bits 32 → Option ScalarFp
+decodeScalarFp cfg w = elim (decodeScalarFpRaw w) [
+  | none ↦ none
+  | some s ↦ cond (scalarFpEnabled cfg s) (some s) none
+]
+
+unfoldable pub encodeScalarFp : DecodeConfig → ScalarFp → Option (Bits 32)
+encodeScalarFp cfg s = cond (scalarFpEnabled cfg s) (encodeScalarFpRaw s) none
+
+-- =============================================================================
+-- Tag extraction helpers and group-level bijection + monotonicity theorems
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {cLo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) cLo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {cLo = cLo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) cLo).dec w
+        → (splitHi m n w ≡ tag) × (cLo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) cLo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let d = pair_dec_some {hi = constCodec m tag} {lo = cLo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ b'. cond b' (some tt) none ≡ some p.0 → eqb s tag ≡ b' → s ≡ tag}
+            (eqb s tag) (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) d.0 refl in
+        let hb : p.1 ≡ b = cc h' in (htag, rw (← hb) d.1))
+      h refl
+
+-- Extract `(op0=15, b30=0, b24=0)` from `splitHi 8 24 w ≡ 30 # 8`.
+tagHi8_30 : {w : Bits 32}
+    → splitHi 8 24 w ≡ 30 # 8
+    → ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+tagHi8_30 {w = w} h =
+    let hv : shift_right w.val 24 ≡ 30 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h30 : shift_right w.val 30 ≡ w.val / 1073741824 = shift_right-div w.val 30 in
+    (rw h25 (grind (hv, h24)), rw h30 (grind (hv, h24)), rw hv refl)
+
+-- Extract `(op0=15, b30=0, b24=1)` from `splitHi 8 24 w ≡ 31 # 8`.
+tagHi8_31 : {w : Bits 32}
+    → splitHi 8 24 w ≡ 31 # 8
+    → ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+tagHi8_31 {w = w} h =
+    let hv : shift_right w.val 24 ≡ 31 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h30 : shift_right w.val 30 ≡ w.val / 1073741824 = shift_right-div w.val 30 in
+    (rw h25 (grind (hv, h24)), rw h30 (grind (hv, h24)), rw hv refl)
+
+-- Extract `(op0=15, b30=0, b24=0)` from `ofNat 7 (shift_right w.val 24) ≡ 30 # 7`.
+tag24_7_30 : {w : Bits 32}
+    → ofNat 7 (shift_right w.val 24) ≡ 30 # 7
+    → ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 0)
+unfolding bitsAt ofNat toNat ◌#◌
+tag24_7_30 {w = w} h =
+    let hv : shift_right w.val 24 % 128 ≡ 30 = ap toNat h in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h30 : shift_right w.val 30 ≡ w.val / 1073741824 = shift_right-div w.val 30 in
+    (rw h25 (grind (hv, h24)), rw h30 (grind (hv, h24)), rw h24 (grind (hv, h24)))
+
+-- Project `splitHi 1 21 (splitLo 2 22 (splitLo 8 24 w)) ≡ 1 # 1` -> `(bitsAt 21 1 w).val ≡ 1`.
+b21_from_lo22 :
+    {w : Bits 32} → splitHi 1 21 (splitLo 2 22 (splitLo 8 24 w)) ≡ 1 # 1 → (bitsAt 21 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_lo22 {w = w} h =
+    let hv : shift_right (w.val % 16777216 % 4194304) 21 ≡ 1 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304) 21 ≡ w.val % 16777216 % 4194304 / 2097152 =
+      shift_right-div (w.val % 16777216 % 4194304) 21 in
+    let h2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    rw h2 (grind (hv, h1))
+
+-- Project `splitHi 5 17 (splitLo 2 22 (splitLo 8 24 w)) ≡ k # 5` -> `(b21, b20_17)`.
+b21_17_from_lo22 : {w : Bits 32} {k : ℕ}
+    → splitHi 5 17 (splitLo 2 22 (splitLo 8 24 w)) ≡ ofNat 5 k
+    → ((bitsAt 21 1 w).val ≡ (k / 16) % 2) × ((bitsAt 17 4 w).val ≡ k % 16)
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_17_from_lo22 {w = w} {k = k} h =
+    let hv : shift_right (w.val % 16777216 % 4194304) 17 ≡ k % 32 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304) 17 ≡ w.val % 16777216 % 4194304 / 131072 =
+      shift_right-div (w.val % 16777216 % 4194304) 17 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    (rw h21 (grind (hv, h1)), rw h17 (grind (hv, h1)))
+
+-- Project `splitHi 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ 1 # 1` -> `b21 = 1`.
+b21_from_sf_lo22 : {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ 1 # 1
+    → (bitsAt 21 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_sf_lo22 {w = w} h =
+    let hv : shift_right (w.val % 2147483648 % 16777216 % 4194304) 21 ≡ 1 = ap toNat h in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304) 21
+        ≡ w.val % 2147483648 % 16777216 % 4194304 / 2097152 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304) 21 in
+    let h2 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    rw h2 (grind (hv, h1))
+
+-- Project `splitHi 5 17 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ k # 5` -> `(b21, b20_17)`.
+b21_17_from_sf_lo22 : {w : Bits 32} {k : ℕ}
+    → splitHi 5 17 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ ofNat 5 k
+    → ((bitsAt 21 1 w).val ≡ (k / 16) % 2) × ((bitsAt 17 4 w).val ≡ k % 16)
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_17_from_sf_lo22 {w = w} {k = k} h =
+    let hv : shift_right (w.val % 2147483648 % 16777216 % 4194304) 17 ≡ k % 32 = ap toNat h in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304) 17
+        ≡ w.val % 2147483648 % 16777216 % 4194304 / 131072 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304) 17 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    (rw h21 (grind (hv, h1)), rw h17 (grind (hv, h1)))
+
+-- Project `splitHi 12 10 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ k # 12`
+-- to `(b21, b20_17, b20_16, b14_13, b12, b11_10)`.
+b21_10_from_sf_lo22 : {w : Bits 32} {k : ℕ}
+    → splitHi 12 10 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))) ≡ ofNat 12 k
+    → ((bitsAt 21 1 w).val ≡ (k / 2048) % 2)
+      × ((bitsAt 17 4 w).val ≡ (k / 128) % 16)
+      × ((bitsAt 16 5 w).val ≡ (k / 64) % 32)
+      × ((bitsAt 13 2 w).val ≡ (k / 8) % 4)
+      × ((bitsAt 12 1 w).val ≡ (k / 4) % 2)
+      × ((bitsAt 10 2 w).val ≡ k % 4)
+unfolding bitsAt splitHi splitLo ofNat toNat
+b21_10_from_sf_lo22 {w = w} {k = k} h =
+    let hv : shift_right (w.val % 2147483648 % 16777216 % 4194304) 10 ≡ k % 4096 = ap toNat h in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304) 10
+        ≡ w.val % 2147483648 % 16777216 % 4194304 / 1024 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304) 10 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    let h16 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h21 (grind (hv, h1)), rw h17 (grind (hv, h1)), rw h16 (grind (hv, h1)),
+      rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 2 10 (splitLo 4 12 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))))`
+-- -> `(bitsAt 10 2 w).val`.
+b11_10_from_dp2_ccmp_sel : {w : Bits 32} {k : ℕ}
+    → splitHi 2 10 (splitLo 4 12 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))))
+      ≡ ofNat 2 k
+    → (bitsAt 10 2 w).val ≡ k % 4
+unfolding bitsAt splitHi splitLo ofNat toNat
+b11_10_from_dp2_ccmp_sel {w = w} {k = k} h =
+    let hv : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10 ≡ k % 4 =
+      ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10
+        ≡ w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096 / 1024 =
+      shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    rw h10 (grind (hv, h1))
+
+-- Project `splitHi 5 10 (splitLo 6 15 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 16 # 5`
+-- -> `(b14_13=2, b12=0, b11_10=0)`.
+b14_10_from_dp1 : {w : Bits 32}
+    → splitHi 5 10 (splitLo 6 15 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 16 # 5
+    → ((bitsAt 13 2 w).val ≡ 2) × ((bitsAt 12 1 w).val ≡ 0) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b14_10_from_dp1 {w = w} h =
+    let hv : shift_right (w.val % 16777216 % 4194304 % 2097152 % 32768) 10 ≡ 16 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 32768) 10
+        ≡ w.val % 16777216 % 4194304 % 2097152 % 32768 / 1024 =
+      shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 32768) 10 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 5 10 (splitLo 2 15 (splitLo 5 17 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 16 # 5`
+-- -> `(b14_13=2, b12=0, b11_10=0)`.
+b14_10_from_cvt : {w : Bits 32}
+    → splitHi 5 10 (splitLo 2 15 (splitLo 5 17 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 16 # 5
+    → ((bitsAt 13 2 w).val ≡ 2) × ((bitsAt 12 1 w).val ≡ 0) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b14_10_from_cvt {w = w} h =
+    let hv : shift_right (w.val % 16777216 % 4194304 % 131072 % 32768) 10 ≡ 16 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 131072 % 32768) 10
+        ≡ w.val % 16777216 % 4194304 % 131072 % 32768 / 1024 =
+      shift_right-div (w.val % 16777216 % 4194304 % 131072 % 32768) 10 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 6 10 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 8 # 6`
+-- -> `(b14_13=1, b12=0, b11_10=0)`.
+b15_10_from_cmp : {w : Bits 32}
+    → splitHi 6 10 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 8 # 6
+    → ((bitsAt 13 2 w).val ≡ 1) × ((bitsAt 12 1 w).val ≡ 0) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_10_from_cmp {w = w} h =
+    let hv : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536) 10 ≡ 8 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 65536) 10
+        ≡ w.val % 16777216 % 4194304 % 2097152 % 65536 / 1024 =
+      shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 65536) 10 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 8 5 (splitLo 8 13 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 128 # 8`
+-- -> `(b12=1, b11_10=0)`.
+b12_5_from_imm : {w : Bits 32}
+    → splitHi 8 5 (splitLo 8 13 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ 128 # 8
+    → ((bitsAt 12 1 w).val ≡ 1) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b12_5_from_imm {w = w} h =
+    let hv : shift_right (w.val % 16777216 % 4194304 % 2097152 % 8192) 5 ≡ 128 = ap toNat h in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 2097152 % 8192) 5
+        ≡ w.val % 16777216 % 4194304 % 2097152 % 8192 / 32 =
+      shift_right-div (w.val % 16777216 % 4194304 % 2097152 % 8192) 5 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 6 10 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))))) ≡ 0 # 6`
+-- -> `(b14_13=0, b12=0, b11_10=0)`.
+b15_10_from_f2i : {w : Bits 32}
+    → splitHi 6 10 (splitLo 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w)))))
+      ≡ 0 # 6
+    → ((bitsAt 13 2 w).val ≡ 0) × ((bitsAt 12 1 w).val ≡ 0) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_10_from_f2i {w = w} h =
+    let hv : shift_right (w.val % 2147483648 % 16777216 % 4194304 % 2097152 % 65536) 10 ≡ 0 =
+      ap toNat h in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304 % 2097152 % 65536) 10
+        ≡ w.val % 2147483648 % 16777216 % 4194304 % 2097152 % 65536 / 1024 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304 % 2097152 % 65536) 10 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 6 10 (splitLo 1 16 (splitLo 5 17 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w))))) ≡ 0 # 6`
+-- -> `(b14_13=0, b12=0, b11_10=0)`.
+b15_10_from_i2f : {w : Bits 32}
+    → splitHi 6 10 (splitLo 1 16 (splitLo 5 17 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w)))))
+      ≡ 0 # 6
+    → ((bitsAt 13 2 w).val ≡ 0) × ((bitsAt 12 1 w).val ≡ 0) × ((bitsAt 10 2 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_10_from_i2f {w = w} h =
+    let hv : shift_right (w.val % 2147483648 % 16777216 % 4194304 % 131072 % 65536) 10 ≡ 0 =
+      ap toNat h in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304 % 131072 % 65536) 10
+        ≡ w.val % 2147483648 % 16777216 % 4194304 % 131072 % 65536 / 1024 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304 % 131072 % 65536) 10 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    (rw h13 (grind (hv, h1)), rw h12 (grind (hv, h1)), rw h10 (grind (hv, h1)))
+
+-- Project `splitHi 22 10 w ≡ k # 22` -> `(op0, b30, b24, b21, b20_17, b20_16, b14_13, b12, b11_10)`.
+tagHi22 : {w : Bits 32} {k : ℕ}
+    → splitHi 22 10 w ≡ ofNat 22 k
+    → ((bitsAt 25 4 w).val ≡ (k / 32768) % 16)
+      × ((bitsAt 30 1 w).val ≡ (k / 1048576) % 2)
+      × ((bitsAt 24 1 w).val ≡ (k / 16384) % 2)
+      × ((bitsAt 21 1 w).val ≡ (k / 2048) % 2)
+      × ((bitsAt 17 4 w).val ≡ (k / 128) % 16)
+      × ((bitsAt 16 5 w).val ≡ (k / 64) % 32)
+      × ((bitsAt 13 2 w).val ≡ (k / 8) % 4)
+      × ((bitsAt 12 1 w).val ≡ (k / 4) % 2)
+      × ((bitsAt 10 2 w).val ≡ k % 4)
+unfolding bitsAt splitHi ofNat toNat
+tagHi22 {w = w} {k = k} h =
+    let hv : shift_right w.val 10 ≡ k % 4194304 = ap toNat h in
+    let h10 : shift_right w.val 10 ≡ w.val / 1024 = shift_right-div w.val 10 in
+    let h12 : shift_right w.val 12 ≡ w.val / 4096 = shift_right-div w.val 12 in
+    let h13 : shift_right w.val 13 ≡ w.val / 8192 = shift_right-div w.val 13 in
+    let h16 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    let h21 : shift_right w.val 21 ≡ w.val / 2097152 = shift_right-div w.val 21 in
+    let h24 : shift_right w.val 24 ≡ w.val / 16777216 = shift_right-div w.val 24 in
+    let h25 : shift_right w.val 25 ≡ w.val / 33554432 = shift_right-div w.val 25 in
+    let h30 : shift_right w.val 30 ≡ w.val / 1073741824 = shift_right-div w.val 30 in
+    (rw h25 (grind (hv, h10)), rw h30 (grind (hv, h10)), rw h24 (grind (hv, h10)),
+      rw h21 (grind (hv, h10)), rw h17 (grind (hv, h10)), rw h16 (grind (hv, h10)),
+      rw h13 (grind (hv, h10)), rw h12 (grind (hv, h10)), rw h10 (grind (hv, h10)))
+
+-- Disjointness: `fp1SrcOpCodec.dec x ≡ some op` implies `nat_eqb (x.val / 4) 1 ≡ false`,
+-- so `b20_17 != 1` for `floatDp1`.
+fp1SrcOp_ne_cvt : {w : Bits 32} {op : Fp1SrcOp}
+    → fp1SrcOpCodec.dec (splitHi 6 15 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w)))) ≡ some op
+    → nat_eqb (bitsAt 17 4 w).val 1 ≡ false
+unfolding fp1SrcOpCodec partialIso bitsCodec fp1SrcOpTo bitsAt splitHi splitLo ofNat toNat
+fp1SrcOp_ne_cvt {w = w} h =
+    let x = splitHi 6 15 (splitLo 1 21 (splitLo 2 22 (splitLo 8 24 w))) in
+    let hx : x.val < 64 = toNat_lt x in
+    let h1 : shift_right (w.val % 16777216 % 4194304 % 2097152) 15
+        ≡ w.val % 16777216 % 4194304 % 2097152 / 32768 =
+      shift_right-div (w.val % 16777216 % 4194304 % 2097152) 15 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    rw h17 (grind (h, hx, h1))
+
+-- Disjointness: `fpToIntOpCodec.dec x ≡ some p` implies `b20_17 != 1` and `b20_16 ∉ {6,7,14,15}`.
+fpToIntOp_disjoint : {w : Bits 32} {p : FpToIntRm × Bool}
+    → fpToIntOpCodec.dec
+        (splitHi 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w)))))
+      ≡ some p
+    → (nat_eqb (bitsAt 17 4 w).val 1 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 6 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 7 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 14 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 15 ≡ false)
+unfolding fpToIntOpCodec partialIso bitsCodec fpToIntOpTo bitsAt splitHi splitLo ofNat toNat
+fpToIntOp_disjoint {w = w} h =
+    let x = splitHi 5 16 (splitLo 1 21 (splitLo 2 22 (splitLo 7 24 (splitLo 1 31 w)))) in
+    let hx : x.val < 32 = toNat_lt x in
+    let h1 : shift_right (w.val % 2147483648 % 16777216 % 4194304 % 2097152) 16
+        ≡ w.val % 2147483648 % 16777216 % 4194304 % 2097152 / 65536 =
+      shift_right-div (w.val % 2147483648 % 16777216 % 4194304 % 2097152) 16 in
+    let h17 : shift_right w.val 17 ≡ w.val / 131072 = shift_right-div w.val 17 in
+    let h16 : shift_right w.val 16 ≡ w.val / 65536 = shift_right-div w.val 16 in
+    (rw h17 (grind (h, hx, h1)), rw h16 (grind (h, hx, h1)), rw h16 (grind (h, hx, h1)),
+      rw h16 (grind (h, hx, h1)), rw h16 (grind (h, hx, h1)))
+
+-- Per-class tag lemmas linking `c.dec w ≡ some s` to the dispatch fields of `decodeScalarFpRaw`.
+floatDp1_tag : {w : Bits 32} {s : ScalarFp}
+    → floatDp1Codec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 2)
+      × (nat_eqb (bitsAt 17 4 w).val 1 ≡ false)
+unfolding floatDp1Codec floatDp1Layout
+floatDp1_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatDp1Layout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let tLo = b14_10_from_dp1 d4.0 in
+    let hne = fp1SrcOp_ne_cvt d3.0 in (tHi.0, tHi.1, tHi.2, hb21, tLo.2, tLo.1, tLo.0, hne)
+
+floatCvt_tag : {w : Bits 32} {s : ScalarFp}
+    → floatCvtCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 2)
+      × ((bitsAt 17 4 w).val ≡ 1)
+unfolding floatCvtCodec floatCvtLayout ◌#◌
+floatCvt_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatCvtLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let t21 = b21_17_from_lo22 {k = 17} d2.0 in
+    let tLo = b14_10_from_cvt d4.0 in (tHi.0, tHi.1, tHi.2, t21.0, tLo.2, tLo.1, tLo.0, t21.1)
+
+floatDp2_tag : {w : Bits 32} {s : ScalarFp}
+    → floatDp2Codec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 2)
+unfolding floatDp2Codec floatDp2Layout ◌#◌
+floatDp2_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatDp2Layout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let hb10 = b11_10_from_dp2_ccmp_sel {k = 2} d5.0 in (tHi.0, tHi.1, tHi.2, hb21, hb10)
+
+floatDp3_tag : {w : Bits 32} {s : ScalarFp}
+    → floatDp3Codec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding floatDp3Codec floatDp3Layout
+floatDp3_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatDp3Layout} h in
+    let d0 = ignoreL_const_dec raw.1 in tagHi8_31 d0.0
+
+floatCmp_tag : {w : Bits 32} {s : ScalarFp}
+    → floatCmpCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 1)
+unfolding floatCmpCodec floatCmpLayout
+floatCmp_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatCmpLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let tLo = b15_10_from_cmp d4.0 in (tHi.0, tHi.1, tHi.2, hb21, tLo.2, tLo.1, tLo.0)
+
+floatCcmp_tag : {w : Bits 32} {s : ScalarFp}
+    → floatCcmpCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 1)
+unfolding floatCcmpCodec floatCcmpLayout ◌#◌
+floatCcmp_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatCcmpLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let hb10 = b11_10_from_dp2_ccmp_sel {k = 1} d5.0 in (tHi.0, tHi.1, tHi.2, hb21, hb10)
+
+floatSel_tag : {w : Bits 32} {s : ScalarFp}
+    → floatSelCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 3)
+unfolding floatSelCodec floatSelLayout ◌#◌
+floatSel_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatSelLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let hb10 = b11_10_from_dp2_ccmp_sel {k = 3} d5.0 in (tHi.0, tHi.1, tHi.2, hb21, hb10)
+
+floatImm_tag : {w : Bits 32} {s : ScalarFp}
+    → floatImmCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 1)
+unfolding floatImmCodec floatImmLayout
+floatImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatImmLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let tHi = tagHi8_30 d0.0 in
+    let hb21 = b21_from_lo22 d2.0 in
+    let tLo = b12_5_from_imm d4.0 in (tHi.0, tHi.1, tHi.2, hb21, tLo.1, tLo.0)
+
+floatToInt_tag : {w : Bits 32} {s : ScalarFp}
+    → floatToIntCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × (nat_eqb (bitsAt 17 4 w).val 1 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 6 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 7 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 14 ≡ false)
+      × (nat_eqb (bitsAt 16 5 w).val 15 ≡ false)
+unfolding floatToIntCodec floatToIntLayout
+floatToInt_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatToIntLayout} h in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let hb21 = b21_from_sf_lo22 d3.0 in
+    let tLo = b15_10_from_f2i d5.0 in
+    let hd = fpToIntOp_disjoint d4.0 in
+    (tHi.0, tHi.1, tHi.2, hb21, tLo.2, tLo.1, tLo.0, hd.0, hd.1, hd.2, hd.3, hd.4)
+
+intToFloat_tag : {w : Bits 32} {s : ScalarFp}
+    → intToFloatCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 1)
+unfolding intToFloatCodec intToFloatLayout ◌#◌
+intToFloat_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = intToFloatLayout} h in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = ignoreL_const_dec d4.1 in
+    let t21 = b21_17_from_sf_lo22 {k = 17} d3.0 in
+    let tLo = b15_10_from_i2f d5.0 in (tHi.0, tHi.1, tHi.2, t21.0, tLo.2, tLo.1, tLo.0, t21.1)
+
+fmovFtoI_tag : {w : Bits 32} {s : ScalarFp}
+    → fmovFtoICodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 3)
+      × ((bitsAt 16 5 w).val ≡ 6)
+unfolding fmovFtoICodec fmovFtoILayout ◌#◌
+fmovFtoI_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fmovFtoILayout} (guard_dec_inner h) in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let t = b21_10_from_sf_lo22 {k = 2432} d3.0 in
+    (tHi.0, tHi.1, tHi.2, t.0, t.5, t.4, t.3, t.1, t.2)
+
+fmovItoF_tag : {w : Bits 32} {s : ScalarFp}
+    → fmovItoFCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 3)
+      × ((bitsAt 16 5 w).val ≡ 7)
+unfolding fmovItoFCodec fmovItoFLayout ◌#◌
+fmovItoF_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fmovItoFLayout} (guard_dec_inner h) in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let t = b21_10_from_sf_lo22 {k = 2496} d3.0 in
+    (tHi.0, tHi.1, tHi.2, t.0, t.5, t.4, t.3, t.1, t.2)
+
+fmovTopFtoI_tag : {w : Bits 32} {s : ScalarFp}
+    → fmovTopFtoICodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 7)
+      × ((bitsAt 16 5 w).val ≡ 14)
+unfolding fmovTopFtoICodec fmovTopFtoILayout ◌#◌
+fmovTopFtoI_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fmovTopFtoILayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let t = tagHi22 {k = 2599808} d0.0 in (t.0, t.1, t.2, t.3, t.8, t.7, t.6, t.4, t.5)
+
+fmovTopItoF_tag : {w : Bits 32} {s : ScalarFp}
+    → fmovTopItoFCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+      × ((bitsAt 10 2 w).val ≡ 0)
+      × ((bitsAt 12 1 w).val ≡ 0)
+      × ((bitsAt 13 2 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 7)
+      × ((bitsAt 16 5 w).val ≡ 15)
+unfolding fmovTopItoFCodec fmovTopItoFLayout ◌#◌
+fmovTopItoF_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = fmovTopItoFLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let t = tagHi22 {k = 2599872} d0.0 in (t.0, t.1, t.2, t.3, t.8, t.7, t.6, t.4, t.5)
+
+floatToIntFix_tag : {w : Bits 32} {s : ScalarFp}
+    → floatToIntFixCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 12)
+unfolding floatToIntFixCodec floatToIntFixLayout ◌#◌
+floatToIntFix_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = floatToIntFixLayout} (guard_dec_inner h) in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let t21 = b21_17_from_sf_lo22 {k = 12} d3.0 in (tHi.0, tHi.1, tHi.2, t21.0, t21.1)
+
+intToFloatFix_tag : {w : Bits 32} {s : ScalarFp}
+    → intToFloatFixCodec.dec w ≡ some s
+    → ((bitsAt 25 4 w).val ≡ 15)
+      × ((bitsAt 30 1 w).val ≡ 0)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 17 4 w).val ≡ 1)
+unfolding intToFloatFixCodec intToFloatFixLayout ◌#◌
+intToFloatFix_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = intToFloatFixLayout} (guard_dec_inner h) in
+    let tHi = tag24_7_30 (pair_ignoreL_const_tag {hi = 1} {mid = 7} {lo = 24} raw.1) in
+    let d0 = pair_dec_some raw.1 in
+    let d1 = ignoreL_const_dec d0.1 in
+    let d2 = pair_dec_some d1.1 in
+    let d3 = ignoreL_const_dec d2.1 in
+    let t21 = b21_17_from_sf_lo22 {k = 1} d3.0 in (tHi.0, tHi.1, tHi.2, t21.0, t21.1)
+
+liftDp3 : {w : Bits 32} (x : ScalarFp) → floatDp3Codec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatDp3Codec partialIso floatDp3From encodeScalarFpRaw
+liftDp3 (floatDp3 _ _ _ _ _ _) h = h
+liftDp3 _ h = absurd (cc h)
+
+liftI2fFix :
+    {w : Bits 32} (x : ScalarFp) → intToFloatFixCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding intToFloatFixCodec guard intToFloatFixIsValid encodeScalarFpRaw
+liftI2fFix (intToFloatFix _ _ _ _ _ _) h = h
+liftI2fFix _ h = absurd (cc h)
+
+liftF2iFix :
+    {w : Bits 32} (x : ScalarFp) → floatToIntFixCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatToIntFixCodec guard floatToIntFixIsValid encodeScalarFpRaw
+liftF2iFix (floatToIntFix _ _ _ _ _ _) h = h
+liftF2iFix _ h = absurd (cc h)
+
+liftCcmp :
+    {w : Bits 32} (x : ScalarFp) → floatCcmpCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatCcmpCodec partialIso floatCcmpFrom encodeScalarFpRaw
+liftCcmp (floatCcmp _ _ _ _ _ _) h = h
+liftCcmp _ h = absurd (cc h)
+
+liftDp2 : {w : Bits 32} (x : ScalarFp) → floatDp2Codec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatDp2Codec partialIso floatDp2From encodeScalarFpRaw
+liftDp2 (floatDp2 _ _ _ _ _) h = h
+liftDp2 _ h = absurd (cc h)
+
+liftSel : {w : Bits 32} (x : ScalarFp) → floatSelCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatSelCodec partialIso floatSelFrom encodeScalarFpRaw
+liftSel (floatSel _ _ _ _ _) h = h
+liftSel _ h = absurd (cc h)
+
+liftImm : {w : Bits 32} (x : ScalarFp) → floatImmCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatImmCodec partialIso floatImmFrom encodeScalarFpRaw
+liftImm (floatImm _ _ _) h = h
+liftImm _ h = absurd (cc h)
+
+liftI2f :
+    {w : Bits 32} (x : ScalarFp) → intToFloatCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding intToFloatCodec partialIso intToFloatFrom encodeScalarFpRaw
+liftI2f (intToFloat _ _ _ _ _) h = h
+liftI2f _ h = absurd (cc h)
+
+liftFmovFtoI :
+    {w : Bits 32} (x : ScalarFp) → fmovFtoICodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding fmovFtoICodec guard fmovFtoIIsValid encodeScalarFpRaw
+liftFmovFtoI (fmovFtoI _ _ _ _) h = h
+liftFmovFtoI _ h = absurd (cc h)
+
+liftFmovItoF :
+    {w : Bits 32} (x : ScalarFp) → fmovItoFCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding fmovItoFCodec guard fmovItoFIsValid encodeScalarFpRaw
+liftFmovItoF (fmovItoF _ _ _ _) h = h
+liftFmovItoF _ h = absurd (cc h)
+
+liftTopFtoI :
+    {w : Bits 32} (x : ScalarFp) → fmovTopFtoICodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding fmovTopFtoICodec partialIso fmovTopFtoIFrom encodeScalarFpRaw
+liftTopFtoI (fmovTopFtoI _ _) h = h
+liftTopFtoI _ h = absurd (cc h)
+
+liftTopItoF :
+    {w : Bits 32} (x : ScalarFp) → fmovTopItoFCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding fmovTopItoFCodec partialIso fmovTopItoFFrom encodeScalarFpRaw
+liftTopItoF (fmovTopItoF _ _) h = h
+liftTopItoF _ h = absurd (cc h)
+
+liftF2i :
+    {w : Bits 32} (x : ScalarFp) → floatToIntCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatToIntCodec partialIso floatToIntFrom encodeScalarFpRaw
+liftF2i (floatToInt _ _ _ _ _ _) h = h
+liftF2i _ h = absurd (cc h)
+
+liftCmp : {w : Bits 32} (x : ScalarFp) → floatCmpCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatCmpCodec partialIso floatCmpFrom encodeScalarFpRaw
+liftCmp (floatCmp _ _ _ _ _) h = h
+liftCmp _ h = absurd (cc h)
+
+liftCvt : {w : Bits 32} (x : ScalarFp) → floatCvtCodec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatCvtCodec guard floatCvtIsValid encodeScalarFpRaw
+liftCvt (floatCvt _ _ _ _) h = h
+liftCvt _ h = absurd (cc h)
+
+liftDp1 : {w : Bits 32} (x : ScalarFp) → floatDp1Codec.enc x ≡ some w → encodeScalarFpRaw x ≡ some w
+unfolding floatDp1Codec partialIso floatDp1From encodeScalarFpRaw
+liftDp1 (floatDp1 _ _ _ _) h = h
+liftDp1 _ h = absurd (cc h)
+
+-- Raw forward bijection: `decodeScalarFpRaw w ≡ some s → encodeScalarFpRaw s ≡ some w`.
+pub decodeScalarFpRaw_encodes :
+    (w : Bits 32) (s : ScalarFp) → decodeScalarFpRaw w ≡ some s → encodeScalarFpRaw s ≡ some w
+unfolding decodeScalarFpRaw
+decodeScalarFpRaw_encodes w s h0 =
+    let b24 = (bitsAt 24 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let b20_17 = (bitsAt 17 4 w).val in
+    let b20_16 = (bitsAt 16 5 w).val in
+    let b14_13 = (bitsAt 13 2 w).val in
+    let b12 = (bitsAt 12 1 w).val in
+    let b11_10 = (bitsAt 10 2 w).val in
+    let finish : (c : BitCodec 32 ScalarFp)
+        → Bijective c
+        → c.dec w ≡ some s
+        → ((x : ScalarFp) → c.enc x ≡ some w → encodeScalarFpRaw x ≡ some w)
+        → encodeScalarFpRaw s ≡ some w =
+      λ c bij hd lift. lift s ((bij w s).0 hd) in
+    by_cases
+      {P = λ c24.
+        cond c24 (floatDp3Codec.dec w) (
+            cond (nat_eqb b21 0)
+              (cond (nat_eqb b20_17 1) (intToFloatFixCodec.dec w) (floatToIntFixCodec.dec w))
+              (cond (nat_eqb b11_10 1) (floatCcmpCodec.dec w) (
+                cond (nat_eqb b11_10 2) (floatDp2Codec.dec w) (
+                  cond (nat_eqb b11_10 3) (floatSelCodec.dec w) (
+                    cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                      cond (nat_eqb b14_13 0)
+                        (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                          cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                            cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                              cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                  (floatToIntCodec.dec w))))))
+                        (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                          cond (nat_eqb b14_13 2)
+                            (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w) (floatDp1Codec.dec w))
+                            none))))))))
+          ≡ some s
+        → encodeScalarFpRaw s ≡ some w}
+      (nat_eqb b24 1) (λ _ hd. finish floatDp3Codec floatDp3Codec_bijective hd liftDp3)
+      (λ _ h1.
+        by_cases
+          {P = λ c21.
+            cond c21 (cond (nat_eqb b20_17 1) (intToFloatFixCodec.dec w) (floatToIntFixCodec.dec w))
+                (cond (nat_eqb b11_10 1) (floatCcmpCodec.dec w) (
+                  cond (nat_eqb b11_10 2) (floatDp2Codec.dec w) (
+                    cond (nat_eqb b11_10 3) (floatSelCodec.dec w) (
+                      cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                        cond (nat_eqb b14_13 0)
+                          (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                            cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                              cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                  cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                    (floatToIntCodec.dec w))))))
+                          (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                            cond (nat_eqb b14_13 2)
+                              (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w) (floatDp1Codec.dec w))
+                              none)))))))
+              ≡ some s
+            → encodeScalarFpRaw s ≡ some w}
+          (nat_eqb b21 0)
+          (λ _ hfix.
+            by_cases
+              {P = λ c.
+                cond c (intToFloatFixCodec.dec w) (floatToIntFixCodec.dec w) ≡ some s
+                → encodeScalarFpRaw s ≡ some w}
+              (nat_eqb b20_17 1)
+              (λ _ hd. finish intToFloatFixCodec intToFloatFixCodec_bijective hd liftI2fFix)
+              (λ _ hd. finish floatToIntFixCodec floatToIntFixCodec_bijective hd liftF2iFix) hfix)
+          (λ _ h2.
+            by_cases
+              {P = λ c1.
+                cond c1 (floatCcmpCodec.dec w) (
+                    cond (nat_eqb b11_10 2) (floatDp2Codec.dec w) (
+                      cond (nat_eqb b11_10 3) (floatSelCodec.dec w) (
+                        cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                          cond (nat_eqb b14_13 0)
+                            (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                              cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                  cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                    cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                      (floatToIntCodec.dec w))))))
+                            (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                              cond (nat_eqb b14_13 2)
+                                (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                  (floatDp1Codec.dec w))
+                                none))))))
+                  ≡ some s
+                → encodeScalarFpRaw s ≡ some w}
+              (nat_eqb b11_10 1)
+              (λ _ hd. finish floatCcmpCodec floatCcmpCodec_bijective hd liftCcmp)
+              (λ _ h3.
+                by_cases
+                  {P = λ c2.
+                    cond c2 (floatDp2Codec.dec w) (
+                        cond (nat_eqb b11_10 3) (floatSelCodec.dec w) (
+                          cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                            cond (nat_eqb b14_13 0)
+                              (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                                cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                  cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                    cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                      cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                        (floatToIntCodec.dec w))))))
+                              (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                                cond (nat_eqb b14_13 2)
+                                  (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                    (floatDp1Codec.dec w))
+                                  none)))))
+                      ≡ some s
+                    → encodeScalarFpRaw s ≡ some w}
+                  (nat_eqb b11_10 2)
+                  (λ _ hd. finish floatDp2Codec floatDp2Codec_bijective hd liftDp2)
+                  (λ _ h4.
+                    by_cases
+                      {P = λ c3.
+                        cond c3 (floatSelCodec.dec w) (
+                            cond (nat_eqb b12 1) (floatImmCodec.dec w) (
+                              cond (nat_eqb b14_13 0)
+                                (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                                  cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                    cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                      cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                        cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                          (floatToIntCodec.dec w))))))
+                                (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                                  cond (nat_eqb b14_13 2)
+                                    (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                      (floatDp1Codec.dec w))
+                                    none))))
+                          ≡ some s
+                        → encodeScalarFpRaw s ≡ some w}
+                      (nat_eqb b11_10 3)
+                      (λ _ hd. finish floatSelCodec floatSelCodec_bijective hd liftSel)
+                      (λ _ h5.
+                        by_cases
+                          {P = λ c12.
+                            cond c12 (floatImmCodec.dec w) (
+                                cond (nat_eqb b14_13 0)
+                                  (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                                    cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                      cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                        cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                          cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                            (floatToIntCodec.dec w))))))
+                                  (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                                    cond (nat_eqb b14_13 2)
+                                      (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                        (floatDp1Codec.dec w))
+                                      none)))
+                              ≡ some s
+                            → encodeScalarFpRaw s ≡ some w}
+                          (nat_eqb b12 1)
+                          (λ _ hd. finish floatImmCodec floatImmCodec_bijective hd liftImm)
+                          (λ _ h6.
+                            by_cases
+                              {P = λ c0.
+                                cond c0
+                                    (cond (nat_eqb b20_17 1) (intToFloatCodec.dec w) (
+                                      cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                        cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                          cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                            cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                              (floatToIntCodec.dec w))))))
+                                    (cond (nat_eqb b14_13 1) (floatCmpCodec.dec w) (
+                                      cond (nat_eqb b14_13 2)
+                                        (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                          (floatDp1Codec.dec w))
+                                        none))
+                                  ≡ some s
+                                → encodeScalarFpRaw s ≡ some w}
+                              (nat_eqb b14_13 0)
+                              (λ _ hf2i.
+                                by_cases
+                                  {P = λ c.
+                                    cond c (intToFloatCodec.dec w) (
+                                        cond (nat_eqb b20_16 6) (fmovFtoICodec.dec w) (
+                                          cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                            cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                              cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                                (floatToIntCodec.dec w)))))
+                                      ≡ some s
+                                    → encodeScalarFpRaw s ≡ some w}
+                                  (nat_eqb b20_17 1)
+                                  (λ _ hd.
+                                    finish intToFloatCodec intToFloatCodec_bijective hd liftI2f)
+                                  (λ _ hm1.
+                                    by_cases
+                                      {P = λ c.
+                                        cond c (fmovFtoICodec.dec w) (
+                                            cond (nat_eqb b20_16 7) (fmovItoFCodec.dec w) (
+                                              cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                                cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                                  (floatToIntCodec.dec w))))
+                                          ≡ some s
+                                        → encodeScalarFpRaw s ≡ some w}
+                                      (nat_eqb b20_16 6)
+                                      (λ _ hd.
+                                        finish fmovFtoICodec fmovFtoICodec_bijective hd
+                                          liftFmovFtoI)
+                                      (λ _ hm2.
+                                        by_cases
+                                          {P = λ c.
+                                            cond c (fmovItoFCodec.dec w) (
+                                                cond (nat_eqb b20_16 14) (fmovTopFtoICodec.dec w) (
+                                                  cond (nat_eqb b20_16 15) (fmovTopItoFCodec.dec w)
+                                                    (floatToIntCodec.dec w)))
+                                              ≡ some s
+                                            → encodeScalarFpRaw s ≡ some w}
+                                          (nat_eqb b20_16 7)
+                                          (λ _ hd.
+                                            finish fmovItoFCodec fmovItoFCodec_bijective hd
+                                              liftFmovItoF)
+                                          (λ _ hm3.
+                                            by_cases
+                                              {P = λ c.
+                                                cond c (fmovTopFtoICodec.dec w) (
+                                                    cond (nat_eqb b20_16 15)
+                                                      (fmovTopItoFCodec.dec w)
+                                                      (floatToIntCodec.dec w))
+                                                  ≡ some s
+                                                → encodeScalarFpRaw s ≡ some w}
+                                              (nat_eqb b20_16 14)
+                                              (λ _ hd.
+                                                finish fmovTopFtoICodec fmovTopFtoICodec_bijective
+                                                  hd liftTopFtoI)
+                                              (λ _ hm4.
+                                                by_cases
+                                                  {P = λ c.
+                                                    cond c (fmovTopItoFCodec.dec w)
+                                                        (floatToIntCodec.dec w)
+                                                      ≡ some s
+                                                    → encodeScalarFpRaw s ≡ some w}
+                                                  (nat_eqb b20_16 15)
+                                                  (λ _ hd.
+                                                    finish fmovTopItoFCodec
+                                                      fmovTopItoFCodec_bijective hd liftTopItoF)
+                                                  (λ _ hd.
+                                                    finish floatToIntCodec floatToIntCodec_bijective
+                                                      hd liftF2i)
+                                                  hm4)
+                                              hm3)
+                                          hm2)
+                                      hm1)
+                                  hf2i)
+                              (λ _ h7.
+                                by_cases
+                                  {P = λ c1'.
+                                    cond c1' (floatCmpCodec.dec w) (
+                                        cond (nat_eqb b14_13 2)
+                                          (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                            (floatDp1Codec.dec w))
+                                          none)
+                                      ≡ some s
+                                    → encodeScalarFpRaw s ≡ some w}
+                                  (nat_eqb b14_13 1)
+                                  (λ _ hd. finish floatCmpCodec floatCmpCodec_bijective hd liftCmp)
+                                  (λ _ h8.
+                                    by_cases
+                                      {P = λ c2'.
+                                        cond c2'
+                                            (cond (nat_eqb b20_17 1) (floatCvtCodec.dec w)
+                                              (floatDp1Codec.dec w))
+                                            none
+                                          ≡ some s
+                                        → encodeScalarFpRaw s ≡ some w}
+                                      (nat_eqb b14_13 2)
+                                      (λ _ hdp1.
+                                        by_cases
+                                          {P = λ c.
+                                            cond c (floatCvtCodec.dec w) (floatDp1Codec.dec w)
+                                              ≡ some s
+                                            → encodeScalarFpRaw s ≡ some w}
+                                          (nat_eqb b20_17 1)
+                                          (λ _ hd.
+                                            finish floatCvtCodec floatCvtCodec_bijective hd liftCvt)
+                                          (λ _ hd.
+                                            finish floatDp1Codec floatDp1Codec_bijective hd liftDp1)
+                                          hdp1)
+                                      (λ _ hd. absurd (cc hd)) h8)
+                                  h7)
+                              h6)
+                          h5)
+                      h4)
+                  h3)
+              h2)
+          h1)
+      h0
+
+-- Raw backward bijection + top-level dispatch tags `(op0 = 15, b30 = 0)`.
+pub encodeScalarFpRaw_decodes : (s : ScalarFp) (w : Bits 32)
+    → encodeScalarFpRaw s ≡ some w
+    → (decodeScalarFpRaw w ≡ some s) × ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0)
+unfolding decodeScalarFpRaw encodeScalarFpRaw
+encodeScalarFpRaw_decodes (floatDp1 ty op rn rd) w h =
+    let hd = (floatDp1Codec_bijective w (floatDp1 ty op rn rd)).1 h in
+    let t = floatDp1_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatCvt src dst rn rd) w h =
+    let hd = (floatCvtCodec_bijective w (floatCvt src dst rn rd)).1 h in
+    let t = floatCvt_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatDp2 ty op rm rn rd) w h =
+    let hd = (floatDp2Codec_bijective w (floatDp2 ty op rm rn rd)).1 h in
+    let t = floatDp2_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatDp3 ty op rm ra rn rd) w h =
+    let hd = (floatDp3Codec_bijective w (floatDp3 ty op rm ra rn rd)).1 h in
+    let t = floatDp3_tag hd in (rw (t.2, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatCmp ty sig cmpZ rm rn) w h =
+    let hd = (floatCmpCodec_bijective w (floatCmp ty sig cmpZ rm rn)).1 h in
+    let t = floatCmp_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatCcmp ty sig rm ccode rn nzcv) w h =
+    let hd = (floatCcmpCodec_bijective w (floatCcmp ty sig rm ccode rn nzcv)).1 h in
+    let t = floatCcmp_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatSel ty rm ccode rn rd) w h =
+    let hd = (floatSelCodec_bijective w (floatSel ty rm ccode rn rd)).1 h in
+    let t = floatSel_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatImm ty imm8 rd) w h =
+    let hd = (floatImmCodec_bijective w (floatImm ty imm8 rd)).1 h in
+    let t = floatImm_tag hd in (rw (t.2, t.3, t.4, t.5, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatToInt sf ty rm uns rn rd) w h =
+    let hd = (floatToIntCodec_bijective w (floatToInt sf ty rm uns rn rd)).1 h in
+    let t = floatToInt_tag hd in
+    (rw (t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10, t.11, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (intToFloat sf ty uns rn rd) w h =
+    let hd = (intToFloatCodec_bijective w (intToFloat sf ty uns rn rd)).1 h in
+    let t = intToFloat_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (fmovFtoI sf ty rn rd) w h =
+    let hd = (fmovFtoICodec_bijective w (fmovFtoI sf ty rn rd)).1 h in
+    let t = fmovFtoI_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, t.8, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (fmovItoF sf ty rn rd) w h =
+    let hd = (fmovItoFCodec_bijective w (fmovItoF sf ty rn rd)).1 h in
+    let t = fmovItoF_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, t.8, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (fmovTopFtoI rn rd) w h =
+    let hd = (fmovTopFtoICodec_bijective w (fmovTopFtoI rn rd)).1 h in
+    let t = fmovTopFtoI_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, t.8, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (fmovTopItoF rn rd) w h =
+    let hd = (fmovTopItoFCodec_bijective w (fmovTopItoF rn rd)).1 h in
+    let t = fmovTopItoF_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, t.7, t.8, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (floatToIntFix sf ty uns scale rn rd) w h =
+    let hd = (floatToIntFixCodec_bijective w (floatToIntFix sf ty uns scale rn rd)).1 h in
+    let t = floatToIntFix_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeScalarFpRaw_decodes (intToFloatFix sf ty uns scale rn rd) w h =
+    let hd = (intToFloatFixCodec_bijective w (intToFloatFix sf ty uns scale rn rd)).1 h in
+    let t = intToFloatFix_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+
+-- Feature-gated group-level theorems exported to `AArch64.Proofs.Encode`.
+pub decodeScalarFp_encodes : (cfg : DecodeConfig) (w : Bits 32) (s : ScalarFp)
+    → decodeScalarFp cfg w ≡ some s
+    → encodeScalarFp cfg s ≡ some w
+unfolding decodeScalarFp encodeScalarFp
+decodeScalarFp_encodes cfg w s h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (scalarFpEnabled cfg x) (some x) none ] ≡ some s
+        → o ≡ decodeScalarFpRaw w
+        → cond (scalarFpEnabled cfg s) (encodeScalarFpRaw s) none ≡ some w}
+      (decodeScalarFpRaw w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases
+          {P = λ b.
+            cond b (some x) none ≡ some s
+            → scalarFpEnabled cfg x ≡ b
+            → cond (scalarFpEnabled cfg s) (encodeScalarFpRaw s) none ≡ some w}
+          (scalarFpEnabled cfg x)
+          (λ _ hs hen.
+            let eq : x ≡ s = cc hs in
+            let henS : scalarFpEnabled cfg s ≡ true = rw (← eq) hen in
+            let hraw : decodeScalarFpRaw w ≡ some s = rw (← eq) (sym heq) in
+            rw henS (decodeScalarFpRaw_encodes w s hraw))
+          (λ _ hs _. absurd (cc hs)) h' refl)
+      h refl
+
+pub encodeScalarFp_decodes : (cfg : DecodeConfig) (s : ScalarFp) (w : Bits 32)
+    → encodeScalarFp cfg s ≡ some w
+    → (decodeScalarFp cfg w ≡ some s) × ((bitsAt 25 4 w).val ≡ 15) × ((bitsAt 30 1 w).val ≡ 0)
+unfolding decodeScalarFp encodeScalarFp
+encodeScalarFp_decodes cfg s w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeScalarFpRaw s) none ≡ some w
+        → scalarFpEnabled cfg s ≡ b
+        → (elim (decodeScalarFpRaw w) [
+          | none ↦ none
+          | some x ↦ cond (scalarFpEnabled cfg x) (some x) none
+        ]
+            ≡ some s)
+          × ((bitsAt 25 4 w).val ≡ 15)
+          × ((bitsAt 30 1 w).val ≡ 0)}
+      (scalarFpEnabled cfg s)
+      (λ _ hraw hen.
+        let res = encodeScalarFpRaw_decodes s w hraw in (rw (res.0, hen) refl, res.1, res.2))
+      (λ _ hraw _. absurd (cc hraw)) h refl
+
+fpTypeEnabled_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (ty : FpType) → fpTypeEnabled c₁ ty ≡ true
+    → fpTypeEnabled c₂ ty ≡ true
+unfolding fpTypeEnabled DecodeConfig-has
+fpTypeEnabled_extends {c₁} {c₂} ext fpS h = ext featFp h
+fpTypeEnabled_extends {c₁} {c₂} ext fpD h = ext featFp h
+fpTypeEnabled_extends {c₁} {c₂} ext fpH h =
+    let hFp : c₁.fp ≡ true = grind h in
+    let hFp16 : c₁.fp16 ≡ true = grind h in
+    let hFp2 : c₂.fp ≡ true = ext featFp hFp in
+    let hFp16_2 : c₂.fp16 ≡ true = ext featFp16 hFp16 in rw (hFp2, hFp16_2) refl
+
+scalarFpEnabled_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (s : ScalarFp) → scalarFpEnabled c₁ s ≡ true
+    → scalarFpEnabled c₂ s ≡ true
+unfolding scalarFpEnabled DecodeConfig-has
+scalarFpEnabled_extends ext (floatDp1 ty _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatCvt _ _ _ _) h = ext featFp h
+scalarFpEnabled_extends ext (floatDp2 ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatDp3 ty _ _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatCmp ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatCcmp ty _ _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatSel ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatImm ty _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (floatToInt _ ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (intToFloat _ ty _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (fmovFtoI _ ty _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (fmovItoF _ ty _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (fmovTopFtoI _ _) h = ext featFp h
+scalarFpEnabled_extends ext (fmovTopItoF _ _) h = ext featFp h
+scalarFpEnabled_extends ext (floatToIntFix _ ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+scalarFpEnabled_extends ext (intToFloatFix _ ty _ _ _ _) h = fpTypeEnabled_extends ext ty h
+
+pub encodeScalarFp_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (s : ScalarFp) (w : Bits 32) → encodeScalarFp c₁ s ≡ some w
+    → encodeScalarFp c₂ s ≡ some w
+unfolding encodeScalarFp
+encodeScalarFp_extends {c₁} {c₂} ext s w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeScalarFpRaw s) none ≡ some w
+        → scalarFpEnabled c₁ s ≡ b
+        → cond (scalarFpEnabled c₂ s) (encodeScalarFpRaw s) none ≡ some w}
+      (scalarFpEnabled c₁ s)
+      (λ _ hraw hen1. let hen2 = scalarFpEnabled_extends ext s hen1 in rw hen2 hraw)
+      (λ _ hraw _. absurd (cc hraw)) h refl

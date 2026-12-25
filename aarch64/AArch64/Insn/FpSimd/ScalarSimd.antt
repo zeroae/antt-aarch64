@@ -1,0 +1,473 @@
+-- ARMv8.2-A EL0 view-propagating execution semantics for all 10 AdvSIMD scalar data-processing
+-- Encoding Classes:
+-- `asisdsame`, `asisdsamefp16`, `asisdsame2` (`FEAT_RDM`), `asisdmisc`, `asisdmiscfp16`,
+-- `asisddiff`, `asisdelem`, `asisdshf`, `asisdone`, `asisdpair` (ADR-0001-010).
+-- Every scalar `B`/`H`/`S`/`D` write zeroes upper bits of `Vd` and replaces `views.vec[rd]`.
+
+from AArch64.Arith.Convert use
+    fcvtas, fcvtau, fcvtms, fcvtmu, fcvtns, fcvtnu, fcvtps, fcvtpu, fcvtzs, fcvtzsFixed, fcvtzu,
+    fcvtzuFixed, scvtf, scvtfFixed, ucvtf, ucvtfFixed
+from AArch64.Arith.Estimate use fmulx, frecpe, frecps, frecpx, frsqrte, frsqrts
+from AArch64.Arith.FloatArith use fabd, fadd, fmadd, fmax, fmaxnm, fmin, fminnm, fmsub, fmul
+from AArch64.Arith.FloatCompare use facge, facgt, fcmeq, fcmge, fcmgt, fcmleZero, fcmltZero
+from AArch64.Arith.FloatLane use fcvtxn
+from AArch64.Arith.Ieee use FloatBits, FloatFormat, FloatResult, double, fpZeroBits, half, single
+from AArch64.Arith.Lanes use getLane
+from AArch64.Arith.Scalar use
+    cmeq, cmge, cmgt, cmhi, cmhs, cmle, cmlt, cmtst, elemAdd, elemSub, mulPow2Int, sabs, signedSatQ,
+    sneg, sqabs, sqadd, sqdmlal, sqdmlsl, sqdmulh, sqdmull, sqneg, sqrdmlah, sqrdmlsh, sqrdmulh,
+    sqrshl, sqrshrn, sqrshrun, sqshl, sqshluImm, sqshrn, sqshrun, sqsub, sqxtn, sqxtun, srshl,
+    srshrImm, sshl, sshrImm, suqadd, unsignedSatQ, uqadd, uqrshl, uqrshrn, uqshl, uqshrn, uqsub,
+    uqxtn, urshl, urshrImm, ushl, ushrImm, usqadd
+from AArch64.Base.Bits use
+    Bits, allOnes, bitNot, ofNat, slice, toInt, zeroBits, ◌&&&◌, ◌<<<◌, ◌>>>◌, ◌|||◌
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.FpSimd.FloatEnv use commitSatQc, commitScalarFp, withFpEnabled, withFpEnv
+from AArch64.Insn.FpSimd.VecArith use readVecLo64, vecElemWidth, writeScalarFpFmt
+from AArch64.Insn.Sem use SVal, Sem, lift1, mapSem, readVec, sval, writeVecScalar, ◌>>=◌
+from AArch64.State.FpControl use Fpcr
+from AArch64.State.RegFile use VReg, VReg-ofBits5, View, joinView
+from AArch64.Syntax.Instr use
+    ScalarSimd, scDiff, scElem, scMisc, scMiscFp16, scOne, scPair, scSame, scSame2Rdm, scSameFp16,
+    scShf
+from Prim.Native.Nat use bit_and, shift_left, shift_right, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from native.Int use of_nat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+
+-- =============================================================================
+-- Scalar register read / write helpers
+-- =============================================================================
+
+unfoldable pub readScalarBits : (w : ℕ) → VReg → Sem (SVal (Bits w))
+readScalarBits w v = mapSem (lift1 λ x. ofNat w x.val) (readVec v)
+
+unfoldable pub readScalarFpFmt : (fmt : FloatFormat) → VReg → Sem (SVal (FloatBits fmt))
+readScalarFpFmt half v = readScalarBits 16 v
+readScalarFpFmt single v = readScalarBits 32 v
+readScalarFpFmt double v = readScalarBits 64 v
+
+unfoldable pub readScalarFpPair :
+    (fmt : FloatFormat) → VReg → Sem (SVal (FloatBits fmt × FloatBits fmt))
+readScalarFpPair half v = mapSem (lift1 λ x. (getLane 16 x 0, getLane 16 x 1)) (readVec v)
+readScalarFpPair single v = mapSem (lift1 λ x. (getLane 32 x 0, getLane 32 x 1)) (readVec v)
+readScalarFpPair double v = mapSem (lift1 λ x. (getLane 64 x 0, getLane 64 x 1)) (readVec v)
+
+unfoldable pub readIndexedFpFmt : (fmt : FloatFormat) → VReg → ℕ → Sem (SVal (FloatBits fmt))
+readIndexedFpFmt half v idx = mapSem (lift1 λ x. getLane 16 x idx) (readVec v)
+readIndexedFpFmt single v idx = mapSem (lift1 λ x. getLane 32 x idx) (readVec v)
+readIndexedFpFmt double v idx = mapSem (lift1 λ x. getLane 64 x idx) (readVec v)
+
+unfoldable pub writeScalarSat : {w : ℕ} → VReg → Bits w × Bool → View → Sem (Unit {0})
+writeScalarSat rd res depView = commitSatQc res depView λ v. writeVecScalar rd (sval v depView)
+
+-- =============================================================================
+-- Class 1 (`asisdsame`) & Class 2 (`asisdsamefp16`)
+-- =============================================================================
+
+unfoldable pub evalScFpSame : (fmt : FloatFormat)
+    → Fpcr
+    → Bool
+    → Bool
+    → ℕ
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+evalScFpSame fmt fpcr false false opc3 vn vm =
+    cond (nat_eqb opc3 3) (fmulx fmt fpcr vn vm)
+      (cond (nat_eqb opc3 4) (fcmeq fmt fpcr vn vm) (frecps fmt fpcr vn vm))
+evalScFpSame fmt fpcr false true _ vn vm = frsqrts fmt fpcr vn vm
+evalScFpSame fmt fpcr true false opc3 vn vm =
+    cond (nat_eqb opc3 4) (fcmge fmt fpcr vn vm) (facge fmt fpcr vn vm)
+evalScFpSame fmt fpcr true true opc3 vn vm =
+    cond (nat_eqb opc3 2) (fabd fmt fpcr vn vm)
+      (cond (nat_eqb opc3 4) (fcmgt fmt fpcr vn vm) (facgt fmt fpcr vn vm))
+
+unfoldable pub execScSameFp :
+    CpuModel → Bits 32 → FloatFormat → Bool → Bool → ℕ → VReg → VReg → VReg → Sem (Unit {0})
+execScSameFp cpu word fmt u a opc3 rm rn rd = withFpEnv cpu word λ fpcrSv.
+    readScalarFpFmt fmt rn >>= λ vn. readScalarFpFmt fmt rm >>= λ vm.
+    let depView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let res = evalScFpSame fmt fpcrSv.0 u a opc3 vn.0 vm.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+
+unfoldable pub evalScSameIntPlain : Bool → ℕ → Bits 64 → Bits 64 → Bits 64
+evalScSameIntPlain false op vn vm =
+    let sh = slice 0 8 vm in
+    cond (nat_eqb op 6) (cmgt vn vm) (
+      cond (nat_eqb op 7) (cmge vn vm) (
+        cond (nat_eqb op 8) (sshl vn sh) (
+          cond (nat_eqb op 10) (srshl vn sh) (cond (nat_eqb op 16) (elemAdd vn vm) (cmtst vn vm)))))
+evalScSameIntPlain true op vn vm =
+    let sh = slice 0 8 vm in
+    cond (nat_eqb op 6) (cmhi vn vm) (
+      cond (nat_eqb op 7) (cmhs vn vm) (
+        cond (nat_eqb op 8) (ushl vn sh)
+          (cond (nat_eqb op 10) (urshl vn sh) (cond (nat_eqb op 16) (elemSub vn vm) (cmeq vn vm)))))
+
+unfoldable pub evalScSameIntSat : {w : ℕ} → Bool → ℕ → Bits w → Bits w → Bits w × Bool
+evalScSameIntSat false op vn vm =
+    let sh = ofNat 8 vm.val in
+    cond (nat_eqb op 1) (sqadd vn vm) (
+      cond (nat_eqb op 5) (sqsub vn vm)
+        (cond (nat_eqb op 9) (sqshl vn sh) (cond (nat_eqb op 11) (sqrshl vn sh) (sqdmulh vn vm))))
+evalScSameIntSat true op vn vm =
+    let sh = ofNat 8 vm.val in
+    cond (nat_eqb op 1) (uqadd vn vm) (
+      cond (nat_eqb op 5) (uqsub vn vm)
+        (cond (nat_eqb op 9) (uqshl vn sh) (cond (nat_eqb op 11) (uqrshl vn sh) (sqrdmulh vn vm))))
+
+unfoldable pub execScSame :
+    CpuModel → Bits 32 → Bool → Bits 2 → Bits 5 → VReg → VReg → VReg → Sem (Unit {0})
+execScSame cpu word u sz opc rm rn rd =
+    let op = opc.val in
+    cond (nat_ltb op 24)
+      (withFpEnabled word
+        let isSat =
+            nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9 || nat_eqb op 11 || nat_eqb op 22 in
+          cond isSat
+            (let ew = vecElemWidth sz in
+              readScalarBits ew rn >>= λ vn. readScalarBits ew rm >>= λ vm.
+              writeScalarSat rd (evalScSameIntSat u op vn.0 vm.0) (joinView vn.1 vm.1))
+            (readVecLo64 rn >>= λ vn. readVecLo64 rm >>= λ vm.
+              writeVecScalar rd (sval (evalScSameIntPlain u op vn.0 vm.0) (joinView vn.1 vm.1))))
+      let a = nat_eqb (shift_right sz.val 1) 1 in
+        let fmt = cond (nat_eqb (bit_and sz.val 1) 1) double single in
+        execScSameFp cpu word fmt u a (op - 24) rm rn rd
+
+unfoldable pub execScSameFp16 :
+    CpuModel → Bits 32 → Bool → Bool → Bits 3 → VReg → VReg → VReg → Sem (Unit {0})
+execScSameFp16 cpu word u a opc3 rm rn rd = execScSameFp cpu word half u a opc3.val rm rn rd
+
+-- =============================================================================
+-- Class 3: `asisdsame2` (`FEAT_RDM`: scalar `SQRDMLAH`/`SQRDMLSH`)
+-- =============================================================================
+
+unfoldable pub execScSame2Rdm : Bits 32 → Bool → Bits 2 → VReg → VReg → VReg → Sem (Unit {0})
+execScSame2Rdm word sub sz rm rn rd =
+    let ew = vecElemWidth sz in
+    withFpEnabled word (
+      readScalarBits ew rd >>= λ vd. readScalarBits ew rn >>= λ vn. readScalarBits ew rm >>= λ vm.
+      let depView = joinView (joinView vd.1 vn.1) vm.1 in
+      let res = cond sub (sqrdmlsh vd.0 vn.0 vm.0) (sqrdmlah vd.0 vn.0 vm.0) in
+      writeScalarSat rd res depView)
+
+-- =============================================================================
+-- Class 4 (`asisdmisc`) & Class 5 (`asisdmiscfp16`)
+-- =============================================================================
+
+unfoldable pub evalScIntToFp :
+    (fmt : FloatFormat) → Fpcr → Bool → FloatBits fmt → FloatResult (FloatBits fmt)
+evalScIntToFp half fpcr uns x = cond uns (ucvtf half fpcr x) (scvtf half fpcr x)
+evalScIntToFp single fpcr uns x = cond uns (ucvtf single fpcr x) (scvtf single fpcr x)
+evalScIntToFp double fpcr uns x = cond uns (ucvtf double fpcr x) (scvtf double fpcr x)
+
+unfoldable pub evalScFpToInt : (fmt : FloatFormat)
+    → ((w : ℕ) → FloatBits fmt → FloatResult (Bits w))
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+evalScFpToInt half f x = f 16 x
+evalScFpToInt single f x = f 32 x
+evalScFpToInt double f x = f 64 x
+
+unfoldable pub evalScFpMisc :
+    (fmt : FloatFormat) → Fpcr → Bool → Bool → ℕ → FloatBits fmt → FloatResult (FloatBits fmt)
+evalScFpMisc fmt fpcr false false op vn =
+    cond (nat_eqb op 26) (evalScFpToInt fmt (λ w. fcvtns fmt w fpcr) vn) (
+      cond (nat_eqb op 27) (evalScFpToInt fmt (λ w. fcvtms fmt w fpcr) vn) (
+        cond (nat_eqb op 28) (evalScFpToInt fmt (λ w. fcvtas fmt w fpcr) vn)
+          (evalScIntToFp fmt fpcr false vn)))
+evalScFpMisc fmt fpcr false true op vn =
+    let z = fpZeroBits fmt false in
+    cond (nat_eqb op 12) (fcmgt fmt fpcr vn z) (
+      cond (nat_eqb op 13) (fcmeq fmt fpcr vn z) (
+        cond (nat_eqb op 14) (fcmltZero fmt fpcr vn) (
+          cond (nat_eqb op 26) (evalScFpToInt fmt (λ w. fcvtps fmt w fpcr) vn) (
+            cond (nat_eqb op 27) (evalScFpToInt fmt (λ w. fcvtzs fmt w fpcr) vn)
+              (cond (nat_eqb op 29) (frecpe fmt fpcr vn) (frecpx fmt fpcr vn))))))
+evalScFpMisc fmt fpcr true false op vn =
+    cond (nat_eqb op 26) (evalScFpToInt fmt (λ w. fcvtnu fmt w fpcr) vn) (
+      cond (nat_eqb op 27) (evalScFpToInt fmt (λ w. fcvtmu fmt w fpcr) vn) (
+        cond (nat_eqb op 28) (evalScFpToInt fmt (λ w. fcvtau fmt w fpcr) vn)
+          (evalScIntToFp fmt fpcr true vn)))
+evalScFpMisc fmt fpcr true true op vn =
+    let z = fpZeroBits fmt false in
+    cond (nat_eqb op 12) (fcmge fmt fpcr vn z) (
+      cond (nat_eqb op 13) (fcmleZero fmt fpcr vn) (
+        cond (nat_eqb op 26) (evalScFpToInt fmt (λ w. fcvtpu fmt w fpcr) vn) (
+          cond (nat_eqb op 27) (evalScFpToInt fmt (λ w. fcvtzu fmt w fpcr) vn)
+            (frsqrte fmt fpcr vn))))
+
+unfoldable pub execScMiscFp :
+    CpuModel → Bits 32 → FloatFormat → Bool → Bool → ℕ → VReg → VReg → Sem (Unit {0})
+execScMiscFp cpu word fmt u a op rn rd = withFpEnv cpu word λ fpcrSv.
+    readScalarFpFmt fmt rn >>= λ vn.
+    let depView = joinView vn.1 fpcrSv.1 in
+    let res = evalScFpMisc fmt fpcrSv.0 u a op vn.0 in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+
+unfoldable pub evalScMiscInt64 : Bool → ℕ → Bits 64 → Bits 64
+evalScMiscInt64 false op vn =
+    let z = zeroBits 64 in
+    cond (nat_eqb op 8) (cmgt vn z)
+      (cond (nat_eqb op 9) (cmeq vn z) (cond (nat_eqb op 10) (cmlt vn z) (sabs vn)))
+evalScMiscInt64 true op vn =
+    let z = zeroBits 64 in
+    cond (nat_eqb op 8) (cmge vn z) (cond (nat_eqb op 9) (cmle vn z) (sneg vn))
+
+unfoldable pub execScMisc :
+    CpuModel → Bits 32 → Bool → Bits 2 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execScMisc cpu word u sz opc rn rd =
+    let op = opc.val in
+    let a = nat_eqb (shift_right sz.val 1) 1 in
+    let fmt = cond (nat_eqb (bit_and sz.val 1) 1) double single in
+    cond (nat_ltb op 12)
+      (withFpEnabled word (
+        cond (nat_eqb op 3)
+          (let ew = vecElemWidth sz in
+            readScalarBits ew rd >>= λ vd. readScalarBits ew rn >>= λ vn.
+            let res = cond u (usqadd vd.0 vn.0) (suqadd vd.0 vn.0) in
+            writeScalarSat rd res (joinView vd.1 vn.1))
+          (cond (nat_eqb op 7)
+            (let ew = vecElemWidth sz in
+              readScalarBits ew rn >>= λ vn.
+              let res = cond u (sqneg vn.0) (sqabs vn.0) in writeScalarSat rd res vn.1)
+            (readVecLo64 rn >>= λ vn. writeVecScalar rd (sval (evalScMiscInt64 u op vn.0) vn.1)))))
+      (cond (nat_ltb op 16 || not (nat_ltb op 24)) (execScMiscFp cpu word fmt u a op rn rd) (
+        cond (nat_eqb op 22)
+          -- `FCVTXN Sd, Dn` (double -> single round-to-odd)
+          (withFpEnv cpu word λ fpcrSv. readVecLo64 rn >>= λ vn.
+            let depView = joinView vn.1 fpcrSv.1 in
+            let res = fcvtxn fpcrSv.0 vn.0 in
+            commitScalarFp cpu fpcrSv.0 res depView λ v. writeVecScalar rd (sval v depView))
+          -- `SQXTUN` (`op = 18, u = 1`), `SQXTN` (`op = 20, u = 0`), `UQXTN` (`op = 20, u = 1`)
+          let dstW = vecElemWidth sz in
+            let srcW = 2 * dstW in
+            withFpEnabled word (
+              readScalarBits srcW rn >>= λ vn.
+              let res =
+                cond (nat_eqb op 18) (sqxtun dstW vn.0)
+                  (cond u (uqxtn dstW vn.0) (sqxtn dstW vn.0)) in
+              writeScalarSat rd res vn.1)))
+
+unfoldable pub execScMiscFp16 :
+    CpuModel → Bits 32 → Bool → Bool → Bits 5 → VReg → VReg → Sem (Unit {0})
+execScMiscFp16 cpu word u a opc rn rd = execScMiscFp cpu word half u a opc.val rn rd
+
+-- =============================================================================
+-- Class 6: `asisddiff` (scalar `SQDMLAL`/`SQDMLSL`/`SQDMULL`)
+-- =============================================================================
+
+unfoldable pub execScDiff : Bits 32 → Bits 2 → VReg → Bits 4 → VReg → VReg → Sem (Unit {0})
+execScDiff word sz rm opc rn rd =
+    let esize = vecElemWidth sz in
+    let dstW = 2 * esize in
+    let op = opc.val in
+    withFpEnabled word (
+      readScalarBits esize rn >>= λ vn. readScalarBits esize rm >>= λ vm.
+      cond (nat_eqb op 13) (writeScalarSat rd (sqdmull dstW vn.0 vm.0) (joinView vn.1 vm.1)) (
+        readScalarBits dstW rd >>= λ vd.
+        let depView = joinView (joinView vd.1 vn.1) vm.1 in
+        let res = cond (nat_eqb op 9) (sqdmlal dstW vd.0 vn.0 vm.0) (sqdmlsl dstW vd.0 vn.0 vm.0) in
+        writeScalarSat rd res depView))
+
+-- =============================================================================
+-- Class 7: `asisdelem` (scalar indexed-element FP/FP16, int, and `FEAT_RDM`)
+-- =============================================================================
+
+unfoldable pub execScElemFp :
+    CpuModel → Bits 32 → FloatFormat → Bool → ℕ → VReg → ℕ → VReg → VReg → Sem (Unit {0})
+execScElemFp cpu word fmt u op rm idx rn rd =
+    let isAcc = not u && (nat_eqb op 1 || nat_eqb op 5) in
+    withFpEnv cpu word λ fpcrSv. readScalarFpFmt fmt rn >>= λ vn.
+    readIndexedFpFmt fmt rm idx >>= λ vm. readScalarFpFmt fmt rd >>= λ vd.
+    let baseView = joinView (joinView vn.1 vm.1) fpcrSv.1 in
+    let depView = cond isAcc (joinView baseView vd.1) baseView in
+    let res = cond u (fmulx fmt fpcrSv.0 vn.0 vm.0) (
+      cond (nat_eqb op 1) (fmadd fmt fpcrSv.0 vd.0 vn.0 vm.0)
+        (cond (nat_eqb op 5) (fmsub fmt fpcrSv.0 vd.0 vn.0 vm.0) (fmul fmt fpcrSv.0 vn.0 vm.0))) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+
+unfoldable pub execScElem :
+    CpuModel
+    → Bits 32
+    → Bool
+    → Bits 2
+    → Bool
+    → Bool
+    → Bits 4
+    → Bits 4
+    → Bool
+    → VReg
+    → VReg
+    → Sem (Unit {0})
+execScElem cpu word u size l m rm4 opc h rn rd =
+    let sz = size.val in
+    let op = opc.val in
+    let rmCode = cond (nat_ltb sz 2) rm4.val (cond m 16 0 + rm4.val) in
+    let rmReg = VReg-ofBits5 (ofNat 5 rmCode) in
+    let idx =
+      cond (nat_ltb sz 2) (cond h 4 0 + cond l 2 0 + cond m 1 0)
+        (cond (nat_eqb sz 2) (cond h 2 0 + cond l 1 0) (cond h 1 0)) in
+    let isFp = cond u (nat_eqb op 9) (nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9) in
+    cond isFp
+      (let fmt = cond (nat_eqb sz 0) half (cond (nat_eqb sz 2) single double) in
+        execScElemFp cpu word fmt u op rmReg idx rn rd)
+      let esize = vecElemWidth size in
+        let dstW = 2 * esize in
+        withFpEnabled word (
+          readScalarBits esize rn >>= λ vn. readVec rmReg >>= λ vmVec.
+          let vmEl = getLane esize vmVec.0 idx in
+          let baseView = joinView vn.1 vmVec.1 in
+          cond u
+            -- `FEAT_RDM`: `SQRDMLAH` (`op = 13`) / `SQRDMLSH` (`op = 15`)
+            (readScalarBits esize rd >>= λ vd.
+              let depView = joinView baseView vd.1 in
+              let res = cond (nat_eqb op 13) (sqrdmlah vd.0 vn.0 vmEl) (sqrdmlsh vd.0 vn.0 vmEl) in
+              writeScalarSat rd res depView)
+            (cond (nat_eqb op 11) (writeScalarSat rd (sqdmull dstW vn.0 vmEl) baseView) (
+              cond (nat_eqb op 12 || nat_eqb op 13)
+                (let res = cond (nat_eqb op 12) (sqdmulh vn.0 vmEl) (sqrdmulh vn.0 vmEl) in
+                  writeScalarSat rd res baseView)
+                (readScalarBits dstW rd >>= λ vd.
+                  let depView = joinView baseView vd.1 in
+                  let res =
+                    cond (nat_eqb op 3) (sqdmlal dstW vd.0 vn.0 vmEl)
+                      (sqdmlsl dstW vd.0 vn.0 vmEl) in
+                  writeScalarSat rd res depView))))
+
+-- =============================================================================
+-- Class 8: `asisdshf` (scalar shift by immediate & fixed-point FP/FP16 conversions)
+-- =============================================================================
+
+unfoldable pub evalScFixedToFp :
+    (fmt : FloatFormat) → ℕ → Fpcr → Bool → FloatBits fmt → FloatResult (FloatBits fmt)
+evalScFixedToFp half fbits fpcr uns x =
+    cond uns (ucvtfFixed half fbits fpcr x) (scvtfFixed half fbits fpcr x)
+evalScFixedToFp single fbits fpcr uns x =
+    cond uns (ucvtfFixed single fbits fpcr x) (scvtfFixed single fbits fpcr x)
+evalScFixedToFp double fbits fpcr uns x =
+    cond uns (ucvtfFixed double fbits fpcr x) (scvtfFixed double fbits fpcr x)
+
+unfoldable pub evalScFpToFixed :
+    (fmt : FloatFormat) → ℕ → Fpcr → Bool → FloatBits fmt → FloatResult (FloatBits fmt)
+evalScFpToFixed half fbits fpcr uns x =
+    cond uns (fcvtzuFixed half 16 fbits fpcr x) (fcvtzsFixed half 16 fbits fpcr x)
+evalScFpToFixed single fbits fpcr uns x =
+    cond uns (fcvtzuFixed single 32 fbits fpcr x) (fcvtzsFixed single 32 fbits fpcr x)
+evalScFpToFixed double fbits fpcr uns x =
+    cond uns (fcvtzuFixed double 64 fbits fpcr x) (fcvtzsFixed double 64 fbits fpcr x)
+
+unfoldable pub evalScShf64Plain : Bool → ℕ → ℕ → ℕ → Bits 64 → Bits 64 → Bits 64
+evalScShf64Plain u op rshift lshift vd vn =
+    cond (nat_eqb op 0) (cond u (ushrImm vn rshift) (sshrImm vn rshift)) (
+      cond (nat_eqb op 2) (elemAdd vd (cond u (ushrImm vn rshift) (sshrImm vn rshift))) (
+        cond (nat_eqb op 4) (cond u (urshrImm vn rshift) (srshrImm vn rshift)) (
+          cond (nat_eqb op 6) (elemAdd vd (cond u (urshrImm vn rshift) (srshrImm vn rshift))) (
+            cond (nat_eqb op 8)
+              (let mask = allOnes 64 >>> rshift in (vd &&& bitNot mask) ||| (vn >>> rshift))
+              (cond u (let mask = allOnes 64 <<< lshift in (vd &&& bitNot mask) ||| (vn <<< lshift))
+                (vn <<< lshift))))))
+
+unfoldable pub execScShf :
+    CpuModel → Bits 32 → Bool → Bits 4 → Bits 3 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execScShf cpu word u immh immb opc rn rd =
+    let ih = immh.val in
+    let imm7 = ih * 8 + immb.val in
+    let op = opc.val in
+    let esize = cond (nat_ltb ih 2) 8 (cond (nat_ltb ih 4) 16 (cond (nat_ltb ih 8) 32 64)) in
+    let rshift = 2 * esize - imm7 in
+    let lshift = imm7 - esize in
+    cond (nat_eqb op 28 || nat_eqb op 31)
+      (let fmt = cond (nat_ltb ih 4) half (cond (nat_ltb ih 8) single double) in
+        withFpEnv cpu word λ fpcrSv. readScalarFpFmt fmt rn >>= λ vn.
+        let depView = joinView vn.1 fpcrSv.1 in
+        let res =
+          cond (nat_eqb op 28) (evalScFixedToFp fmt rshift fpcrSv.0 u vn.0)
+            (evalScFpToFixed fmt rshift fpcrSv.0 u vn.0) in
+        commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView)
+      (withFpEnabled word (
+        cond (nat_ltb op 12)
+          (let readsVd = nat_eqb op 2 || nat_eqb op 6 || nat_eqb op 8 || (u && nat_eqb op 10) in
+            readVecLo64 rn >>= λ vn.
+            cond readsVd
+              (readVecLo64 rd >>= λ vd.
+                writeVecScalar rd
+                  (sval (evalScShf64Plain u op rshift lshift vd.0 vn.0) (joinView vd.1 vn.1)))
+              (writeVecScalar rd
+                (sval (evalScShf64Plain u op rshift lshift (zeroBits 64) vn.0) vn.1)))
+          (cond (nat_ltb op 16)
+            -- `SQSHLU` (`op = 12, u = 1`), `SQSHL` (`op = 14, u = 0`), `UQSHL` (`op = 14, u = 1`)
+            (readScalarBits esize rn >>= λ vn.
+              let res = cond (nat_eqb op 12) (sqshluImm vn.0 lshift) (
+                cond u (unsignedSatQ esize (of_nat (shift_left vn.0.val lshift)))
+                  (signedSatQ esize (mulPow2Int (toInt vn.0) lshift))) in
+              writeScalarSat rd res vn.1)
+            -- Narrowing saturating right shifts (`SQSHRUN`/`SQRSHRUN`/`SQSHRN`/`SQRSHRN`/`UQSHRN`/`UQRSHRN`)
+            let srcW = 2 * esize in
+              readScalarBits srcW rn >>= λ vn.
+              let res =
+                cond u
+                  (cond (nat_eqb op 16) (sqshrun esize vn.0 rshift) (
+                    cond (nat_eqb op 17) (sqrshrun esize vn.0 rshift) (
+                      cond (nat_eqb op 18) (uqshrn esize vn.0 rshift) (uqrshrn esize vn.0 rshift))))
+                  (cond (nat_eqb op 18) (sqshrn esize vn.0 rshift) (sqrshrn esize vn.0 rshift)) in
+              writeScalarSat rd res vn.1)))
+
+-- =============================================================================
+-- Class 9: `asisdone` (`DUP Bd/Hd/Sd/Dd, Vn.Ts[index]`)
+-- =============================================================================
+
+unfoldable pub execScOne : Bits 32 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execScOne word imm5 rn rd =
+    let lo4 = bit_and imm5.val 15 in
+    let lsb =
+      cond (nat_eqb (bit_and lo4 1) 1) 0
+        (cond (nat_eqb (bit_and lo4 2) 2) 1 (cond (nat_eqb (bit_and lo4 4) 4) 2 3)) in
+    let esize = shift_left 8 lsb in
+    let idx = shift_right imm5.val (lsb + 1) in
+    withFpEnabled word (readVec rn >>= λ vn. writeVecScalar rd (sval (getLane esize vn.0 idx) vn.1))
+
+-- =============================================================================
+-- Class 10: `asisdpair` (`ADDP`, `FADDP`/`FMAXP`/`FMINP`/`FMAXNMP`/`FMINNMP`)
+-- =============================================================================
+
+unfoldable pub execScPairFp :
+    CpuModel → Bits 32 → FloatFormat → Bool → ℕ → VReg → VReg → Sem (Unit {0})
+execScPairFp cpu word fmt isMin op rn rd = withFpEnv cpu word λ fpcrSv.
+    readScalarFpPair fmt rn >>= λ vp.
+    let depView = joinView vp.1 fpcrSv.1 in
+    let a = vp.0.0 in
+    let b = vp.0.1 in
+    let res = cond (nat_eqb op 13) (fadd fmt fpcrSv.0 a b) (
+      cond (nat_eqb op 12) (cond isMin (fminnm fmt fpcrSv.0 a b) (fmaxnm fmt fpcrSv.0 a b))
+        (cond isMin (fmin fmt fpcrSv.0 a b) (fmax fmt fpcrSv.0 a b))) in
+    commitScalarFp cpu fpcrSv.0 res depView λ v. writeScalarFpFmt fmt rd v depView
+
+unfoldable pub execScPair :
+    CpuModel → Bits 32 → Bool → Bits 2 → Bits 5 → VReg → VReg → Sem (Unit {0})
+execScPair cpu word u sz opc rn rd =
+    let op = opc.val in
+    cond (nat_eqb op 27)
+      (withFpEnabled word (
+        readVec rn >>= λ vn.
+        let lo = getLane 64 vn.0 0 in
+        let hi = getLane 64 vn.0 1 in writeVecScalar rd (sval (elemAdd lo hi) vn.1)))
+      let fmt = cond u (cond (nat_eqb (bit_and sz.val 1) 1) double single) half in
+        let isMin = nat_eqb (shift_right sz.val 1) 1 in execScPairFp cpu word fmt isMin op rn rd
+
+-- =============================================================================
+-- Top-level AdvSIMD scalar data-processing EL0 dispatcher
+-- =============================================================================
+
+unfoldable pub execScalarSimd : CpuModel → Bits 32 → ScalarSimd → Sem (Unit {0})
+execScalarSimd cpu w (scSame u sz opc rm rn rd) = execScSame cpu w u sz opc rm rn rd
+execScalarSimd cpu w (scSameFp16 u a opc3 rm rn rd) = execScSameFp16 cpu w u a opc3 rm rn rd
+execScalarSimd _ w (scSame2Rdm sub sz rm rn rd) = execScSame2Rdm w sub sz rm rn rd
+execScalarSimd cpu w (scMisc u sz opc rn rd) = execScMisc cpu w u sz opc rn rd
+execScalarSimd cpu w (scMiscFp16 u a opc rn rd) = execScMiscFp16 cpu w u a opc rn rd
+execScalarSimd _ w (scDiff sz rm opc rn rd) = execScDiff w sz rm opc rn rd
+execScalarSimd cpu w (scElem u sz l m rm4 opc h rn rd) = execScElem cpu w u sz l m rm4 opc h rn rd
+execScalarSimd cpu w (scShf u immh immb opc rn rd) = execScShf cpu w u immh immb opc rn rd
+execScalarSimd _ w (scOne imm5 rn rd) = execScOne w imm5 rn rd
+execScalarSimd cpu w (scPair u sz opc rn rd) = execScPair cpu w u sz opc rn rd

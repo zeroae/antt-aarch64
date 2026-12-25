@@ -1,0 +1,946 @@
+-- Concrete refl verification of AArch64.State.FpControl and AArch64.Arith.Ieee
+-- (ARMv8.2-A IEEE-754 half/single/double arithmetic, NaN/DN/FZ/FZ16/tininess/rounding edge cases,
+-- and worst-case double FSQRT/FDIV/FMADD within AnTT's default 50M-step budget).
+
+use AArch64.Arith.Convert as Convert
+use AArch64.Arith.Crc as Crc
+use AArch64.Arith.Estimate as Estimate
+use AArch64.Arith.FloatArith as FloatArith
+use AArch64.Arith.FloatCompare as FloatCompare
+use AArch64.Arith.FloatLane as FloatLane
+use AArch64.Arith.Ieee as Ieee
+use AArch64.Arith.Lanes as Lanes
+use AArch64.Arith.Packed as Packed
+use AArch64.Arith.Scalar as Scalar
+use AArch64.Arith.Shuffle as Shuffle
+from AArch64.Base.Bits use Bits, ofNat, ◌#◌
+use AArch64.Base.Table as Table
+use AArch64.Config.Choice as Choice
+use AArch64.Config.CpuModel as CpuModel
+use AArch64.Insn.FpSimd.FloatEnv as FloatEnv
+use AArch64.Insn.FpSimd.ScalarFp as ScalarFp
+use AArch64.Insn.Sem as Sem
+use AArch64.Machine.Prog as Prog
+use AArch64.Machine.Request as Req
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
+from AArch64.Proofs.Unfold.Int use int
+use AArch64.State.Exception as Exc
+use AArch64.State.Flags as Flags
+use AArch64.State.FpControl as FpControl
+use AArch64.State.RegFile as RegFile
+use AArch64.State.Regs as Regs
+use AArch64.State.SystemRegs as SysRegs
+use AArch64.Syntax.Instr as Instr
+from native.Int use neg_of_nat, of_nat
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Slice 1: FpControl RoundMode, Fpcr/Fpsr 64-bit pack/unpack, and CpuModel-aware masking.
+pub fpcontrol_check :
+    let cpuBase = CpuModel.CpuModel-baseline in
+    let cpuFp16 = record cpuBase { decode = record cpuBase.decode { fp16 = true } } in
+    let cpuTrapIoc = record cpuFp16 {
+      fpTraps = Table.set ⦃d = CpuModel.FloatException-discrete⦄ cpuFp16.fpTraps CpuModel.ioc true;
+    } in
+    let allOnes = 18446744073709551615 # 64 in
+    let fpcrFull = FpControl.Fpcr-ofBits64 allOnes in
+    let fpcrBase = FpControl.Fpcr-mask cpuBase fpcrFull in
+    let fpcr16 = FpControl.Fpcr-mask cpuFp16 fpcrFull in
+    let fpcrTrap = FpControl.Fpcr-mask cpuTrapIoc fpcrFull in
+    let fpsrFull = FpControl.Fpsr-ofBits64 allOnes in
+    let fpsrWithIocQc = FpControl.Fpsr-applyFlags FpControl.zeroFpsr FpControl.flagIoc true in
+    -- All 4 dynamic RMode encodings round-trip, and static modes map cleanly.
+    (FpControl.RoundMode-ofBits2 (0 # 2) ≡ FpControl.tiesEven)
+    × (FpControl.RoundMode-ofBits2 (1 # 2) ≡ FpControl.posInf)
+    × (FpControl.RoundMode-ofBits2 (2 # 2) ≡ FpControl.negInf)
+    × (FpControl.RoundMode-ofBits2 (3 # 2) ≡ FpControl.towardZero)
+    × (FpControl.RoundMode-toBits2 FpControl.tiesEven ≡ 0 # 2)
+    × (FpControl.RoundMode-toBits2 FpControl.posInf ≡ 1 # 2)
+    × (FpControl.RoundMode-toBits2 FpControl.negInf ≡ 2 # 2)
+    × (FpControl.RoundMode-toBits2 FpControl.towardZero ≡ 3 # 2)
+    × (FpControl.RoundMode-eqb FpControl.tiesAway FpControl.tiesEven ≡ false)
+    × (FpControl.RoundMode-eqb FpControl.odd FpControl.tiesAway ≡ false)
+    -- FPCR unpack/pack strips AArch32 Stride/Len and respects CpuModel.decode.fp16 & cpu.fpTraps.
+    × (FpControl.Fpcr-toBits64 fpcrBase ≡ 130023424 # 64)
+    × (FpControl.Fpcr-maskBits64 cpuBase allOnes ≡ 130023424 # 64)
+    × (FpControl.Fpcr-toBits64 fpcr16 ≡ 130547712 # 64)
+    × (FpControl.Fpcr-maskBits64 cpuFp16 allOnes ≡ 130547712 # 64)
+    × (FpControl.Fpcr-toBits64 fpcrTrap ≡ 130547968 # 64)
+    × (FpControl.Fpcr-maskBits64 cpuTrapIoc allOnes ≡ 130547968 # 64)
+    × (fpcrBase.ahp ≡ true)
+    × (fpcrBase.dn ≡ true)
+    × (fpcrBase.fz ≡ true)
+    × (fpcrBase.rmode ≡ FpControl.towardZero)
+    × (fpcrBase.fz16 ≡ false)
+    × (fpcr16.fz16 ≡ true)
+    × (Table.get fpcrBase.trapEnable CpuModel.ioc ≡ false)
+    × (Table.get fpcrTrap.trapEnable CpuModel.ioc ≡ true)
+    × (Table.get fpcrTrap.trapEnable CpuModel.dzc ≡ false)
+    -- FPSR unpack/pack strips AArch32 [31:28] NZCV (RAZ/WI) and preserves QC + 6 exception flags.
+    × (FpControl.Fpsr-toBits64 fpsrFull ≡ 134217887 # 64)
+    × (FpControl.Fpsr-maskBits64 allOnes ≡ 134217887 # 64)
+    × (fpsrFull.qc ≡ true)
+    × (Table.get fpsrFull.raised CpuModel.idc ≡ true)
+    × (FpControl.Fpsr-toBits64 fpsrWithIocQc ≡ 134217729 # 64)
+    × (FpControl.FpFlags-ofTable fpsrWithIocQc.raised ≡ FpControl.flagIoc)
+unfolding int
+fpcontrol_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl)
+
+-- Slice 3: Native log2/Newton isqrt, positive defaultNan, sNaN-over-qNaN + DN, before-rounding
+-- tininess, FZ/FZ16 rules, and exact add/sub/mul across half, single, and double.
+pub ieee_core_add_sub_mul_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpDn = record fp0 { dn = true } in
+    let fpFz = record fp0 { fz = true } in
+    let fpFz16 = record fp0 { fz16 = true } in
+    let rn = FpControl.tiesEven in
+    let rp = FpControl.posInf in
+    let rm = FpControl.negInf in
+    let rz = FpControl.towardZero in
+    let ra = FpControl.tiesAway in
+    let ro = FpControl.odd in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fOfcIxc = FpControl.orFlags FpControl.flagOfc FpControl.flagIxc in
+    let fUfc = FpControl.flagUfc in
+    let fUfcIxc = FpControl.orFlags FpControl.flagUfc FpControl.flagIxc in
+    let fIdc = FpControl.flagIdc in
+    -- 1) Logarithmic-fuel Newton isqrt (including 106-bit double-sqrt magnitudes)
+    (Ieee.isqrt 0 ≡ 0)
+    × (Ieee.isqrt 1 ≡ 1)
+    × (Ieee.isqrt 3 ≡ 1)
+    × (Ieee.isqrt 4 ≡ 2)
+    × (Ieee.isqrt 8 ≡ 2)
+    × (Ieee.isqrt 9 ≡ 3)
+    × (Ieee.isqrt 1000000000000000000 ≡ 1000000000)
+    × (Ieee.isqrt 999999999999999999 ≡ 999999999)
+    -- 2) Positive ARMv8.2-A defaultNan for half (0x7E00), single (0x7FC00000), double (0x7FF8000000000000)
+    × (Ieee.defaultNan Ieee.half ≡ 32256 # 16)
+    × (Ieee.defaultNan Ieee.single ≡ 2143289344 # 32)
+    × (Ieee.defaultNan Ieee.double ≡ 9221120237041090560 # 64)
+    -- 3) sNaN over qNaN priority, DN=1 canonicalization, and FSUB preserving NaN sign bit
+    × (Ieee.add Ieee.double fp0 rn (9221120237041090561 # 64) (9218868437227405329 # 64)
+        ≡ Ieee.mkResult (9221120237041090577 # 64) fIoc)
+    × (Ieee.add Ieee.double fpDn rn (9221120237041090561 # 64) (9218868437227405329 # 64)
+        ≡ Ieee.mkResult (9221120237041090560 # 64) fIoc)
+    × (Ieee.add Ieee.double fp0 rn (9221120237041090561 # 64) (9221120237041090562 # 64)
+        ≡ Ieee.mkResult (9221120237041090561 # 64) fNone)
+    × (Ieee.add Ieee.double fpDn rn (9221120237041090561 # 64) (9221120237041090562 # 64)
+        ≡ Ieee.mkResult (9221120237041090560 # 64) fNone)
+    × (Ieee.sub Ieee.double fp0 rn (4607182418800017408 # 64) (18444492273895866375 # 64)
+        ≡ Ieee.mkResult (18444492273895866375 # 64) fNone)
+    -- 4) Before-rounding tininess: single minNormal * (1 - 2^-24) rounds up to minNormal in RN
+    --    and STILL raises UFC | IXC when FZ=0; flushes to +0.0 raising UFC only when FZ=1!
+    × (Ieee.mul Ieee.single fp0 rn (8388608 # 32) (1065353215 # 32)
+        ≡ Ieee.mkResult (8388608 # 32) fUfcIxc)
+    × (Ieee.mul Ieee.single fpFz rn (8388608 # 32) (1065353215 # 32)
+        ≡ Ieee.mkFzResult (0 # 32) fUfc)
+    -- 5) ARMv8.2-A FZ=0 never raises IDC on subnormal input; FZ=1 flushes single/double subnormal
+    --    input raising IDC; FZ16=1 flushes half subnormal input SILENTLY (IDC=0) and tiny output
+    --    raising UFC without IXC!
+    × (Ieee.add Ieee.single fp0 rn (1 # 32) (0 # 32) ≡ Ieee.mkResult (1 # 32) fNone)
+    × (Ieee.add Ieee.single fpFz rn (1 # 32) (1065353216 # 32)
+        ≡ Ieee.mkResult (1065353216 # 32) fIdc)
+    × (Ieee.add Ieee.half fpFz16 rn (1 # 16) (15360 # 16) ≡ Ieee.mkResult (15360 # 16) fNone)
+    × (Ieee.mul Ieee.half fpFz16 rn (1024 # 16) (14336 # 16) ≡ Ieee.mkFzResult (0 # 16) fUfc)
+    -- 6) Signed zero cancellation under RN (+0.0) vs RM (-0.0), and overflow across all 6 modes
+    × (Ieee.sub Ieee.double fp0 rn (4607182418800017408 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (0 # 64) fNone)
+    × (Ieee.sub Ieee.double fp0 rm (4607182418800017408 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (9223372036854775808 # 64) fNone)
+    × (Ieee.add Ieee.half fp0 rn (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31744 # 16) fOfcIxc)
+    × (Ieee.add Ieee.half fp0 ra (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31744 # 16) fOfcIxc)
+    × (Ieee.add Ieee.half fp0 rp (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31744 # 16) fOfcIxc)
+    × (Ieee.add Ieee.half fp0 rm (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31743 # 16) fOfcIxc)
+    × (Ieee.add Ieee.half fp0 rz (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31743 # 16) fOfcIxc)
+    × (Ieee.add Ieee.half fp0 ro (31743 # 16) (31743 # 16) ≡ Ieee.mkResult (31743 # 16) fOfcIxc)
+unfolding fpsimd
+ieee_core_add_sub_mul_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl)
+
+-- Slice 4: Worst-case double FSQRT, FDIV, and FMADD (single rounding, huge exponent spans,
+-- processNaNs3 priority, FPMulAdd(qNaN, 0, Inf), and FZ/FZ16 interactions) under default 50M steps.
+pub ieee_div_sqrt_muladd_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpDn = record fp0 { dn = true } in
+    let fpFz = record fp0 { fz = true } in
+    let rn = FpControl.tiesEven in
+    let rp = FpControl.posInf in
+    let rm = FpControl.negInf in
+    let rz = FpControl.towardZero in
+    let ra = FpControl.tiesAway in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fDzc = FpControl.flagDzc in
+    let fIxc = FpControl.flagIxc in
+    let fOfcIxc = FpControl.orFlags FpControl.flagOfc FpControl.flagIxc in
+    let fUfcIxc = FpControl.orFlags FpControl.flagUfc FpControl.flagIxc in
+    let fUfc = FpControl.flagUfc in
+    let fIdc = FpControl.flagIdc in
+    let fIdcIoc = FpControl.orFlags fIdc fIoc in
+    let dZero = 0 # 64 in
+    let dNegZero = 9223372036854775808 # 64 in
+    let dOne = 4607182418800017408 # 64 in
+    let dNegOne = 13830554455654793216 # 64 in
+    let dTwo = 4611686018427387904 # 64 in
+    let dThree = 4613937818241073152 # 64 in
+    let dInf = 9218868437227405312 # 64 in
+    let dNegInf = 18442240474082181120 # 64 in
+    let dDefNan = 9221120237041090560 # 64 in
+    let dMax = 9218868437227405311 # 64 in
+    let dMinNorm = 4503599627370496 # 64 in
+    let dMaxSub = 4503599627370495 # 64 in
+    let dMinSub = 1 # 64 in
+    let d2MinSub = 2 # 64 in
+    let dOnePlusUlp = 4607182418800017409 # 64 in
+    let dOneMinusUlp = 4607182418800017406 # 64 in
+    let dOneMinusHalf = 4607182418800017407 # 64 in
+    let d2Pow1023 = 9214364837600034816 # 64 in
+    let dNeg2Pow1023 = 18437736874454810624 # 64 in
+    let d2Pow1022 = 9209861237972664320 # 64 in
+    let d2PowM53 = 4368491638549381120 # 64 in
+    let q1 = 9221120237041090561 # 64 in
+    let q2 = 9221120237041090562 # 64 in
+    let q3 = 9221120237041090563 # 64 in
+    let s1 = 9218868437227405329 # 64 in
+    let s2 = 9218868437227405346 # 64 in
+    let s3 = 9218868437227405363 # 64 in
+    -- 1) Worst-case double FSQRT (normal, maxFinite carry-out, minNormal, minSubnormal, 2*minSubnormal,
+    --    hard near-midpoint 1+2^-52, -0.0, negative -> IOC, +Inf, FZ=1 subnormal -> IDC)
+    (Ieee.sqrt Ieee.double fp0 rn dTwo ≡ Ieee.mkResult (4609047870845172685 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rm dTwo ≡ Ieee.mkResult (4609047870845172684 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rn dThree ≡ Ieee.mkResult (4610479282544200874 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rp dThree ≡ Ieee.mkResult (4610479282544200875 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rn dMax ≡ Ieee.mkResult (6913025428013711359 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rp dMax ≡ Ieee.mkResult (6913025428013711360 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rn dMinNorm ≡ Ieee.mkResult (2305843009213693952 # 64) fNone)
+    × (Ieee.sqrt Ieee.double fp0 rn dMinSub ≡ Ieee.mkResult (2188749418902061056 # 64) fNone)
+    × (Ieee.sqrt Ieee.double fp0 rn d2MinSub ≡ Ieee.mkResult (2190614870947216333 # 64) fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rn dOnePlusUlp ≡ Ieee.mkResult dOne fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rp dOnePlusUlp ≡ Ieee.mkResult dOnePlusUlp fIxc)
+    × (Ieee.sqrt Ieee.double fp0 rn dNegZero ≡ Ieee.mkResult dNegZero fNone)
+    × (Ieee.sqrt Ieee.double fp0 rn dNegOne ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.sqrt Ieee.double fp0 rn dInf ≡ Ieee.mkResult dInf fNone)
+    × (Ieee.sqrt Ieee.double fpFz rn dMinSub ≡ Ieee.mkResult dZero fIdc)
+    -- 2) Worst-case double FDIV (1/3, max/minSub overflow, minSub/max underflow, before-rounding
+    --    tininess minNorm/(1+2^-52), 1/0 -> DZC, 0/0 -> IOC, Inf/Inf -> IOC)
+    × (Ieee.div Ieee.double fp0 rn dOne dThree ≡ Ieee.mkResult (4599676419421066581 # 64) fIxc)
+    × (Ieee.div Ieee.double fp0 rp dOne dThree ≡ Ieee.mkResult (4599676419421066582 # 64) fIxc)
+    × (Ieee.div Ieee.double fp0 rn dMax dMinSub ≡ Ieee.mkResult dInf fOfcIxc)
+    × (Ieee.div Ieee.double fp0 rz dMax dMinSub ≡ Ieee.mkResult dMax fOfcIxc)
+    × (Ieee.div Ieee.double fp0 rn dMinSub dMax ≡ Ieee.mkResult dZero fUfcIxc)
+    × (Ieee.div Ieee.double fp0 rp dMinSub dMax ≡ Ieee.mkResult dMinSub fUfcIxc)
+    × (Ieee.div Ieee.double fp0 rn dMinNorm dOnePlusUlp ≡ Ieee.mkResult dMaxSub fUfcIxc)
+    × (Ieee.div Ieee.double fp0 rp dMinNorm dOnePlusUlp ≡ Ieee.mkResult dMinNorm fUfcIxc)
+    × (Ieee.div Ieee.double fp0 rn dOne dZero ≡ Ieee.mkResult dInf fDzc)
+    × (Ieee.div Ieee.double fp0 rn dOne dNegZero ≡ Ieee.mkResult dNegInf fDzc)
+    × (Ieee.div Ieee.double fp0 rn dZero dZero ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.div Ieee.double fp0 rn dInf dNegInf ≡ Ieee.mkResult dDefNan fIoc)
+    -- 3) Worst-case double FMADD (`mulAdd addend op1 op2 = addend + op1 * op2`):
+    --    single rounding, avoiding intermediate overflow, huge exponent gap, tiesAway,
+    --    double before-rounding tininess, processNaNs3 priority, FPMulAdd(qNaN, 0, Inf)
+    × (Ieee.mulAdd Ieee.double fp0 rn dNegOne dOnePlusUlp dOneMinusUlp
+        ≡ Ieee.mkResult (13362180094408261632 # 64) fNone)
+    × (Ieee.mulAdd Ieee.double fp0 rn dNeg2Pow1023 d2Pow1023 dTwo ≡ Ieee.mkResult d2Pow1023 fNone)
+    × (Ieee.mulAdd Ieee.double fp0 rn dNeg2Pow1023 d2Pow1022 dTwo ≡ Ieee.mkResult dZero fNone)
+    × (Ieee.mulAdd Ieee.double fp0 rm dNeg2Pow1023 d2Pow1022 dTwo ≡ Ieee.mkResult dNegZero fNone)
+    × (Ieee.mulAdd Ieee.double fp0 rp dMinSub d2Pow1023 dOne
+        ≡ Ieee.mkResult (9214364837600034817 # 64) fIxc)
+    × (Ieee.mulAdd Ieee.double fp0 rn d2PowM53 dOne dOne ≡ Ieee.mkResult dOne fIxc)
+    × (Ieee.mulAdd Ieee.double fp0 ra d2PowM53 dOne dOne ≡ Ieee.mkResult dOnePlusUlp fIxc)
+    × (Ieee.mulAdd Ieee.double fp0 rn dZero dMinNorm dOneMinusHalf ≡ Ieee.mkResult dMinNorm fUfcIxc)
+    × (Ieee.mulAdd Ieee.double fpFz rn dZero dMinNorm dOneMinusHalf ≡ Ieee.mkFzResult dZero fUfc)
+    -- ARMv8.2-A processNaNs3 priority (addend > op1 > op2; sNaN > qNaN) & FPMulAdd(qNaN, 0, Inf)
+    × (Ieee.mulAdd Ieee.double fp0 rn q3 q1 q2 ≡ Ieee.mkResult q3 fNone)
+    × (Ieee.mulAdd Ieee.double fp0 rn q3 s1 q2 ≡ Ieee.mkResult (9221120237041090577 # 64) fIoc)
+    × (Ieee.mulAdd Ieee.double fp0 rn q3 q1 s2 ≡ Ieee.mkResult (9221120237041090594 # 64) fIoc)
+    × (Ieee.mulAdd Ieee.double fp0 rn s3 s1 s2 ≡ Ieee.mkResult (9221120237041090611 # 64) fIoc)
+    × (Ieee.mulAdd Ieee.double fp0 rn q3 dZero dInf ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.mulAdd Ieee.double fp0 rn q3 dInf dZero ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.mulAdd Ieee.double fp0 rn s3 dZero dInf ≡ Ieee.mkResult (9221120237041090611 # 64) fIoc)
+    × (Ieee.mulAdd Ieee.double fpDn rn s3 dZero dInf ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.mulAdd Ieee.double fpFz rn q3 dMinSub dInf ≡ Ieee.mkResult dDefNan fIdcIoc)
+unfolding fpsimd
+ieee_div_sqrt_muladd_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl)
+
+-- Slice 5: roundToIntegral (all 6 modes + FRINTX exact), compare (FCMP/FCMPE + FZ),
+-- convert (all format pairs, FCVTXN odd, FZ16 ignored, NaN payload widening/narrowing + DN),
+-- toSigned/toUnsigned (saturating + IXC-vs-IOC), and ofInt.
+pub ieee_round_cmp_cvt_int_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpDn = record fp0 { dn = true } in
+    let fpFz = record fp0 { fz = true } in
+    let fpFz16 = record fp0 { fz16 = true } in
+    let rn = FpControl.tiesEven in
+    let rp = FpControl.posInf in
+    let rm = FpControl.negInf in
+    let rz = FpControl.towardZero in
+    let ra = FpControl.tiesAway in
+    let ro = FpControl.odd in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fIxc = FpControl.flagIxc in
+    let fOfcIxc = FpControl.orFlags FpControl.flagOfc FpControl.flagIxc in
+    let fUfc = FpControl.flagUfc in
+    let fUfcIxc = FpControl.orFlags FpControl.flagUfc FpControl.flagIxc in
+    let fIdc = FpControl.flagIdc in
+    let dZero = 0 # 64 in
+    let dNegZero = 9223372036854775808 # 64 in
+    let dOne = 4607182418800017408 # 64 in
+    let dNegOne = 13830554455654793216 # 64 in
+    let dTwo = 4611686018427387904 # 64 in
+    let dNegTwo = 13835058055282163712 # 64 in
+    let dThree = 4613937818241073152 # 64 in
+    let dFour = 4616189618054758400 # 64 in
+    let dNegHalf = 13826050856027422720 # 64 in
+    let d1p5 = 4609434218613702656 # 64 in
+    let d2p5 = 4612811918334230528 # 64 in
+    let d3p5 = 4615063718147915776 # 64 in
+    let dInf = 9218868437227405312 # 64 in
+    let dNegInf = 18442240474082181120 # 64 in
+    let dDefNan = 9221120237041090560 # 64 in
+    let dMax = 9218868437227405311 # 64 in
+    let dMinSub = 1 # 64 in
+    let dNegMinSub = 9223372036854775809 # 64 in
+    let q1 = 9221120237041090561 # 64 in
+    let s1 = 9218868437227405329 # 64 in
+    -- 1) roundToIntegral (FRINT{N,P,M,Z,A,X,I} + odd + FZ=1 subnormal)
+    (Ieee.roundToIntegral Ieee.double fp0 rn false dNegHalf ≡ Ieee.mkResult dNegZero fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rn true dNegHalf ≡ Ieee.mkResult dNegZero fIxc)
+    × (Ieee.roundToIntegral Ieee.double fp0 ra false dNegHalf ≡ Ieee.mkResult dNegOne fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rp false dNegHalf ≡ Ieee.mkResult dNegZero fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rm false dNegHalf ≡ Ieee.mkResult dNegOne fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rz false dNegHalf ≡ Ieee.mkResult dNegZero fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rn false d2p5 ≡ Ieee.mkResult dTwo fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 ra false d2p5 ≡ Ieee.mkResult dThree fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 ro false d2p5 ≡ Ieee.mkResult dThree fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 rn false d3p5 ≡ Ieee.mkResult dFour fNone)
+    × (Ieee.roundToIntegral Ieee.double fp0 ro false d3p5 ≡ Ieee.mkResult dThree fNone)
+    × (Ieee.roundToIntegral Ieee.double fpFz rn false dNegMinSub ≡ Ieee.mkResult dNegZero fIdc)
+    -- 2) compare (FCMP vs FCMPE, -0.0 == +0.0, FZ=1 subnormal == 0.0 + IDC)
+    × (Ieee.compare Ieee.double fp0 false dNegZero dZero ≡ Ieee.mkResult Ieee.cmpEq fNone)
+    × (Ieee.compare Ieee.double fp0 false dNegTwo dNegOne ≡ Ieee.mkResult Ieee.cmpLt fNone)
+    × (Ieee.compare Ieee.double fp0 false dTwo dOne ≡ Ieee.mkResult Ieee.cmpGt fNone)
+    × (Ieee.compare Ieee.double fp0 false dMinSub dZero ≡ Ieee.mkResult Ieee.cmpGt fNone)
+    × (Ieee.compare Ieee.double fpFz false dMinSub dZero ≡ Ieee.mkResult Ieee.cmpEq fIdc)
+    × (Ieee.compare Ieee.double fp0 false q1 dOne ≡ Ieee.mkResult Ieee.cmpUnordered fNone)
+    × (Ieee.compare Ieee.double fp0 true q1 dOne ≡ Ieee.mkResult Ieee.cmpUnordered fIoc)
+    × (Ieee.compare Ieee.double fp0 false s1 dOne ≡ Ieee.mkResult Ieee.cmpUnordered fIoc)
+    -- 3) convert (FZ16 ignored by FCVT, FZ applied to single/double, FCVTXN odd, NaN payloads)
+    × (Ieee.convert Ieee.half Ieee.single fp0 rn (1 # 16) ≡ Ieee.mkResult (864026624 # 32) fNone)
+    × (Ieee.convert Ieee.half Ieee.single fpFz16 rn (1 # 16) ≡ Ieee.mkResult (864026624 # 32) fNone)
+    × (Ieee.convert Ieee.single Ieee.half fpFz16 rn (864026624 # 32) ≡ Ieee.mkResult (1 # 16) fNone)
+    × (Ieee.convert Ieee.single Ieee.half fpFz16 rn (1 # 32) ≡ Ieee.mkResult (0 # 16) fUfcIxc)
+    × (Ieee.convert Ieee.single Ieee.half fpFz rn (1 # 32) ≡ Ieee.mkResult (0 # 16) fIdc)
+    × (Ieee.convert Ieee.double Ieee.single fpFz rn (4035225266123964416 # 64)
+        ≡ Ieee.mkFzResult (0 # 32) fUfc)
+    × (Ieee.convert Ieee.double Ieee.single fp0 ro dMax ≡ Ieee.mkResult (2139095039 # 32) fOfcIxc)
+    × (Ieee.convert Ieee.double Ieee.single fp0 ro dOne ≡ Ieee.mkResult (1065353216 # 32) fNone)
+    × (Ieee.convert Ieee.double Ieee.single fp0 ro (4607182418800017409 # 64)
+        ≡ Ieee.mkResult (1065353217 # 32) fIxc)
+    × (Ieee.convert Ieee.double Ieee.single fp0 ro (4607182419336888321 # 64)
+        ≡ Ieee.mkResult (1065353217 # 32) fIxc)
+    × (Ieee.convert Ieee.single Ieee.double fp0 rn (4286578693 # 32)
+        ≡ Ieee.mkResult (18444492276580220928 # 64) fIoc)
+    × (Ieee.convert Ieee.single Ieee.double fpDn rn (4286578693 # 32) ≡ Ieee.mkResult dDefNan fIoc)
+    × (Ieee.convert Ieee.double Ieee.single fp0 rn (18444492276580220929 # 64)
+        ≡ Ieee.mkResult (4290772997 # 32) fNone)
+    -- 4) toSigned & toUnsigned (saturating NaN/Inf/overflow, IXC vs IOC on -0.5, exact -2^63)
+    × (Ieee.toSigned Ieee.double 64 fp0 rz q1 ≡ Ieee.mkResult (0 # 64) fIoc)
+    × (Ieee.toUnsigned Ieee.double 64 fp0 rz dNegOne ≡ Ieee.mkResult (0 # 64) fIoc)
+    × (Ieee.toUnsigned Ieee.double 64 fp0 rz dNegHalf ≡ Ieee.mkResult (0 # 64) fIxc)
+    × (Ieee.toUnsigned Ieee.double 64 fp0 rm dNegHalf ≡ Ieee.mkResult (0 # 64) fIoc)
+    × (Ieee.toSigned Ieee.double 64 fp0 rz (14114281232179134464 # 64)
+        ≡ Ieee.mkResult (9223372036854775808 # 64) fNone)
+    × (Ieee.toSigned Ieee.double 64 fp0 rz (4890909195324358656 # 64)
+        ≡ Ieee.mkResult (9223372036854775807 # 64) fIoc)
+    × (Ieee.toSigned Ieee.double 32 fp0 rn d1p5 ≡ Ieee.mkResult (2 # 32) fIxc)
+    × (Ieee.toSigned Ieee.double 32 fp0 rz d1p5 ≡ Ieee.mkResult (1 # 32) fIxc)
+    × (Ieee.toSigned Ieee.double 32 fp0 rn d2p5 ≡ Ieee.mkResult (2 # 32) fIxc)
+    × (Ieee.toSigned Ieee.double 32 fp0 ra d2p5 ≡ Ieee.mkResult (3 # 32) fIxc)
+    × (Ieee.toUnsigned Ieee.double 32 fp0 rz dInf ≡ Ieee.mkResult (4294967295 # 32) fIoc)
+    × (Ieee.toSigned Ieee.double 32 fp0 rz dNegInf ≡ Ieee.mkResult (2147483648 # 32) fIoc)
+    -- 5) ofInt across all formats and rounding modes (exact, negative, tie, overflow)
+    × (Ieee.ofInt Ieee.double fp0 rn (of_nat 0) ≡ Ieee.mkResult dZero fNone)
+    × (Ieee.ofInt Ieee.double fp0 rn (neg_of_nat 42)
+        ≡ Ieee.mkResult (13854479828675198976 # 64) fNone)
+    × (Ieee.ofInt Ieee.half fp0 rn (of_nat 65536) ≡ Ieee.mkResult (31744 # 16) fOfcIxc)
+    × (Ieee.ofInt Ieee.half fp0 rz (of_nat 65536) ≡ Ieee.mkResult (31743 # 16) fOfcIxc)
+    × (Ieee.ofInt Ieee.single fp0 rn (of_nat 16777217) ≡ Ieee.mkResult (1266679808 # 32) fIxc)
+    × (Ieee.ofInt Ieee.single fp0 ra (of_nat 16777217) ≡ Ieee.mkResult (1266679809 # 32) fIxc)
+    × (Ieee.ofInt Ieee.single fp0 ro (of_nat 16777217) ≡ Ieee.mkResult (1266679809 # 32) fIxc)
+unfolding fpsimd
+ieee_round_cmp_cvt_int_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Ticket #48 Slice 1: AArch64.Arith.Crc evaluates cleanly under `Unfold.Int` alone (no FpSimd).
+pub crc_arith_int_unfold_check :
+    (Crc.crcEval false (0 # 2) 4294967295 49 ≡ 2082672712)
+    × (Crc.crcEval true (0 # 2) 4294967295 49 ≡ 1862952476)
+    × (Crc.crcEval false (2 # 2) 0 305419896 ≡ 2385074382)
+    × (Crc.crcEval true (3 # 2) 0 81985529216486895 ≡ 3919080105)
+unfolding int
+crc_arith_int_unfold_check = (refl, refl, refl, refl)
+
+-- Ticket #48 Slice 2: FloatArith (`FMIN`/`FMAX` vs `FMINNM`/`FMAXNM`, pure bit-level ops,
+-- `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`/`FNMUL`/`FABD`) and FloatCompare (`FCMP`/`FCMPE`/`FCCMP`,
+-- `FCMEQ`/`FCMGE`/`FCMGT`/`FCMLE`/`FCMLT`/`FACGE`/`FACGT`).
+pub float_arith_and_compare_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpDn = record fp0 { dn = true } in
+    let fpFz = record fp0 { fz = true } in
+    let fpRp = record fp0 { rmode = FpControl.posInf } in
+    let fpRm = record fp0 { rmode = FpControl.negInf } in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fIxc = FpControl.flagIxc in
+    let fIdc = FpControl.flagIdc in
+    let dZero = 0 # 64 in
+    let dNegZero = 9223372036854775808 # 64 in
+    let dOne = 4607182418800017408 # 64 in
+    let dNegOne = 13830554455654793216 # 64 in
+    let dTwo = 4611686018427387904 # 64 in
+    let dNegTwo = 13835058055282163712 # 64 in
+    let dOnePlusUlp = 4607182418800017409 # 64 in
+    let dMinSub = 1 # 64 in
+    let dDefNan = 9221120237041090560 # 64 in
+    let qPos = 9221120237041090561 # 64 in
+    let qNeg = 18444492273895866373 # 64 in
+    let sPos = 9218868437227405329 # 64 in
+    let sQuiet = 9221120237041090577 # 64 in
+    let allOne64 = 18446744073709551615 # 64 in
+    let nzcvLt : Flags.Flags = record { n = true; z = false; c = false; v = false } in
+    let nzcvEq : Flags.Flags = record { n = false; z = true; c = true; v = false } in
+    let nzcvGt : Flags.Flags = record { n = false; z = false; c = true; v = false } in
+    let nzcvUn : Flags.Flags = record { n = false; z = false; c = true; v = true } in
+    let nzcvImm : Flags.Flags = record { n = true; z = false; c = true; v = false } in
+    -- 1) Pure bit-level FMOV / FNEG / FABS / FCSEL never quiet sNaN or alter payload
+    (FloatArith.fmov Ieee.double sPos ≡ sPos)
+    × (FloatArith.fneg Ieee.double sPos ≡ 18442240474082181137 # 64)
+    × (FloatArith.fabs Ieee.double qNeg ≡ 9221120237041090565 # 64)
+    × (FloatArith.fcsel Ieee.double true sPos dOne ≡ sPos)
+    × (FloatArith.fcsel Ieee.double false sPos dOne ≡ dOne)
+    -- 2) Silicon-verified FNMUL / FMSUB / FNMADD / FNMSUB / FABD semantics
+    × (FloatArith.fnmul Ieee.double fp0 qPos dOne ≡ Ieee.mkResult (18444492273895866369 # 64) fNone)
+    × (FloatArith.fnmul Ieee.double fp0 dOne qPos ≡ Ieee.mkResult (18444492273895866369 # 64) fNone)
+    × (FloatArith.fnmul Ieee.double fpRp dOnePlusUlp dOnePlusUlp
+        ≡ Ieee.mkResult (13830554455654793219 # 64) fIxc)
+    × (FloatArith.fnmul Ieee.double fpRm dOnePlusUlp dOnePlusUlp
+        ≡ Ieee.mkResult (13830554455654793218 # 64) fIxc)
+    × (FloatArith.fmsub Ieee.double fp0 dOne qPos dOne
+        ≡ Ieee.mkResult (18444492273895866369 # 64) fNone)
+    × (FloatArith.fnmadd Ieee.double fp0 qPos dOne dOne
+        ≡ Ieee.mkResult (18444492273895866369 # 64) fNone)
+    × (FloatArith.fnmsub Ieee.double fp0 dOne dTwo dOne ≡ Ieee.mkResult dOne fNone)
+    × (FloatArith.fabd Ieee.double fp0 qNeg dOne ≡ Ieee.mkResult (9221120237041090565 # 64) fNone)
+    × (FloatArith.fabd Ieee.double fp0 dNegZero dNegZero ≡ Ieee.mkResult dZero fNone)
+    -- 3) FMIN / FMAX (`-0.0 < +0.0`, NaN-propagating) vs FMINNM / FMAXNM (number beats qNaN, sNaN wins + IOC)
+    × (FloatArith.fmin Ieee.double fp0 dZero dNegZero ≡ Ieee.mkResult dNegZero fNone)
+    × (FloatArith.fmax Ieee.double fp0 dNegZero dZero ≡ Ieee.mkResult dZero fNone)
+    × (FloatArith.fmin Ieee.double fp0 qPos dOne ≡ Ieee.mkResult qPos fNone)
+    × (FloatArith.fmax Ieee.double fp0 dOne sPos ≡ Ieee.mkResult sQuiet fIoc)
+    × (FloatArith.fminnm Ieee.double fp0 qPos dOne ≡ Ieee.mkResult dOne fNone)
+    × (FloatArith.fmaxnm Ieee.double fp0 dOne qPos ≡ Ieee.mkResult dOne fNone)
+    × (FloatArith.fminnm Ieee.double fp0 sPos dOne ≡ Ieee.mkResult sQuiet fIoc)
+    × (FloatArith.fmaxnm Ieee.double fpDn sPos dOne ≡ Ieee.mkResult dDefNan fIoc)
+    × (FloatArith.fminnm Ieee.double fp0 qPos sPos ≡ Ieee.mkResult sQuiet fIoc)
+    × (FloatArith.fmaxnm Ieee.double fpFz qPos dMinSub ≡ Ieee.mkResult dZero fIdc)
+    -- 4) FloatCompare: FCMP/FCMPE/FCCMP -> PSTATE.NZCV (`lt=1000, eq=0110, gt=0010, un=0011`)
+    × (FloatCompare.fcmp Ieee.double fp0 false dNegOne dOne ≡ Ieee.mkResult nzcvLt fNone)
+    × (FloatCompare.fcmp Ieee.double fp0 false dNegZero dZero ≡ Ieee.mkResult nzcvEq fNone)
+    × (FloatCompare.fcmp Ieee.double fp0 false dTwo dOne ≡ Ieee.mkResult nzcvGt fNone)
+    × (FloatCompare.fcmp Ieee.double fp0 false qPos dOne ≡ Ieee.mkResult nzcvUn fNone)
+    × (FloatCompare.fcmp Ieee.double fp0 true qPos dOne ≡ Ieee.mkResult nzcvUn fIoc)
+    × (FloatCompare.fccmp Ieee.double fp0 true false nzcvImm qPos dOne
+        ≡ Ieee.mkResult nzcvImm fNone)
+    -- 5) AdvSIMD FCM* and FACGE / FACGT
+    × (FloatCompare.fcmeq Ieee.double fp0 dNegZero dZero ≡ Ieee.mkResult allOne64 fNone)
+    × (FloatCompare.fcmeq Ieee.double fp0 qPos qPos ≡ Ieee.mkResult dZero fNone)
+    × (FloatCompare.fcmge Ieee.double fp0 qPos dOne ≡ Ieee.mkResult dZero fIoc)
+    × (FloatCompare.fcmgt Ieee.double fp0 dTwo dOne ≡ Ieee.mkResult allOne64 fNone)
+    × (FloatCompare.fcmleZero Ieee.double fp0 dNegOne ≡ Ieee.mkResult allOne64 fNone)
+    × (FloatCompare.fcmltZero Ieee.double fp0 dZero ≡ Ieee.mkResult dZero fNone)
+    × (FloatCompare.facge Ieee.double fp0 dNegTwo dOne ≡ Ieee.mkResult allOne64 fNone)
+    × (FloatCompare.facgt Ieee.double fp0 dNegOne dOne ≡ Ieee.mkResult dZero fNone)
+unfolding fpsimd
+float_arith_and_compare_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Ticket #48 Slice 3: FloatLane (`FRINT*`, `FCVTXN`, `FPCR.AHP = 1` in `FCVT`, `VFPExpandImm`,
+-- `AdvSIMDExpandImm`) and Convert (saturating + fixed-point conversions across all 5 modes).
+pub float_lane_and_convert_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpAhp = record fp0 { ahp = true } in
+    let fpAhpDn = record fp0 { ahp = true; dn = true } in
+    let fpAhpRz = record fp0 { ahp = true; rmode = FpControl.towardZero } in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fIxc = FpControl.flagIxc in
+    let d1p5 = 4609434218613702656 # 64 in
+    let dNeg1p5 = 13832806255468478464 # 64 in
+    -- 1) FRINT{N,P,M,Z,A,X,I} & FCVTXN
+    (FloatLane.frintn Ieee.double fp0 d1p5 ≡ Ieee.mkResult (4611686018427387904 # 64) fNone)
+    × (FloatLane.frintp Ieee.double fp0 dNeg1p5 ≡ Ieee.mkResult (13830554455654793216 # 64) fNone)
+    × (FloatLane.frintm Ieee.double fp0 dNeg1p5 ≡ Ieee.mkResult (13835058055282163712 # 64) fNone)
+    × (FloatLane.frintz Ieee.double fp0 d1p5 ≡ Ieee.mkResult (4607182418800017408 # 64) fNone)
+    × (FloatLane.frinta Ieee.double fp0 dNeg1p5 ≡ Ieee.mkResult (13835058055282163712 # 64) fNone)
+    × (FloatLane.frintx Ieee.double fp0 d1p5 ≡ Ieee.mkResult (4611686018427387904 # 64) fIxc)
+    × (FloatLane.fcvtxn fp0 (4607182418800017409 # 64) ≡ Ieee.mkResult (1065353217 # 32) fIxc)
+    -- 2) Silicon-verified FPCR.AHP = 1 in FCVT half<->single (0x7C00=65536, 0x7FFF=131008, ±Inf/NaN/131040)
+    × (FloatLane.fcvt Ieee.half Ieee.single fpAhp (31744 # 16)
+        ≡ Ieee.mkResult (1199570944 # 32) fNone)
+    × (FloatLane.fcvt Ieee.half Ieee.single fpAhp (32767 # 16)
+        ≡ Ieee.mkResult (1207951360 # 32) fNone)
+    × (FloatLane.fcvt Ieee.half Ieee.single fpAhp (64512 # 16)
+        ≡ Ieee.mkResult (3347054592 # 32) fNone)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (2139095040 # 32)
+        ≡ Ieee.mkResult (32767 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (4286578688 # 32)
+        ≡ Ieee.mkResult (65535 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (2143289345 # 32) ≡ Ieee.mkResult (0 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhpDn (4290772993 # 32)
+        ≡ Ieee.mkResult (32768 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (1207959552 # 32)
+        ≡ Ieee.mkResult (32767 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (1207951360 # 32)
+        ≡ Ieee.mkResult (32767 # 16) fNone)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhp (1207955456 # 32)
+        ≡ Ieee.mkResult (32767 # 16) fIoc)
+    × (FloatLane.fcvt Ieee.single Ieee.half fpAhpRz (1207955456 # 32)
+        ≡ Ieee.mkResult (32767 # 16) fIxc)
+    -- 3) VFPExpandImm & AdvSIMDExpandImm
+    × (FloatLane.vfpExpandImm Ieee.half (112 # 8) ≡ 15360 # 16)
+    × (FloatLane.vfpExpandImm Ieee.single (112 # 8) ≡ 1065353216 # 32)
+    × (FloatLane.vfpExpandImm Ieee.double (112 # 8) ≡ 4607182418800017408 # 64)
+    × (FloatLane.vfpExpandImm Ieee.single (128 # 8) ≡ 3221225472 # 32)
+    × (FloatLane.advSimdExpandImm false (14 # 4) (171 # 8) ≡ 12370169555311111083 # 64)
+    × (FloatLane.advSimdExpandImm true (14 # 4) (165 # 8) ≡ 18374966855153418495 # 64)
+    × (FloatLane.advSimdExpandImm false (15 # 4) (112 # 8) ≡ 4575657222473777152 # 64)
+    × (FloatLane.advSimdExpandImm true (15 # 4) (112 # 8) ≡ 4607182418800017408 # 64)
+    -- 4) Convert: saturating & fixed-point conversions across all 5 rounding modes + SCVTF/UCVTF
+    × (Convert.fcvtns Ieee.double 32 fp0 d1p5 ≡ Ieee.mkResult (2 # 32) fIxc)
+    × (Convert.fcvtas Ieee.double 32 fp0 dNeg1p5 ≡ Ieee.mkResult (4294967294 # 32) fIxc)
+    × (Convert.fcvtps Ieee.double 32 fp0 dNeg1p5 ≡ Ieee.mkResult (4294967295 # 32) fIxc)
+    × (Convert.fcvtms Ieee.double 32 fp0 dNeg1p5 ≡ Ieee.mkResult (4294967294 # 32) fIxc)
+    × (Convert.fcvtzs Ieee.double 32 fp0 d1p5 ≡ Ieee.mkResult (1 # 32) fIxc)
+    × (Convert.fcvtzsFixed Ieee.double 32 4 fp0 d1p5 ≡ Ieee.mkResult (24 # 32) fNone)
+    × (Convert.fcvtzuFixed Ieee.double 32 4 fp0 dNeg1p5 ≡ Ieee.mkResult (0 # 32) fIoc)
+    × (Convert.scvtfFixed Ieee.double 4 fp0 (4294967272 # 32) ≡ Ieee.mkResult dNeg1p5 fNone)
+    × (Convert.ucvtfFixed Ieee.double 4 fp0 (24 # 32) ≡ Ieee.mkResult d1p5 fNone)
+unfolding fpsimd
+float_lane_and_convert_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Ticket #48 Slice 4: Bit-exact Arm Estimate functions (`FRECPE`, `FRSQRTE`, `URECPE`, `URSQRTE`,
+-- `FRECPS`, `FRSQRTS`, `FRECPX`, `FMULX`), verified bit-for-bit against AArch64 silicon.
+pub estimate_check :
+    let fp0 = FpControl.defaultFpcr in
+    let fpDn = record fp0 { dn = true } in
+    let fpFz = record fp0 { fz = true } in
+    let fNone = FpControl.noFlags in
+    let fIoc = FpControl.flagIoc in
+    let fDzc = FpControl.flagDzc in
+    let fUfc = FpControl.flagUfc in
+    let fIdc = FpControl.flagIdc in
+    let fOfcIxc = FpControl.orFlags FpControl.flagOfc FpControl.flagIxc in
+    let fIdcDzc = FpControl.orFlags fIdc fDzc in
+    -- 1) FRECPE (normal, subnormal outputs, FZ flush, overflow, ±0 -> ±Inf + DZC, ±Inf -> ±0)
+    (Estimate.frecpe Ieee.single fp0 (1065353216 # 32) ≡ Ieee.mkResult (1065320448 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (1069547520 # 32) ≡ Ieee.mkResult (1059749888 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (1073741824 # 32) ≡ Ieee.mkResult (1056931840 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (2122317824 # 32) ≡ Ieee.mkResult (8372224 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (2130706432 # 32) ≡ Ieee.mkResult (4186112 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fpFz (2130706432 # 32) ≡ Ieee.mkFzResult (0 # 32) fUfc)
+    × (Estimate.frecpe Ieee.single fp0 (2139095039 # 32) ≡ Ieee.mkResult (2097152 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (2097152 # 32) ≡ Ieee.mkResult (2139062272 # 32) fNone)
+    × (Estimate.frecpe Ieee.single fp0 (1 # 32) ≡ Ieee.mkResult (2139095040 # 32) fOfcIxc)
+    × (Estimate.frecpe Ieee.single fpFz (1 # 32) ≡ Ieee.mkResult (2139095040 # 32) fIdcDzc)
+    × (Estimate.frecpe Ieee.single fp0 (0 # 32) ≡ Ieee.mkResult (2139095040 # 32) fDzc)
+    × (Estimate.frecpe Ieee.single fp0 (2147483648 # 32) ≡ Ieee.mkResult (4286578688 # 32) fDzc)
+    × (Estimate.frecpe Ieee.single fp0 (2139095040 # 32) ≡ Ieee.mkResult (0 # 32) fNone)
+    -- 2) FRSQRTE (1.0, 2.0, 4.0, minSub, -0.0, -1.0 -> IOC, -minSub under FZ -> -Inf + IDC|DZC)
+    × (Estimate.frsqrte Ieee.single fp0 (1065353216 # 32) ≡ Ieee.mkResult (1065320448 # 32) fNone)
+    × (Estimate.frsqrte Ieee.single fp0 (1073741824 # 32) ≡ Ieee.mkResult (1060405248 # 32) fNone)
+    × (Estimate.frsqrte Ieee.single fp0 (1082130432 # 32) ≡ Ieee.mkResult (1056931840 # 32) fNone)
+    × (Estimate.frsqrte Ieee.single fp0 (1 # 32) ≡ Ieee.mkResult (1689550848 # 32) fNone)
+    × (Estimate.frsqrte Ieee.single fp0 (2147483648 # 32) ≡ Ieee.mkResult (4286578688 # 32) fDzc)
+    × (Estimate.frsqrte Ieee.single fp0 (3212836864 # 32) ≡ Ieee.mkResult (2143289344 # 32) fIoc)
+    × (Estimate.frsqrte Ieee.single fpFz (2147483649 # 32)
+        ≡ Ieee.mkResult (4286578688 # 32) fIdcDzc)
+    -- 3) URECPE & URSQRTE
+    × (Estimate.urecpe (0 # 32) ≡ 4294967295 # 32)
+    × (Estimate.urecpe (2147483647 # 32) ≡ 4294967295 # 32)
+    × (Estimate.urecpe (2147483648 # 32) ≡ 4286578688 # 32)
+    × (Estimate.ursqrte (1073741823 # 32) ≡ 4294967295 # 32)
+    × (Estimate.ursqrte (1073741824 # 32) ≡ 4286578688 # 32)
+    × (Estimate.ursqrte (2147483648 # 32) ≡ 3028287488 # 32)
+    -- 4) FRECPS, FRSQRTS, FRECPX, FMULX
+    × (Estimate.frecps Ieee.single fp0 (0 # 32) (2139095040 # 32)
+        ≡ Ieee.mkResult (1073741824 # 32) fNone)
+    × (Estimate.frecps Ieee.single fp0 (1065353216 # 32) (1069547520 # 32)
+        ≡ Ieee.mkResult (1056964608 # 32) fNone)
+    × (Estimate.frsqrts Ieee.single fp0 (0 # 32) (2139095040 # 32)
+        ≡ Ieee.mkResult (1069547520 # 32) fNone)
+    × (Estimate.frsqrts Ieee.single fp0 (1065353216 # 32) (1069547520 # 32)
+        ≡ Ieee.mkResult (1061158912 # 32) fNone)
+    × (Estimate.frecpx Ieee.single fp0 (1069547520 # 32) ≡ Ieee.mkResult (1073741824 # 32) fNone)
+    × (Estimate.frecpx Ieee.single fp0 (2147483648 # 32) ≡ Ieee.mkResult (4278190080 # 32) fNone)
+    × (Estimate.frecpx Ieee.single fp0 (1 # 32) ≡ Ieee.mkResult (2130706432 # 32) fNone)
+    × (Estimate.frecpx Ieee.single fpFz (1 # 32) ≡ Ieee.mkResult (2130706432 # 32) fIdc)
+    × (Estimate.frecpx Ieee.single fp0 (2139095039 # 32) ≡ Ieee.mkResult (8388608 # 32) fNone)
+    × (Estimate.fmulx Ieee.single fp0 (0 # 32) (2139095040 # 32)
+        ≡ Ieee.mkResult (1073741824 # 32) fNone)
+    × (Estimate.fmulx Ieee.single fp0 (2147483648 # 32) (2139095040 # 32)
+        ≡ Ieee.mkResult (3221225472 # 32) fNone)
+    -- 5) FRECPS & FRSQRTS NaN sign (op1 negated before processNaNs, op2 sign preserved, DN=1 -> positive defaultNan)
+    × (Estimate.frecps Ieee.half fp0 (32512 # 16) (15360 # 16) ≡ Ieee.mkResult (65280 # 16) fNone)
+    × (Estimate.frsqrts Ieee.half fp0 (32512 # 16) (15360 # 16) ≡ Ieee.mkResult (65280 # 16) fNone)
+    × (Estimate.frecps Ieee.half fpDn (32512 # 16) (15360 # 16) ≡ Ieee.mkResult (32256 # 16) fNone)
+    × (Estimate.frsqrts Ieee.half fpDn (32512 # 16) (15360 # 16) ≡ Ieee.mkResult (32256 # 16) fNone)
+    × (Estimate.frecps Ieee.double fp0 (9218868437227405313 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (18444492273895866369 # 64) fIoc)
+    × (Estimate.frsqrts Ieee.double fp0 (9218868437227405313 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (18444492273895866369 # 64) fIoc)
+    × (Estimate.frecps Ieee.double fp0 (18442240474082181188 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (9221120237041090628 # 64) fIoc)
+    × (Estimate.frsqrts Ieee.double fp0 (18444492273895866436 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (9221120237041090628 # 64) fNone)
+    × (Estimate.frecps Ieee.double fpDn (9218868437227405313 # 64) (4607182418800017408 # 64)
+        ≡ Ieee.mkResult (9221120237041090560 # 64) fIoc)
+    × (Estimate.frecps Ieee.double fp0 (4607182418800017408 # 64) (9221120237041090561 # 64)
+        ≡ Ieee.mkResult (9221120237041090561 # 64) fNone)
+    × (Estimate.frsqrts Ieee.double fp0 (9221120237041090561 # 64) (9218868437227405329 # 64)
+        ≡ Ieee.mkResult (9221120237041090577 # 64) fIoc)
+    -- Non-NaN regression checks after negating op1 before unpack
+    × (Estimate.frecps Ieee.single fp0 (2139095040 # 32) (1065353216 # 32)
+        ≡ Ieee.mkResult (4286578688 # 32) fNone)
+    × (Estimate.frsqrts Ieee.single fp0 (2139095040 # 32) (1065353216 # 32)
+        ≡ Ieee.mkResult (4286578688 # 32) fNone)
+    × (Estimate.frecps Ieee.single fp0 (3212836864 # 32) (1073741824 # 32)
+        ≡ Ieee.mkResult (1082130432 # 32) fNone)
+    × (Estimate.frsqrts Ieee.single fp0 (3212836864 # 32) (1065353216 # 32)
+        ≡ Ieee.mkResult (1073741824 # 32) fNone)
+unfolding fpsimd
+estimate_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl)
+
+-- Ticket #48 Slice 5: AdvSIMD Scalar, Lanes, Packed (including saturating QC, FEAT_RDM
+-- `SQRDMLAH`/`SQRDMLSH`, halving/rounding, shifts, widening/narrowing, base 8-bit `PMUL`/`PMULL`),
+-- and Shuffle (`EXT`, `ZIP`, `UZP`, `TRN`, `REV`, `TBL`, `TBX`, `DUP`, `INS`).
+pub advsimd_int_rdm_shuffle_check :
+    let fp0 = FpControl.defaultFpcr in
+    let s32Min = 2147483648 # 32 in
+    let s32Max = 2147483647 # 32 in
+    let s32Qtr = 1073741824 # 32 in
+    let s32Neg1 = 4294967295 # 32 in
+    let v0123 = 50462976 # 32 in
+    let v4567 = 117835012 # 32 in
+    let regA = 20011376718272490338853433276725592320 # 128 in
+    -- 1) Saturating scalar & packed ops returning `(Bits w × Bool)` for sticky `FPSR.qc`
+    (Scalar.sqadd (120 # 8) (20 # 8) ≡ (127 # 8, true))
+    × (Scalar.sqadd (10 # 8) (20 # 8) ≡ (30 # 8, false))
+    × (Scalar.uqadd (250 # 8) (10 # 8) ≡ (255 # 8, true))
+    × (Scalar.uqsub (5 # 8) (10 # 8) ≡ (0 # 8, true))
+    × (Scalar.suqadd (120 # 8) (20 # 8) ≡ (127 # 8, true))
+    × (Scalar.usqadd (5 # 8) (246 # 8) ≡ (0 # 8, true))
+    × (Scalar.sqabs (128 # 8) ≡ (127 # 8, true))
+    × (Scalar.sqneg (128 # 8) ≡ (127 # 8, true))
+    × (Scalar.sqdmulh s32Min s32Min ≡ (s32Max, true))
+    × (Scalar.sqrdmulh s32Qtr s32Qtr ≡ (536870912 # 32, false))
+    -- 2) Silicon-verified FEAT_RDM SQRDMLAH / SQRDMLSH (fused rounding & single saturation)
+    × (Scalar.sqrdmlah (0 # 32) s32Qtr s32Qtr ≡ (536870912 # 32, false))
+    × (Scalar.sqrdmlah (0 # 32) s32Min s32Min ≡ (s32Max, true))
+    × (Scalar.sqrdmlah (1 # 32) s32Min s32Min ≡ (s32Max, true))
+    × (Scalar.sqrdmlsh (0 # 32) s32Min s32Min ≡ (s32Min, false))
+    × (Scalar.sqrdmlsh s32Neg1 s32Min s32Min ≡ (s32Min, true))
+    × (Packed.vecSqrdmlah 64 32 (0 # 64) (4611686019501129728 # 64) (4611686019501129728 # 64)
+        ≡ (2305843009750564864 # 64, false))
+    × (Packed.vecSqrdmlah 64 32 (0 # 64) (9223372037928517632 # 64) (9223372037928517632 # 64)
+        ≡ (9223372033096679424 # 64, true))
+    -- 3) Halving/rounding, shifts, widening/narrowing, base 8-bit PMUL/PMULL, bit counts
+    × (Scalar.shadd (254 # 8) (255 # 8) ≡ 254 # 8)
+    × (Scalar.srhadd (254 # 8) (255 # 8) ≡ 255 # 8)
+    × (Scalar.urhadd (255 # 8) (255 # 8) ≡ 255 # 8)
+    × (Scalar.sshl (128 # 8) (255 # 8) ≡ 192 # 8)
+    × (Scalar.urshl (128 # 8) (248 # 8) ≡ 1 # 8)
+    × (Scalar.sqshl (64 # 8) (1 # 8) ≡ (127 # 8, true))
+    × (Scalar.uqshl (128 # 8) (1 # 8) ≡ (255 # 8, true))
+    × (Scalar.sqshluImm (255 # 8) 1 ≡ (0 # 8, true))
+    × (Scalar.sqxtn 8 (200 # 16) ≡ (127 # 8, true))
+    × (Scalar.sqxtun 8 (65535 # 16) ≡ (0 # 8, true))
+    × (Scalar.raddhn 8 (256 # 16) (128 # 16) ≡ 2 # 8)
+    × (Scalar.rsubhn 8 (0 # 16) (129 # 16) ≡ 255 # 8)
+    × (Scalar.pmul8 (87 # 8) (131 # 8) ≡ 121 # 8)
+    × (Scalar.pmull8 (87 # 8) (131 # 8) ≡ 11129 # 16)
+    × (Scalar.popcount8 (171 # 8) ≡ 5 # 8)
+    × (Scalar.rbit8 (13 # 8) ≡ 176 # 8)
+    × (Scalar.clzElem (8 # 8) ≡ 4 # 8)
+    × (Scalar.clsElem (240 # 8) ≡ 3 # 8)
+    × (Packed.vecAddv 32 8 v0123 ≡ 6 # 8)
+    × (Packed.vecSmaxv 32 8 (255 # 32) ≡ 0 # 8)
+    × (Packed.vecUminv 32 8 v4567 ≡ 4 # 8)
+    -- 4) FP Lanes tree reduction (`FMAXV` on 2S: max(1.0f, 1.5f) = 1.5f)
+    × (Lanes.reduceTreeFp 64 Ieee.single
+          (FloatArith.fmax Ieee.single fp0)
+          (4593671619917905920 # 64)
+        ≡ Ieee.mkResult (1069547520 # 32) FpControl.noFlags)
+    -- 5) Shuffle: EXT, ZIP1/ZIP2, UZP1/UZP2, TRN1/TRN2, REV32, TBL/TBX, DUP, INS
+    × (Shuffle.vecExt 32 v0123 v4567 1 ≡ 67305985 # 32)
+    × (Shuffle.vecZip1 32 8 v0123 v4567 ≡ 83952640 # 32)
+    × (Shuffle.vecZip2 32 8 v0123 v4567 ≡ 117638658 # 32)
+    × (Shuffle.vecUzp1 32 8 v0123 v4567 ≡ 100925952 # 32)
+    × (Shuffle.vecUzp2 32 8 v0123 v4567 ≡ 117768961 # 32)
+    × (Shuffle.vecTrn1 32 8 v0123 v4567 ≡ 100795392 # 32)
+    × (Shuffle.vecTrn2 32 8 v0123 v4567 ≡ 117638401 # 32)
+    × (Shuffle.vecRev 32 32 8 v0123 ≡ 66051 # 32)
+    × (Shuffle.vecTbl 32 [ regA ] (4279239424 # 32) ≡ 768 # 32)
+    × (Shuffle.vecTbx 32 (2863311530 # 32) [ regA ] (4279239424 # 32) ≡ 2863268608 # 32)
+    × (Shuffle.vecDupElem 32 8 regA 2 ≡ 33686018 # 32)
+    × (Shuffle.vecInsGeneral 8 (0 # 128) 1 (171 # 64) ≡ 43776 # 128)
+unfolding fpsimd
+advsimd_int_rdm_shuffle_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Helper to drive a FloatEnv `Prog` with explicit answers for `Choice` and `Req.any`.
+pub driveFloatEnv : Bool → Bool → Bool → Bits 25 → Prog.Prog Regs.Regs → Prog.Prog Regs.Regs
+driveFloatEnv commitOthers setsTfv isFree freeIss (Prog.step (Req.choice c) k) =
+    let ans : Bool = elim c [
+      | Choice.fpTrapCommitsOtherLanes ↦ commitOthers
+      | Choice.fpTrapSetsTfv ↦ setsTfv
+      | Choice.free _ ↦ isFree
+      | _ ↦ false
+    ] in
+    driveFloatEnv commitOthers setsTfv isFree freeIss (k ans)
+driveFloatEnv commitOthers setsTfv isFree freeIss (Prog.step (Req.any n) k) =
+    driveFloatEnv commitOthers setsTfv isFree freeIss (k (ofNat n freeIss.val))
+driveFloatEnv _ _ _ _ p = p
+
+-- Ticket #48 Slice 6: FloatEnv `CPACR_EL1.FPEN` enforcement, RAZ/WI never trapping when
+-- `cpu.fpTraps` is all `false`, enabled FP traps via `Choice.fpTrapSetsTfv` /
+-- `ChipResult.fpTrapSyndrome` / `Choice.fpTrapCommitsOtherLanes` without committing trapping
+-- destination or `FPSR` flag, and sticky `FPSR.qc` accumulation.
+pub float_env_trap_and_qc_check :
+    let word = 505554976 # 32 in
+    let cpuBase = CpuModel.CpuModel-baseline in
+    let customSyndrome = 4660 # 25 in
+    let cpuTrapIoc = record cpuBase {
+      fpTraps = Table.set ⦃d = CpuModel.FloatException-discrete⦄ cpuBase.fpTraps CpuModel.ioc true;
+      chipResult = λ cr. elim cr [ Choice.fpTrapSyndrome _ ↦ 4660 # 64 | _ ↦ 0 # 64 ];
+    } in
+    let uWithIoe = record Regs.zeroUserRegs { fpcr = 256 # 64 } in
+    let rEnabled = Regs.initRegs uWithIoe SysRegs.el0SystemRegs in
+    let sysDisabled = record SysRegs.el0SystemRegs { cpacr_el1 = 0 # 64 } in
+    let rDisabled = Regs.initRegs uWithIoe sysDisabled in
+    let resIoc : Ieee.FloatResult (Bits 64) =
+      Ieee.mkResult (9221120237041090560 # 64) FpControl.flagIoc in
+    let resOfc : Ieee.FloatResult (Bits 64) =
+      Ieee.mkResult (9218868437227405312 # 64) FpControl.flagOfc in
+    let scalarOp : CpuModel.CpuModel → Ieee.FloatResult (Bits 64) → Sem.Sem (Unit {0}) = λ cpu res.
+      FloatEnv.withFpEnv cpu word λ fpcrSv.
+        FloatEnv.commitScalarFp cpu fpcrSv.0 res 3
+          λ v. Sem.writeVecScalar RegFile.v0 (Sem.sval v 3) in
+    -- 1) CPACR_EL1.FPEN != 0b11 raises Exception.fpAccessTrap immediately
+    let pDisabled = Sem.exec (scalarOp cpuBase resIoc) rDisabled in
+    -- 2) RAZ/WI (`cpu.fpTraps = const false`): even with FPCR.IOE=1 in raw register, NEVER traps
+    --    and issues ZERO Req.choice calls; commits destination V0 and sets FPSR.IOC = 1.
+    let pRazWi = Sem.exec (scalarOp cpuBase resIoc) rEnabled in
+    let expectedRazWi : Regs.Regs = record rEnabled {
+      user = record rEnabled.user {
+        vec = RegFile.VecMap-set rEnabled.user.vec RegFile.v0 (9221120237041090560 # 128);
+        fpsr = 1 # 64;
+      };
+      views = record rEnabled.views {
+        vec = RegFile.VecMap-set rEnabled.views.vec RegFile.v0 3;
+        fpsr = 3;
+      };
+    } in
+    -- 3) Enabled trap (`cpuTrapIoc`, FPCR.IOE=1) on IOC raises Exception.fpTrap without committing
+    --    V0 or FPSR.IOC:
+    --    a) TFV=1 (`fpTrapSetsTfv = true`) -> archIss = 0x800001 (8388609)
+    --    b) TFV=0, deterministic ChipResult -> 4660 # 25
+    --    c) TFV=0, freed ChipResult -> Req.any 25 witness (9999 # 25)
+    let pTrap = Sem.exec (scalarOp cpuTrapIoc resIoc) rEnabled in
+    let pTrapTfv = driveFloatEnv false true false (9999 # 25) pTrap in
+    let pTrapChip = driveFloatEnv false false false (9999 # 25) pTrap in
+    let pTrapFree = driveFloatEnv false false true (9999 # 25) pTrap in
+    -- 4) Enabled IOC trap does NOT trap on untrapped OFC: commits V0 and sets FPSR.OFC (bit 2 = 4)
+    let pUntrappedOfc = Sem.exec (scalarOp cpuTrapIoc resOfc) rEnabled in
+    let expectedUntrappedOfc : Regs.Regs = record rEnabled {
+      user = record rEnabled.user {
+        vec = RegFile.VecMap-set rEnabled.user.vec RegFile.v0 (9218868437227405312 # 128);
+        fpsr = 4 # 64;
+      };
+      views = record rEnabled.views {
+        vec = RegFile.VecMap-set rEnabled.views.vec RegFile.v0 3;
+        fpsr = 3;
+      };
+    } in
+    -- 5) Multi-lane partialVectorResult & commitVectorFp with `Choice.fpTrapCommitsOtherLanes`:
+    --    lane 0 succeeds with IXC (untrapped), lane 1 traps with IOC ->
+    --    partialVectorResult writes lane 0 ONLY, leaves lane 1 untouched (`0xCAFEBABE`),
+    --    records IXC only in nonTrapFl (never IOC!), and IOC in allTrapped.
+    let fpcrTrapIoc = FpControl.Fpcr-unpackMasked cpuTrapIoc (256 # 64) in
+    let oldVec64 = 14627333968358195200 # 64 in
+    let lane0 : Ieee.FloatResult (Bits 32) = Ieee.mkResult (1065353216 # 32) FpControl.flagIxc in
+    let lane1 : Ieee.FloatResult (Bits 32) = Ieee.mkResult (2143289344 # 32) FpControl.flagIoc in
+    let part = FloatEnv.partialVectorResult 64 32 fpcrTrapIoc oldVec64 [ lane0, lane1 ] in
+    let vecTrapProg =
+      Sem.exec
+        (FloatEnv.withFpEnv cpuTrapIoc word λ fpcrSv.
+          FloatEnv.commitVectorFp 64 32 cpuTrapIoc fpcrSv.0 oldVec64 11
+            [ lane0, lane1 ]
+            5
+            λ v vw. Sem.writeVecScalar RegFile.v0 (Sem.sval v vw))
+        rEnabled in
+    let vecTrapCommitOthers = driveFloatEnv true true false (0 # 25) vecTrapProg in
+    let vecTrapAbortAll = driveFloatEnv false false false (0 # 25) vecTrapProg in
+    -- Verify `commitVectorFp` passes `joinView depView oldDstView` (`max(5, 11) = 11`) on partial-lane
+    -- commit (`commitOthers = true`), and plain `depView` (`5`) when no lane traps.
+    let observeCommitView : Prog.Prog Regs.Regs → RegFile.View = λ p. elim p [
+      | Prog.step (Req.choice _) k ↦ elim (k true) [ Prog.step (Req.branch vw) _ ↦ vw | _ ↦ 0 ]
+      | Prog.step (Req.branch vw) _ ↦ vw
+      | _ ↦ 0
+    ] in
+    let vecTrapViewProg =
+      Sem.exec
+        (FloatEnv.withFpEnv cpuTrapIoc word λ fpcrSv.
+          FloatEnv.commitVectorFp 64 32 cpuTrapIoc fpcrSv.0 oldVec64 11 [ lane0, lane1 ] 5 λ v vw.
+            Sem.bind
+              (Sem.liftReq (Req.branch vw))
+              λ _. Sem.writeVecScalar RegFile.v0 (Sem.sval v vw))
+        rEnabled in
+    let vecNoTrapViewProg =
+      Sem.exec
+        (FloatEnv.withFpEnv cpuTrapIoc word λ fpcrSv.
+          FloatEnv.commitVectorFp 64 32 cpuTrapIoc fpcrSv.0 oldVec64 11 [ lane0, lane0 ] 5 λ v vw.
+            Sem.bind
+              (Sem.liftReq (Req.branch vw))
+              λ _. Sem.writeVecScalar RegFile.v0 (Sem.sval v vw))
+        rEnabled in
+    -- 6) Sticky FPSR.qc accumulation (`commitSatQc`): preserves existing flags & stays sticky
+    let rWithIoc = record rEnabled { user = record rEnabled.user { fpsr = 1 # 64 } } in
+    let pSatTrue = Sem.exec (FloatEnv.writeVec64WithQc RegFile.v0 (42 # 64, true) 4) rWithIoc in
+    let expectedSatTrue : Regs.Regs = record rWithIoc {
+      user = record rWithIoc.user {
+        vec = RegFile.VecMap-set rWithIoc.user.vec RegFile.v0 (42 # 128);
+        fpsr = 134217729 # 64;
+      };
+      views = record rWithIoc.views {
+        vec = RegFile.VecMap-set rWithIoc.views.vec RegFile.v0 4;
+        fpsr = 4;
+      };
+    } in
+    let pSatFalseSticky =
+      Sem.exec (FloatEnv.writeVec64WithQc RegFile.v0 (99 # 64, false) 6) expectedSatTrue in
+    let expectedSatSticky : Regs.Regs = record expectedSatTrue {
+      user = record expectedSatTrue.user {
+        vec = RegFile.VecMap-set expectedSatTrue.user.vec RegFile.v0 (99 # 128);
+      };
+      views = record expectedSatTrue.views {
+        vec = RegFile.VecMap-set expectedSatTrue.views.vec RegFile.v0 6;
+      };
+    } in
+    (pDisabled ≡ Prog.exit (Req.raise (Exc.fpAccessTrap word)))
+    × (pRazWi ≡ Prog.done expectedRazWi)
+    × (pTrapTfv ≡ Prog.exit (Req.raise (Exc.fpTrap (8388609 # 25))))
+    × (pTrapChip ≡ Prog.exit (Req.raise (Exc.fpTrap customSyndrome)))
+    × (pTrapFree ≡ Prog.exit (Req.raise (Exc.fpTrap (9999 # 25))))
+    × (pUntrappedOfc ≡ Prog.done expectedUntrappedOfc)
+    × (part.0 ≡ 14627333966017855488 # 64)
+    × (part.1 ≡ FpControl.flagIxc)
+    × (part.2 ≡ FpControl.flagIoc)
+    × (vecTrapCommitOthers ≡ Prog.exit (Req.raise (Exc.fpTrap (8388609 # 25))))
+    × (vecTrapAbortAll ≡ Prog.exit (Req.raise (Exc.fpTrap customSyndrome)))
+    × (observeCommitView vecTrapViewProg ≡ 11)
+    × (observeCommitView vecNoTrapViewProg ≡ 5)
+    × (pSatTrue ≡ Prog.done expectedSatTrue)
+    × (pSatFalseSticky ≡ Prog.done expectedSatSticky)
+unfolding fpsimd driveFloatEnv
+float_env_trap_and_qc_check =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Council Round 1 trap checks:
+--   1) FZ underflow never traps (`FMUL S0, S1, S2` on `0x00800000 * 0x3E99999A` with `FZ=1, UFE=1`)
+--   2) `FMAX` / `FMAXNM` exact subnormal result raises trapped underflow (`UFF=1`) when `UFE=1, FZ=0`
+--   3) Multi-trap `TFV=1` priority (`IDC > IOC > DZC > OFC > UFC > IXC`):
+--      a) `FADD` overflow with `OFE=1, IXE=1` emits `OFF=1, IXF=0` (`0x800004`)
+--      b) `FADD` `(subnormal, sNaN)` with `FZ=1, IDE=1, IOE=1` emits `IDF=1, IOF=0` (`0x800080`)
+pub float_trap_priority_and_fz_check :
+    let word = 505554976 # 32 in
+    let cpuTrapAll = record CpuModel.CpuModel-baseline { fpTraps = Table.const true } in
+    let mkState : Bits 64 → Bits 128 → Bits 128 → Regs.Regs = λ fpcr v1 v2.
+      Regs.initRegs
+        (record Regs.zeroUserRegs {
+          fpcr = fpcr;
+          vec =
+              RegFile.VecMap-set
+                (RegFile.VecMap-set
+                  (RegFile.VecMap-set Regs.zeroUserRegs.vec RegFile.v0 (999 # 128))
+                  RegFile.v1 v1)
+                RegFile.v2 v2;
+        })
+        SysRegs.el0SystemRegs in
+    -- 1) FMUL S0, S1, S2 (`0x00800000 * 0x3E99999A`) with FPCR = 0x01000800 (`FZ=1, UFE=1`):
+    --    flushes to +0.0 with FPSR.UFC=1 (8) and does NOT trap!
+    let rFzUfe = mkState (16779264 # 64) (8388608 # 128) (1050253722 # 128) in
+    let pFzUfe =
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpMul RegFile.v2 RegFile.v1
+          RegFile.v0)
+        rFzUfe in
+    let expFzUfe : Regs.Regs = record rFzUfe {
+      user = record rFzUfe.user {
+        vec = RegFile.VecMap-set rFzUfe.user.vec RegFile.v0 (0 # 128);
+        fpsr = 8 # 64;
+      };
+    } in
+    -- 2) FMAX S0, S1, S2 (`0x00000001, 0`) with FPCR = 0x00000800 (`UFE=1, FZ=0`): traps UFF=1 (0x800008 = 8388616)
+    let rFmaxSub = mkState (2048 # 64) (1 # 128) (0 # 128) in
+    let pFmaxSub = driveFloatEnv false true false (0 # 25) (
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpMax RegFile.v2 RegFile.v1
+          RegFile.v0)
+        rFmaxSub) in
+    -- 3) FMAXNM S0, S1, S2 (`qNaN, 0x00000001`) with FPCR = 0x00000800 (`UFE=1, FZ=0`): traps UFF=1
+    let rFmaxnmSub = mkState (2048 # 64) (2143289345 # 128) (1 # 128) in
+    let pFmaxnmSub = driveFloatEnv false true false (0 # 25) (
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpMaxnm RegFile.v2 RegFile.v1
+          RegFile.v0)
+        rFmaxnmSub) in
+    -- 4) FADD overflow (`FLT_MAX + FLT_MAX`) with FPCR = 0x00001400 (`OFE=1, IXE=1`): OFF=1, IXF=0 (0x800004 = 8388612)
+    let rOfIxe = mkState (5120 # 64) (2139095039 # 128) (2139095039 # 128) in
+    let pOfIxe = driveFloatEnv false true false (0 # 25) (
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
+          RegFile.v0)
+        rOfIxe) in
+    -- 5) FADD `(subnormal, sNaN)` with FPCR = 0x01008100 (`FZ=1, IDE=1, IOE=1`): IDF=1, IOF=0 (0x800080 = 8388736)
+    let rIdIoe = mkState (16810240 # 64) (1 # 128) (2139095041 # 128) in
+    let pIdIoe = driveFloatEnv false true false (0 # 25) (
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
+          RegFile.v0)
+        rIdIoe) in
+    (pFzUfe ≡ Prog.done expFzUfe)
+    × (pFmaxSub ≡ Prog.exit (Req.raise (Exc.fpTrap (8388616 # 25))))
+    × (pFmaxnmSub ≡ Prog.exit (Req.raise (Exc.fpTrap (8388616 # 25))))
+    × (pOfIxe ≡ Prog.exit (Req.raise (Exc.fpTrap (8388612 # 25))))
+    × (pIdIoe ≡ Prog.exit (Req.raise (Exc.fpTrap (8388736 # 25))))
+unfolding fpsimd driveFloatEnv
+float_trap_priority_and_fz_check = (refl, refl, refl, refl, refl)

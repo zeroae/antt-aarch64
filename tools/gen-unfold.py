@@ -37,6 +37,10 @@ BASE_EXTERNAL_UNFOLDS: list[tuple[str, list[str]]] = [
     ("std.List", ["all", "any"]),
 ]
 
+# Reference-only tables that runtime codecs do not call, excluded from Unfold bundles
+# so FpSimd / Differential Harness runs do not load large reference lookup tables.
+EXCLUDED_UNFOLD_MODULES: frozenset[str] = frozenset({"AArch64.Codec.FpSimdTables"})
+
 UNFOLDABLE_PUB_RE = re.compile(
     r"^(?:(?:instance|pattern)\s+)*unfoldable\s+pub\s+(?!from\b)(\S+)\s*(?:\{[^}]*\}\s*)?:"
 )
@@ -119,6 +123,8 @@ def module_name_for(path: Path) -> str:
 def classify_subsystem(mod: str) -> str:
     if mod.startswith("AArch64.Base."):
         return "Base"
+    if mod == "AArch64.Arith.Crc":
+        return "Int"
     if (
         mod.startswith("AArch64.Arith.")
         or mod.startswith("AArch64.Codec.FpSimd")
@@ -204,7 +210,7 @@ def scan_sources() -> tuple[dict[str, list[str]], list[str]]:
                             f"(use `unfoldable pub` for executable definitions)"
                         )
 
-        if found:
+        if found and mod not in EXCLUDED_UNFOLD_MODULES:
             unfoldables[mod] = sorted(found)
 
     return unfoldables, errors
@@ -370,7 +376,7 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
             "FpSimd",
             "fpsimd",
             "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics.",
-            [("AArch64.Proofs.Unfold.Base", "base")],
+            [("AArch64.Proofs.Unfold.Mem", "mem")],
         ),
     ]:
         if by_sub[sub]:
