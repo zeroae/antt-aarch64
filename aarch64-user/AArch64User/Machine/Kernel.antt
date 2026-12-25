@@ -1,0 +1,120 @@
+-- The kernel as a specification. It must restart a fault on a promised page, `pin` a buffer before
+-- a wide `store`, and `drain` before others rely on its stores. Each thread must belong to one
+-- process, `viewOf` may only rearrange the state, and `fork` and `exec` may fill only unused frames.
+-- A page `ahead` has a frame of its own, and keeps it if use brings it in.
+
+from AArch64.Base.Address use Bytes, Contents, Loc, PAddr
+from AArch64.Base.Bits use ofNat64, toNat
+from AArch64.Base.Table use get, ofFn
+from AArch64.State.Exception use Exception
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind
+from AArch64User.Machine.AddressSpace use AddressSpace, MayMap, optOr, translateByte
+from AArch64User.Machine.Interface use Interface, U64
+from AArch64User.Machine.KernelProg use KernelProg
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from std.Bool use Bool, false, true
+from std.HLevel use hedberg
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- What becomes of an access that the space does not promise.
+pub data Unpromised : Type 0 where
+  -- It is sure to fault.
+  faults : Unpromised
+  -- The model makes it fault, and the kernel does its work, though processors may allow it.
+  emulated : Unpromised
+  -- It may fault or succeed.
+  unspecified : Unpromised
+
+unfoldable pub Unpromised-discrete : Discrete Unpromised
+Unpromised-discrete faults faults = yes refl
+Unpromised-discrete emulated emulated = yes refl
+Unpromised-discrete unspecified unspecified = yes refl
+Unpromised-discrete faults emulated = no cc
+Unpromised-discrete faults unspecified = no cc
+Unpromised-discrete emulated faults = no cc
+Unpromised-discrete emulated unspecified = no cc
+Unpromised-discrete unspecified faults = no cc
+Unpromised-discrete unspecified emulated = no cc
+
+pub Unpromised-set : IsSet Unpromised
+Unpromised-set = hedberg Unpromised-discrete
+
+unfoldable pub Unpromised-eqb : Unpromised → Unpromised → Bool
+Unpromised-eqb faults faults = true
+Unpromised-eqb emulated emulated = true
+Unpromised-eqb unspecified unspecified = true
+Unpromised-eqb _ _ = false
+
+-- Why a thread enters the kernel.
+pub data KernelEntry : Type 0 where
+  syscall : KernelEntry
+  fault : (e : Exception) → KernelEntry
+  interrupt : KernelEntry
+  signal : KernelEntry
+  -- It is new, and was made by the request `fork`.
+  forked : KernelEntry
+
+-- What an act of the world does.
+pub record ActionEffect (κ : Type 0) : Type 0 where
+  -- The bytes that it must find in memory, and those it leaves.
+  pub reads : Bytes
+  pub writes : Bytes
+  -- The states that it may leave. There are none if the state is not as the act says.
+  pub next : List κ
+
+-- A loaded program. The first `frames` frames of `contents` go to those from `firstFrame` on.
+pub record NewImage (κ : Type 0) : Type 0 where
+  pub state : κ
+  pub regs : UserRegs
+  pub firstFrame : ℕ
+  pub frames : ℕ
+  pub contents : Contents
+
+-- A kernel with state `κ`. All but `viewOf` and `effectOf` take the state as a thread sees it.
+-- (Omits x86-only `hasTiles`.)
+pub record Kernel (I : Interface) (κ : Type 0) : Type 1 where
+  -- The state as the thread sees it.
+  pub viewOf : (thread : ℕ) → κ → κ
+  pub space : κ → AddressSpace
+  -- Pages outside the space that only requests of the kernel may use.
+  pub ahead : κ → AddressSpace
+  pub unpromised : κ → AccessKind → U64 → Unpromised
+  -- A load may find anything in the frame while no promised access reaches it.
+  pub forgets : κ → (frame : ℕ) → Bool
+  -- From the registers with which user code would go on to those with which it does.
+  pub enter : (thread : ℕ) → UserRegs → KernelEntry → KernelProg I κ UserRegs
+  -- The thread has a signal to take, or acts so.
+  pub signalPending : κ → (thread : ℕ) → Bool
+  pub effectOf : κ → I.Act → ActionEffect κ
+  -- The ways to load the next program of a thread.
+  pub Loads : κ → (thread : ℕ) → I.Program → NewImage κ → Type 0
+
+-- What the requests of the kernel may use.
+unfoldable pub reach : {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) → AddressSpace
+reach K x = ofFn λ page. optOr (get (K.space x) page) (get (K.ahead x) page)
+
+-- An `unspecified` single-byte access may reach byte `a`.
+abbrev pub MayReach :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (kind : AccessKind) (la : U64) (a : PAddr)
+    → Type 0
+MayReach K x kind la a =
+    MayMap (K.space x) kind (toNat la) a × (K.unpromised x kind la ≡ unspecified)
+
+-- Multi-byte translation where each byte is either translated normally or permitted by `MayReach`.
+pub data MayReachBytes {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (kind : AccessKind)
+    : ℕ → ℕ → Loc → Type 0 where
+  nil : {va : ℕ} → MayReachBytes K x kind va zero []
+  cons : {va sz : ℕ} {a : PAddr} {rest : Loc}
+      → ((translateByte (K.space x) kind va ≡ some a) ⊎ MayReach K x kind (ofNat64 va) a)
+      → MayReachBytes K x kind (va + 1) sz rest
+      → MayReachBytes K x kind va (suc sz) (a ∷ rest)
+
+abbrev pub MayReachLoc :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (kind : AccessKind) (la : U64) (sz : ℕ)
+    (loc : Loc)
+    → Type 0
+MayReachLoc K x kind la sz loc = MayReachBytes K x kind (toNat la) sz loc

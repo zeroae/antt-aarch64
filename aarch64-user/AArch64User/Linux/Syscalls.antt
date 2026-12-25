@@ -1,0 +1,90 @@
+-- Core single-process Linux 6.18 AArch64 system call dispatch (Spec #21 slice).
+-- Dispatches `brk`, `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`, `read`, `write`, `writev`,
+-- `pwritev2`, `close`, `exit`, `exit_group`, `set_tid_address`, and `seccomp` end-to-end; all
+-- remaining valid Linux 6.18 AArch64 syscalls cleanly return `unmodelled` until Spec #22 fills
+-- them in.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ult, ◌#◌
+from AArch64.State.Regs use UserRegs
+from AArch64User.Abi.Flags use MAP_FIXED, MREMAP_FIXED, has
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.Exit use exitGroup, exitThread, setTidAddress
+from AArch64User.Linux.External.Marshal use external, listSet
+from AArch64User.Linux.External.Signature use Param, Param-truncate
+from AArch64User.Linux.Interface use ExitStatus, Notice
+from AArch64User.Linux.Mm.Allocator use Allocator
+from AArch64User.Linux.Mm.FileMap use populating
+from AArch64User.Linux.Mm.Madvise use madvise
+from AArch64User.Linux.Mm.Mmap use brk, mmap, munmap
+from AArch64User.Linux.Mm.Mprotect use mprotect
+from AArch64User.Linux.Mm.Mremap use mremap
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use nowhere
+from AArch64User.Linux.Mm.Pages use MmState-stackInWay, inDoubt
+from AArch64User.Linux.Mm.Remapping use changingSpace, endBeforeUnmappingWith, remapping
+from AArch64User.Linux.Monad use M, notify, returnZero, syscallArgs, unmodelled, void
+from AArch64User.Linux.Return use unlessGroupExit
+from AArch64User.Linux.Seccomp use seccomp
+from AArch64User.Linux.State use Scope, SyscallArgs
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelProg use pure, ◌>>◌
+from Prim.Native.Nat use max, min, ℕ
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+
+unfoldable pub answer : (call : Sysno) (result : U64) → M U64
+answer call result = notify (Notice.answered call result) >> pure result
+
+-- The calls that change no register but `x0`. `world` passes the call on by its row in
+-- `External.Marshal`, and `without` first clears an argument that Linux ignores.
+unfoldable pub doSyscall :
+    (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) (call : Sysno) → M U64
+doSyscall A _ i u call =
+    let args = syscallArgs u in
+    let cause : SyscallArgs = record { call = call; args = args } in
+    let arg : ℕ → U64 = λ k. get_or args k (0 # 64) in
+    let int : ℕ → ℕ = λ k. toNat (slice 0 32 (arg k)) in
+    let low : ℕ → U64 = λ k. Param-truncate (arg k) Param.int in
+    let world = external i call args in
+    let without : ℕ → Bool → M U64 =
+      λ k unused. external i call (cond unused (listSet args k (0 # 64)) args) in
+    let named = PR.of (arg 0) (arg 1) in
+    elim call as (λ _. M U64) [
+      -- Memory management
+      | Sysno.mmap ↦
+          let fixed = cond (has (arg 3) MAP_FIXED) named nowhere in
+          remapping i (λ _. fixed)
+            (populating (arg 1) (mmap A cause (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5)))
+      | Sysno.mprotect ↦ changingSpace (returnZero (mprotect A cause (arg 0) (arg 1) (arg 2)))
+      | Sysno.munmap ↦
+          endBeforeUnmappingWith (void (unlessGroupExit i)) i named
+          >> remapping i (λ _. named) (returnZero (munmap A cause (arg 0) (arg 1)))
+      | Sysno.brk ↦
+          let to = toNat (arg 0) in
+          remapping i
+            (λ x.
+              cond (ltb to x.startBrk || MmState-stackInWay x.mm (PR.between x.brk to)) nowhere
+                (PR.between (min to x.brk) (max to x.brk)))
+            (brk A cause (arg 0))
+      | Sysno.mremap ↦
+          let fixed = cond (has (arg 3) MREMAP_FIXED) (PR.of (arg 4) (arg 2)) nowhere in
+          remapping i (λ _. cond (bits_eqb (arg 3) (0 # 64) && ult (arg 1) (arg 2)) nowhere named)
+            (inDoubt i (λ _. fixed)
+              >> populating (arg 2) (mremap A cause i (arg 0) (arg 1) (arg 2) (arg 3) (arg 4)))
+      | Sysno.madvise ↦ changingSpace (returnZero (madvise A cause i (arg 0) (arg 1) (arg 2)))
+      -- Core I/O
+      | Sysno.read ↦ world
+      | Sysno.write ↦ world
+      | Sysno.writev ↦ world
+      | Sysno.pwritev2 ↦ without 4 true
+      | Sysno.close ↦ world
+      -- Exit and thread ID
+      | Sysno.exit ↦ exitThread i (ExitStatus.exited (slice 0 8 (arg 0)))
+      | Sysno.exit_group ↦ exitGroup i (ExitStatus.exited (slice 0 8 (arg 0)))
+      | Sysno.set_tid_address ↦ setTidAddress i (arg 0)
+      -- Seccomp
+      | Sysno.seccomp ↦ seccomp i (int 0) (low 1) (arg 2)
+      -- Remaining Linux 6.18 AArch64 syscalls (deferred to Spec #22)
+      | _ ↦ unmodelled
+    ]

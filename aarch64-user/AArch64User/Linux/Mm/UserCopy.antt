@@ -1,0 +1,61 @@
+-- Copies between the kernel and a buffer that may fault. `pinRead` and `copyOut` in `Monad` are
+-- undefined unless the whole buffer is promised. `copyFromUser` and `copyToUser` fail with EFAULT
+-- instead if a page of it is sure to fault.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use Byte, ofNat64, toNat
+from AArch64.Base.List use filterBool, rangeFrom
+from AArch64.State.Translation use AccessKind, read, write
+from AArch64User.Abi.Errno use EFAULT
+from AArch64User.Linux.Interface use Chance
+from AArch64User.Linux.Mm.PageRange use pagesFor
+from AArch64User.Linux.Mm.Pages use MmState-bufferMustFault
+from AArch64User.Linux.Mm.Stack use growToRefused
+from AArch64User.Linux.Monad use
+    M, chance, copyOut, demand, fail, forM, getMm, havocAll, pinRead, when
+from AArch64User.Linux.State use listIsEmpty
+from AArch64User.Machine.AddressSpace use Buffer, Buffer-forStore
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use request
+from AArch64User.Machine.KernelProg use KernelReq, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, all, map
+
+unfoldable pub isWriteKind : AccessKind → Bool
+isWriteKind write = true
+isWriteKind _ = false
+
+-- The parts of a range within each page.
+unfoldable pub splitByPage : (r : Buffer) → List Buffer
+splitByPage r =
+    let a = toNat r.start in
+    map
+      (λ page.
+        let start = max a (page * pageBytes) in
+        record {
+          start = ofNat64 start;
+          size = min (a + r.size) ((page + 1) * pageBytes) - start;
+          kind = r.kind;
+        })
+      (rangeFrom (a / pageBytes) (pagesFor (a + r.size) - a / pageBytes))
+
+-- Fail with EFAULT if a page is sure to fault. It must stay so while Linux uses the others.
+unfoldable pub failIfFaults : (r : Buffer) → M (Unit {0})
+failIfFaults r = getMm >>= λ x.
+    let parts = splitByPage r in
+    let refused = filterBool (MmState-bufferMustFault x) parts in
+    let usable = filterBool (λ y. not (MmState-bufferMustFault x y)) parts in
+    when (not (listIsEmpty refused)) (
+      growToRefused x refused
+      >> forM (λ y. request (KernelReq.pin y)) usable
+      >> chance Chance.partialWrite
+      >>= λ partial. when (isWriteKind r.kind && partial) (havocAll usable) >> getMm >>= λ x'.
+          demand (all refused (MmState-bufferMustFault x')) >> fail EFAULT)
+
+unfoldable pub copyFromUser : (a : U64) (size : ℕ) → M (List Byte)
+copyFromUser a size =
+    failIfFaults (record { start = a; size = size; kind = read }) >> pinRead a size
+
+unfoldable pub copyToUser : (a : U64) (bytes : List Byte) → M (Unit {0})
+copyToUser a bytes = failIfFaults (Buffer-forStore a bytes) >> copyOut a bytes

@@ -1,0 +1,172 @@
+-- Kernel code denotes a tree of requests, as an instruction does: each request is one step, and
+-- other threads run between steps. Preserves exact `X86User` `KernelProg I κ UserRegs` parity.
+
+from AArch64.Base.Bits use Bits, Byte
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use read, write
+from AArch64User.Machine.AddressSpace use Buffer, Buffer-forStore, Buffer-word32
+from AArch64User.Machine.Interface use Interface, OrError, U64
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+
+-- A new process, or a thread that starts in the kernel.
+pub record ForkChild (I : Interface) (κ : Type 0) : Type 0 where
+  pub regs : UserRegs
+  -- It runs in the model. Otherwise it is part of the world.
+  pub inModel : Bool
+  -- Frames below this are copied, each to the frame that is this far above it.
+  pub copied : κ → ℕ
+  -- The state with the child, given its thread and that distance.
+  pub admit : (thread shift : ℕ) → κ → Option κ
+  -- What the world is told, given the thread of a child in the model.
+  pub notice : (thread : Option ℕ) → κ → I.Notice
+
+unfoldable pub ForkChild-join :
+    {I : Interface} {κ : Type 0} (child : ForkChild I κ) (thread : ℕ) (x : κ) → Option κ
+ForkChild-join child thread x = child.admit thread (child.copied x) x
+
+-- The requests of a kernel with state `κ`.
+pub data KernelReq (I : Interface) (κ : Type 0) : Type 0 where
+  choose : (c : I.Choice) → KernelReq I κ
+  -- The answer is the old state.
+  getModify : (f : κ → κ) → KernelReq I κ
+  -- Change the state by the frames in which the thread sees more than zeros.
+  scanNonzero : (f : (used : ℕ → Bool) → κ → κ) → KernelReq I κ
+  -- Read a buffer. It is pinned until it is unpinned or the thread leaves the kernel.
+  pinRead : (buffer : Buffer) → KernelReq I κ
+  -- Pin a buffer without reading it.
+  pin : (buffer : Buffer) → KernelReq I κ
+  -- Pin data that others may write meanwhile, and read it if it is input.
+  pinLoose : (buffer : Buffer) → KernelReq I κ
+  -- Unpin what is not kept.
+  unpin : (kept : Buffer → Bool) → KernelReq I κ
+  -- Read a few bytes at once, with no pin, if they are within reach and no call may be filling
+  -- them. The state comes with the answer.
+  peek : (buffer : Buffer) → KernelReq I κ
+  -- Load four bytes and change the state, in one step.
+  load : (a : U64) (f : Bits 32 → κ → κ) → KernelReq I κ
+  -- One atomic store. Pinned bytes may be stored in pieces instead (`KernelStep.copyOut`).
+  store : (a : U64) (bytes : List Byte) → KernelReq I κ
+  -- Change four bytes by an atomic update, and the state. The answer has the old ones.
+  rmw : (a : U64) (f : Bits 32 × κ → Bits 32 × κ) → KernelReq I κ
+  -- Synchronize the thread's `ThreadView` and PoU with empty Promises.
+  drain : KernelReq I κ
+  -- Wait until another thread is outside an instruction with empty Promises, sync its view, and
+  -- clear its exclusive reservation.
+  drainOther : (thread : ℕ) → KernelReq I κ
+  -- Clean PoU and have these threads drop prefetched code from these frames.
+  flushCode : (drops : κ → (thread frame : ℕ) → Bool) → KernelReq I κ
+  -- Wait until the state is `ready`.
+  block : (ready : κ → Bool) → KernelReq I κ
+  -- Start a thread, asleep until `hold` is true if there is one, and tell the world. The answer is
+  -- false if it is not admitted.
+  spawn :
+      (notice : (thread : ℕ) → I.Notice) (admit : (thread : ℕ) → κ → Option κ) (child : UserRegs)
+      (hold : Option (κ → Bool))
+      → KernelReq I κ
+  -- Make a child. The answer is as for `spawn`.
+  fork : (child : ForkChild I κ) → KernelReq I κ
+  -- Load another program and tell the world. The answer is the registers it starts with.
+  exec : (g : I.Program) (notice : I.Notice) → KernelReq I κ
+  notify : (what : I.Notice) → KernelReq I κ
+  -- Make a request and change the state, in one step.
+  send : (q : I.Request) (f : κ → κ) → KernelReq I κ
+  -- Wait for a reply that is admitted, which may change the state. Once the state is `ready` the
+  -- wait is sure to end, perhaps without one.
+  receive : (q : I.Request) (admit : I.Reply q → κ → Option κ) (ready : κ → Bool) → KernelReq I κ
+
+abbrev pub KernelReq-Ans : {I : Interface} {κ : Type 0} → KernelReq I κ → Type 0
+KernelReq-Ans {I} (choose c) = I.Answer c
+KernelReq-Ans {κ = κ} (getModify _) = κ
+KernelReq-Ans (scanNonzero _) = Unit {0}
+KernelReq-Ans (pinRead _) = List Byte
+KernelReq-Ans {κ = κ} (peek _) = Option (List Byte) × κ
+KernelReq-Ans (pinLoose _) = List Byte
+KernelReq-Ans (load _ _) = Bits 32
+KernelReq-Ans {κ = κ} (rmw _ _) = Bits 32 × κ
+KernelReq-Ans (spawn _ _ _ _) = Bool
+KernelReq-Ans (fork _) = Bool
+KernelReq-Ans (exec _ _) = UserRegs
+KernelReq-Ans {I} (receive q _ _) = Option (I.Reply q)
+KernelReq-Ans (pin _) = Unit {0}
+KernelReq-Ans (unpin _) = Unit {0}
+KernelReq-Ans (store _ _) = Unit {0}
+KernelReq-Ans drain = Unit {0}
+KernelReq-Ans (drainOther _) = Unit {0}
+KernelReq-Ans (flushCode _) = Unit {0}
+KernelReq-Ans (block _) = Unit {0}
+KernelReq-Ans (notify _) = Unit {0}
+KernelReq-Ans (send _ _) = Unit {0}
+
+-- The bytes that a request uses.
+unfoldable pub KernelReq-ranges : {I : Interface} {κ : Type 0} → KernelReq I κ → List Buffer
+KernelReq-ranges (pinRead buffer) = [ buffer ]
+KernelReq-ranges (pin buffer) = [ buffer ]
+KernelReq-ranges (pinLoose buffer) = [ buffer ]
+KernelReq-ranges (load a _) = [ Buffer-word32 a read ]
+KernelReq-ranges (store a bytes) = [ Buffer-forStore a bytes ]
+KernelReq-ranges (rmw a _) = [ Buffer-word32 a write ]
+KernelReq-ranges _ = []
+
+-- The last step of a thread.
+pub record ThreadEnd (I : Interface) (κ : Type 0) : Type 0 where
+  pub state : κ
+  pub notice : Option I.Notice
+  -- With a status, every thread ends.
+  pub status : Option I.Status
+
+pub data KernelExit (I : Interface) (κ : Type 0) : Type 0 where
+  thread : (last : κ → ThreadEnd I κ) → KernelExit I κ
+  -- A call fails with an error number. Nothing is claimed unless `attempt` catches it.
+  fail : (error : ℕ) → KernelExit I κ
+  -- Nothing is claimed about what happens next.
+  unmodelled : KernelExit I κ
+
+-- The free monad over `KernelReq`, with early exits.
+pub data KernelProg (I : Interface) (κ α : Type 0) : Type 0 where
+  ret : (a : α) → KernelProg I κ α
+  exit : (x : KernelExit I κ) → KernelProg I κ α
+  ask : (q : KernelReq I κ) (k : KernelReq-Ans q → KernelProg I κ α) → KernelProg I κ α
+
+unfoldable pub bind :
+    {I : Interface} {κ α β : Type 0} → KernelProg I κ α → (α → KernelProg I κ β) → KernelProg I κ β
+bind (ret a) f = f a
+bind (exit x) _ = exit x
+bind (ask q k) f = ask q λ a. bind (k a) f
+
+unfoldable pub pure : {I : Interface} {κ α : Type 0} → α → KernelProg I κ α
+pure = ret
+
+infixl 10 ◌>>=◌
+unfoldable pub ◌>>=◌ :
+    {I : Interface} {κ α β : Type 0} → KernelProg I κ α → (α → KernelProg I κ β) → KernelProg I κ β
+◌>>=◌ = bind
+
+infixl 10 ◌>>◌
+unfoldable pub ◌>>◌ :
+    {I : Interface} {κ β : Type 0} → KernelProg I κ (Unit {0}) → KernelProg I κ β → KernelProg I κ β
+m >> k = bind m λ _. k
+
+-- Return an error instead of failing with it.
+unfoldable pub attempt :
+    {I : Interface} {κ α : Type 0} → KernelProg I κ α → KernelProg I κ (OrError α)
+attempt (ret a) = ret (OrError.ok a)
+attempt (exit (KernelExit.fail error)) = ret (OrError.error error)
+attempt (exit x) = exit x
+attempt (ask q k) = ask q λ a. attempt (k a)
+
+-- Replace each request by a computation.
+unfoldable pub interpret :
+    {I : Interface} {κ α : Type 0} (serve : (q : KernelReq I κ) → KernelProg I κ (KernelReq-Ans q))
+    → KernelProg I κ α
+    → KernelProg I κ α
+interpret _ (ret a) = ret a
+interpret _ (exit x) = exit x
+interpret serve (ask q k) = bind (serve q) λ a. interpret serve (k a)
+
+-- The bytes the next step uses.
+unfoldable pub ranges : {I : Interface} {κ : Type 0} → KernelProg I κ UserRegs → List Buffer
+ranges (ask q _) = KernelReq-ranges q
+ranges _ = []

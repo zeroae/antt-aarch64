@@ -1,0 +1,145 @@
+-- What acts of the world do to the Linux 6.18 AArch64 Kernel state.
+
+from AArch64.Base.Address use Bytes, pageBytes
+from AArch64.Base.Bits use eqb as bits_eqb, ◌#◌
+from AArch64.Base.List use contains, countP, filterBool
+from AArch64.Base.Table use get as tableGet
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Elf use optAll, optIsNone
+from AArch64User.Abi.Flags use hasFlags
+from AArch64User.Abi.Signal use SIGBUS, SIGSEGV, Signo, validSigno
+from AArch64User.Linux.Interface use WorldAction
+from AArch64User.Linux.Interface.WorldAction use
+    dropPick, dropWakes, expire, fileAccess, findPages, forgetFds, growStack, lateEnd, pagingError,
+    setTimer as actSetTimer, signal, spuriousWake, take, truncate, unmodelled, wakeOrder
+from AArch64User.Linux.Mm.FileMap use
+    Frames-pageCacheFrame, State-allFiles, frameOf, setFilePageStates, tracksFile
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use inBytes, pageOf, pagesFor
+from AArch64User.Linux.Mm.Pages use
+    MainStack-pages, MmState-mustFault, MmState-surelyUnmapped, PageState-eqb, PageState-settled,
+    UserPage-rights, mappingOf
+from AArch64User.Linux.Mm.Stack use extendStack, ofOption
+from AArch64User.Linux.Return use
+    State-signalPending, forceSignal, postExternal, setSigpending, setTimer, unpick
+from AArch64User.Linux.State use
+    KernelTask, MainStack-whole, MmState, OpenFiles-lose, PageRange, State, focus, onEachVm, onMm,
+    onPid, onProcessOf, spaces
+from AArch64User.Linux.State.PageState use lost, normal, pastEnd
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, filter_map, flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Bytes of a file, in the frames of their pages.
+unfoldable pub inFrames : (frames : (source : ℕ) → List ℕ) (bytes : Bytes) → Bytes
+inFrames frames bytes =
+    flat_map
+      (λ y. map (λ frame. (frame * pageBytes + y.0 % pageBytes, y.1)) (frames (y.0 / pageBytes)))
+      bytes
+
+unfoldable pub actionReads : WorldAction → State → Bytes
+actionReads (fileAccess file old _) x =
+    inFrames (λ source. ofOption (Frames-pageCacheFrame x.frames file source)) old
+actionReads _ _ = []
+
+-- Linux may have the page mapped with these rights, or free.
+unfoldable pub MmState-mayHave : (x : MmState) (prot : Option U64) (page : ℕ) → Bool
+MmState-mayHave x prot page = elim (tableGet x.pages page) [
+  | none ↦ elim prot [
+    | none ↦ true
+    | some _ ↦
+        not (MmState-surelyUnmapped x page)
+        && not (MmState-mustFault x AccessKind.read (inBytes page))
+  ]
+  | some m ↦ elim prot [
+    | none ↦ false
+    | some given ↦
+        let found = UserPage-rights (mappingOf given 0 normal) in
+        cond (tableGet x.rightsExact page) (bits_eqb (UserPage-rights m) found)
+          (hasFlags (UserPage-rights m) (0 # 64) found)
+  ]
+]
+
+-- Linux may have one such mapping at `p`, or a gap. A stack that is `whole` is one mapping.
+unfoldable pub MmState-mayShow : (x : MmState) (p : PageRange) (prot : Option U64) → Bool
+MmState-mayShow x p prot =
+    let s = x.stack in
+    all (PR.toList p) (MmState-mayHave x prot)
+    && (optIsNone prot
+        || not (MainStack-whole s)
+        || PR.disjoint p (MainStack-pages s)
+        || (nat_eqb p.first s.low && nat_eqb (PR.stop p) s.top))
+
+unfoldable pub actionFinds : WorldAction → State → Bool
+actionFinds (dropWakes id calm) x =
+    optAll
+      (λ (y : State).
+        not (beq calm (any y.tasks λ (t : KernelTask). State-signalPending y t.thread)))
+      (focus x (spaces x) λ y. bits_eqb y.pid id)
+actionFinds (take _ _ _) _ = false
+actionFinds (pagingError _ signo _ _) _ = contains ⦃d = ℕ_discrete⦄ [ SIGBUS, SIGSEGV ] signo
+actionFinds (findPages i a size prot) x =
+    optAll (λ (y : State). MmState-mayShow y.mm (PR.of a size) prot)
+      (focus x (spaces x) λ y. contains ⦃d = ℕ_discrete⦄ y.threads i)
+actionFinds (wakeOrder _ threads) _ = all threads λ j. nat_eqb (countP (nat_eqb j) threads) 1
+actionFinds _ _ = true
+
+unfoldable pub actionWrites : WorldAction → State → Bytes
+actionWrites (fileAccess file _ new) x =
+    let followers = x.pageCache ++ filterBool tracksFile (State-allFiles x) in
+    inFrames (λ source. filter_map (λ v. frameOf v file source) followers) new
+actionWrites _ _ = []
+
+-- An act with a number that is no signal does nothing.
+unfoldable pub ifSignal : (signo : Signo) (f : State → State) (x : State) → State
+ifSignal signo f x = cond (validSigno signo) (f x) x
+
+-- A page is promised no more if it is cut off, or is written and may be a copy.
+unfoldable pub applyAction : WorldAction → (atOnce : Bool) → State → State
+applyAction (signal id g) atOnce = onPid id (ifSignal g.signo (postExternal g atOnce))
+applyAction (actSetTimer id timer state) _ = onPid id (setTimer timer state)
+applyAction (expire id timer state g) atOnce =
+    onPid id (ifSignal g.signo λ x. postExternal g atOnce (setTimer timer state x))
+applyAction (dropPick id) _ = onPid id unpick
+applyAction (dropWakes id calm) _ =
+    onPid id λ x. record x { spuriouslyWoken = cond calm [] x.spuriouslyWoken }
+applyAction (take _ _ _) _ = λ x. x
+applyAction (spuriousWake i) atOnce = onProcessOf i λ x.
+    let woken = record x { spuriouslyWoken = i ∷ x.spuriouslyWoken } in
+    cond atOnce woken (setSigpending i woken)
+applyAction (wakeOrder id threads) _ = onPid id λ x. record x { wakeFirst = threads }
+applyAction (lateEnd id) _ = onPid id λ x. record x { endsLate = true }
+applyAction (forgetFds id) _ =
+    onPid id
+      λ x. record x { lowestFds = false; fdLimit = none; openFiles = OpenFiles-lose x.openFiles }
+applyAction (pagingError i signo code detail) _ = onProcessOf i (forceSignal i signo code detail)
+applyAction (growStack i a) _ = onProcessOf i (onMm (extendStack (pageOf a)))
+applyAction (findPages _ _ _ _) _ = λ x. x
+applyAction unmodelled _ = λ x. x
+applyAction (fileAccess file _ new) _ = onEachVm (
+    setFilePageStates (λ v. bits_eqb v.file file && not (tracksFile v))
+      λ _ source old.
+        cond
+          (PageState-eqb (PageState-settled old) normal
+            && any new λ y. nat_eqb (y.0 / pageBytes) source)
+          lost old)
+applyAction (truncate file size) _ = onEachVm (
+    setFilePageStates (λ v. bits_eqb v.file file)
+      λ v source old.
+        cond (leb (pagesFor size) source) pastEnd
+          (cond (not (PageState-eqb old pastEnd)) old (cond (tracksFile v) normal lost)))
+
+-- The values of `atOnce`: a signal may take effect as it arrives, and a wake may be over.
+unfoldable pub WorldAction-timings : WorldAction → List Bool
+WorldAction-timings (signal _ _) = [ false, true ]
+WorldAction-timings (expire _ _ _ _) = [ false, true ]
+WorldAction-timings (spuriousWake _) = [ false, true ]
+WorldAction-timings _ = [ false ]
+
+unfoldable pub actionNext : (a : WorldAction) (x : State) → List State
+actionNext a x =
+    cond (actionFinds a x) (map (λ atOnce. applyAction a atOnce x) (WorldAction-timings a)) []

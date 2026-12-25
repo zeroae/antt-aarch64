@@ -1,0 +1,389 @@
+-- The interface of Linux 6.18 AArch64. A request and its reply show in one of four orders:
+-- 1. The request, then the reply.
+-- 2. The request marked `cut`, after the plain one or alone, then the reply: the call was
+--    interrupted.
+-- 3. A reply alone: the call ended without waiting for the earlier stores of the thread, or the
+--    request is a `threadId` or `timeout`.
+-- 4. A request, plain or `cut`, and no reply: the process is dying, a timed wait ended early, or
+--    the request is `changed`.
+-- Drops x86-only `Chance.resumeFlag`.
+
+from AArch64.Base.Address use Bytes
+from AArch64.Base.Bits use Bits, Byte, discrete as Bits_discrete
+from AArch64.Base.List use contains
+from AArch64User.Abi.Errno use Errno, validErrno
+from AArch64User.Abi.Signal use Signo
+from AArch64User.Abi.Sysno use Sysno, Sysno-discrete
+from AArch64User.Machine.Interface use Interface, OrError, U64
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb, leb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, all, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Shared with the world
+
+pub data Arg : Type 0 where
+  value : (v : U64) → Arg
+  -- A buffer, by its contents.
+  input : (contents : List Byte) → Arg
+  -- A buffer to be filled.
+  output : (size : ℕ) → Arg
+  -- A buffer whose first byte faults.
+  fault : Arg
+  -- An address in a shared mapping, by its place in the file.
+  fileOffset : (file offset : U64) → Arg
+
+instance abbrev pub Arg-discrete : Discrete Arg
+Arg-discrete = hlevel (Bits_discrete, ℕ_discrete)
+
+-- What is asked of the world for a thread.
+pub data Request : Type 0 where
+  -- A system call, `cut` if it is interrupted. Some calls get other arguments than the program
+  -- gave, and a few requests are questions of the model (`External/Special`).
+  syscall : (call : Sysno) (args : List Arg) (cut : Bool) → Request
+  -- Find the program to run. `more` has the folder and flags of `execveat`.
+  execve : (path : List Byte) (args env : List (List Byte)) (more : List U64) (cut : Bool) → Request
+  -- Open the file behind `fd` for a mapping. The reply names the file, and says whether the call
+  -- may fail once the old pages are gone.
+  openMapping : (size prot flags fd offset : U64) → Request
+  -- As `openMapping`, for a System V segment. The reply also has its size.
+  openSegment : (id flags : U64) → Request
+  -- Read up to `size` bytes of `file` from `offset`, for a new mapping. The reply is empty only
+  -- at the end of the file.
+  readMapping : (file offset : U64) (size : ℕ) → Request
+  -- These mappings have ended.
+  releaseMappings : (numbers : List ℕ) → Request
+  -- The process is ending, and may have stored to files.
+  syncAtExit : Request
+  -- The thread is ending in a call. The reply comes after the last effect of that call.
+  abandon : Request
+  -- The limit of a wait. The reply says that the time is up.
+  timeout : (realtime absolute : Bool) (time : List Byte) → Request
+  -- The number for a new thread.
+  threadId : Request
+  -- Others may have written buffers of the call. `input` is what it sends or polls, as it is now.
+  changed : (call : Request) (input : List Byte) → Request
+
+instance abbrev pub Request-discrete : Discrete Request
+Request-discrete = hlevel (Bits_discrete, ℕ_discrete, Sysno-discrete)
+
+-- The reply to a system call. `result` is a value or an error.
+pub record SyscallReply : Type 0 where
+  pub result : U64
+  -- The bytes for each buffer that the request lets the world write.
+  pub outputs : List (List Byte)
+  -- The signal that the call brings on its caller.
+  pub signal : Option Signo
+
+-- The auxiliary vector: keys and values, without the final zeros.
+abbrev pub Auxv : Type 0
+Auxv = List (U64 × U64)
+
+-- The file to load, its interpreter, the entries for `Launch.auxv` and the arguments, which for a
+-- script are those of the program that runs it.
+pub record Executable : Type 0 where
+  pub file : List Byte
+  pub interpreter : List Byte
+  pub auxv : Auxv
+  pub args : List (List Byte)
+  -- Loading will fail once the old program is gone.
+  pub fails : Bool
+  -- This and the next are as in `Launch`.
+  pub fixedLayout : Bool
+  pub descriptors : List ℕ
+
+-- What the world may reply.
+abbrev pub Request-Reply : Request → Type 0
+Request-Reply (syscall _ _ _) = SyscallReply
+Request-Reply (execve _ _ _ _ _) = OrError Executable
+Request-Reply (openMapping _ _ _ _ _) = OrError U64 × Bool
+Request-Reply threadId = OrError U64
+Request-Reply (openSegment _ _) = OrError (U64 × U64)
+Request-Reply (readMapping _ _ _) = List Byte
+Request-Reply (releaseMappings _) = Unit {0}
+Request-Reply syncAtExit = Unit {0}
+Request-Reply abandon = Unit {0}
+Request-Reply (timeout _ _ _) = Unit {0}
+Request-Reply (changed _ _) = Unit {0}
+
+pub record SigInfo : Type 0 where
+  -- The kernel's number for a thread. The first thread has that of the process.
+  pub target : U64
+  -- Any thread may take it.
+  pub processDirected : Bool
+  pub signo : Signo
+  -- The cause (`si_code`), or none if the details found no room.
+  pub code : Option (Bits 32)
+  -- Details such as the sender or an address.
+  pub fields : Bits 256
+  -- The error number and padding, if a process (`sigqueue`) or seccomp filter gave them.
+  pub queued : Option (Bits 32 × Bits 32)
+
+instance abbrev pub SigInfo-discrete : Discrete SigInfo
+SigInfo-discrete = hlevel (Bits_discrete, ℕ_discrete)
+
+-- What memory was wanted for.
+pub data AllocPurpose : Type 0 where
+  call : (call : Sysno) → AllocPurpose
+  stack : AllocPurpose
+  faultIn : AllocPurpose
+
+-- What `execve` found, and the signals that its caller blocks.
+pub record NextProgram : Type 0 where
+  pub path : List Byte
+  pub file : List Byte
+  pub interpreter : List Byte
+  pub auxv : Auxv
+  pub args : List (List Byte)
+  pub env : List (List Byte)
+  pub blocked : U64
+  pub fixedLayout : Bool
+  pub descriptors : List ℕ
+
+pub data ExitStatus : Type 0 where
+  exited : (code : Byte) → ExitStatus
+  killed : (signal : Signo) → ExitStatus
+  -- It goes on as another program.
+  replaced : (g : NextProgram) → ExitStatus
+
+unfoldable pub ExitStatus-nextProgram : ExitStatus → Option NextProgram
+ExitStatus-nextProgram (replaced g) = some g
+ExitStatus-nextProgram _ = none
+
+-- What the kernel tells the world about its own calls.
+pub data Notice : Type 0 where
+  -- A call that starts a thread or process failed, or will start again.
+  refused : (call : Sysno) → Notice
+  -- A signal that the thread sent found the queue full.
+  queueFull : Notice
+  -- `MADV_GUARD_INSTALL` starts again by itself.
+  guardsRestart : Notice
+  -- The thread will not return. It starts to end the process with this status or, with none, the
+  -- process is dying while its call is `cut`.
+  ending : (status : Option ExitStatus) → Notice
+  -- The allocator refused with `error`. The two totals are those wanted, in pages.
+  allocRefused : (purpose : AllocPurpose) (mapped resident : ℕ) (error : Errno) → Notice
+  -- The thread has started `thread` in its process. The kernel numbers it `id`.
+  started : (thread : ℕ) (id : U64) → Notice
+  threadExited : Notice
+  -- The thread has made a process with this number, which runs as `thread` if it is in the
+  -- model. It has copies of these mappings, or with none it shares the address space.
+  forked : (id : U64) (thread : Option ℕ) (mappings : Option (List ℕ)) → Notice
+  -- Others can find the new process.
+  childVisible : (id : U64) → Notice
+  -- The process of the thread has let go of its memory, but not yet of its descriptors, and
+  -- leaves the model.
+  finished : (status : ExitStatus) → Notice
+  -- As `finished`, but the process starts a new program in the model.
+  execDone : Notice
+  -- The `size` bytes at `a` end in mapping `number` and are to gain `gained` more of its file.
+  -- With no bytes, the file is mapped anew from the page at `a`.
+  growing : (number : ℕ) (a size gained : U64) → Notice
+  -- The file it asked about is now mapped, with this number and address, or will not be.
+  mapped : (place : Option (ℕ × U64)) → Notice
+  -- Stores through these mappings may now change their files.
+  mappingsWritable : (numbers : List ℕ) → Notice
+  -- Calls by which a program can notice a signal.
+  sigaction : (signal : Signo) (action : List Byte) → Notice
+  sigprocmask : (how : ℕ) (set : U64) → Notice
+  sigpending : Notice
+  sigtimedwait : (set : U64) → Notice
+  -- A signal stopped a function of the vDSO.
+  vdsoInterrupted : (call : Sysno) → Notice
+  -- A `membarrier` command that concerns other processes has done its work.
+  barrier : (kind : ℕ) → Notice
+  -- The thread stops with its process.
+  halted : Notice
+  -- `getpid`, `gettid` or `sched_yield` has this result.
+  answered : (call : Sysno) (result : U64) → Notice
+
+-- What a call finds of the signals of its thread.
+pub record TaskView : Type 0 where
+  pub blocked : U64
+  -- A set, and those in it that are pending for the thread and for the process.
+  pub asked : U64
+  pub own : U64
+  pub shared : U64
+  -- The details of the signal that it takes, as queued.
+  pub taken : Option (List Byte)
+
+instance abbrev pub TaskView-discrete : Discrete TaskView
+TaskView-discrete = hlevel (Bits_discrete, ℕ_discrete)
+
+-- What becomes of the signal of a POSIX timer once a thread has taken it.
+pub data TimerState : Type 0 where
+  -- It is dropped.
+  stale : TimerState
+  -- It is delivered as queued.
+  once : TimerState
+  -- It is delivered with this count.
+  repeats : (overrun : Bits 32) → TimerState
+
+instance abbrev pub TimerState-discrete : Discrete TimerState
+TimerState-discrete = hlevel Bits_discrete
+
+-- What the world does to a process unasked. It has a name for each file.
+pub data WorldAction : Type 0 where
+  signal : (process : U64) (g : SigInfo) → WorldAction
+  -- A timer of the process has changed or expired.
+  setTimer : (process : U64) (timer : Bits 32) (state : TimerState) → WorldAction
+  -- `setTimer` and `signal` in one step, or nothing if the number is no signal.
+  expire : (process : U64) (timer : Bits 32) (state : TimerState) (g : SigInfo) → WorldAction
+  -- Any thread may now take the signal that was picked for one.
+  dropPick : (process : U64) → WorldAction
+  -- It finds whether no thread has a signal to take. If so, none was woken for nothing.
+  dropWakes : (process : U64) (calm : Bool) → WorldAction
+  -- It takes a pending signal for a thread that reads it from a descriptor, and may look first.
+  -- With signal zero it only looks.
+  take : (thread : ℕ) (found : Option TaskView) (signo : Signo) → WorldAction
+  -- The thread acts as if it had a signal to take, as when it is frozen.
+  spuriousWake : (thread : ℕ) → WorldAction
+  -- Futex calls of the process serve these waiters first, as under real-time policies.
+  wakeOrder : (process : U64) (threads : List ℕ) → WorldAction
+  -- Until `execve`, a thread that stops late as the process dies may find the word at the
+  -- `clearChildTid` of another cleared.
+  lateEnd : (process : U64) → WorldAction
+  -- Where no row says so, Linux takes a number for a descriptor or changes the limit, or others
+  -- hold a file.
+  forgetFds : (process : U64) → WorldAction
+  -- BUS or SEGV for a page that cannot be brought in or written.
+  pagingError : (thread : ℕ) (signo : Signo) (code : Bits 32) (detail : Bits 256) → WorldAction
+  -- Linux grows the stack in the space of the thread, where no step of the model does.
+  growStack : (thread : ℕ) (a : U64) → WorldAction
+  -- In the space of the thread it finds one mapping with these rights or, with none, a gap.
+  findPages : (thread : ℕ) (a size : U64) (prot : Option U64) → WorldAction
+  -- In one step it finds `old` and leaves `new`, both given by offsets in the file.
+  fileAccess : (file : U64) (old new : Bytes) → WorldAction
+  truncate : (file : U64) (size : ℕ) → WorldAction
+  -- Nothing is claimed about what happens next.
+  unmodelled : WorldAction
+
+unfoldable pub WorldAction-modelled : WorldAction → Bool
+WorldAction-modelled unmodelled = false
+WorldAction-modelled _ = true
+
+-- ## Choices
+
+-- An answer to a request for memory.
+pub data AllocVerdict : Type 0 where
+  -- With the first page, if there is a choice.
+  allow : (first : ℕ) → AllocVerdict
+  refuse : (error : Errno) → AllocVerdict
+
+-- What may happen or not (drops x86-only `resumeFlag`).
+pub data Chance : Type 0 where
+  -- A call that could succeed fails, a call or fault starts again, or the signal queue is full.
+  fails : Chance
+  -- A call fails after its first effects.
+  failsLate : Chance
+  -- `mremap` lets go of the files at its target before it moves pages there.
+  targetFirst : Chance
+  -- The kernel lacks a feature.
+  featureMissing : Chance
+  -- A wait ends with nothing to show for it.
+  spuriousWake : Chance
+  -- A call that was killed or met a fault has written to its buffers, or the vDSO to its stack.
+  partialWrite : Chance
+  -- The world hears that the process starts to end.
+  endHeard : Chance
+  -- `sendmmsg` stops after a whole message, or goes on after a short one.
+  batchIrregular : Chance
+  -- A page that is not promised counts as mapped.
+  countsAsMapped : Chance
+  -- A page is not in memory.
+  notResident : Chance
+  -- A freed page has lost its bytes.
+  lazyFreeReclaimed : Chance
+  -- A waiter leaves its queue and joins again.
+  futexRetry : Chance
+  -- A wake finds a file behind a word that is not promised.
+  wakeFindsFile : Chance
+  -- Nothing else holds the address space of a thread that ends.
+  lastUser : Chance
+  -- The thread has stayed on its processor.
+  notMigrated : Chance
+  -- A thread that has ended is still found.
+  zombieFound : Chance
+  -- A signal that is due is not noticed yet.
+  signalUnnoticed : Chance
+  -- The signal for which a thread was woken is gone.
+  signalStolen : Chance
+  -- A signal takes effect as it is sent.
+  immediate : (g : SigInfo) → Chance
+  -- A signal is taken inside a function of the vDSO.
+  insideVdso : Chance
+  -- The process group is orphaned.
+  orphaned : Chance
+  -- `execve` drops the signals of timers only as the program starts.
+  timersLinger : Chance
+
+instance abbrev pub Chance-discrete : Discrete Chance
+Chance-discrete = hlevel (Bits_discrete, ℕ_discrete)
+
+-- What the specification leaves to Linux. Only `allows` limits an answer: the names and hints say
+-- what it is for.
+pub data KernelChoice : Type 0 where
+  chance : (c : Chance) → KernelChoice
+  errno : (usual : Errno) (others : List Errno) → KernelChoice
+  anyErrno : KernelChoice
+  -- An input to the allocator, for `count` pages at `hint`, or below `limit` if there is one.
+  verdict : (hint count : ℕ) (limit : Option ℕ) → KernelChoice
+  upTo : (most : ℕ) → KernelChoice
+  cpu : (last : ℕ) → KernelChoice
+  -- A place in a list of threads, locks or pages to visit.
+  index : (last : ℕ) → KernelChoice
+  uid : KernelChoice
+  -- How often something may happen again.
+  retries : KernelChoice
+  -- The pages to which the stack tries to grow, in turn.
+  growth : (lowest : ℕ) → KernelChoice
+  -- The error code of a page fault.
+  faultCode : (address : U64) → KernelChoice
+  bits : (width : ℕ) → KernelChoice
+  bytes : (size : ℕ) → KernelChoice
+
+instance abbrev pub KernelChoice-discrete : Discrete KernelChoice
+KernelChoice-discrete = hlevel (Bits_discrete, ℕ_discrete)
+
+abbrev pub KernelChoice-Ans : KernelChoice → Type 0
+KernelChoice-Ans (chance _) = Bool
+KernelChoice-Ans (errno _ _) = Errno
+KernelChoice-Ans anyErrno = Errno
+KernelChoice-Ans (upTo _) = ℕ
+KernelChoice-Ans (cpu _) = ℕ
+KernelChoice-Ans (index _) = ℕ
+KernelChoice-Ans retries = ℕ
+KernelChoice-Ans (verdict _ _ _) = AllocVerdict
+KernelChoice-Ans (growth _) = List ℕ
+KernelChoice-Ans uid = Bits 32
+KernelChoice-Ans (faultCode _) = U64
+KernelChoice-Ans (bits width) = Bits width
+KernelChoice-Ans (bytes _) = List Byte
+
+unfoldable pub KernelChoice-allows : (c : KernelChoice) → KernelChoice-Ans c → Bool
+KernelChoice-allows (errno usual others) number = contains ⦃d = ℕ_discrete⦄ (usual ∷ others) number
+KernelChoice-allows anyErrno number = validErrno number
+KernelChoice-allows (upTo most) v = leb v most
+KernelChoice-allows (cpu most) v = leb v most
+KernelChoice-allows (index most) v = leb v most
+KernelChoice-allows (growth lowest) pages = all pages λ y. leb lowest y
+KernelChoice-allows (bytes size) contents = nat_eqb (length contents) size
+KernelChoice-allows _ _ = true
+
+abbrev pub interface : Interface
+interface = record {
+  Request = Request;
+  Reply = Request-Reply;
+  changed = changed;
+  Notice = Notice;
+  Act = WorldAction;
+  modelled = WorldAction-modelled;
+  Status = ExitStatus;
+  Program = NextProgram;
+  Choice = KernelChoice;
+  Answer = KernelChoice-Ans;
+  allows = KernelChoice-allows;
+}

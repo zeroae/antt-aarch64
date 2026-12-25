@@ -1,0 +1,296 @@
+-- The kernel keeps a buffer pinned until it unpins it or the thread leaves the kernel. A race on a
+-- pinned buffer is outside the model, with two exceptions:
+-- - Bytes that the kernel may be filling, perhaps in pieces, may be read by a load, an atomic
+--   update that keeps every value, or a loose pin, which get any value.
+-- - Bytes under a pin that `yields` may be written, and may then be contested, but an atomic
+--   update may change only input.
+-- A change of the frames under a pinned buffer is outside the model too.
+
+from AArch64.Base.Address use
+    Bytes, Contents, Contents-holds, Contents-read, Contents-write, Loc, Loc-Value, PAddr, overlap,
+    pageBytes
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ◌#◌
+from AArch64.Base.List use contains, filterBool, range, rangeFrom
+from AArch64.Base.Table use get
+from AArch64.Machine.Memory use Memory, cohMax, isAcquire, locEq, read_from
+from AArch64.Machine.Prog use step
+from AArch64.Machine.Request use MemOrder, fetch, rmw as reqRmw
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use RegViews, UserRegs, zeroViews
+from AArch64.State.Translation use AccessKind, atomic, execute, read, write
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-accessible, Buffer-loc, Buffer-word32, Unreachable
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.KernelProg use
+    KernelProg, KernelReq, ask, exec, pin, pinLoose, pinRead, ranges, receive, rmw, unpin
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pin, Pins, Thread, Thread-isAbsent, Threads-get, UserMachine, absent, inKernel,
+    loc as machineLoc, memAvoids, memContents, memViewAt, reach as machineReach, running, seenBy,
+    setThread, space as machineSpace
+from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Memᴰ, [], all, any, flat_map, map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+unfoldable pub listIsEmpty {ℓ} : {A : Type ℓ} → List A → Bool
+listIsEmpty [] = true
+listIsEmpty (_ ∷ _) = false
+
+unfoldable pub AccessKind-eqb : AccessKind → AccessKind → Bool
+AccessKind-eqb read read = true
+AccessKind-eqb write write = true
+AccessKind-eqb execute execute = true
+AccessKind-eqb atomic atomic = true
+AccessKind-eqb _ _ = false
+
+unfoldable pub Buffer-pin : (x : Buffer) (space : AddressSpace) → Pin
+Buffer-pin x space = record { buffer = x; loc = Buffer-loc x space; loose = false }
+
+-- The space still grants the buffer, at the same physical addresses.
+unfoldable pub Pin-intact : (x : Pin) (space : AddressSpace) → Bool
+Pin-intact x space = Buffer-accessible x.buffer space && locEq (Buffer-loc x.buffer space) x.loc
+
+unfoldable pub intact : (pins : Pins) (space : AddressSpace) → Bool
+intact pins space = all pins.held λ x. Pin-intact x space
+
+-- What is pinned after a request.
+unfoldable pub KernelReq-pinnedAfter :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) (before : List Pin)
+    → KernelReq I κ
+    → List Pin
+KernelReq-pinnedAfter space before (pinRead buffer) = Buffer-pin buffer space ∷ before
+KernelReq-pinnedAfter space before (pin buffer) = Buffer-pin buffer space ∷ before
+KernelReq-pinnedAfter space before (pinLoose buffer) =
+    record (Buffer-pin buffer space) { loose = true } ∷ before
+KernelReq-pinnedAfter _ before (unpin kept) = filterBool (λ x. kept x.buffer) before
+KernelReq-pinnedAfter _ before _ = before
+
+-- A new loose pin has no contested bytes.
+unfoldable pub KernelReq-contestedAfter :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) (before : Loc) → KernelReq I κ → Loc
+KernelReq-contestedAfter space before (pinLoose buffer) =
+    filterBool (λ x. not (contains ⦃d = ℕ_discrete⦄ (Buffer-loc buffer space) x)) before
+KernelReq-contestedAfter _ before _ = before
+
+unfoldable pub KernelReq-pinsAfter :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) (pins : Pins) (q : KernelReq I κ) → Pins
+KernelReq-pinsAfter space pins q = record {
+  held = KernelReq-pinnedAfter space pins.held q;
+  written = pins.written;
+  contested = KernelReq-contestedAfter space pins.contested q;
+}
+
+-- `exec` resets all per-register Dependency Views to `zeroViews`; other requests preserve `views`.
+unfoldable pub KernelReq-viewsAfter :
+    {I : Interface} {κ : Type 0} (views : RegViews) → KernelReq I κ → RegViews
+KernelReq-viewsAfter _ (exec _ _) = zeroViews
+KernelReq-viewsAfter v _ = v
+
+unfoldable pub Thread-pinned : {I : Interface} {κ : Type 0} → Thread I κ → List Pin
+Thread-pinned (inKernel pins _ _) = pins.held
+Thread-pinned _ = []
+
+-- ## Bytes being filled
+
+-- The bytes that the kernel may be filling for a thread.
+unfoldable pub Thread-pinnedForWrite : {I : Interface} {κ : Type 0} (t : Thread I κ) → Loc
+Thread-pinnedForWrite t =
+    flat_map (λ x. x.loc) (filterBool (λ x. AccessKind-eqb x.buffer.kind write) (Thread-pinned t))
+
+unfoldable pub UserMachine-pinnedForWrite : {I : Interface} {κ : Type 0} (s : UserMachine I κ) → Loc
+UserMachine-pinnedForWrite s = flat_map Thread-pinnedForWrite s.threads
+
+-- The kernel may be filling the byte, or it is outside the space in a frame that the kernel
+-- `forgets`. Otherwise a load under way when its page is taken away finds the bytes of that page.
+abbrev pub UserMachine-Unknown :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (a : PAddr) → Type 0
+UserMachine-Unknown K s a =
+    Memᴰ a (UserMachine-pinnedForWrite s)
+    ⊎ (Unreachable (machineSpace K s) a × (K.forgets s.kernel (a / pageBytes) ≡ true))
+
+-- The thread sees more than zeros in the frame at timestamp view `ts`, outside bytes pinned for
+-- writing.
+unfoldable pub UserMachine-nonzero :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (ts : PAddr → View) (frame : ℕ) → Bool
+UserMachine-nonzero s ts frame =
+    let seen =
+      filterBool (λ a. not (bits_eqb (get (memViewAt s.mem ts) a) (0 # 8)))
+        (rangeFrom (frame * pageBytes) pageBytes) in
+    not (listIsEmpty seen)
+    && not (
+        all seen (
+          contains ⦃d = ℕ_discrete⦄
+            (filterBool (λ a. nat_eqb (a / pageBytes) frame) (UserMachine-pinnedForWrite s))))
+
+-- What the thread sees at timestamp view `ts` in a buffer that is within reach and not pinned for
+-- writing.
+unfoldable pub UserMachine-peek :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (ts : PAddr → View)
+    (x : Buffer)
+    → Option (List Byte)
+UserMachine-peek K s ts x =
+    cond
+      (Buffer-accessible x (machineReach K s)
+        && not (overlap (machineLoc K s x) (UserMachine-pinnedForWrite s)))
+      (some (map (get (memViewAt s.mem ts)) (machineLoc K s x))) none
+
+unfoldable pub dropLoc : (loc : Loc) (bytes : Bytes) → Bytes
+dropLoc loc bytes = filterBool (λ x. not (contains ⦃d = ℕ_discrete⦄ loc x.0)) bytes
+
+unfoldable pub UserMachine-holdsUnpinned :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (bytes : Bytes) → Bool
+UserMachine-holdsUnpinned s bytes =
+    Contents-holds (memContents s.mem) (dropLoc (UserMachine-pinnedForWrite s) bytes)
+
+-- Memory and the kernel hold what the act finds, except in bytes pinned for writing.
+unfoldable pub UserMachine-accepts :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act) → Bool
+UserMachine-accepts K s a =
+    UserMachine-holdsUnpinned s (K.effectOf s.kernel a).reads
+    && not (listIsEmpty (K.effectOf s.kernel a).next)
+
+-- ## Races
+
+unfoldable pub Pin-isLooseInput : (x : Pin) → Bool
+Pin-isLooseInput x = x.loose && AccessKind-eqb x.buffer.kind read
+
+-- Others may store to it: loose input, or loose output that no thread holds as fetched code.
+unfoldable pub UserMachine-yields :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (x : Pin) → Bool
+UserMachine-yields s x =
+    Pin-isLooseInput x
+    || (x.loose
+        && all (range (length s.threads)) λ j.
+          Thread-isAbsent (Threads-get s.threads j)
+          || all (get s.mem.prefetched (Agent-thread j)) λ y. not (overlap x.loc y.loc))
+
+-- As `ranges`, but a loose pin counts only once it is held.
+unfoldable pub KernelProg-uses :
+    {I : Interface} {κ : Type 0} → KernelProg I κ UserRegs → List Buffer
+KernelProg-uses (ask (pinLoose _) _) = []
+KernelProg-uses rest = ranges rest
+
+-- The bytes a thread is about to use or has pinned, for one kind of access. In user code only
+-- fetches count, as reads. Loose input does not count.
+unfoldable pub Thread-accesses :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) → Thread I κ → AccessKind → Loc
+Thread-accesses _ (running _ _ (step (fetch loc) _)) read = loc
+Thread-accesses space (inKernel pins _ rest) kind =
+    let allPins =
+      map (λ x. Buffer-pin x space) (KernelProg-uses rest)
+      ++ filterBool (λ x. not (Pin-isLooseInput x)) pins.held in
+    flat_map (λ x. x.loc) (filterBool (λ x. AccessKind-eqb x.buffer.kind kind) allPins)
+Thread-accesses _ _ _ = []
+
+-- Whether an RMW update function `upd` writes a different value when reading `old`.
+unfoldable pub rmwModifies :
+    {loc : Loc} (upd : Loc-Value loc → Option (Loc-Value loc)) (old : Loc-Value loc) → Bool
+rmwModifies upd old = elim (upd old) [ none ↦ false | some newVal ↦ not (bits_eqb newVal old) ]
+
+-- Whether thread `j` executing `reqRmw` on `loc` can observe any UMPromising view-admissible
+-- timestamp in `m` whose read value causes `upd` to modify `loc`.
+unfoldable pub rmwMayWriteInMem :
+    (m : Memory ℕ) (j : ℕ) (loc : Loc) (ord : MemOrder) (av : View)
+    (upd : Loc-Value loc → Option (Loc-Value loc))
+    → Bool
+rmwMayWriteInMem m j loc ord av upd =
+    let tv = get m.local (Agent-thread j) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let minT = max vpreRead (cohMax tv.coh loc) in
+    any (rangeFrom minT (suc (length m.log) - minT))
+      λ tread. rmwModifies upd (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0
+
+-- The bytes of an atomic update that is next, checking either `junk` (when racing with a write
+-- pin) or every UMPromising view-admissible timestamp for thread `j` in `m`.
+unfoldable pub Thread-updates :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) (m : Memory ℕ) (j : ℕ)
+    (junk : Option Contents)
+    → Thread I κ
+    → Loc
+Thread-updates _ m j junk (running _ _ (step (reqRmw loc ord _ av _ _ upd) _)) =
+    let writes : Bool = elim junk [
+      | some seen ↦ rmwModifies upd (Contents-read seen loc)
+      | none ↦ rmwMayWriteInMem m j loc ord av upd
+    ] in
+    cond writes loc []
+Thread-updates space _ _ _ (inKernel _ _ (ask (rmw a _) _)) =
+    Buffer-loc (Buffer-word32 a write) space
+Thread-updates _ _ _ _ _ = []
+
+-- Thread `j` has a pending Promise to a pin that does not yield, writes one that is not loose, or
+-- reads one that the kernel may be filling. An atomic update reads and writes, and may find `junk`
+-- in such bytes (or any view-admissible timestamp in `s.mem` on read pins).
+unfoldable pub UserMachine-racesWith :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (junk : Contents)
+    (x : Pin)
+    → Bool
+UserMachine-racesWith K s j junk x =
+    let maybeJunk = cond (AccessKind-eqb x.buffer.kind write) (some junk) none in
+    let sp = machineReach K (seenBy K s j) in
+    let uses : AccessKind → Bool = λ kind. overlap x.loc (
+      Thread-updates sp s.mem j maybeJunk (Threads-get s.threads j)
+      ++ Thread-accesses sp (Threads-get s.threads j) kind) in
+    (not (UserMachine-yields s x) && not (memAvoids s.mem (Agent-thread j) x.loc))
+    || (not x.loose && uses write)
+    || (AccessKind-eqb x.buffer.kind write && uses read)
+
+-- ## Loose pins
+
+-- Thread `j` has a pending Promise to this byte of a loose pin or, if it is input, may write it.
+unfoldable pub UserMachine-contests :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (a : PAddr)
+    (x : Pin)
+    → Bool
+UserMachine-contests K s j a x =
+    let t = Threads-get s.threads j in
+    let writes =
+      Thread-updates (machineReach K (seenBy K s j)) s.mem j none t ++ Thread-pinnedForWrite t in
+    x.loose
+    && contains ⦃d = ℕ_discrete⦄ x.loc a
+    && (not (memAvoids s.mem (Agent-thread j) [ a ])
+        || (Pin-isLooseInput x && contains ⦃d = ℕ_discrete⦄ writes a))
+
+unfoldable pub underLoose : (pins : Pins) (loc : Loc) → Loc
+underLoose pins loc =
+    filterBool (λ a. any pins.held λ x. x.loose && contains ⦃d = ℕ_discrete⦄ x.loc a) loc
+
+-- Those of the bytes that are under a loose pin become contested.
+unfoldable pub Thread-contest : {I : Interface} {κ : Type 0} (loc : Loc) → Thread I κ → Thread I κ
+Thread-contest loc (inKernel pins views rest) =
+    inKernel (record pins { contested = underLoose pins loc ++ pins.contested }) views rest
+Thread-contest _ t = t
+
+-- The contested bytes that are still under a loose pin.
+unfoldable pub Thread-contested : {I : Interface} {κ : Type 0} → Thread I κ → Loc
+Thread-contested (inKernel pins _ _) = underLoose pins pins.contested
+Thread-contested _ = []
+
+-- The input among these pins of thread `i` at timestamp view `ts`, with `junk` where others may be
+-- filling it.
+unfoldable pub UserMachine-input :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (ts : PAddr → View) (junk : Bytes)
+    (pins : List Pin)
+    → List Byte
+UserMachine-input s i ts junk pins =
+    let filled =
+      filterBool
+        (λ x. contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite (setThread s i absent)) x.0)
+        junk in
+    map (get (Contents-write (memViewAt s.mem ts) filled))
+      (flat_map (λ x. x.loc) (filterBool Pin-isLooseInput pins))
+
+-- The request whose reply the thread waits for, with contested bytes.
+unfoldable pub UserMachine-disturbed :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) → Option I.Request
+UserMachine-disturbed s i = elim (Threads-get s.threads i) [
+  | inKernel _ _ (ask (receive q _ _) _) ↦
+      cond (listIsEmpty (Thread-contested (Threads-get s.threads i))) none (some q)
+  | _ ↦ none
+]

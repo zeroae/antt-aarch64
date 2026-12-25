@@ -1,6 +1,6 @@
 # Self-contained AArch64User mirroring X86User Linux 6.18 interface
 
-Status: Proposed
+Status: Accepted
 
 `AArch64User` will live self-contained inside `zeroae/antt-aarch64` and mirror the Linux 6.18 interface, module structure, and headline theorem shapes (`Correct`, `SubsetSuffices`, `FairRunExists`, `UserInterpreterExact`) of `anthropics/rattle`'s `X86User`, adapting only the architecture-specific pieces (`SVC #0` entry, AAPCS64/Linux syscall registers, AArch64 syscall numbers, `EM_AARCH64` ELF loading, vDSO, and signal frames). Because upstream `anthropics/rattle` is a read-only research preview, factoring a shared cross-architecture OS library upstream is not practical, and matching `X86User`'s interface directly minimizes friction when proving Rattle's ARM64 backend refinement.
 

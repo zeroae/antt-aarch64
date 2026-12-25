@@ -1,0 +1,89 @@
+-- What a call that changes the address space owes to other calls under way, and UMPromising
+-- Promise/exclusive-monitor drain helpers across AddressSpace-shrinking boundaries.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use eqb as bits_eqb
+from AArch64.Base.List use filterBool
+from AArch64.Base.Table use get
+from AArch64User.Abi.Elf use optAll, optFilter
+from AArch64User.Linux.Interface use interface
+from AArch64User.Linux.Mm.FileMap use MmState-stillMaps, optNatEqb
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.Pages use MmState-bufferMustFault, PageState-eqb, inDoubt
+from AArch64User.Linux.Monad use M, demand, drain, ensuring, inAnyOrder, modifyState, when
+from AArch64User.Linux.State use
+    FileMap, PageRange, PageState, State, ThreadGroup-dying, UserPage, spaceThreads, task
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get as getState, request
+from AArch64User.Machine.KernelProg use KernelReq, KernelReq-Ans, interpret, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb
+from native.List use length
+from std.Bool use Bool, not, ◌&&◌
+from std.List use List, all, any
+from std.Option use Option, map as optMap, some
+
+-- The size of a `getrandom` vDSO seed (`vgetrandom_opaque_params`).
+unfoldable pub seedBytes : ℕ
+seedBytes = 144
+
+-- The place of a seed that lies within a droppable page.
+unfoldable pub State-seed : (x : State) (a : ℕ) → Option ℕ
+State-seed x a =
+    let holds : UserPage → Bool = λ m.
+      PageState-eqb m.state PageState.droppable
+      && m.writable
+      && leb (a % pageBytes + seedBytes) pageBytes in
+    optMap (λ m. m.frame * pageBytes + a % pageBytes)
+      (optFilter holds (get x.pages (a / pageBytes)))
+
+-- Drain every thread in `threads` in any order via `KernelReq.drainOther`, enforcing empty
+-- Promises (`(local j).prom ≡ []`) and clearing exclusive reservations (`xclb := none`).
+unfoldable pub drainThreads : (threads : List ℕ) → M (Unit {0})
+drainThreads threads = inAnyOrder (λ j. request (KernelReq.drainOther j)) threads (length threads)
+
+-- Drain every sibling thread in the current address space (excluding caller `i`).
+unfoldable pub drainOthers : (i : ℕ) → M (Unit {0})
+drainOthers i =
+    getState >>= λ x. drainThreads (filterBool (λ j. not (nat_eqb j i)) (spaceThreads x))
+
+-- Drain the caller (`KernelReq.drain`) and every thread sharing the address space
+-- (`KernelReq.drainOther`), enforcing empty Promises and clearing `xclb` across TLB shootdown.
+unfoldable pub drainSpace : M (Unit {0})
+drainSpace = drain >> getState >>= λ x. drainThreads (spaceThreads x)
+
+-- Drain the caller (`KernelReq.drain`) and every other thread sharing the address space.
+unfoldable pub drainSpaceFor : (i : ℕ) → M (Unit {0})
+drainSpaceFor i = drain >> drainOthers i
+
+-- After the step, what calls under way rely on must still hold.
+unfoldable pub checkedRequest : (q : KernelReq interface State) → M (KernelReq-Ans q)
+checkedRequest q = request q >>= λ a. getState >>= λ x.
+    demand (
+      all x.seeds (λ s. optAll (λ y. optNatEqb (State-seed x y) (some s.0)) s.1)
+      && all x.expectedFaults λ y. MmState-bufferMustFault x.mm y.1)
+    >> pure a
+
+-- A call that changes the space must not disturb calls under way.
+unfoldable pub changingSpace : (c : M U64) → M U64
+changingSpace c = interpret checkedRequest c
+
+-- The caller's stores reach memory first and sibling threads drain Promises/`xclb`, as Linux
+-- locks the space before unmapping. In a dying process, unmapping counts as not done (running
+-- `onDying`) unless it meets a mapped file or the caller is a child of `vfork`.
+unfoldable pub endBeforeUnmappingWith :
+    (onDying : M (Unit {0})) (i : ℕ) (p : PageRange) → M (Unit {0})
+endBeforeUnmappingWith onDying i p = drainSpaceFor i >> getState >>= λ x.
+    let meets : FileMap → Bool = λ v.
+      not (PR.disjoint v.pages p)
+      && any (filterBool (PR.contains p) (PR.toList v.pages)) (MmState-stillMaps x.mm v) in
+    when (ThreadGroup-dying x.group && not x.inVfork && not (any x.files meets)) onDying
+
+-- A call that changes the space, while free pages in `pages` may be in use.
+unfoldable pub remapping : (i : ℕ) (pages : State → PageRange) (c : M U64) → M U64
+remapping i pages c = changingSpace (
+    inDoubt i pages
+    >> ensuring c (
+        modifyState λ x. record x {
+          remapping = filterBool (λ y. not (bits_eqb y.0 (task x i).tid)) x.remapping;
+        }))

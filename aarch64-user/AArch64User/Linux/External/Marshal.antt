@@ -1,0 +1,1037 @@
+-- A world call as a stay in the kernel: pin the buffers, ask the world, store its reply.
+-- Parameterized cleanly over a row list (`coreRows` for Spec #21's core I/O + `seccomp` slice) so
+-- Spec #22 can drop in the full 284-call `External/Rows` table without rewriting `Signature` or
+-- `Marshal`.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Byte, add as bits_add, eqb as bits_eqb, msb, ofNat64, toBytes, toNat, ~~~◌, ◌#◌, ◌&&&◌
+from AArch64.Base.List use contains, filterBool, find?, range, sumNat, zipIdx
+from AArch64.State.Translation use AccessKind, read, write
+from AArch64User.Abi.Commands use
+    MAX_RW_COUNT, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_MAX_FD, SECCOMP_FILTER_FLAG_LOG,
+    SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
+    SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES, SECCOMP_SET_MODE_FILTER,
+    SECCOMP_SET_MODE_STRICT, UIO_MAXIOV
+from AArch64User.Abi.Elf use optAll, optAny
+from AArch64User.Abi.ElfNumbers use PATH_MAX
+from AArch64User.Abi.Errno use
+    EFAULT, EINTR, EINVAL, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
+from AArch64User.Abi.Flags use has
+from AArch64User.Abi.Limits use taskSize
+from AArch64User.Abi.Signal use SIGPIPE, SIGXFSZ, Signo
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use
+    close, getdents64, ioctl, kill, pwritev2, read as sysRead, seccomp, write as sysWrite, writev
+from AArch64User.Linux.Descriptors use
+    closingFds, fdsIn, fdsInControl, gettingFdLimit, givingFds, isRefusal, markingFds, replacingFd,
+    settingFdLimit
+from AArch64User.Linux.External.Signature use
+    Check, Extent, FdNeed, FdUse, Locking, Locking-eqb, Mark, Param, Param-truncate, Raise,
+    Raise-eqb, Result, Shape, Signature, accepts, fd, lateFd, locking, lockingAlone, lockless,
+    onFds, raising, zipList
+from AArch64User.Linux.Interface use Arg, Notice, Request, Request-Reply, SyscallReply, interface
+from AArch64User.Linux.Interface.Chance use failsLate, partialWrite
+from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, getLast?
+from AArch64User.Linux.Mm.Freed use fillingFreed
+from AArch64User.Linux.Mm.Pages use
+    MmState-bufferMustFault, MmState-mustFault, MmState-sharedAt, State-isUserAddress
+from AArch64User.Linux.Mm.Stack use MmState-unreached, growToRefused, ofOption
+from AArch64User.Linux.Mm.UserCopy use failIfFaults, isWriteKind, splitByPage
+from AArch64User.Linux.Monad use
+    M, anyBits, askEvenIfDying, askWorld, awaitReply, chance, demand, drain, errnoOf, failIf, forM,
+    getMm, havocAll, isErrno, mapM, modifyState, negErrno, notify, ofWord, orUnmodelled, peek,
+    pinRead, pinReadU32, u64At, unpinReads, void, when
+from AArch64User.Linux.Return use State-signalPending, changeMask, raiseOnSelf, setSigpending
+from AArch64User.Linux.State use
+    FdInfo, FdInfo-unknown, FdWork, State, ThreadGroup-dying, alone, listIsEmpty, singleThreaded,
+    task, updateTask
+from AArch64User.Machine.AddressSpace use Buffer, optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf, get, getModifyState, request, store
+from AArch64User.Machine.KernelProg use KernelReq, KernelReq-Ans, interpret, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, filter_map, flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, map as optMap, none, some
+
+-- ## Local unfoldable list & arg helpers
+
+unfoldable pub get? {ℓ} : {A : Type ℓ} → List A → ℕ → Option A
+get? [] _ = none
+get? (x ∷ _) zero = some x
+get? (_ ∷ xs) (suc k) = get? xs k
+
+unfoldable pub eraseIdx {ℓ} : {A : Type ℓ} → List A → ℕ → List A
+eraseIdx [] _ = []
+eraseIdx (_ ∷ xs) zero = xs
+eraseIdx (x ∷ xs) (suc k) = x ∷ eraseIdx xs k
+
+unfoldable pub listSet {ℓ} : {A : Type ℓ} → List A → ℕ → A → List A
+listSet [] _ _ = []
+listSet (_ ∷ xs) zero v = v ∷ xs
+listSet (x ∷ xs) (suc k) v = x ∷ listSet xs k v
+
+unfoldable pub reverseAux {ℓ} : {A : Type ℓ} → List A → List A → List A
+reverseAux acc [] = acc
+reverseAux acc (x ∷ xs) = reverseAux (x ∷ acc) xs
+
+unfoldable pub reverseList {ℓ} : {A : Type ℓ} → List A → List A
+reverseList xs = reverseAux [] xs
+
+unfoldable pub bytesEqb : List Byte → List Byte → Bool
+bytesEqb [] [] = true
+bytesEqb (a ∷ xs) (b ∷ ys) = bits_eqb a b && bytesEqb xs ys
+bytesEqb _ _ = false
+
+unfoldable pub Arg-eqb : Arg → Arg → Bool
+Arg-eqb (Arg.value a) (Arg.value b) = bits_eqb a b
+Arg-eqb (Arg.input a) (Arg.input b) = bytesEqb a b
+Arg-eqb (Arg.output a) (Arg.output b) = nat_eqb a b
+Arg-eqb Arg.fault Arg.fault = true
+Arg-eqb (Arg.fileOffset f1 o1) (Arg.fileOffset f2 o2) = bits_eqb f1 f2 && bits_eqb o1 o2
+Arg-eqb _ _ = false
+
+-- ## Core row table (Spec #21 slice: core I/O + `seccomp`)
+
+unfoldable pub coreRows : List Signature
+coreRows =
+    [ onFds (locking sysRead Result.wide [ fd FdNeed.readable, Param.outReceived 2, Param.long ])
+        FdUse.reads,
+      onFds
+        (raising
+          (locking sysWrite Result.wide [ fd FdNeed.writable, Param.inCounted 2, Param.long ])
+          [ Raise.sigpipe, Raise.sigxfsz ])
+        FdUse.writes,
+      raising (locking writev Result.wide [ fd FdNeed.writable, Param.inIovec 2, Param.iovcnt 1 ])
+        [ Raise.sigpipe, Raise.sigxfsz ],
+      raising
+        (locking pwritev2 Result.wide [ lateFd FdNeed.file, Param.inIovec 2, Param.iovcnt 1,
+          Param.long, Param.long, Param.int ])
+        [ Raise.sigpipe, Raise.sigxfsz ],
+      onFds (lockingAlone close (Result.cutWith [ EINTR ] Result.zero) [ fd FdNeed.any ])
+        (FdUse.closes 0 0),
+      lockless seccomp Result.zero [ Param.const SECCOMP_SET_MODE_STRICT, Param.const 1 ],
+      lockless seccomp Result.zero
+        [ Param.const SECCOMP_SET_MODE_STRICT, Param.const 0, Param.null ],
+      lockless seccomp Result.zero [ Param.const SECCOMP_SET_MODE_FILTER, Param.int, Param.null ],
+      lockless seccomp Result.small [ Param.const SECCOMP_SET_MODE_FILTER,
+        Param.flags (
+          SECCOMP_FILTER_FLAG_TSYNC + SECCOMP_FILTER_FLAG_LOG + SECCOMP_FILTER_FLAG_SPEC_ALLOW
+          + SECCOMP_FILTER_FLAG_TSYNC_ESRCH),
+        Param.inArray (Extent.items 3 8), Param.long ],
+      lockless seccomp Result.zero
+        [ Param.const SECCOMP_GET_ACTION_AVAIL, Param.int, Param.inStruct 4 ],
+      lockless seccomp Result.zero
+        [ Param.const SECCOMP_GET_NOTIF_SIZES, Param.int, Param.outStruct 6 ] ]
+
+unfoldable pub Signature-findIn :
+    (rows : List Signature) (call : Sysno) (words : List U64) → Option Signature
+Signature-findIn rows call words = find? (λ c. accepts c call words) rows
+
+unfoldable pub Signature-find : (call : Sysno) (words : List U64) → Option Signature
+Signature-find = Signature-findIn coreRows
+
+-- ## Output buffers and marshalled arguments
+
+-- Where the world may write, and how many bytes a successful result promises.
+pub record OutBuffer : Type 0 where
+  pub ranges : List Buffer
+  pub minWritten : (result : ℕ) → ℕ
+  -- No more is written, and nothing on failure.
+  pub exact : Bool
+  pub valid : List Byte → Bool
+
+-- One argument, ready to send.
+pub record Marshalled : Type 0 where
+  pub arg : Arg
+  pub out : Option OutBuffer
+  -- The largest successful result.
+  pub maxResult : Option ℕ
+
+unfoldable pub Marshalled-plain : (arg : Arg) → Marshalled
+Marshalled-plain arg = record { arg = arg; out = none; maxResult = none }
+
+unfoldable pub Marshalled-value : (v : U64) → Marshalled
+Marshalled-value v = Marshalled-plain (Arg.value v)
+
+-- Written whole if the call succeeds, and not at all if it fails.
+unfoldable pub outWhole : (x : Buffer) (valid : List Byte → Bool) → OutBuffer
+outWhole x valid = record { ranges = [ x ]; minWritten = λ _. x.size; exact = true; valid = valid }
+
+-- As many items as the result says, up to the size of the buffer.
+unfoldable pub outItems : (x : Buffer) (itemBytes : ℕ) → OutBuffer
+outItems x itemBytes = record {
+  ranges = [ x ];
+  minWritten = λ result. min (result * itemBytes) x.size;
+  exact = true;
+  valid = λ _. true;
+}
+
+-- At least `least result` bytes on success. More may be written, even if the call fails.
+unfoldable pub outAtLeast : (ranges : List Buffer) (least : (result : ℕ) → ℕ) → OutBuffer
+outAtLeast ranges least = record {
+  ranges = ranges;
+  minWritten = least;
+  exact = false;
+  valid = λ _. true;
+}
+
+unfoldable pub totalSize : (ranges : List Buffer) → ℕ
+totalSize ranges = sumNat (map (λ x. x.size) ranges)
+
+unfoldable pub disjointFrom : (a : U64) (size : ℕ) (x : Buffer) → Bool
+disjointFrom a size x =
+    leb (toNat a + size) (toNat x.start) || leb (toNat x.start + x.size) (toNat a)
+
+unfoldable pub argNat : (words : List U64) (arg : ℕ) → ℕ
+argNat words arg = toNat (get_or words arg (0 # 64))
+
+unfoldable pub Extent-bytes : (words : List U64) → Extent → ℕ
+Extent-bytes _ (Extent.fixed bytes) = bytes
+Extent-bytes words (Extent.items arg itemBytes) = argNat words arg * itemBytes
+Extent-bytes words (Extent.nodes arg) = (argNat words arg + 62) / 64 * 8
+
+unfoldable pub Check-passes : (bytes : List Byte) → Check → Bool
+Check-passes bytes (Check.bits mask) = bits_eqb (u64At bytes 0 &&& ~~~ ofNat64 mask) (0 # 64)
+Check-passes bytes (Check.range least most) =
+    leb least (toNat (u64At bytes 0)) && leb (toNat (u64At bytes 0)) most
+Check-passes bytes (Check.multipleOf unit) = nat_eqb (toNat (u64At bytes 0) % unit) 0
+Check-passes bytes (Check.part offset size check) =
+    Check-passes (take size (drop offset bytes)) check
+Check-passes bytes (Check.both one other) = Check-passes bytes one && Check-passes bytes other
+
+-- At most `left` entries.
+unfoldable pub areDirents : (bytes : List Byte) (left : ℕ) → Bool
+areDirents bytes zero = listIsEmpty bytes
+areDirents bytes (suc left) =
+    let size = toNat (u64At (take 18 bytes) 16) in
+    let entry = take size bytes in
+    listIsEmpty bytes
+    || (nat_eqb (length entry) size
+        && nat_eqb (size % 8) 0
+        && any (drop 19 entry) (bits_eqb (0 # 8))
+        && areDirents (drop size bytes) left)
+
+unfoldable pub Shape-holds : (bytes : List Byte) → Shape → Bool
+Shape-holds bytes Shape.string = optAll (bits_eqb (0 # 8)) (getLast? bytes)
+Shape-holds bytes Shape.dirents = areDirents bytes (length bytes)
+
+-- ## Pinning
+
+-- The string without its final zero, or cut short. `seen` is the part before `a`, backwards.
+unfoldable pub pinString : (a : U64) (seen : List Byte) (left : ℕ) → M (List Byte)
+pinString _ seen zero = pure (reverseList seen)
+pinString a seen (suc left) = pinRead a 1 >>= λ byte.
+    cond (bytesEqb byte [ 0 # 8 ]) (pure (reverseList seen))
+      (pinString (bits_add a (1 # 64)) (byte ++ seen) left)
+
+unfoldable pub pinIovecs : (a : U64) (kind : AccessKind) (left : ℕ) → M (List Buffer)
+pinIovecs _ _ zero = pure []
+pinIovecs a kind (suc left) = pinRead a 16 >>= λ pair.
+    pinIovecs (bits_add a (16 # 64)) kind left >>= λ rest.
+    pure (record { start = u64At pair 0; size = toNat (u64At pair 8); kind = kind } ∷ rest)
+
+-- Linux reads no pair if there are too many. Some vast numbers are left out.
+unfoldable pub importIovec : (a : U64) (pairs : ℕ) (kind : AccessKind) → M (List Buffer)
+importIovec a pairs kind =
+    demand (leb pairs UIO_MAXIOV || ltb UIO_MAXIOV (pairs % 2 ^ 32))
+    >> pinIovecs a kind (cond (leb pairs UIO_MAXIOV) pairs 0)
+
+-- Pairs that name room to write, outside that room.
+unfoldable pub importOutIovec : (a : U64) (pairs : ℕ) → M (List Buffer)
+importOutIovec a pairs = importIovec a pairs write >>= λ ranges.
+    demand (all ranges (disjointFrom a (16 * pairs))) >> pure ranges
+
+-- Even an empty range must have a user address.
+unfoldable pub demandUserStart : (x : Buffer) → M (Unit {0})
+demandUserStart x =
+    when (not (leb (toNat x.start) taskSize))
+      (get >>= λ st. demand (State-isUserAddress st x.start))
+
+unfoldable pub pinReadBuffer : (x : Buffer) → M (List Byte)
+pinReadBuffer x = request (KernelReq.pinRead x) >>= λ bytes. demandUserStart x >> pure bytes
+
+unfoldable pub pinBuffer : (x : Buffer) → M (Unit {0})
+pinBuffer x = request (KernelReq.pin x) >> demandUserStart x
+
+-- Read without a pin if `peek` can, so others may change the bytes before and after.
+unfoldable pub readNow : (a : U64) (size : ℕ) → M (List Byte)
+readNow a size = peek (record { start = a; size = size; kind = read }) >>= λ r. elim r.0 [
+  | some bytes ↦ pure bytes
+  | none ↦ pinRead a size
+]
+
+-- Others may write the data meanwhile. The result is empty for output.
+unfoldable pub pinData : (x : Buffer) → M (List Byte)
+pinData x = request (KernelReq.pinLoose x) >>= λ bytes. demandUserStart x >> pure bytes
+
+unfoldable pub marshalIn :
+    (copy : Buffer → M (List Byte)) (ranges : List Buffer) (most : Option ℕ) → M Marshalled
+marshalIn copy ranges most = mapM copy ranges >>= λ chunks.
+    pure (record { arg = Arg.input (flat_map (λ bs. bs) chunks); out = none; maxResult = most })
+
+unfoldable pub marshalOut : (target : OutBuffer) (most : Option ℕ) → M Marshalled
+marshalOut target most =
+    pure
+      (record { arg = Arg.output (totalSize target.ranges); out = some target; maxResult = most })
+
+-- A shared page may be mapped twice in the buffer.
+unfoldable pub marshalShaped : (x : Buffer) (shape : Shape) → M Marshalled
+marshalShaped x shape = getMm >>= λ y.
+    let valid : List Byte → Bool = λ bytes.
+      Shape-holds bytes shape
+      || any (splitByPage (record x { size = length bytes }))
+          λ r. MmState-sharedAt y (toNat r.start) r.size in
+    marshalOut (record (outItems x 1) { valid = valid }) (some x.size)
+
+-- `keeps` relates the old and new values of each byte, so the pin is not loose.
+unfoldable pub marshalInout :
+    (a : U64) (size : ℕ) (most : Option ℕ) (keeps : Byte → Byte → Bool) → M Marshalled
+marshalInout a size most keeps =
+    pinReadBuffer (record { start = a; size = size; kind = write }) >>= λ old.
+    let valid : List Byte → Bool = λ new. all (zipList old new) λ x. keeps x.0 x.1 in
+    pure (record {
+      arg = Arg.input old;
+      out = some (record {
+        ranges = [ record { start = a; size = size; kind = write } ];
+        minWritten = λ _. 0;
+        exact = false;
+        valid = valid;
+      });
+      maxResult = most;
+    })
+
+unfoldable pub marshalPollfds : (a : U64) (items : ℕ) → M Marshalled
+marshalPollfds a items = pinData (record { start = a; size = 8 * items; kind = read }) >>= λ old.
+    let answers : List Buffer =
+      map (λ k. record { start = bits_add a (ofNat64 (8 * k + 6)); size = 2; kind = write })
+        (range items) in
+    let asked : List Byte = map (λ x. cond (ltb (x.1 % 8) 6) x.0 (0 # 8)) (zipIdx old) in
+    pure (record {
+      arg = Arg.input asked;
+      out = some (outAtLeast answers λ _. 2 * items);
+      maxResult = some items;
+    })
+
+-- Null is sent as a number.
+unfoldable pub Param-nullable : Param → Bool
+Param-nullable Param.cString = true
+Param-nullable (Param.inStruct _) = true
+Param-nullable (Param.outStruct _) = true
+Param-nullable (Param.outPartial _) = true
+Param-nullable (Param.inout _) = true
+Param-nullable (Param.inSized _) = true
+Param-nullable (Param.outSizedBy _) = true
+Param-nullable (Param.outEvenOnError _) = true
+Param-nullable (Param.pollfds _) = true
+Param-nullable (Param.fdSet _) = true
+Param-nullable (Param.outPartialSized _) = true
+Param-nullable (Param.inArray _) = true
+Param-nullable (Param.outChecked _ _) = true
+Param-nullable (Param.optional _) = true
+Param-nullable (Param.perhaps p) = Param-nullable p
+Param-nullable (Param.checked _ p) = Param-nullable p
+Param-nullable _ = false
+
+unfoldable pub Param-isNull : (p : Param) (a : U64) → Bool
+Param-isNull p a = Param-nullable p && bits_eqb a (0 # 64)
+
+-- Linux may read memory after the call has had an effect.
+unfoldable pub Param-readsLate : Param → Bool
+Param-readsLate (Param.outSizedBy _) = true
+Param-readsLate (Param.inCounted _) = true
+Param-readsLate (Param.inIovec _) = true
+Param-readsLate (Param.pollfds _) = true
+Param-readsLate (Param.optional p) = Param-readsLate p
+Param-readsLate (Param.perhaps p) = Param-readsLate p
+Param-readsLate (Param.checked _ p) = Param-readsLate p
+Param-readsLate _ = false
+
+-- The buffer of an argument, or the first word of a string or first pair.
+unfoldable pub Param-buffer : (words : List U64) (a : U64) → Param → Buffer
+Param-buffer _ a Param.cString = record { start = a; size = 8; kind = read }
+Param-buffer _ a Param.taskName = record { start = a; size = 8; kind = read }
+Param-buffer _ a (Param.inStruct bytes) = record { start = a; size = bytes; kind = read }
+Param-buffer words a (Param.inSized arg) = record {
+  start = a;
+  size = argNat words arg;
+  kind = read;
+}
+Param-buffer words a (Param.inCounted arg) = record {
+  start = a;
+  size = argNat words arg;
+  kind = read;
+}
+Param-buffer _ a (Param.outStruct bytes) = record { start = a; size = bytes; kind = write }
+Param-buffer _ a (Param.outChecked bytes _) = record { start = a; size = bytes; kind = write }
+Param-buffer _ a (Param.outEvenOnError bytes) = record { start = a; size = bytes; kind = write }
+Param-buffer _ a (Param.outPartial bytes) = record { start = a; size = bytes; kind = write }
+Param-buffer _ a (Param.outStrings count size) = record {
+  start = a;
+  size = count * size;
+  kind = write;
+}
+Param-buffer words a (Param.outPartialSized arg) = record {
+  start = a;
+  size = argNat words arg;
+  kind = write;
+}
+Param-buffer words a (Param.outShaped arg _) = record {
+  start = a;
+  size = argNat words arg;
+  kind = write;
+}
+Param-buffer words a (Param.outReceived arg) = record {
+  start = a;
+  size = argNat words arg;
+  kind = write;
+}
+Param-buffer words a (Param.outCounted arg itemBytes) = record {
+  start = a;
+  size = argNat words arg * itemBytes;
+  kind = write;
+}
+Param-buffer words a (Param.outOrCount arg itemBytes) = record {
+  start = a;
+  size = argNat words arg * itemBytes;
+  kind = write;
+}
+Param-buffer words a (Param.inArray extent) = record {
+  start = a;
+  size = Extent-bytes words extent;
+  kind = read;
+}
+Param-buffer words a (Param.inout extent) = record {
+  start = a;
+  size = Extent-bytes words extent;
+  kind = write;
+}
+Param-buffer words a (Param.pollfds arg) = record {
+  start = a;
+  size = 8 * argNat words arg;
+  kind = read;
+}
+Param-buffer words a (Param.fdSet arg) = record {
+  start = a;
+  size = (argNat words arg + 63) / 64 * 8;
+  kind = read;
+}
+Param-buffer words a (Param.inIovec arg) = record {
+  start = a;
+  size = 16 * min 1 (argNat words arg);
+  kind = read;
+}
+Param-buffer words a (Param.outIovec arg) = record {
+  start = a;
+  size = 16 * min 1 (argNat words arg);
+  kind = read;
+}
+Param-buffer words a (Param.outIovecPartial arg) = record {
+  start = a;
+  size = 16 * min 1 (argNat words arg);
+  kind = read;
+}
+Param-buffer words a (Param.iovcnt arg) = record {
+  start = get_or words arg (0 # 64);
+  size = 16 * min 1 (toNat a);
+  kind = read;
+}
+Param-buffer words a (Param.optional p) = Param-buffer words a p
+Param-buffer words a (Param.perhaps p) = Param-buffer words a p
+Param-buffer words a (Param.checked _ p) = Param-buffer words a p
+Param-buffer _ a _ = record { start = a; size = 0; kind = read }
+
+-- `x` is the buffer at `a`.
+unfoldable pub Param-marshal : (words : List U64) (a : U64) (x : Buffer) → Param → M Marshalled
+Param-marshal _ a _ Param.int = pure (Marshalled-value a)
+Param-marshal _ a _ Param.long = pure (Marshalled-value a)
+Param-marshal _ a _ (Param.const _) = pure (Marshalled-value a)
+Param-marshal _ a _ (Param.flags _) = pure (Marshalled-value a)
+Param-marshal _ a _ Param.null = pure (Marshalled-value a)
+Param-marshal _ a _ (Param.descriptor _ _) = pure (Marshalled-value a)
+Param-marshal _ a _ Param.maxCount =
+    pure (record { arg = Arg.value a; out = none; maxResult = some (toNat a) })
+Param-marshal _ a _ Param.cString =
+    pinString a [] PATH_MAX >>= λ bs. pure (Marshalled-plain (Arg.input bs))
+Param-marshal _ a _ Param.taskName =
+    pinString a [] 15 >>= λ bs. pure (Marshalled-plain (Arg.input bs))
+Param-marshal _ _ x (Param.inStruct _) = marshalIn pinReadBuffer [ x ] none
+Param-marshal _ _ x (Param.inSized _) = marshalIn pinReadBuffer [ x ] none
+Param-marshal _ _ x (Param.inArray _) = marshalIn pinReadBuffer [ x ] none
+Param-marshal _ _ x (Param.inCounted _) = marshalIn pinData [ x ] (some x.size)
+Param-marshal _ _ x (Param.outStruct _) = marshalOut (outWhole x λ _. true) none
+Param-marshal _ _ x (Param.outChecked _ check) =
+    marshalOut (outWhole x λ bytes. listIsEmpty bytes || Check-passes bytes check) none
+Param-marshal _ _ x (Param.outStrings _ size) =
+    marshalOut
+      (outWhole x
+        λ z. all (zipIdx z) λ y. not (nat_eqb ((y.1 + 1) % size) 0) || bits_eqb y.0 (0 # 8))
+      none
+Param-marshal _ _ x (Param.outEvenOnError _) = marshalOut (outAtLeast [ x ] λ _. x.size) none
+Param-marshal _ _ x (Param.outPartial _) = marshalOut (outAtLeast [ x ] λ _. 0) none
+Param-marshal _ _ x (Param.outPartialSized _) = marshalOut (outAtLeast [ x ] λ _. 0) none
+Param-marshal words _ x (Param.outCounted arg itemBytes) =
+    marshalOut (outItems x itemBytes) (some (argNat words arg))
+Param-marshal words _ x (Param.outOrCount arg itemBytes) =
+    let room = argNat words arg in
+    marshalOut (outItems x itemBytes) (cond (nat_eqb room 0) none (some room))
+Param-marshal _ _ x (Param.outShaped _ shape) = marshalShaped x shape
+Param-marshal _ _ x (Param.outReceived _) =
+    marshalOut (outAtLeast [ x ] λ y. min y x.size) (some x.size)
+Param-marshal _ a x (Param.inout _) = marshalInout a x.size none λ _ _. true
+Param-marshal words a _ (Param.pollfds arg) = marshalPollfds a (argNat words arg)
+Param-marshal words a x (Param.fdSet arg) =
+    marshalInout a x.size (some (3 * argNat words arg)) λ old new. bits_eqb (new &&& old) new
+Param-marshal words a _ (Param.outSizedBy arg) = pinReadU32 (get_or words arg (0 # 64)) >>= λ size.
+    marshalOut (outAtLeast [ record { start = a; size = size; kind = write } ] λ _. 0) none
+Param-marshal words a _ (Param.inIovec arg) = importIovec a (argNat words arg) read >>= λ ranges.
+    marshalIn pinData ranges (some (totalSize ranges))
+Param-marshal words a _ (Param.outIovec arg) = importOutIovec a (argNat words arg) >>= λ ranges.
+    marshalOut (outAtLeast ranges λ result. result) (some (totalSize ranges))
+Param-marshal words a _ (Param.outIovecPartial arg) =
+    importOutIovec a (argNat words arg) >>= λ ranges. marshalOut (outAtLeast ranges λ _. 0) none
+Param-marshal words a _ (Param.iovcnt arg) =
+    importIovec (get_or words arg (0 # 64)) (toNat a) read >>= λ ranges.
+    let lengths = flat_map (λ y. toBytes (ofNat64 y.size)) ranges in
+    pure
+      (cond (leb (toNat a) UIO_MAXIOV) (Marshalled-plain (Arg.input lengths)) (Marshalled-value a))
+Param-marshal words a x (Param.optional p) = Param-marshal words a x p
+Param-marshal words a x (Param.perhaps p) = Param-marshal words a x p
+Param-marshal words a x (Param.checked _ p) = Param-marshal words a x p
+
+unfoldable pub marshalArg : (words : List U64) (x : Param × U64) → M Marshalled
+marshalArg words x =
+    cond (Param-isNull x.0 x.1) (pure (Marshalled-value (0 # 64)))
+      (Param-marshal words x.1 (Param-buffer words x.1 x.0) x.0)
+
+unfoldable pub outputs : (args : List Marshalled) → List Buffer
+outputs args = flat_map (λ x. x.ranges) (filter_map (λ x. x.out) args)
+
+-- Loose pins, once all arguments are read.
+unfoldable pub pinOutputs : (args : List Marshalled) → M (Unit {0})
+pinOutputs args = forM (λ x. void (pinData x)) (outputs args)
+
+-- ## Replies
+
+unfoldable pub OutBuffer-fits : (t : OutBuffer) (result : U64) (bytes : List Byte) → Bool
+OutBuffer-fits t result bytes =
+    leb (length bytes) (totalSize t.ranges)
+    && (isErrno result || leb (t.minWritten (toNat result)) (length bytes))
+    && (not t.exact || leb (length bytes) (cond (isErrno result) 0 (t.minWritten (toNat result))))
+    && t.valid bytes
+
+unfoldable pub forSignal : (result : U64) → Bool
+forSignal result =
+    contains ⦃d = ℕ_discrete⦄
+      [ EINTR, ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND, ERESTART_RESTARTBLOCK ] (errnoOf result)
+
+unfoldable pub Result-allows : (words : List U64) (result : U64) → Result → Bool
+Result-allows _ result Result.zero = isErrno result || bits_eqb result (0 # 64)
+Result-allows _ result Result.small = isErrno result || ltb (toNat result) (2 ^ 31)
+Result-allows words result (Result.atLeast arg) =
+    isErrno result || (leb (argNat words arg) (toNat result) && ltb (toNat result) (2 ^ 31))
+Result-allows _ result (Result.passing check) =
+    isErrno result || Check-passes (toBytes result) check
+Result-allows _ result Result.unsigned = isErrno result || ltb (toNat result) (2 ^ 32)
+Result-allows _ _ Result.wide = true
+Result-allows words result (Result.same arg) =
+    isErrno result || nat_eqb (toNat result) (argNat words arg)
+Result-allows words result (Result.sameOrPages arg) =
+    let most = min (argNat words arg) MAX_RW_COUNT in
+    isErrno result
+    || nat_eqb (toNat result) most
+    || (not (bits_eqb result (0 # 64))
+        && ltb (toNat result) most
+        && nat_eqb (toNat result % pageBytes) 0)
+Result-allows words result (Result.infallible r) =
+    not (isErrno result) && Result-allows words result r
+Result-allows words result (Result.failsWith errors r) =
+    (not (isErrno result) || contains ⦃d = ℕ_discrete⦄ errors (errnoOf result))
+    && Result-allows words result r
+Result-allows words result (Result.cutWith errors r) =
+    (forSignal result && contains ⦃d = ℕ_discrete⦄ errors (errnoOf result))
+    || (not (forSignal result) && Result-allows words result r)
+Result-allows words result (Result.noWait r) =
+    not (forSignal result) && Result-allows words result r
+
+unfoldable pub Result-refusable : Result → Bool
+Result-refusable (Result.infallible _) = false
+Result-refusable _ = true
+
+unfoldable pub Result-interruptible : Result → Bool
+Result-interruptible (Result.infallible _) = false
+Result-interruptible (Result.noWait _) = false
+Result-interruptible _ = true
+
+unfoldable pub Check-accepts : (check : Check) → Arg → Bool
+Check-accepts check (Arg.value v) = Check-passes (toBytes v) check
+Check-accepts check (Arg.input bytes) = Check-passes bytes check
+Check-accepts _ _ = true
+
+-- The call cannot succeed without the first byte of the buffer.
+unfoldable pub Param-needs : Param → Bool
+Param-needs Param.cString = true
+Param-needs Param.taskName = true
+Param-needs (Param.inStruct _) = true
+Param-needs (Param.inSized _) = true
+Param-needs (Param.inArray _) = true
+Param-needs (Param.inout _) = true
+Param-needs (Param.pollfds _) = true
+Param-needs (Param.outStruct _) = true
+Param-needs (Param.outChecked _ _) = true
+Param-needs (Param.outStrings _ _) = true
+Param-needs (Param.outEvenOnError _) = true
+Param-needs _ = false
+
+unfoldable pub Param-lacks : (p : Param) (words : List U64) (arg : Arg) → Bool
+Param-lacks p words arg =
+    Param-needs p
+    && (Arg-eqb arg Arg.fault
+        || (Arg-eqb arg (Arg.value (0 # 64))
+            && not (nat_eqb (Param-buffer words (0 # 64) p).size 0)))
+
+unfoldable pub Arg-unlessNull : (arg : Arg) (errors : List (Errno × Bool)) → List (Errno × Bool)
+Arg-unlessNull arg errors = cond (Arg-eqb arg (Arg.value (0 # 64))) [] errors
+
+-- The errors for an argument that Linux may refuse, and whether it must.
+unfoldable pub Param-refusals : (words : List U64) (arg : Arg) → Param → List (Errno × Bool)
+Param-refusals words arg (Param.optional p) = Arg-unlessNull arg (Param-refusals words arg p)
+Param-refusals words arg (Param.perhaps p) = map (λ x. (x.0, false)) (Param-refusals words arg p)
+Param-refusals words arg (Param.checked check p) =
+    cond (Check-accepts check arg) [] [ (EINVAL, false) ] ++ Param-refusals words arg p
+Param-refusals _ arg (Param.fdSet _) = cond (Arg-eqb arg Arg.fault) [ (EFAULT, true) ] []
+Param-refusals words arg p = cond (Param-lacks p words arg) [ (EFAULT, true) ] []
+
+-- A driver or server decides what `ioctl` needs.
+unfoldable pub Signature-refusals :
+    (c : Signature) (words : List U64) (args : List Arg) → List (Errno × Bool)
+Signature-refusals c words args =
+    cond (sysno_eqb c.call ioctl) []
+      (flat_map (λ x. Param-refusals words x.1 x.0) (zipList c.params args))
+
+unfoldable pub Signature-admits :
+    (c : Signature) (words : List U64) (args : List Marshalled) (allowed : U64 → Bool) → U64 → Bool
+Signature-admits c words args allowed =
+    let refused : List (Errno × Bool) = Signature-refusals c words (map (λ x. x.arg) args) in
+    cond (listIsEmpty refused) allowed λ result.
+      (any refused λ x. bits_eqb (negErrno x.0) result)
+      || ((isErrno result || not (any refused λ x. x.1)) && allowed result)
+
+unfoldable pub wellFormedReply :
+    (allowed : U64 → Bool) (args : List Marshalled) (a : SyscallReply) → Bool
+wellFormedReply allowed args a =
+    let targets = filter_map (λ x. x.out) args in
+    allowed a.result
+    && nat_eqb (length targets) (length a.outputs)
+    && all (zipList targets a.outputs) (λ x. OutBuffer-fits x.0 a.result x.1)
+    && (isErrno a.result || all (filter_map (λ x. x.maxResult) args) λ x. leb (toNat a.result) x)
+
+unfoldable pub scatter : (bytes : List Byte) → List Buffer → M (Unit {0})
+scatter _ [] = pure tt
+scatter bytes (x ∷ rest) = store x.start (take x.size bytes) >> scatter (drop x.size bytes) rest
+
+unfoldable pub unmarshal :
+    (args : List Marshalled) (otherwise : M SyscallReply) → Option SyscallReply → M SyscallReply
+unmarshal _ otherwise none = otherwise
+unmarshal args _ (some a) =
+    forM (λ x. scatter x.1 x.0.ranges) (zipList (filter_map (λ x. x.out) args) a.outputs) >> pure a
+
+-- Buffers may be left half written. The call is over before other processes see the thread go.
+unfoldable pub replyWhenKilled : (args : List Marshalled) → M SyscallReply
+replyWhenKilled args = get >>= λ x.
+    when (MmState-writesFiles x.mm || not (alone x)) (askEvenIfDying Request.abandon)
+    >> chance partialWrite
+    >>= λ pw.
+        when pw (havocAll (outputs args))
+        >> pure (record { result = negErrno EINTR; outputs = []; signal = none })
+
+-- Ask and store the reply. Once the state is `ready`, `otherwise` may run instead.
+unfoldable pub askOr :
+    (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) (cut : Bool)
+    (ready : State → Bool) (otherwise : M SyscallReply)
+    → M SyscallReply
+askOr call allowed args cut ready otherwise =
+    let q = Request.syscall call (map (λ x. x.arg) args) cut in
+    askWorld q (wellFormedReply allowed args) ready >>= unmarshal args otherwise
+
+-- In a dying process the reply may never come.
+unfoldable pub askUninterruptibly :
+    (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+askUninterruptibly call allowed args =
+    askOr call allowed args false (λ x. ThreadGroup-dying x.group) (replyWhenKilled args)
+
+-- The world hears that the process is dying, and may still reply. If it does not, a call that
+-- waits under another mask may yet restore the old one.
+unfoldable pub lastReply :
+    (i : ℕ) (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+lastReply i call allowed args =
+    notify (Notice.ending none)
+    >> let q = Request.syscall call (map (λ x. x.arg) args) true in
+      let restore = changeMask i λ t. record t { blocked = optGetOr t.savedMask t.blocked } in
+      let killed =
+        chance failsLate >>= λ fl. when fl (modifyState restore) >> replyWhenKilled args in
+      awaitReply q (wellFormedReply allowed args) (λ _. true) >>= unmarshal args killed
+
+unfoldable pub askInterrupted :
+    (i : ℕ) (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+askInterrupted i call allowed args =
+    modifyState (setSigpending i)
+    >> askOr call allowed args true (λ x. ThreadGroup-dying x.group) (lastReply i call allowed args)
+
+unfoldable pub expose : (i : ℕ) (x : State) → State
+expose i x = cond (nat_eqb (length x.tasks) 1) x (updateTask i (λ t. record t { exposed = true }) x)
+
+-- A thread with a signal due may ask the world to cut an interruptible call short.
+unfoldable pub sendAndReceive :
+    (i : ℕ) (c : Signature) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+sendAndReceive i c allowed args =
+    let interrupted = askInterrupted i c.call allowed args in
+    cond (not (Result-interruptible c.result)) (askUninterruptibly c.call allowed args) (
+      getModifyState (expose i) >>= λ st.
+      cond (task st i).sigpending interrupted
+        (askOr c.call allowed args false (λ y. State-signalPending y i) interrupted))
+
+unfoldable pub drainFirst : (c : M SyscallReply) → M SyscallReply
+drainFirst c = drain >> c
+
+-- A request that has no row and fills no buffer. `kept` must hold until the reply.
+unfoldable pub askWhile :
+    (i : ℕ) (call : Sysno) (result : Result) (kept : State → Bool) (args : List Arg) → M U64
+askWhile i call result kept args =
+    let check : (q : KernelReq interface State) → M (KernelReq-Ans q) =
+      λ q. get >>= λ st. demand (kept st) >> request q in
+    let row = lockless call result [] in
+    let c =
+      drainFirst
+        (sendAndReceive i row (λ y. Result-allows [] y result) (map Marshalled-plain args)) in
+    interpret check c >>= λ a. ofWord a.result
+
+-- Earlier stores reach memory before the request. The call may end before that, which shows as a
+-- reply alone: a failure or, where `Locking` allows it, any result. A lone thread with no shared
+-- mapping that was ever writable needs no such order.
+unfoldable pub drainThenSend :
+    (i : ℕ) (c : Signature) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+drainThenSend i c allowed args = get >>= λ x.
+    let free =
+      (nat_eqb (length x.tasks) 1 && not (Locking-eqb c.locks Locking.evenAlone))
+      || Locking-eqb c.locks Locking.ifSent in
+    let early : SyscallReply → Bool =
+      λ a. wellFormedReply allowed args a && (free || isErrno a.result) in
+    cond (singleThreaded x && not (MmState-writesFiles x.mm)) (sendAndReceive i c allowed args) (
+      awaitReply (Request.syscall c.call (map (λ y. y.arg) args) false) early (λ _. true)
+      >>= unmarshal args (drainFirst (sendAndReceive i c allowed args)))
+
+-- The order of `drainThenSend` for another request, which only a failure ends early.
+unfoldable pub failOrSend :
+    (q : Request) (fails : Request-Reply q → Bool) (send : M (Option (Request-Reply q)))
+    → M (Option (Request-Reply q))
+failOrSend q fails send = get >>= λ x.
+    cond (singleThreaded x && not (MmState-writesFiles x.mm)) send
+      (awaitReply q fails (λ _. true) >>= elim [ some a ↦ pure (some a) | none ↦ drain >> send ])
+
+unfoldable pub Locking-drains : (words : List U64) → Locking → Bool
+Locking-drains _ Locking.always = true
+Locking-drains _ Locking.ifSent = true
+Locking-drains _ Locking.evenAlone = true
+Locking-drains _ Locking.never = false
+Locking-drains words Locking.unlessProbe = not (nat_eqb (argNat words 1) 0)
+
+unfoldable pub Raise-allows : (words : List U64) (signal : Signo) → Raise → Bool
+Raise-allows _ signal Raise.sigpipe = nat_eqb signal SIGPIPE
+Raise-allows words signal Raise.sigpipeUnlessQuiet =
+    nat_eqb signal SIGPIPE && not (has (get_or words 3 (0 # 64)) (ofNat64 MSG_NOSIGNAL))
+Raise-allows _ signal Raise.sigxfsz = nat_eqb signal SIGXFSZ
+Raise-allows words signal Raise.sent = nat_eqb signal (argNat words 1)
+
+unfoldable pub Signature-mayRaise : (c : Signature) (words : List U64) (signal : Signo) → Bool
+Signature-mayRaise c words signal = any c.raises (Raise-allows words signal)
+
+unfoldable pub Signature-ask :
+    (c : Signature) (i : ℕ) (words : List U64) → (U64 → Bool) → List Marshalled → M SyscallReply
+Signature-ask c i words =
+    cond (Locking-drains words c.locks) (drainThenSend i c) (sendAndReceive i c)
+
+unfoldable pub writtenFor : (args : List Marshalled) (a : SyscallReply) (arg : ℕ) → List Byte
+writtenFor args a arg =
+    let place = length (filter_map (λ x. x.out) (take arg args)) in
+    cond (optIsSome (optBind (get? args arg) λ x. x.out)) (get_or a.outputs place []) []
+
+-- What the argument names to fill is in private memory that needs no more stack, and no other
+-- argument overlaps it.
+unfoldable pub State-fillsApart : (x : State) (args : List Marshalled) (arg : ℕ) → Bool
+State-fillsApart x args arg =
+    not (optAny (λ y. Arg-eqb y.arg Arg.fault) (get? args arg))
+    && all (outputs (ofOption (get? args arg))) λ r.
+      all (outputs (eraseIdx args arg)) (disjointFrom r.start r.size)
+      && not (MmState-unreached x.mm r)
+      && not (any (splitByPage r) λ y. MmState-sharedAt x.mm (toNat y.start) y.size)
+
+-- Control data shows nothing if it may be overwritten or comes with an error.
+unfoldable pub receivedFds :
+    (x : State) (args : List Marshalled) (arg : ℕ) (a : SyscallReply) → Option (List ℕ)
+receivedFds x args arg a =
+    let written = writtenFor args a arg in
+    let control = take (toNat (u64At (writtenFor args a (arg + 2)) 0)) written in
+    cond (State-fillsApart x args arg && (listIsEmpty written || not (isErrno a.result)))
+      (some (fdsInControl control (length control))) none
+
+unfoldable pub filledFds :
+    (args : List Marshalled) (arg count : ℕ) (a : SyscallReply) → Option (List ℕ)
+filledFds args arg count a =
+    let bytes = writtenFor args a arg in
+    cond (isErrno a.result) (some [])
+      (admitIf (λ y. nat_eqb y (4 * count)) (length bytes) (fdsIn bytes))
+
+unfoldable pub Arg-contents : Arg → List Byte
+Arg-contents (Arg.input contents) = contents
+Arg-contents _ = []
+
+-- A number, or the first word of what is read.
+unfoldable pub leadingWord : (words : List U64) (args : List Marshalled) (arg : ℕ) → U64
+leadingWord words args arg = elim (optMap (λ y. y.arg) (get? args arg)) [
+  | some (Arg.input bytes) ↦ u64At bytes 0
+  | _ ↦ get_or words arg (0 # 64)
+]
+
+unfoldable pub controlRoom : (words : List U64) (arg : ℕ) → ℕ
+controlRoom words arg = cond (nat_eqb (argNat words arg) 0) 0 ((argNat words (arg + 1) - 16) / 4)
+
+unfoldable pub State-recordRoom : (x : State) (args : List Marshalled) → Option ℕ
+State-recordRoom x args = admitIf (State-fillsApart x args) 1 (totalSize (outputs args) / 128)
+
+unfoldable pub Mark-value : (word : ℕ → U64) → Mark → Bool
+Mark-value _ Mark.no = false
+Mark-value _ Mark.yes = true
+Mark-value word (Mark.ifFlag arg mask) = has (word arg) (ofNat64 mask)
+
+unfoldable pub newFdBasic : (word : ℕ → U64) (mark : Mark) → FdInfo
+newFdBasic word mark = record FdInfo-unknown { cloexec = some (Mark-value word mark) }
+
+unfoldable pub FdUse-around :
+    (i : ℕ) (x : State) (words : List U64) (args : List Marshalled) (c : M SyscallReply)
+    → FdUse
+    → M SyscallReply
+FdUse-around _ _ _ _ c FdUse.keeps = c
+FdUse-around _ _ _ _ c FdUse.uses = c
+FdUse-around _ _ _ _ c FdUse.reads = c
+FdUse-around _ _ _ _ c FdUse.scatters = c
+FdUse-around _ _ _ _ c FdUse.writes = c
+FdUse-around _ _ _ _ c FdUse.getsMark = c
+FdUse-around _ _ _ _ c FdUse.getsAccess = c
+FdUse-around i x words args c (FdUse.returns lowest _ mark) =
+    givingFds i FdWork.returns 1 (optGetOr (optMap (argNat words) lowest) 0) x.fds
+      (λ _ _. newFdBasic (leadingWord words args) mark)
+      (λ a. some (cond (isErrno a.result) [] [ toNat a.result ])) c
+FdUse-around i x words args c (FdUse.fills arg count _ mark) =
+    givingFds i FdWork.fills count 0 x.fds (λ _ _. newFdBasic (leadingWord words args) mark)
+      (filledFds args arg count) c
+FdUse-around i x words args c (FdUse.receives arg) =
+    let room = controlRoom words arg in
+    let marked = has (get_or words 3 (0 # 64)) (ofNat64 MSG_CMSG_CLOEXEC) in
+    let new : FdInfo = record {
+      kind = none;
+      access = none;
+      cloexec = cond marked (some true) none;
+    } in
+    cond (nat_eqb room 0) c (
+      givingFds i FdWork.fills (min room SCM_MAX_FD + 1) 0 x.fds (λ _ _. new)
+        (receivedFds x args arg) c)
+FdUse-around i x words args c (FdUse.replaces arg mark) =
+    cond (nat_eqb (argNat words arg) (argNat words 0)) c
+      (replacingFd i (argNat words arg) x.fds (λ _. newFdBasic (leadingWord words args) mark) c)
+FdUse-around i x words args c (FdUse.marks first last mark) =
+    markingFds i (argNat words first) (argNat words last + 1 - argNat words first)
+      (Mark-value (leadingWord words args) mark) x.fds c
+FdUse-around i _ words _ c (FdUse.closes first last) =
+    closingFds i (argNat words first) (argNat words last + 1 - argNat words first)
+      (nat_eqb first last) c
+FdUse-around _ _ _ args c (FdUse.getsLimit arg) = gettingFdLimit (λ a. writtenFor args a arg) c
+FdUse-around _ _ _ args c FdUse.setsLimit =
+    settingFdLimit (toNat (u64At (flat_map (λ y. Arg-contents y.arg) args) 0)) c
+
+unfoldable pub Signature-words : (c : Signature) (registers : List U64) → List U64
+Signature-words c registers = map (λ x. Param-truncate x.1 x.0) (zipList c.params registers)
+
+unfoldable pub firstBytes : (count : ℕ) → List Buffer → List Buffer
+firstBytes _ [] = []
+firstBytes count (x ∷ rest) =
+    record x { size = min count x.size } ∷ firstBytes (count - x.size) rest
+
+unfoldable pub lastByte : (ranges : List Buffer) → List Buffer
+lastByte ranges =
+    map (λ (x : Buffer). record x { start = bits_add x.start (ofNat64 (x.size - 1)); size = 1 })
+      (ofOption (getLast? (filterBool (λ x. not (nat_eqb x.size 0)) ranges)))
+
+-- What the result promises, and the last byte of a longer output. `getdents64` skips up to seven
+-- bytes after a name.
+unfoldable pub Signature-filled :
+    (c : Signature) (args : List Marshalled) (a : SyscallReply) → List Buffer
+Signature-filled c args a =
+    let skipped = cond (sysno_eqb c.call getdents64) 7 0 in
+    flat_map
+      (λ x.
+        let promised = cond (isErrno a.result) 0 (x.0.minWritten (toNat a.result)) in
+        firstBytes (promised - skipped) x.0.ranges
+        ++ cond (ltb promised (length x.1))
+            (lastByte (firstBytes (length x.1 - skipped) x.0.ranges)) [])
+      (zipList (filter_map (λ x. x.out) args) a.outputs)
+
+-- Marshal, pin, ask under descriptor rules, and raise the signal of the reply.
+unfoldable pub Signature-invoke :
+    (c : Signature) (i : ℕ) (x : State) (words : List U64) (allowed : U64 → Bool)
+    (marshal : Param × U64 → M Marshalled)
+    → M U64
+Signature-invoke c i x words allowed marshal = mapM marshal (zipList c.params words) >>= λ args.
+    let grows =
+      any (zipList c.params words) λ y. MmState-unreached x.mm (Param-buffer words y.1 y.0) in
+    let refusals = cond grows (EFAULT ∷ x.refusals) x.refusals in
+    let fits : U64 → Bool = λ result.
+      Signature-admits c words args allowed result
+      || (Result-refusable c.result && isRefusal refusals result) in
+    fillingFreed x.mm (outputs args) (Signature-filled c args) (
+      pinOutputs args
+      >> when (not (any c.params Param-readsLate)) unpinReads
+      >> FdUse-around i x words args (Signature-ask c i words fits args) c.fds)
+    >>= λ a.
+        let target = cond (sysno_eqb c.call kill) (get_or words 0 (0 # 64)) (0 # 64) in
+        forM (raiseOnSelf i (cond (any c.raises (Raise-eqb Raise.sent)) (some target) none))
+          (ofOption (AArch64User.Abi.Elf.optFilter (Signature-mayRaise c words) a.signal))
+        >> pure a.result
+
+-- ## Bad pointers
+
+unfoldable pub State-argMustFault : (x : State) (words : List U64) (y : Param × U64) → Bool
+State-argMustFault x words y =
+    not (Param-isNull y.0 y.1) && MmState-bufferMustFault x.mm (Param-buffer words y.1 y.0)
+
+unfoldable pub expectFaults : (i : ℕ) (parts : List Buffer) (x : State) → State
+expectFaults i parts x = record x {
+  expectedFaults = map (λ r. ((task x i).tid, r)) parts ++ x.expectedFaults;
+}
+
+-- The parts that fault, or the others. Linux gets no further than 2 GiB into the buffer.
+unfoldable pub State-partsOf : (x : State) (buffer : Buffer) (faults : Bool) → List Buffer
+State-partsOf x buffer faults =
+    filterBool (λ y. beq (MmState-bufferMustFault x.mm y) faults)
+      (splitByPage (record buffer { size = min buffer.size (2 ^ 31) }))
+
+-- Pages that fault must go on doing so (`expectedFaults`), and Linux may use the others.
+unfoldable pub marshalFault : (i : ℕ) (x : State) (buffer : Buffer) (most : Option ℕ) → M Marshalled
+marshalFault i x buffer most =
+    let refused = State-partsOf x buffer true in
+    modifyState (expectFaults i refused)
+    >> growToRefused x.mm refused
+    >> forM pinBuffer (State-partsOf x buffer false)
+    >> pure (record { arg = Arg.fault; out = none; maxResult = most })
+
+-- The largest result if the buffer faults. Some files move no data, or ignore faults.
+unfoldable pub Param-mostAtFault : (x : Buffer) → Param → Option ℕ
+Param-mostAtFault _ (Param.outCounted _ _) = some 0
+Param-mostAtFault _ (Param.outOrCount _ _) = some 0
+Param-mostAtFault _ (Param.outShaped _ _) = some 0
+Param-mostAtFault _ (Param.inIovec _) = some 0
+Param-mostAtFault _ (Param.outIovec _) = some 0
+Param-mostAtFault x (Param.inCounted _) = some x.size
+Param-mostAtFault x (Param.outReceived _) = some x.size
+Param-mostAtFault _ _ = none
+
+-- A bad buffer may have been written in part.
+unfoldable pub leaveJunk : (x : State) (words : List U64) (y : Param × U64) → M (Unit {0})
+leaveJunk x words y =
+    let buffer = Param-buffer words y.1 y.0 in
+    chance partialWrite >>= λ pw.
+    when (isWriteKind buffer.kind && pw) (havocAll (State-partsOf x buffer false))
+
+unfoldable pub Param-isInout : Param → Bool
+Param-isInout (Param.inout _) = true
+Param-isInout (Param.optional p) = Param-isInout p
+Param-isInout (Param.perhaps p) = Param-isInout p
+Param-isInout (Param.checked _ p) = Param-isInout p
+Param-isInout _ = false
+
+-- A bad `inout` buffer must fault for reading too. Other buffers may be written before the call
+-- fails.
+unfoldable pub marshalArgOrFault :
+    (i : ℕ) (x : State) (words : List U64) (y : Param × U64) → M Marshalled
+marshalArgOrFault i x words y =
+    cond (State-argMustFault x words y)
+      (demand (not (Param-isInout y.0) || MmState-mustFault x.mm read y.1)
+        >> let buffer = Param-buffer words y.1 y.0 in
+          marshalFault i x buffer (Param-mostAtFault buffer y.0))
+      (marshalArg words y >>= λ arg. pure (record arg {
+        out = optMap (λ (t : OutBuffer). record t { exact = false; valid = λ _. true }) arg.out;
+      }))
+
+-- Thread `i` expects the faults that it did in `x`.
+unfoldable pub expectAsIn : (i : ℕ) (x y : State) → State
+expectAsIn i x y =
+    let own : U64 × Buffer → Bool = λ r. bits_eqb r.0 (task x i).tid in
+    record y {
+      expectedFaults =
+          filterBool own x.expectedFaults ++ filterBool (λ z. not (own z)) y.expectedFaults;
+    }
+
+unfoldable pub Signature-perform : (c : Signature) (i : ℕ) (registers : List U64) → M U64
+Signature-perform c i registers = get >>= λ x.
+    let words = Signature-words c registers in
+    let allowed : U64 → Bool = λ result. Result-allows words result c.result in
+    cond (any (zipList c.params words) (State-argMustFault x words))
+      (let orFault : U64 → Bool = λ result. bits_eqb result (negErrno EFAULT) || allowed result in
+        Signature-invoke c i x words orFault (marshalArgOrFault i x words) >>= λ result.
+        forM (leaveJunk x words) (filterBool (State-argMustFault x words) (zipList c.params words))
+        >> modifyState (expectAsIn i x)
+        >> pure result)
+      (Signature-invoke c i x words allowed (marshalArg words))
+
+-- Pass a call to the world by a table of rows. An error in the reply ends the call.
+unfoldable pub externalWith :
+    (rows : List Signature) (i : ℕ) (call : Sysno) (registers : List U64) → M U64
+externalWith rows i call registers = orUnmodelled (Signature-findIn rows call registers) >>= λ row.
+    Signature-perform row i registers >>= ofWord
+
+-- Pass a call to the world by the active row table (`coreRows` in Spec #21).
+unfoldable pub external : (i : ℕ) (call : Sysno) (registers : List U64) → M U64
+external = externalWith coreRows
+
+-- ## Time limits
+
+-- The seconds are not negative, and the nanoseconds are less than a second.
+unfoldable pub validTimespec : (time : List Byte) → Bool
+validTimespec time = not (msb (u64At time 0)) && ltb (toNat (u64At time 8)) (10 ^ 9)
+
+-- Linux may copy the bytes one by one, in any order.
+unfoldable pub rereadTime : (a : U64) (time : List Byte) (left : ℕ) → M (List Byte)
+rereadTime _ time zero = pure time
+rereadTime a time (suc left) = anyBits 4 >>= λ bk.
+    let k = toNat bk in
+    readNow (bits_add a (ofNat64 k)) 1 >>= λ byte.
+    rereadTime a ((take k time ++ byte) ++ drop (k + 1) time) left
+
+unfoldable pub pinTimespec : (a : U64) → M (List Byte)
+pinTimespec a =
+    failIfFaults (record { start = a; size = 16; kind = read }) >> readNow a 16 >>= λ initial.
+    anyBits 4 >>= λ n. rereadTime a initial (toNat n) >>= λ time.
+    failIf (not (validTimespec time)) EINVAL >> unpinReads >> pure time
+
+pub record TimeLimit : Type 0 where
+  pub realtime : Bool
+  pub absolute : Bool
+  pub timespec : List Byte
+
+unfoldable pub TimeLimit-request : (d : TimeLimit) → Request
+TimeLimit-request d = Request.timeout d.realtime d.absolute d.timespec
+
+-- A null pointer means no limit.
+unfoldable pub readTimeLimit : (realtime absolute : Bool) (a : U64) → M (Option TimeLimit)
+readTimeLimit realtime absolute a = cond (bits_eqb a (0 # 64)) (pure none) (
+    pinTimespec a >>= λ ts.
+    pure (some (record { realtime = realtime; absolute = absolute; timespec = ts })))
+
+-- Whether the time is up. The world keeps it. No reply is needed once the state is `ready`.
+unfoldable pub waitWithTimeout : (d : TimeLimit) (ready : State → Bool) → M Bool
+waitWithTimeout d ready =
+    askWorld (TimeLimit-request d) (λ _. true) ready >>= λ r. pure (optIsSome r)

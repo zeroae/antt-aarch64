@@ -1,0 +1,132 @@
+-- Pages given up by `MADV_FREE`, and what other advice shares with them.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.List use filterBool, range, rangeFrom
+from AArch64.Base.Table use get, set as tableSet
+from AArch64User.Abi.Elf use optAll, optAny
+from AArch64User.Abi.Limits use transferPages
+from AArch64User.Linux.Interface.Chance use lazyFreeReclaimed
+from AArch64User.Linux.Mm.FileMap use MmState-stillMaps, MmState-stillMapsIn
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use inBytes, nowhere
+from AArch64User.Linux.Mm.Pages use
+    MmState-allPages, MmState-anonymousAt, MmState-anonymousOrFree, MmState-asLoaded,
+    MmState-sealedIn, MmState-stackOrFree, PageState-eqb, hasPageState, setPageState, updatePages
+from AArch64User.Linux.Monad use M, chance, demand, forM, getModifyMm, modifyMm, pin, when
+from AArch64User.Linux.State use
+    FrameRange, MmState, PageMap-space, PageRange, PageState, ThreadGroup-dying, UserPage,
+    listIsEmpty
+from AArch64User.Linux.State.PageState use lazyFree, normal
+from AArch64User.Machine.AddressSpace use Buffer, lingering, optIsSome
+from AArch64User.Machine.KernelOps use get as getState, request
+from AArch64User.Machine.KernelProg use KernelReq, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, map as optMap
+
+unfoldable pub afterFirst : (fresh : FrameRange) → List FrameRange → List FrameRange
+afterFirst _ [] = []
+afterFirst fresh (first ∷ rest) = first ∷ fresh ∷ rest
+
+-- Fresh zero pages, but for those of files. Seals stay, and stack remains stack.
+unfoldable pub zeroPages : (p : PageRange) (x : MmState) → MmState
+zeroPages p x =
+    let files = filterBool (MmState-stillMapsIn x p) x.files in
+    let page : ℕ → Option UserPage = λ i.
+      optMap
+        (λ (m : UserPage).
+          cond (any files (λ y. MmState-stillMaps x y i) || MmState-asLoaded x i) m
+            (record m { frame = x.nextFrame + i - p.first }))
+        (get x.pages i) in
+    let sealed =
+      filterBool
+        (λ k.
+          optAny (λ m. nat_eqb m.frame (x.nextFrame + k)) (page (p.first + k))
+          && not (MmState-anonymousAt x (p.first + k)))
+        (range p.count) in
+    let fresh : FrameRange = record { first = x.nextFrame; count = p.count } in
+    let stack = MmState-stackOrFree x p in
+    let z = updatePages p (λ i _. page i) x in
+    record z {
+      nextFrame = x.nextFrame + p.count;
+      mapped = x.mapped;
+      immovable =
+          cond stack [ fresh ] (map (λ k. record { first = x.nextFrame + k; count = 1 }) sealed)
+          ++ x.immovable;
+      stack = record x.stack {
+        frames = cond stack (afterFirst fresh x.stack.frames) x.stack.frames;
+      };
+    }
+
+unfoldable pub MmState-unsealedStack : (x : MmState) (p : PageRange) → Bool
+MmState-unsealedStack x p = MmState-stackOrFree x p && not (MmState-sealedIn x p)
+
+-- A change to pages that must be anonymous or unsealed stack, in none of these states. It skips
+-- `surelyFree` ones.
+unfoldable pub advising :
+    (p : PageRange) (barred : List PageState) (f : MmState → MmState) → M (Unit {0})
+advising p barred f = getModifyMm f >>= λ x. demand (
+    (MmState-anonymousOrFree x p || MmState-unsealedStack x p)
+    && MmState-allPages x p λ y. optAll (λ m. not (hasPageState barred m.state)) y)
+
+-- Freed, writable and not executable.
+unfoldable pub MmState-lazyFree : (x : MmState) (page : ℕ) → Bool
+MmState-lazyFree x page =
+    optAny (λ m. m.writable && not m.executable && PageState-eqb m.state lazyFree)
+      (get x.pages page)
+
+-- A freed page that is written has kept its bytes, or holds zeros.
+unfoldable pub reuseFreed : (page : ℕ) → M (Unit {0})
+reuseFreed page =
+    let p : PageRange = record { first = page; count = 1 } in
+    chance lazyFreeReclaimed >>= λ reclaimed.
+    when reclaimed (modifyMm λ x. cond (MmState-lazyFree x page) (zeroPages p x) x)
+    >> modifyMm λ x. cond (MmState-lazyFree x page) (setPageState p [ lazyFree ] normal x) x
+
+-- A page that lingers may turn to zeros.
+unfoldable pub dropLazyFree : (page : ℕ) → M (Unit {0})
+dropLazyFree page =
+    let p : PageRange = record { first = page; count = 1 } in
+    chance lazyFreeReclaimed >>= λ reclaimed. when reclaimed (
+      modifyMm λ x.
+        cond (optIsSome (lingering (PageMap-space x.pages) page))
+          (setPageState p [ lazyFree ] normal (zeroPages p x)) x)
+
+unfoldable pub pagesUnder : (r : Buffer) → PageRange
+pagesUnder r = cond (nat_eqb r.size 0) nowhere (PR.around r.start r.size)
+
+-- The freed pages under the part of a buffer that a call can use.
+unfoldable pub MmState-freedUnder : (x : MmState) (r : Buffer) → List ℕ
+MmState-freedUnder x r =
+    filterBool (MmState-lazyFree x)
+      (rangeFrom (pagesUnder r).first (min (pagesUnder r).count transferPages))
+
+unfoldable pub borrowFreed : (page : ℕ) → M (Unit {0})
+borrowFreed page =
+    modifyMm (λ x. record x { borrowed = tableSet ⦃d = ℕ_discrete⦄ x.borrowed page true })
+    >> reuseFreed page
+    >> pin (inBytes page) pageBytes
+
+unfoldable pub returnFreed : (written : ℕ → Bool) (page : ℕ) → M (Unit {0})
+returnFreed written page =
+    advising (record { first = page; count = 1 }) []
+      λ x.
+        setPageState (record { first = page; count = 1 }) [ normal ]
+          (cond (written page) normal lazyFree)
+          (record x { borrowed = tableSet ⦃d = ℕ_discrete⦄ x.borrowed page false })
+
+-- Run `c` over `room`. Pages outside `filled` stay freed.
+unfoldable pub fillingFreed :
+    {α : Type 0} (x : MmState) (room : List Buffer) (filled : α → List Buffer) (c : M α) → M α
+fillingFreed x room filled c =
+    let freed = flat_map (MmState-freedUnder x) room in
+    cond (listIsEmpty freed) c (
+      forM borrowFreed freed >> c >>= λ a. getState >>= λ st.
+      let sure = cond (ThreadGroup-dying st.group) [] (filled a) in
+      let written : ℕ → Bool = λ page. any sure λ r. PR.contains (pagesUnder r) page in
+      request (KernelReq.unpin λ r. all (MmState-freedUnder x r) written)
+      >> forM (returnFreed written) freed
+      >> pure a)

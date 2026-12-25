@@ -1,0 +1,390 @@
+-- How a row of the external syscall table describes a system call about the outside world.
+-- Arch-independent declarative DSL mirroring `X86User.Linux.External.Signature` so Spec #22 can
+-- drop in the full 284-call `External/Rows` table without rewriting `Signature` or `Marshal`.
+
+from AArch64.Base.Bits use eqb as bits_eqb, ofNat, slice, toNat, zext, ~~~◌, ◌#◌, ◌&&&◌
+from AArch64User.Abi.Commands use
+    AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_VSOCK, FileKind, FileKind-discrete,
+    O_CLOEXEC
+from AArch64User.Abi.Commands.FileKind use socket
+from AArch64User.Abi.Errno use Errno
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], all, map, ◌∷◌
+from std.Option use Option, none, some
+
+-- The length in bytes of a buffer. Arguments are numbered from 0.
+pub data Extent : Type 0 where
+  fixed : (bytes : ℕ) → Extent
+  -- As many items as an argument says.
+  items : (arg itemBytes : ℕ) → Extent
+  -- One bit fewer than an argument says, in whole 64-bit words.
+  nodes : (arg : ℕ) → Extent
+
+-- What a call that succeeds has written.
+pub data Shape : Type 0 where
+  -- The last byte, if any, is zero.
+  string : Shape
+  -- Entries of a directory, end to end. Each has its length at byte 16, a multiple of 8, and a
+  -- zero after byte 18, so its name ends within it.
+  dirents : Shape
+
+-- What a call needs of the file behind a descriptor. All but `entry`, `start` and `any` refuse
+-- `O_PATH`.
+pub data FdNeed : Type 0 where
+  -- Only what Linux keeps for every descriptor.
+  entry : FdNeed
+  -- Nothing if it is `AT_FDCWD` or the string after it starts with a slash.
+  start : FdNeed
+  any : FdNeed
+  file : FdNeed
+  readable : FdNeed
+  writable : FdNeed
+  -- It has a position, unlike pipes and sockets.
+  seekable : FdNeed
+  ofKind : (kind : FileKind) → FdNeed
+
+instance abbrev pub FdNeed-discrete : Discrete FdNeed
+FdNeed-discrete = hlevel FileKind-discrete
+
+-- A test of a number, or of bytes that Linux reads or writes. Numbers have no sign.
+pub data Check : Type 0 where
+  -- No bits but these.
+  bits : (mask : ℕ) → Check
+  range : (least most : ℕ) → Check
+  multipleOf : (unit : ℕ) → Check
+  part : (offset bytes : ℕ) (check : Check) → Check
+  both : (one other : Check) → Check
+
+-- How the kernel uses one argument. A call other than `ioctl` fails if a buffer that it `needs` is
+-- null or faults.
+pub data Param : Type 0 where
+  -- A number in the low 32 bits.
+  int : Param
+  long : Param
+  -- A `long`, and the result is at most this.
+  maxCount : Param
+  -- An `int`, and the row covers only this value.
+  const : (value : ℕ) → Param
+  -- An `int`, and the row covers only values with no bits but these.
+  flags : (mask : ℕ) → Param
+  -- A `long` or an address, and the row covers only zero.
+  null : Param
+  -- An `int` that must be open, for such a file. If `early`, Linux tests that first.
+  descriptor : (needs : FdNeed) (early : Bool) → Param
+  -- Read up to the first zero byte, and no further than `PATH_MAX`.
+  cString : Param
+  -- Read up to the first zero byte, and no further than 15 bytes.
+  taskName : Param
+  inStruct : (bytes : ℕ) → Param
+  -- Written in full if the call succeeds, and not at all if it fails.
+  outStruct : (bytes : ℕ) → Param
+  -- As `outStruct`, and the bytes pass the check.
+  outChecked : (bytes : ℕ) (check : Check) → Param
+  -- As `outStruct`: strings of one size that end in zero.
+  outStrings : (count size : ℕ) → Param
+  -- As `outStruct`, but perhaps written before the call fails.
+  outEvenOnError : (bytes : ℕ) → Param
+  -- Perhaps written in part, and not read.
+  outPartial : (bytes : ℕ) → Param
+  -- Only read.
+  inArray : (extent : Extent) → Param
+  -- Read, and perhaps written in part.
+  inout : (extent : Extent) → Param
+  -- As many items as an argument says. The last two of their eight bytes are the output, written
+  -- in full if the call succeeds. The result is at most their number.
+  pollfds : (arg : ℕ) → Param
+  -- As many bits as an argument says, in whole 64-bit words. They may be cleared. Null
+  -- stands for none.
+  fdSet : (arg : ℕ) → Param
+  -- Read, as many bytes as an argument says.
+  inSized : (arg : ℕ) → Param
+  -- Perhaps written in part. An argument points to the number of bytes, an `int`.
+  outSizedBy : (arg : ℕ) → Param
+  -- Perhaps written in part, as many bytes as an argument says.
+  outPartialSized : (arg : ℕ) → Param
+  -- As many bytes as an argument says. The result is at most their number.
+  inCounted : (arg : ℕ) → Param
+  -- Room for as many items as an argument says. The result is the number written.
+  outCounted : (arg itemBytes : ℕ) → Param
+  -- As `outCounted`, but if there is no room at all, the result is the number needed.
+  outOrCount : (arg itemBytes : ℕ) → Param
+  -- As `outCounted` for bytes, which have this shape unless some are in a shared mapping.
+  outShaped : (arg : ℕ) (shape : Shape) → Param
+  -- As `outCounted` for bytes, but more may be written, as by a packet that proves to be bad.
+  outReceived : (arg : ℕ) → Param
+  -- As many (address, length) pairs (`iovec`) as an argument says, naming bytes to send.
+  inIovec : (arg : ℕ) → Param
+  -- Such pairs, naming room elsewhere filled in order, as for `outReceived`.
+  outIovec : (arg : ℕ) → Param
+  -- As `outIovec`, but the result says nothing of what is written.
+  outIovecPartial : (arg : ℕ) → Param
+  -- The number of pairs at an argument. The request shows their lengths, or the number if it is too
+  -- large.
+  iovcnt : (arg : ℕ) → Param
+  -- Null stands for no buffer.
+  optional : (p : Param) → Param
+  -- Linux may have no use for it.
+  perhaps : (p : Param) → Param
+  -- Linux may refuse it with EINVAL unless the check passes.
+  checked : (check : Check) (p : Param) → Param
+
+-- What a call returns if it succeeds, and how it can fail if Linux refuses no argument.
+pub data Result : Type 0 where
+  zero : Result
+  -- Below 2 ^ 31, such as a descriptor.
+  small : Result
+  -- As `small`, and no less than an argument.
+  atLeast : (arg : ℕ) → Result
+  passing : (check : Check) → Result
+  -- Below 2 ^ 32.
+  unsigned : Result
+  -- Only the arguments limit it.
+  wide : Result
+  -- The value of an argument.
+  same : (arg : ℕ) → Result
+  -- The value of an argument, up to `MAX_RW_COUNT`, or a smaller multiple of the page size other
+  -- than zero.
+  sameOrPages : (arg : ℕ) → Result
+  -- The call does not wait, and only its arguments make it fail, not `Launch.refusals`.
+  infallible : (r : Result) → Result
+  failsWith : (errors : List Errno) (r : Result) → Result
+  -- A signal ends the call with these errors only. In other rows a driver, file system
+  -- or socket decides.
+  cutWith : (errors : List Errno) (r : Result) → Result
+  -- As `prompt`, and the world is not asked to cut it short.
+  noWait : (r : Result) → Result
+
+-- A signal brings no error.
+unfoldable pub Result-prompt : (r : Result) → Result
+Result-prompt r = Result.cutWith [] r
+
+unfoldable pub Result-cutErrors : Result → Option (List Errno)
+Result-cutErrors (Result.cutWith errors _) = some errors
+Result-cutErrors (Result.infallible _) = some []
+Result-cutErrors (Result.failsWith _ _) = some []
+Result-cutErrors (Result.noWait _) = some []
+Result-cutErrors _ = none
+
+-- Whether the call runs a barrier/lock before it acts, which makes earlier stores of the
+-- caller reach memory.
+pub data Locking : Type 0 where
+  always : Locking
+  never : Locking
+  ifSent : Locking
+  unlessProbe : Locking
+  evenAlone : Locking
+
+instance abbrev pub Locking-discrete : Discrete Locking
+Locking-discrete = hlevel
+
+unfoldable pub Locking-eqb : Locking → Locking → Bool
+Locking-eqb Locking.always Locking.always = true
+Locking-eqb Locking.never Locking.never = true
+Locking-eqb Locking.ifSent Locking.ifSent = true
+Locking-eqb Locking.unlessProbe Locking.unlessProbe = true
+Locking-eqb Locking.evenAlone Locking.evenAlone = true
+Locking-eqb _ _ = false
+
+-- A signal that a call may bring on its caller.
+pub data Raise : Type 0 where
+  -- No one is there to receive.
+  sigpipe : Raise
+  -- The same, unless argument 3 has `MSG_NOSIGNAL`.
+  sigpipeUnlessQuiet : Raise
+  -- A file would pass its limit.
+  sigxfsz : Raise
+  -- The signal in argument 1 may reach the caller's own process.
+  sent : Raise
+
+instance abbrev pub Raise-discrete : Discrete Raise
+Raise-discrete = hlevel
+
+unfoldable pub Raise-eqb : Raise → Raise → Bool
+Raise-eqb Raise.sigpipe Raise.sigpipe = true
+Raise-eqb Raise.sigpipeUnlessQuiet Raise.sigpipeUnlessQuiet = true
+Raise-eqb Raise.sigxfsz Raise.sigxfsz = true
+Raise-eqb Raise.sent Raise.sent = true
+Raise-eqb _ _ = false
+
+-- Whether `execve` is to close a descriptor.
+pub data Mark : Type 0 where
+  no : Mark
+  yes : Mark
+  -- If an argument, or the first word that it points to, has this flag.
+  ifFlag : (arg mask : ℕ) → Mark
+
+-- The file behind a new descriptor.
+pub data NewFile : Type 0 where
+  other : NewFile
+  made : (kind : FileKind) (access : ℕ) → NewFile
+  -- An argument has the flags of `open`.
+  opened : (arg : ℕ) → NewFile
+  pipeEnds : NewFile
+  -- That of argument 0.
+  copy : NewFile
+  -- One that some process has.
+  taken : NewFile
+
+-- What a call does with descriptors.
+pub data FdUse : Type 0 where
+  -- The row records no change.
+  keeps : FdUse
+  -- As `keeps`, and it looks up no descriptors but its arguments.
+  uses : FdUse
+  -- It moves bytes with one buffer.
+  reads : FdUse
+  writes : FdUse
+  -- As `reads`, with several buffers.
+  scatters : FdUse
+  -- The result is a new descriptor. An argument may say where the search starts.
+  returns : (lowest : Option ℕ) (file : NewFile) (mark : Mark) → FdUse
+  -- The buffer of an argument gets new ones.
+  fills : (arg count : ℕ) (file : NewFile) (mark : Mark) → FdUse
+  -- New ones come in the control data at an argument. Its length is written two further on.
+  receives : (arg : ℕ) → FdUse
+  -- The argument becomes a copy of argument 0, in place of any other with the number.
+  replaces : (arg : ℕ) (mark : Mark) → FdUse
+  -- Those from one argument to another go. A single argument goes even on an error, but for a
+  -- refusal.
+  closes : (first last : ℕ) → FdUse
+  marks : (first last : ℕ) (mark : Mark) → FdUse
+  -- The result shows the mark of argument 0, or how it was opened.
+  getsMark : FdUse
+  getsAccess : FdUse
+  -- The buffer of an argument gets the limit on new ones.
+  getsLimit : (arg : ℕ) → FdUse
+  -- The input starts with a new limit.
+  setsLimit : FdUse
+
+-- One row of the table. The kernel ignores arguments after the listed ones.
+pub record Signature : Type 0 where
+  pub call : Sysno
+  pub result : Result
+  pub params : List Param
+  pub locks : Locking
+  pub raises : List Raise
+  pub fds : FdUse
+
+unfoldable pub zipList {ℓ} : {A B : Type ℓ} → List A → List B → List (A × B)
+zipList [] _ = []
+zipList _ [] = []
+zipList (a ∷ xs) (b ∷ ys) = (a, b) ∷ zipList xs ys
+
+-- How the argument is passed.
+unfoldable pub Param-core : Param → Param
+Param-core (Param.optional p) = Param-core p
+Param-core (Param.perhaps p) = Param-core p
+Param-core (Param.checked _ p) = Param-core p
+Param-core p = p
+
+-- The part of a register that the kernel looks at.
+unfoldable pub Param-truncate : (word : U64) → Param → U64
+Param-truncate word Param.int = zext 64 (zext 32 word)
+Param-truncate word (Param.const _) = zext 64 (zext 32 word)
+Param-truncate word (Param.flags _) = zext 64 (zext 32 word)
+Param-truncate word (Param.descriptor _ _) = zext 64 (zext 32 word)
+Param-truncate word (Param.checked _ p) = Param-truncate word p
+Param-truncate word _ = word
+
+unfoldable pub Param-accepts : (word : U64) → Param → Bool
+Param-accepts word (Param.const value) = nat_eqb (toNat (slice 0 32 word)) value
+Param-accepts word (Param.flags mask) = bits_eqb (slice 0 32 word &&& ~~~ ofNat 32 mask) (0 # 32)
+Param-accepts word Param.null = bits_eqb word (0 # 64)
+Param-accepts word (Param.checked _ p) = Param-accepts word p
+Param-accepts _ _ = true
+
+unfoldable pub locking : (call : Sysno) (result : Result) (params : List Param) → Signature
+locking call result params = record {
+  call = call;
+  result = result;
+  params = params;
+  locks = Locking.always;
+  raises = [];
+  fds = FdUse.keeps;
+}
+
+unfoldable pub lockingAlone : (call : Sysno) (result : Result) (params : List Param) → Signature
+lockingAlone call result params = record {
+  call = call;
+  result = result;
+  params = params;
+  locks = Locking.evenAlone;
+  raises = [];
+  fds = FdUse.keeps;
+}
+
+unfoldable pub lockless : (call : Sysno) (result : Result) (params : List Param) → Signature
+lockless call result params = record {
+  call = call;
+  result = result;
+  params = params;
+  locks = Locking.never;
+  raises = [];
+  fds = FdUse.keeps;
+}
+
+unfoldable pub raising : (c : Signature) (signals : List Raise) → Signature
+raising c signals = record c { raises = signals }
+
+unfoldable pub onFds : (c : Signature) (fds : FdUse) → Signature
+onFds c fds = record c { fds = fds }
+
+-- It returns a new descriptor.
+unfoldable pub opening :
+    (call : Sysno) (new : NewFile) (mark : Mark) (params : List Param) → Signature
+opening call new mark params =
+    onFds (lockingAlone call Result.small params) (FdUse.returns none new mark)
+
+-- The same for a file that Linux makes by itself.
+unfoldable pub making :
+    (call : Sysno) (new : NewFile) (mark : Mark) (params : List Param) → Signature
+making call new mark params = record (opening call new mark params) {
+  result = Result-prompt Result.small;
+}
+
+-- Rows that do not say how a signal ends them are `prompt`.
+unfoldable pub prompts : (rows : List Signature) → List Signature
+prompts rows =
+    map
+      (λ c.
+        cond (optIsSome (Result-cutErrors c.result)) c
+          (record c { result = Result-prompt c.result }))
+      rows
+
+unfoldable pub ifCloexec : (arg : ℕ) → Mark
+ifCloexec arg = Mark.ifFlag arg O_CLOEXEC
+
+-- It may extend a file, or copy one as an overlay file system does before a change.
+unfoldable pub mayGrowFile : (call : Sysno) (result : Result) (params : List Param) → Signature
+mayGrowFile call result params = raising (locking call result params) [ Raise.sigxfsz ]
+
+-- Linux finds and tests it before anything else.
+unfoldable pub fd : (needs : FdNeed) → Param
+fd needs = Param.descriptor needs true
+
+-- Other errors may come first.
+unfoldable pub lateFd : (needs : FdNeed) → Param
+lateFd needs = Param.descriptor needs false
+
+unfoldable pub dirFd : Param
+dirFd = lateFd FdNeed.start
+
+unfoldable pub socketFd : Param
+socketFd = fd (FdNeed.ofKind socket)
+
+-- The number that `outSizedBy` reads. The kernel may replace it.
+unfoldable pub socklen : Param
+socklen = Param.inout (Extent.fixed 4)
+
+-- `doSyscall` lets `socket` and `socketpair` of other families only fail.
+unfoldable pub socketFamilies : List ℕ
+socketFamilies = [ AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK ]
+
+unfoldable pub accepts : (c : Signature) (number : Sysno) (words : List U64) → Bool
+accepts c number words =
+    sysno_eqb c.call number && all (zipList c.params words) λ x. Param-accepts x.1 x.0
