@@ -123,6 +123,8 @@ def module_name_for(path: Path) -> str:
 def classify_subsystem(mod: str) -> str:
     if mod.startswith("AArch64.Base."):
         return "Base"
+    if mod.startswith("AArch64.Theory."):
+        return "Theory"
     if mod == "AArch64.Arith.Crc":
         return "Int"
     if (
@@ -198,16 +200,21 @@ def scan_sources() -> tuple[dict[str, list[str]], list[str]]:
                 continue
 
             m_abb = ABBREV_PUB_RE.match(line)
-            if m_abb and not is_proofs:
+            if m_abb:
                 prefix = m_abb.group("prefix") or ""
                 name = m_abb.group("name")
                 if "instance" not in prefix and "pattern" not in prefix:
                     sig = collect_signature(lines, idx)
                     if not is_type_sort_signature(sig):
+                        hint = (
+                            "use shut `pub` under Proofs/"
+                            if is_proofs
+                            else "use `unfoldable pub` for executable definitions"
+                        )
                         errors.append(
                             f"{path.relative_to(REPO_ROOT)}:{idx + 1}: "
                             f"`abbrev pub {name}` must be a type alias, type-level function, or `instance abbrev` "
-                            f"(use `unfoldable pub` for executable definitions)"
+                            f"({hint})"
                         )
 
         if found and mod not in EXCLUDED_UNFOLD_MODULES:
@@ -341,6 +348,7 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
         "Int": {},
         "Mem": {},
         "FpSimd": {},
+        "Theory": {},
         "Other": {},
     }
     for mod, decls in unfoldables.items():
@@ -376,6 +384,12 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
             "FpSimd",
             "fpsimd",
             "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics.",
+            [("AArch64.Proofs.Unfold.Mem", "mem")],
+        ),
+        (
+            "Theory",
+            "theory",
+            "Scoped unfold bundle for AArch64.Theory reference memory models.",
             [("AArch64.Proofs.Unfold.Mem", "mem")],
         ),
     ]:

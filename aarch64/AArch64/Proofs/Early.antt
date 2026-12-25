@@ -1,0 +1,331 @@
+-- Multi-core machine projection onto `ArmPromising` (`RunsAreArmPromising`).
+-- Zero axioms, constructive Type 0: projects any finite `AArch64Machine` trace starting with
+-- clean I-cache on `shared` bytes and no foreign events onto `armPromisingMemory` via `Trails`.
+
+from AArch64.Base.Address use Contents, PAddr
+from AArch64.Base.Bits use ◌#◌
+from AArch64.Base.Lts use Run, Run-steps, Steps, Steps-single, Steps-trans, cons, nil
+from AArch64.Base.Table use const, get_const
+from AArch64.Config.CpuModel use instruction as epInstruction, interrupt
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Agent, MemEvent, Memory, Memory-init, armMemory, evClearExcl, evFetch, evStore, intPrefetch,
+    intPromise, processor, serveClearExcl
+from AArch64.Machine.Request use Req, Resp, plain
+from AArch64.Machine.Step use
+    AArch64Machine, Answer, Config, Idx, Idx-discrete, Label, Machine-init, Step, StepEvent, ansAny,
+    ansBarrier, ansBranch, ansCacheOp, ansChoice, ansClearExcl, ansFetch, ansLoad, ansPlatform,
+    ansRmwReadOnly, ansRmwUpdate, ansStore, ansStoreExcl, ansTranslate, answer, evDone, evInternal,
+    evMem, evRaise, evStart, finish, interruptReady, interruptStopped, machine, prefetch, promise,
+    raise, setProc, start, stop, wake
+from AArch64.Proofs.ArmPromising use Memory-Mirrors_init, MemoryToArmPromising_proved
+from AArch64.State.Exception use irq, svc
+from AArch64.Theory.ArmPromising use
+    ArmPromising, ArmPromising-init, ArmPromisingFollows, Bytes-outside, Bytes-within, Loc-outside,
+    Loc-within, MemEvent-foreign, MemEvent-within, Memory-Mirrors, Trace-noForeign, Trails, eventsOf
+from AArch64.Theory.Runs use
+    Label-dataAccess, Label-foreign, Labels-dataAccess, Labels-noForeign, Machine-cleanICache,
+    Memory-cleanICache
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb as nat_ltb
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true
+from std.List use List, [], all, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Clean I-cache on initial memory / machine states
+-- ---------------------------------------------------------------------------
+
+pub Memory-cleanICache_init : {π : Type 0} (shared : PAddr → Bool) (c : Contents)
+    → Memory-cleanICache {π = π} shared (Memory-init c)
+unfolding Memory-init all
+Memory-cleanICache_init _ _ = (λ i. rw (get_const [] i) refl,
+    λ i a _. rw (get_const _ i) (get_const _ a), λ i a _. rw (get_const _ i) (get_const _ a))
+
+pub Machine-cleanICache_of_init : {n : ℕ} (shared : PAddr → Bool) (s : AArch64Machine n)
+    → Machine-init s
+    → Machine-cleanICache shared s
+Machine-cleanICache_of_init shared s ((c, hMem), _) =
+    subst (λ m. Memory-cleanICache shared m) (sym hMem) (Memory-cleanICache_init shared c)
+
+-- ---------------------------------------------------------------------------
+-- List helpers for `eventsOf`, `Trace-noForeign`, and `Labels-dataAccess`
+-- ---------------------------------------------------------------------------
+
+eventsOf_append : {π : Type 0} (shared : PAddr → Bool) (ls₁ ls₂ : List (Agent π × Option MemEvent))
+    → eventsOf shared (ls₁ ++ ls₂) ≡ eventsOf shared ls₁ ++ eventsOf shared ls₂
+unfolding eventsOf
+eventsOf_append _ [] _ = refl
+eventsOf_append shared ((_, none) ∷ rest) ls₂ = eventsOf_append shared rest ls₂
+eventsOf_append shared ((i, some ev) ∷ rest) ls₂ =
+    go (MemEvent-within shared ev) (eventsOf_append shared rest ls₂)
+  where
+    go : (b : Bool)
+        → eventsOf shared (rest ++ ls₂) ≡ eventsOf shared rest ++ eventsOf shared ls₂
+        → cond b ((i, ev) ∷ eventsOf shared (rest ++ ls₂)) (eventsOf shared (rest ++ ls₂))
+          ≡ cond b ((i, ev) ∷ eventsOf shared rest) (eventsOf shared rest) ++ eventsOf shared ls₂
+    go true ih = ap (λ l. (i, ev) ∷ l) ih
+    go false ih = ih
+
+Trace-noForeign_append :
+    {π : Type 0} (shared : PAddr → Bool) (ls₁ ls₂ : List (Agent π × Option MemEvent))
+    → Trace-noForeign shared ls₁ ≡ true
+    → Trace-noForeign shared ls₂ ≡ true
+    → Trace-noForeign shared (ls₁ ++ ls₂) ≡ true
+unfolding Trace-noForeign all
+Trace-noForeign_append _ [] _ _ h₂ = h₂
+Trace-noForeign_append shared ((_, none) ∷ rest) ls₂ h₁ h₂ =
+    Trace-noForeign_append shared rest ls₂ h₁ h₂
+Trace-noForeign_append shared ((_, some ev) ∷ rest) ls₂ h₁ h₂ =
+    let hPair =
+      (and-eq-true_iff (not (MemEvent-foreign shared ev))
+          (all rest λ l. elim l.1 [ none ↦ true | some e ↦ not (MemEvent-foreign shared e) ])).0
+        h₁ in
+    let ih = Trace-noForeign_append shared rest ls₂ hPair.1 h₂ in rw (hPair.0, ih) refl
+
+Labels-dataAccess_cons : {n : ℕ} (shared : PAddr → Bool) (l : Label n) (ls : List (Label n))
+    → Labels-dataAccess shared (l ∷ ls)
+      ≡ Labels-dataAccess shared [ l ] ++ Labels-dataAccess shared ls
+unfolding Labels-dataAccess
+Labels-dataAccess_cons {n} shared l ls = go (Label-dataAccess shared l)
+  where
+    go : (o : Option (Agent (Idx n) × MemEvent))
+        → elim o [ none ↦ Labels-dataAccess shared ls | some ev ↦ ev ∷ Labels-dataAccess shared ls ]
+          ≡ elim o [ none ↦ [] | some ev ↦ [ ev ] ] ++ Labels-dataAccess shared ls
+    go none = refl
+    go (some _) = refl
+
+eventsOf_memEvent_eq : {n : ℕ} (shared : PAddr → Bool) (i : Idx n) (ev : MemEvent)
+    → eventsOf shared [ (processor i, some ev) ] ≡ Labels-dataAccess shared [ (i, evMem ev) ]
+unfolding eventsOf Labels-dataAccess Label-dataAccess
+eventsOf_memEvent_eq {n} shared i ev = go (MemEvent-within shared ev)
+  where
+    go : (b : Bool)
+        → cond {A = List (Agent (Idx n) × MemEvent)} b [ (processor i, ev) ] []
+          ≡ elim (cond {A = Option (Agent (Idx n) × MemEvent)} b (some (processor i, ev)) none) [
+            | none ↦ []
+            | some x ↦ [ x ]
+          ]
+    go true = refl
+    go false = refl
+
+-- ---------------------------------------------------------------------------
+-- Single-request, single-step, and multi-step projection to `armMemory`
+-- ---------------------------------------------------------------------------
+
+pub Answer_to_armMemory :
+    {n : ℕ} (cfg : Config n) (shared : PAddr → Bool) (i : Idx n) {req : Req} {m m' : Memory (Idx n)}
+    {resp : Resp req} {ev : StepEvent}
+    → Answer cfg i req m resp m' ev
+    → (ms : List (Agent (Idx n) × Option MemEvent)) × Steps
+        (armMemory ⦃d = Idx-discrete⦄ cfg.profile)
+        m ms m'
+      × (eventsOf shared ms ≡ Labels-dataAccess shared [ (i, ev) ])
+      × (Label-foreign shared (i, ev) ≡ false → Trace-noForeign shared ms ≡ true)
+unfolding armMemory eventsOf Trace-noForeign Labels-dataAccess Label-dataAccess Label-foreign all
+Answer_to_armMemory _ _ _ (ansAny _) = ([], nil, refl, λ _. refl)
+Answer_to_armMemory _ _ _ (ansChoice _ _) = ([], nil, refl, λ _. refl)
+Answer_to_armMemory _ _ _ ansTranslate = ([], nil, refl, λ _. refl)
+Answer_to_armMemory _ shared i (ansFetch {loc} {res = res} srv) =
+    ([ (processor i, some (evFetch loc res)) ], Steps-single srv, eventsOf_memEvent_eq shared i _,
+      λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansLoad srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansStore srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansStoreExcl srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansClearExcl srv) = ([ (processor i, some evClearExcl) ],
+    Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansRmwReadOnly _ srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansRmwUpdate _ srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansBarrier srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansBranch srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ shared i (ansCacheOp srv) =
+    ([ (processor i, some _) ], Steps-single srv, eventsOf_memEvent_eq shared i _, λ h. rw h refl)
+Answer_to_armMemory _ _ _ (ansPlatform _) = ([], nil, refl, λ _. refl)
+
+pub Step_to_armMemory :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) {s s' : AArch64Machine n}
+    {l : Label n}
+    → Step isa cfg s l s'
+    → (ms : List (Agent (Idx n) × Option MemEvent)) × Steps
+        (armMemory ⦃d = Idx-discrete⦄ cfg.profile)
+        s.memory ms s'.memory
+      × (eventsOf shared ms ≡ Labels-dataAccess shared [ l ])
+      × (Label-foreign shared l ≡ false → Trace-noForeign shared ms ≡ true)
+unfolding armMemory eventsOf Trace-noForeign Labels-dataAccess Label-dataAccess Label-foreign
+    MemEvent-within MemEvent-foreign setProc all
+Step_to_armMemory _ _ _ (start _ _ _ _) = ([], nil, refl, λ _. refl)
+Step_to_armMemory _ _ _ (finish _ _ _ _) = ([], nil, refl, λ _. refl)
+Step_to_armMemory _ cfg shared (answer i _ ans _ _) = Answer_to_armMemory cfg shared i ans
+Step_to_armMemory _ _ _ (raise i _ _ _) =
+    ([ (processor i, some evClearExcl) ], Steps-single serveClearExcl, refl, λ _. refl)
+Step_to_armMemory _ _ _ (stop _ _ _ _) = ([], nil, refl, λ _. refl)
+Step_to_armMemory _ _ _ (wake _ _ _ _) = ([], nil, refl, λ _. refl)
+Step_to_armMemory _ _ _ (interruptReady i _ _ _ _) =
+    ([ (processor i, some evClearExcl) ], Steps-single serveClearExcl, refl, λ _. refl)
+Step_to_armMemory _ _ _ (interruptStopped i _ _ _ _) =
+    ([ (processor i, some evClearExcl) ], Steps-single serveClearExcl, refl, λ _. refl)
+Step_to_armMemory _ _ _ (promise i bs _ _) =
+    ([ (processor i, none) ], Steps-single (intPromise bs), refl, λ _. refl)
+Step_to_armMemory _ _ _ (prefetch i _ tread h) =
+    ([ (processor i, none) ], Steps-single (intPrefetch tread h), refl, λ _. refl)
+
+not_eq_true_to_false : (b : Bool) → not b ≡ true → b ≡ false
+not_eq_true_to_false false _ = refl
+not_eq_true_to_false true h = absurd (cc h)
+
+pub Steps_to_armMemory :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) {s₀ s : AArch64Machine n}
+    {ls : List (Label n)}
+    → Steps (machine isa cfg) s₀ ls s
+    → (ms : List (Agent (Idx n) × Option MemEvent)) × Steps
+        (armMemory ⦃d = Idx-discrete⦄ cfg.profile)
+        s₀.memory ms s.memory
+      × (eventsOf shared ms ≡ Labels-dataAccess shared ls)
+      × (Labels-noForeign shared ls ≡ true → Trace-noForeign shared ms ≡ true)
+unfolding machine
+Steps_to_armMemory _ _ _ nil =
+    ([], nil, unfold eventsOf Labels-dataAccess in refl, λ _. unfold Trace-noForeign all in refl)
+Steps_to_armMemory isa cfg shared {ls = l ∷ ls} (cons stp rest) =
+    let r1 = Step_to_armMemory isa cfg shared stp in
+    let r2 = Steps_to_armMemory isa cfg shared rest in
+    let hEv : eventsOf shared (r1.0 ++ r2.0) ≡ Labels-dataAccess shared (l ∷ ls) =
+      eventsOf_append shared r1.0 r2.0
+      ∙ ap (λ x. x ++ eventsOf shared r2.0) r1.2
+      ∙ ap (λ y. Labels-dataAccess shared [ l ] ++ y) r2.2
+      ∙ sym (Labels-dataAccess_cons shared l ls) in
+    let hNoF : Labels-noForeign shared (l ∷ ls) ≡ true
+        → Trace-noForeign shared (r1.0 ++ r2.0) ≡ true =
+      λ hNF.
+        let hPair =
+          (and-eq-true_iff (not (Label-foreign shared l)) (Labels-noForeign shared ls)).0
+            unfold Labels-noForeign all in hNF in
+        Trace-noForeign_append shared r1.0 r2.0
+          (r1.3 (not_eq_true_to_false (Label-foreign shared l) hPair.0)) (r2.3 hPair.1) in
+    (r1.0 ++ r2.0, Steps-trans r1.1 r2.1, hEv, hNoF)
+
+-- ---------------------------------------------------------------------------
+-- Headline theorem: `RunsAreArmPromising` (plus `_mirrors`, `_follows`, `_init`, `_run`)
+-- ---------------------------------------------------------------------------
+
+-- Every finite multi-core machine trace over clean `shared` bytes projects to a valid byte-level
+-- `ArmPromising` trace and preserves `Memory-Mirrors`.
+-- `Machine-cleanICache shared s₀` is retained per Spec #20 Story 2 and EL1 forward-compatibility
+-- (in EL0 the projection holds regardless of initial I-cache state).
+pub RunsAreArmPromising :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) (s₀ s : AArch64Machine n)
+    (ap₀ : ArmPromising (Idx n)) (ls : List (Label n))
+    → Machine-cleanICache shared s₀
+    → Memory-Mirrors shared s₀.memory ap₀
+    → Labels-noForeign shared ls ≡ true
+    → Steps (machine isa cfg) s₀ ls s
+    → (ap : ArmPromising (Idx n)) × Trails ⦃d = Idx-discrete⦄ shared ap₀
+        (Labels-dataAccess shared ls)
+        ap
+      × Memory-Mirrors shared s.memory ap
+RunsAreArmPromising isa cfg shared s₀ s ap₀ ls _ mir₀ hNoF steps =
+    let proj = Steps_to_armMemory isa cfg shared steps in
+    let sim =
+      MemoryToArmPromising_proved ⦃d = Idx-discrete⦄ cfg.profile shared s₀.memory s.memory ap₀
+        proj.0 mir₀ (proj.3 hNoF) proj.1 in
+    (sim.0, subst (λ es. Trails ⦃d = Idx-discrete⦄ shared ap₀ es sim.0) proj.2 sim.1, sim.2)
+
+-- Compatibility alias retained alongside `RunsAreArmPromising`.
+pub RunsAreArmPromising_mirrors :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) (s₀ s : AArch64Machine n)
+    (ap₀ : ArmPromising (Idx n)) (ls : List (Label n))
+    → Machine-cleanICache shared s₀
+    → Memory-Mirrors shared s₀.memory ap₀
+    → Labels-noForeign shared ls ≡ true
+    → Steps (machine isa cfg) s₀ ls s
+    → (ap : ArmPromising (Idx n)) × Trails ⦃d = Idx-discrete⦄ shared ap₀
+        (Labels-dataAccess shared ls)
+        ap
+      × Memory-Mirrors shared s.memory ap
+RunsAreArmPromising_mirrors = RunsAreArmPromising
+
+pub RunsAreArmPromising_follows :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) (s₀ s : AArch64Machine n)
+    (ap₀ : ArmPromising (Idx n)) (ls : List (Label n))
+    → Machine-cleanICache shared s₀
+    → Memory-Mirrors shared s₀.memory ap₀
+    → Labels-noForeign shared ls ≡ true
+    → Steps (machine isa cfg) s₀ ls s
+    → ArmPromisingFollows ⦃d = Idx-discrete⦄ shared ap₀ (Labels-dataAccess shared ls)
+RunsAreArmPromising_follows isa cfg shared s₀ s ap₀ ls hClean mir₀ hNoF steps =
+    let res = RunsAreArmPromising isa cfg shared s₀ s ap₀ ls hClean mir₀ hNoF steps in
+    (res.0, res.1)
+
+pub RunsAreArmPromising_init :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) (s₀ s : AArch64Machine n)
+    (ls : List (Label n))
+    → Machine-init s₀
+    → Labels-noForeign shared ls ≡ true
+    → Steps (machine isa cfg) s₀ ls s
+    → (c : Contents) × (s₀.memory ≡ Memory-init c)
+      × (ap : ArmPromising (Idx n)) × Trails ⦃d = Idx-discrete⦄ shared
+          (ArmPromising-init c)
+          (Labels-dataAccess shared ls)
+          ap
+      × Memory-Mirrors shared s.memory ap
+RunsAreArmPromising_init isa cfg shared s₀ s ls hInit hNoF steps =
+    let c = hInit.0.0 in
+    let hMem = hInit.0.1 in
+    let hClean = Machine-cleanICache_of_init shared s₀ hInit in
+    let mir₀ : Memory-Mirrors shared s₀.memory (ArmPromising-init c) =
+      subst (λ m. Memory-Mirrors shared m (ArmPromising-init c)) (sym hMem)
+        (Memory-Mirrors_init shared c c λ _ _. refl) in
+    let res =
+      RunsAreArmPromising isa cfg shared s₀ s (ArmPromising-init c) ls hClean mir₀ hNoF steps in
+    (c, hMem, res.0, res.1, res.2)
+
+pub RunsAreArmPromising_run :
+    {n : ℕ} (isa : Isa) (cfg : Config n) (shared : PAddr → Bool) (r : Run (machine isa cfg)) (t : ℕ)
+    → Labels-noForeign shared (Run-steps r t).0 ≡ true
+    → (c : Contents) × ((r.state 0).memory ≡ Memory-init c)
+      × (ap : ArmPromising (Idx n)) × Trails ⦃d = Idx-discrete⦄ shared
+          (ArmPromising-init c)
+          (Labels-dataAccess shared (Run-steps r t).0)
+          ap
+      × Memory-Mirrors shared (r.state t).memory ap
+RunsAreArmPromising_run isa cfg shared r t hNoF =
+    let hStart : Machine-init (r.state 0) = unfold machine in r.start in
+    let rs = Run-steps r t in
+    RunsAreArmPromising_init isa cfg shared (r.state 0) (r.state t) rs.0 hStart hNoF rs.1
+
+-- Concrete seam check for `Label-dataAccess`, `Labels-dataAccess`, `Labels-noForeign`,
+-- and `Memory-cleanICache_init`.
+pub runs_projection_check :
+    let shared : PAddr → Bool = λ a. nat_ltb a 100 in
+    let i0 : Idx 2 = record { val = 0; isLt = tt } in
+    let evIn = evStore [ (16, 7 # 8) ] plain 0 0 0 in
+    let evOut = evStore [ (200, 9 # 8) ] plain 0 0 0 in
+    let evStraddle = evStore [ (16, 7 # 8), (200, 9 # 8) ] plain 0 0 0 in
+    let ls : List (Label 2) = [
+      (i0, evStart epInstruction),
+      (i0, evMem (evFetch [ 200 ] (some (0 # 8)))),
+      (i0, evMem evOut),
+      (i0, evMem evIn),
+      (i0, evInternal),
+      (i0, evRaise (svc (0 # 16))),
+      (i0, evStart (interrupt irq)),
+      (i0, evDone),
+    ] in
+    (Labels-noForeign shared ls ≡ true)
+    × (Labels-noForeign shared [ (i0, evMem evStraddle) ] ≡ false)
+    × (Labels-dataAccess shared ls
+        ≡ [ (processor i0, evIn), (processor i0, evClearExcl), (processor i0, evClearExcl) ])
+    × Memory-cleanICache {π = Idx 2} shared (Memory-init (const (0 # 8)))
+unfolding Labels-noForeign Label-foreign Labels-dataAccess Label-dataAccess MemEvent-within
+    MemEvent-foreign Bytes-within Bytes-outside Loc-within Loc-outside
+    AArch64.Base.Address.Bytes-loc all
+runs_projection_check =
+    let shared : PAddr → Bool = λ a. nat_ltb a 100 in
+    (refl, refl, refl, Memory-cleanICache_init shared (const (0 # 8)))

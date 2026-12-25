@@ -1,0 +1,685 @@
+-- Clean mixed-size byte-level UMPromising reference memory LTS (`ArmPromising`, ADR-0001-007).
+-- Stripped of I-cache/PoU state (`dcPending`, `dcCvau`, `icPending`, `icCompleted`, `icIvau`,
+-- `prefetched`, `vdmbRd`) and stale-code/exclusive-failure Profile plumbing.
+
+from AArch64.Base.Address use Bytes, Bytes-loc, Contents, Loc, Loc-Value, Loc-place, PAddr
+from AArch64.Base.Lts use Steps
+from AArch64.Base.Table use Table, const, get, map as tableMap, set
+from AArch64.Config.Choice use spuriousExclFail
+from AArch64.Config.Profile use Profile, Profile-allows
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, FwdItem, MemEvent, Memory, MemorySystem, Msg, ThreadView, WriteMode,
+    XclItem, armMemory, cohMax, evBarrier, evBranch, evCacheOp, evClearExcl, evFetch, evLoad, evRmw,
+    evStore, evStoreExcl, exclusive, fulfill, fulfillAt, immediate, isAcqRel, isAcquire,
+    isGlobalDomain, isRelease, locEq, noPromisesUntil, read_from, updateCoh, updateFwdb
+from AArch64.Machine.Request use Barrier, MemOrder, dmb, dsb, full, isb, ld, st
+from AArch64.State.RegFile use View, zeroView
+from Prim.Native.Nat use max, suc
+from native.Bool use leb as nat_leb, ltb as nat_ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], all, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Clean byte-level ArmPromising state (stripped of PoU / I-cache / `vdmbRd`)
+-- ---------------------------------------------------------------------------
+
+-- Per-agent `ArmPromising` view and exclusive/promise state (stripped of `vdmbRd`).
+pub record PromThreadView : Type 0 where
+  pub coh : Table PAddr View
+  pub vrd : View
+  pub vwr : View
+  pub vdmb : View
+  pub vdmbst : View
+  pub visb : View
+  pub vacq : View
+  pub vrel : View
+  pub vcap : View
+  pub fwdb : Table PAddr (Option FwdItem)
+  pub xclb : Option XclItem
+  pub prom : List View
+
+-- Global clean `ArmPromising` memory state: initial contents (timestamp 0),
+-- 1-indexed write log (newest at head, timestamp `length log`), and per-agent `PromThreadView`.
+pub record ArmPromising (π : Type 0) : Type 0 where
+  pub initial : Contents
+  pub log : List (Msg π)
+  pub local : Table (Agent π) PromThreadView
+
+unfoldable pub initPromThreadView : PromThreadView
+initPromThreadView = record {
+  coh = const zeroView;
+  vrd = zeroView;
+  vwr = zeroView;
+  vdmb = zeroView;
+  vdmbst = zeroView;
+  visb = zeroView;
+  vacq = zeroView;
+  vrel = zeroView;
+  vcap = zeroView;
+  fwdb = const none;
+  xclb = none;
+  prom = [];
+}
+
+unfoldable pub ArmPromising-init : {π : Type 0} → Contents → ArmPromising π
+ArmPromising-init c = record { initial = c; log = []; local = const initPromThreadView }
+
+unfoldable pub stripThreadView : ThreadView → PromThreadView
+stripThreadView tv = record {
+  coh = tv.coh;
+  vrd = tv.vrd;
+  vwr = tv.vwr;
+  vdmb = tv.vdmb;
+  vdmbst = tv.vdmbst;
+  visb = tv.visb;
+  vacq = tv.vacq;
+  vrel = tv.vrel;
+  vcap = tv.vcap;
+  fwdb = tv.fwdb;
+  xclb = tv.xclb;
+  prom = tv.prom;
+}
+
+unfoldable pub liftThreadView : PromThreadView → ThreadView
+liftThreadView tv = record {
+  coh = tv.coh;
+  vrd = tv.vrd;
+  vwr = tv.vwr;
+  vdmb = tv.vdmb;
+  vdmbst = tv.vdmbst;
+  vdmbRd = zeroView;
+  visb = tv.visb;
+  vacq = tv.vacq;
+  vrel = tv.vrel;
+  vcap = tv.vcap;
+  fwdb = tv.fwdb;
+  xclb = tv.xclb;
+  prom = tv.prom;
+}
+
+unfoldable pub stripMemory : {π : Type 0} → Memory π → ArmPromising π
+stripMemory m = record {
+  initial = m.initial;
+  log = m.log;
+  local = tableMap stripThreadView m.local;
+}
+
+unfoldable pub liftMemory : {π : Type 0} → ArmPromising π → Memory π
+liftMemory s = record {
+  initial = s.initial;
+  log = s.log;
+  local = tableMap liftThreadView s.local;
+  dcPending = const (const zeroView);
+  dcCvau = const zeroView;
+  icPending = const (const zeroView);
+  icCompleted = const (const zeroView);
+  icIvau = const (const zeroView);
+  prefetched = const [];
+}
+
+unfoldable pub ArmPromising-clearExcl :
+    {π : Type 0} ⦃d : Discrete π⦄ → ArmPromising π → Agent π → ArmPromising π
+ArmPromising-clearExcl s i =
+    let tv = get s.local i in
+    record s { local = set ⦃d = Agent-discrete⦄ s.local i (record tv { xclb = none }) }
+
+-- ---------------------------------------------------------------------------
+-- Executable clean ArmPromising transitions (Profile-free, PoU/I-cache-free)
+-- ---------------------------------------------------------------------------
+
+unfoldable pub promStepLoad : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → Bool
+    → View
+    → View
+    → View
+    → Option (Loc-Value loc × View × ArmPromising π)
+promStepLoad s i loc ord excl av cv tread =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length s.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    cond ok
+      (let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let val = rd.0 in
+        let vfwd = rd.1 in
+        let coh' = rd.2 in
+        let vpost = max vpre vfwd in
+        let tv' : PromThreadView = record tv {
+          coh = coh';
+          vrd = max tv.vrd vpost;
+          vacq = cond (isAcquire ord) (max tv.vacq vpost) tv.vacq;
+          vcap = vcap';
+          xclb = cond excl (some (record { time = tread; loc = loc; view = vpost })) tv.xclb;
+        } in
+        let s' = record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' } in
+        some (val, vpost, s'))
+      none
+
+unfoldable pub promStepStore : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → Bytes
+    → MemOrder
+    → View
+    → View
+    → View
+    → WriteMode
+    → Option (ArmPromising π)
+promStepStore s i bs ord av dv cv mode =
+    let tv = get s.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (elim mode [
+        | immediate ↦
+            let twrite = suc (length s.log) in
+            cond (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+              (let msg : Msg _ = record { tid = i; bytes = bs } in
+                let tv' : PromThreadView = record tv {
+                  coh = updateCoh tv.coh loc twrite;
+                  vwr = max tv.vwr twrite;
+                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                  vcap = vcap';
+                  fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                } in
+                some
+                  (record s { log = msg ∷ s.log; local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+              none
+        | fulfillAt twrite ↦
+            cond (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+              (elim (fulfill i bs twrite tv.prom s.log) [
+                | none ↦ none
+                | some prom' ↦
+                    let tv' : PromThreadView = record tv {
+                      coh = updateCoh tv.coh loc twrite;
+                      vwr = max tv.vwr twrite;
+                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                      vcap = vcap';
+                      fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                      prom = prom';
+                    } in
+                    some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+              ])
+              none
+      ])
+      none
+
+unfoldable pub promStepPromise :
+    {π : Type 0} ⦃d : Discrete π⦄ → ArmPromising π → Agent π → Bytes → ArmPromising π
+promStepPromise s i bs =
+    let tv = get s.local i in
+    let tnew = suc (length s.log) in
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    let tv' : PromThreadView = record tv { prom = tnew ∷ tv.prom } in
+    record s { log = msg ∷ s.log; local = set ⦃d = Agent-discrete⦄ s.local i tv' }
+
+-- Exclusive store succeeding transition (Profile-free; nondeterministic vs `promStepStoreExclFail`).
+unfoldable pub promStepStoreExclOk : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → Bytes
+    → MemOrder
+    → View
+    → View
+    → View
+    → WriteMode
+    → Option (View × ArmPromising π)
+promStepStoreExclOk s i bs ord av dv cv mode =
+    let tv = get s.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (elim tv.xclb [
+        | none ↦ none
+        | some xcl ↦
+            cond (locEq xcl.loc loc)
+              (let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                elim mode [
+                  | immediate ↦
+                      let twrite = suc (length s.log) in
+                      cond
+                        (exclusive i loc xcl.time twrite s.log
+                          && nat_ltb vpre twrite
+                          && nat_ltb (cohMax tv.coh loc) twrite)
+                        (let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let tv' : PromThreadView = record tv {
+                            coh = updateCoh tv.coh loc twrite;
+                            vwr = max tv.vwr twrite;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                            xclb = none;
+                          } in
+                          some (vpostStatus,
+                            record s {
+                              log = msg ∷ s.log;
+                              local = set ⦃d = Agent-discrete⦄ s.local i tv';
+                            }))
+                        none
+                  | fulfillAt twrite ↦
+                      cond
+                        (exclusive i loc xcl.time twrite s.log
+                          && nat_ltb vpre twrite
+                          && nat_ltb (cohMax tv.coh loc) twrite)
+                        (elim (fulfill i bs twrite tv.prom s.log) [
+                          | none ↦ none
+                          | some prom' ↦
+                              let tv' : PromThreadView = record tv {
+                                coh = updateCoh tv.coh loc twrite;
+                                vwr = max tv.vwr twrite;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                xclb = none;
+                                prom = prom';
+                              } in
+                              some (vpostStatus,
+                                record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+                        ])
+                        none
+                ])
+              none
+      ])
+      none
+
+-- Exclusive store failing transition (Profile-free; spurious exclusive failure always allowed).
+unfoldable pub promStepStoreExclFail : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → View
+    → View
+    → Option (View × ArmPromising π)
+promStepStoreExclFail s i av cv =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (let tv' : PromThreadView = record tv { vcap = vcap'; xclb = none } in
+        some (vpostStatus, record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+      none
+
+unfoldable pub promStepRmwReadOnly : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → View
+    → View
+    → View
+    → Option (Loc-Value loc × View × ArmPromising π)
+promStepRmwReadOnly s i loc ord av cv tread = promStepLoad s i loc ord false av cv tread
+
+unfoldable pub promStepRmwUpdate : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π
+    → (loc : Loc) → MemOrder
+    → Bool
+    → View
+    → View
+    → View
+    → Loc-Value loc
+    → View
+    → WriteMode
+    → Option (Loc-Value loc × View × ArmPromising π)
+promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length s.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    cond readOk
+      (let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let oldVal = rd.0 in
+        let vfwd = rd.1 in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead vfwd in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode [
+          | immediate ↦
+              let twrite = suc (length s.log) in
+              cond
+                (exclusive i loc tread twrite s.log
+                  && nat_ltb vpreWrite twrite
+                  && nat_ltb (cohMax cohRead loc) twrite)
+                (let msg : Msg _ = record { tid = i; bytes = bs } in
+                  let tv' : PromThreadView = record tv {
+                    coh = updateCoh cohRead loc twrite;
+                    vrd = vrdMid;
+                    vwr = max tv.vwr twrite;
+                    vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                    vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                    vcap = vcap';
+                    fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                  } in
+                  some (oldVal, vpostRead,
+                    record s { log = msg ∷ s.log; local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+                none
+          | fulfillAt twrite ↦
+              cond
+                (exclusive i loc tread twrite s.log
+                  && nat_ltb vpreWrite twrite
+                  && nat_ltb (cohMax cohRead loc) twrite)
+                (elim (fulfill i bs twrite tv.prom s.log) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : PromThreadView = record tv {
+                        coh = updateCoh cohRead loc twrite;
+                        vrd = vrdMid;
+                        vwr = max tv.vwr twrite;
+                        vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                        prom = prom';
+                      } in
+                      some (oldVal, vpostRead,
+                        record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+                ])
+                none
+        ])
+      none
+
+unfoldable pub promStepBarrier :
+    {π : Type 0} ⦃d : Discrete π⦄ → ArmPromising π → Agent π → Barrier → Option (ArmPromising π)
+promStepBarrier s i (dmb dom kind) =
+    let tv = get s.local i in
+    cond (isGlobalDomain dom)
+      (elim kind [
+        | ld ↦
+            let v = tv.vrd in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : PromThreadView = record tv { vdmb = max tv.vdmb v } in
+                some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+              none
+        | st ↦
+            let v = tv.vwr in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : PromThreadView = record tv { vdmbst = max tv.vdmbst v } in
+                some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+              none
+        | full ↦
+            let v = max tv.vrd tv.vwr in
+            cond (noPromisesUntil v tv.prom)
+              (let tv' : PromThreadView = record tv { vdmb = max tv.vdmb v } in
+                some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+              none
+      ])
+      (cond (noPromisesUntil zeroView tv.prom) (some s) none)
+promStepBarrier s i (dsb dom kind) =
+    let tv = get s.local i in
+    let global = isGlobalDomain dom in
+    let v : View =
+      cond global (elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ]) zeroView in
+    cond (noPromisesUntil v tv.prom)
+      (let tv' : PromThreadView = cond global (record tv { vdmb = max tv.vdmb v }) tv in
+        some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+      none
+promStepBarrier s i isb =
+    let tv = get s.local i in
+    let v = tv.vcap in
+    cond (noPromisesUntil v tv.prom)
+      (let tv' : PromThreadView = record tv { visb = max tv.visb v } in
+        some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+      none
+
+unfoldable pub promStepBranch :
+    {π : Type 0} ⦃d : Discrete π⦄ → ArmPromising π → Agent π → View → Option (ArmPromising π)
+promStepBranch s i cv =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap cv in
+    cond (noPromisesUntil vcap' tv.prom)
+      (let tv' : PromThreadView = record tv { vcap = vcap' } in
+        some (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }))
+      none
+
+-- ---------------------------------------------------------------------------
+-- Constructive Type 0 ArmPromising reference LTS (`armPromisingMemory`)
+-- ---------------------------------------------------------------------------
+
+pub data PromServe {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → Agent π → MemEvent → ArmPromising π → Type 0 where
+  promServeLoad :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {excl : Bool}
+      {av cv : View} {val : Loc-Value loc} {pv : View} (tread : View)
+      → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+      → PromServe s i (evLoad loc ord excl av cv val pv) s'
+  promServeStore :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+      (mode : WriteMode)
+      → promStepStore s i bs ord av dv cv mode ≡ some s'
+      → PromServe s i (evStore bs ord av dv cv) s'
+  promServeStoreExclOk :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      (mode : WriteMode)
+      → promStepStoreExclOk s i bs ord av dv cv mode ≡ some (pv, s')
+      → PromServe s i (evStoreExcl bs ord av dv cv true pv) s'
+  promServeStoreExclFail :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      → promStepStoreExclFail s i av cv ≡ some (pv, s')
+      → PromServe s i (evStoreExcl bs ord av dv cv false pv) s'
+  promServeClearExcl :
+      {s : ArmPromising π} {i : Agent π} → PromServe s i evClearExcl (ArmPromising-clearExcl s i)
+  promServeRmwReadOnly :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal : Loc-Value loc} {pv : View} (tread : View)
+      → promStepRmwReadOnly s i loc ord av cv tread ≡ some (oldVal, pv, s')
+      → PromServe s i (evRmw loc ord readDataDep av dv cv oldVal none pv) s'
+  promServeRmwUpdate :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal newVal : Loc-Value loc} {pv : View} (tread : View)
+      (mode : WriteMode)
+      → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, s')
+      → PromServe s i (evRmw loc ord readDataDep av dv cv oldVal (some newVal) pv) s'
+  promServeBarrier : {s s' : ArmPromising π} {i : Agent π} {b : Barrier}
+      → promStepBarrier s i b ≡ some s'
+      → PromServe s i (evBarrier b) s'
+  promServeBranch : {s s' : ArmPromising π} {i : Agent π} {cv : View}
+      → promStepBranch s i cv ≡ some s'
+      → PromServe s i (evBranch cv) s'
+
+pub data PromInternal {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → Agent π → ArmPromising π → Type 0 where
+  promIntPromise :
+      {s : ArmPromising π} {i : Agent π} (bs : Bytes) → PromInternal s i (promStepPromise s i bs)
+
+abbrev pub ArmPromising-step : {π : Type 0} ⦃d : Discrete π⦄
+    → ArmPromising π
+    → Agent π × Option MemEvent
+    → ArmPromising π
+    → Type 0
+ArmPromising-step s (i, some ev) s' = PromServe s i ev s'
+ArmPromising-step s (i, none) s' = PromInternal s i s'
+
+unfoldable pub armPromisingMemory : {π : Type 0} ⦃d : Discrete π⦄ → MemorySystem π (ArmPromising π)
+armPromisingMemory = record {
+  init = λ s. (c : Contents) × (s ≡ ArmPromising-init c);
+  step = ArmPromising-step;
+}
+
+-- ---------------------------------------------------------------------------
+-- Shared-byte projection predicates, mirroring, trailing, and following
+-- ---------------------------------------------------------------------------
+
+unfoldable pub Loc-within : (PAddr → Bool) → Loc → Bool
+Loc-within shared loc = all loc shared
+
+unfoldable pub Loc-outside : (PAddr → Bool) → Loc → Bool
+Loc-outside shared loc = all loc λ a. not (shared a)
+
+unfoldable pub Bytes-within : (PAddr → Bool) → Bytes → Bool
+Bytes-within shared bs = Loc-within shared (Bytes-loc bs)
+
+unfoldable pub Bytes-outside : (PAddr → Bool) → Bytes → Bool
+Bytes-outside shared bs = Loc-outside shared (Bytes-loc bs)
+
+-- True iff `ev` is one of the 7 data/barrier events served by `ArmPromising` and all
+-- byte addresses it accesses lie within `shared`.
+unfoldable pub MemEvent-within : (PAddr → Bool) → MemEvent → Bool
+MemEvent-within shared (evLoad loc _ _ _ _ _ _) = Loc-within shared loc
+MemEvent-within shared (evStore bs _ _ _ _) = Bytes-within shared bs
+MemEvent-within shared (evStoreExcl bs _ _ _ _ _ _) = Bytes-within shared bs
+MemEvent-within _ evClearExcl = true
+MemEvent-within shared (evRmw loc _ _ _ _ _ _ _ _) = Loc-within shared loc
+MemEvent-within _ (evBarrier _) = true
+MemEvent-within _ (evBranch _) = true
+MemEvent-within _ (evCacheOp _ _) = false
+MemEvent-within _ (evFetch _ _) = false
+
+-- True iff `ev` is a non-empty data access completely outside `shared` (disjoint from
+-- `MemEvent-within` and `MemEvent-foreign`).
+unfoldable pub MemEvent-outside : (PAddr → Bool) → MemEvent → Bool
+MemEvent-outside shared (evLoad loc _ _ _ _ _ _) =
+    not (Loc-within shared loc) && Loc-outside shared loc
+MemEvent-outside shared (evStore bs _ _ _ _) =
+    not (Bytes-within shared bs) && Bytes-outside shared bs
+MemEvent-outside shared (evStoreExcl bs _ _ _ _ _ _) =
+    not (Bytes-within shared bs) && Bytes-outside shared bs
+MemEvent-outside _ evClearExcl = false
+MemEvent-outside shared (evRmw loc _ _ _ _ _ _ _ _) =
+    not (Loc-within shared loc) && Loc-outside shared loc
+MemEvent-outside _ (evBarrier _) = false
+MemEvent-outside _ (evBranch _) = false
+MemEvent-outside _ (evCacheOp _ _) = false
+MemEvent-outside _ (evFetch _ _) = false
+
+-- True iff `ev` either straddles the boundary of `shared` or is a cache-maintenance
+-- operation outside the pure data-memory vocabulary.
+unfoldable pub MemEvent-foreign : (PAddr → Bool) → MemEvent → Bool
+MemEvent-foreign shared (evLoad loc _ _ _ _ _ _) =
+    not (Loc-within shared loc) && not (Loc-outside shared loc)
+MemEvent-foreign shared (evStore bs _ _ _ _) =
+    not (Bytes-within shared bs) && not (Bytes-outside shared bs)
+MemEvent-foreign shared (evStoreExcl bs _ _ _ _ _ _) =
+    not (Bytes-within shared bs) && not (Bytes-outside shared bs)
+MemEvent-foreign _ evClearExcl = false
+MemEvent-foreign shared (evRmw loc _ _ _ _ _ _ _ _) =
+    not (Loc-within shared loc) && not (Loc-outside shared loc)
+MemEvent-foreign _ (evBarrier _) = false
+MemEvent-foreign _ (evBranch _) = false
+MemEvent-foreign _ (evCacheOp _ _) = true
+MemEvent-foreign _ (evFetch _ _) = false
+
+-- Project a memory LTS trace to the sequence of `within`-`shared` data/barrier events.
+unfoldable pub eventsOf :
+    {π : Type 0} → (PAddr → Bool) → List (Agent π × Option MemEvent) → List (Agent π × MemEvent)
+eventsOf _ [] = []
+eventsOf shared ((_, none) ∷ rest) = eventsOf shared rest
+eventsOf shared ((i, some ev) ∷ rest) =
+    cond (MemEvent-within shared ev) ((i, ev) ∷ eventsOf shared rest) (eventsOf shared rest)
+
+unfoldable pub Trace-noForeign :
+    {π : Type 0} → (PAddr → Bool) → List (Agent π × Option MemEvent) → Bool
+Trace-noForeign shared ls =
+    all ls λ l. elim l.1 [ none ↦ true | some ev ↦ not (MemEvent-foreign shared ev) ]
+
+unfoldable pub Trace-within :
+    {π : Type 0} → (PAddr → Bool) → List (Agent π × Option MemEvent) → Bool
+Trace-within shared ls = all ls λ l. elim l.1 [ none ↦ true | some ev ↦ MemEvent-within shared ev ]
+
+-- Agreement between `armMemory` and `armPromisingMemory` states on `shared` initial bytes,
+-- global write log, and PoU/I-cache-stripped per-agent thread views.
+abbrev pub Memory-Mirrors : {π : Type 0} → (PAddr → Bool) → Memory π → ArmPromising π → Type 0
+Memory-Mirrors {π} shared m s =
+    ((a : PAddr) → shared a ≡ true → get m.initial a ≡ get s.initial a)
+    × (m.log ≡ s.log)
+    × ((i : Agent π) → stripThreadView (get m.local i) ≡ get s.local i)
+
+-- `ArmPromising` multi-step trailing relation: emits `within`-`shared` events while allowing
+-- silent asynchronous `PromInternal` promises and non-`shared` `MemEvent-outside` accesses.
+pub data Trails {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool)
+    : ArmPromising π → List (Agent π × MemEvent) → ArmPromising π → Type 0 where
+  nil : {s : ArmPromising π} → Trails shared s [] s
+  internal : {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {es : List (Agent π × MemEvent)}
+      → PromInternal s₁ i s₂
+      → Trails shared s₂ es s₃
+      → Trails shared s₁ es s₃
+  outside :
+      {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ev : MemEvent} {es : List (Agent π × MemEvent)}
+      → MemEvent-outside shared ev ≡ true
+      → PromServe s₁ i ev s₂
+      → Trails shared s₂ es s₃
+      → Trails shared s₁ es s₃
+  emit : {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ev : MemEvent} {es : List (Agent π × MemEvent)}
+      → MemEvent-within shared ev ≡ true
+      → PromServe s₁ i ev s₂
+      → Trails shared s₂ es s₃
+      → Trails shared s₁ ((i, ev) ∷ es) s₃
+
+-- `armPromisingMemory` follows an observable `shared`-byte event sequence from `s₀`.
+abbrev pub ArmPromisingFollows : {π : Type 0} ⦃d : Discrete π⦄
+    → (PAddr → Bool)
+    → ArmPromising π
+    → List (Agent π × MemEvent)
+    → Type 0
+ArmPromisingFollows {π} shared s₀ es = (s : ArmPromising π) × Trails shared s₀ es s
+
+-- Headline theorem types for bidirectional `MemoryIsArmPromising`.
+abbrev pub MemoryToArmPromising : {π : Type 0} ⦃d : Discrete π⦄ → Profile → (PAddr → Bool) → Type 0
+MemoryToArmPromising {π} p shared =
+    (m₀ m : Memory π) (s₀ : ArmPromising π) (ls : List (Agent π × Option MemEvent))
+    → Memory-Mirrors shared m₀ s₀
+    → Trace-noForeign shared ls ≡ true
+    → Steps (armMemory p) m₀ ls m
+    → (s : ArmPromising π) × Trails shared s₀ (eventsOf shared ls) s × Memory-Mirrors shared m s
+
+abbrev pub ArmPromisingToMemory : {π : Type 0} ⦃d : Discrete π⦄ → Profile → (PAddr → Bool) → Type 0
+ArmPromisingToMemory {π} p shared =
+    Profile-allows p spuriousExclFail false ≡ true
+    → Profile-allows p spuriousExclFail true ≡ true
+    → (m₀ : Memory π) (s₀ s : ArmPromising π) (ls : List (Agent π × Option MemEvent))
+    → Memory-Mirrors shared m₀ s₀
+    → Trace-within shared ls ≡ true
+    → Steps armPromisingMemory s₀ ls s
+    → (m : Memory π) × Steps (armMemory p) m₀ ls m × Memory-Mirrors shared m s
+
+abbrev pub ArmPromisingTrailsToMemory :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → (PAddr → Bool) → Type 0
+ArmPromisingTrailsToMemory {π} p shared =
+    Profile-allows p spuriousExclFail false ≡ true
+    → Profile-allows p spuriousExclFail true ≡ true
+    → (m₀ : Memory π) (s₀ s : ArmPromising π) (es : List (Agent π × MemEvent))
+    → Memory-Mirrors shared m₀ s₀
+    → Trails shared s₀ es s
+    → (ls : List (Agent π × Option MemEvent)) × (m : Memory π) × Steps (armMemory p) m₀ ls m
+      × (eventsOf shared ls ≡ es)
+      × (Trace-noForeign shared ls ≡ true)
+      × Memory-Mirrors shared m s
