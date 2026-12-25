@@ -1,0 +1,2321 @@
+-- End-to-end constructive smoke check for `AArch64User`:
+-- loads a tiny static `EM_AARCH64` ELF64 binary executing `SVC #0` `write(1, "hi\n", 3)` followed
+-- by `SVC #0` `exit_group(0)` through `Correct.Start` and `Closed.Step`, exercising ELF parsing,
+-- `AddressSpace` mapping, `aarch64Isa` (`instructionCycle`), `UserStep.svc`, World request/reply,
+-- and clean exit status `0`.
+
+from AArch64.Base.Address use Contents-write, Loc-Value, byteAfter, pageBytes
+from AArch64.Base.Bits use
+    Bits, Byte, discrete as Bits_discrete, eqb as bits_eqb, ofBytes, ofNat, ofNat64, toBytes, toNat,
+    toNat_ofNat, zeroBits, ◌#◌
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Lts use Steps, Steps-single, Steps-trans
+from AArch64.Base.Table use get, get_ofFn
+from AArch64.Config.CpuModel use instruction as epInstruction
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use
+    Memory, Memory-clearExcl, Memory-init, Serve, fetchLatestVal, serveFetchFresh, stepFetchFresh
+from AArch64.Machine.Prog use Prog, done, exit as progExit, step as progStep
+from AArch64.Machine.Request use Exit, fetch as reqFetch, translate as reqTranslate
+from AArch64.Machine.Step use Idx
+from AArch64.Proofs.Basics use GprMap-get_const, by_cases, by_option
+from AArch64.Proofs.Bytes use Contents-get_write, Contents-write_append, written_outside
+from AArch64.Proofs.Unfold.Int use int as unfoldInt
+from AArch64.State.Exception use svc as excSvc
+from AArch64.State.RegFile use GprMap-set, x0, x1, x2, x8
+from AArch64.State.Regs use RegViews, Regs, UserRegs, zeroUserRegs, zeroViews
+from AArch64.State.SystemRegs use initHiddenRegs
+from AArch64.State.Translation use Access-fetch, el0, normal, ok, read
+use AArch64User.Abi.Elf as Elf
+from AArch64User.Abi.ElfNumbers use
+    AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM,
+    AT_RANDOM, AT_SYSINFO_EHDR, EM_AARCH64, STK_LIM
+from AArch64User.Abi.Errno use EPERM
+from AArch64User.Abi.Limits use TASK_UNMAPPED_BASE, taskSize, userPages
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Correct use Start
+use AArch64User.Exec.Load as Load
+from AArch64User.Exec.PlainHost use plainHost
+use AArch64User.Exec.Stack as ExecStack
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
+use AArch64User.Linux.Execve.Loaded as Loaded
+use AArch64User.Linux.Execve.Stack as AbiStack
+use AArch64User.Linux.Host as Host
+from AArch64User.Linux.Interface use Arg, ExitStatus, Request, SyscallReply, interface
+from AArch64User.Linux.Kernel use linux
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.State use Boot, SeccompFilter-allowAll, State, UserPage, spaces
+from AArch64User.Linux.State.PageState use normal as pageNormal
+from AArch64User.Machine.AddressSpace use translate as spaceTranslate
+from AArch64User.Machine.Closed use Closed, Label, Step as ClosedStep, ofMachine, sync
+from AArch64User.Machine.Entry use svcContext, svcViews
+from AArch64User.Machine.Interface use Event
+from AArch64User.Machine.Kernel use KernelEntry
+from AArch64User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, ask, exit as kExit, ret
+from AArch64User.Machine.Properties use Reachable, closedLts
+from AArch64User.Machine.Step use
+    Activity, KernelAnswer, KernelStep, Step as MachineStep, UserAnswer, UserStep
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pins, Pins-empty, Thread, UserMachine, inKernel, memAvoids, memContents, memView,
+    ready, running, seenBy, setThread, space as machineSpace
+from AArch64User.Machine.World use Step as WorldStep, World
+from AArch64User.Proofs.Unfold use all as unfoldAll
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Memᴰ, [], flat_map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Tiny static `EM_AARCH64` ELF64 binary (`write(1, "hi\n", 3)` + `exit_group(0)`)
+
+-- Output payload `"hi\n"`.
+pub smokeMsg : List Byte
+smokeMsg = [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+
+-- Static `EM_AARCH64` (183) ELF64 binary mapped at `0x400000` (160 bytes total):
+--   0x400000..0x40003F: ELF64 header (`ET_EXEC`, `EM_AARCH64 = 183`, entry `0x400078`, 1 phdr)
+--   0x400040..0x400077: `PT_LOAD` (`PF_R | PF_X`, offset 0, vaddr `0x400000`, filesz=memsz=160)
+--   0x400078: `MOVZ X0, #1`      (`0xD2800020`) — fd = 1 (stdout)
+--   0x40007C: `ADR  X1, #28`     (`0x100000E1`) — buf = `0x40007C + 28 = 0x400098`
+--   0x400080: `MOVZ X2, #3`      (`0xD2800062`) — count = 3
+--   0x400084: `MOVZ X8, #64`     (`0xD2800808`) — `__NR_write = 64`
+--   0x400088: `SVC  #0`          (`0xD4000001`)
+--   0x40008C: `MOVZ X0, #0`      (`0xD2800000`) — status = 0
+--   0x400090: `MOVZ X8, #94`     (`0xD2800BC8`) — `__NR_exit_group = 94`
+--   0x400094: `SVC  #0`          (`0xD4000001`)
+--   0x400098: `"hi\n\0"` + 4B padding
+pub smokeElfBytes : List Byte
+smokeElfBytes =
+    -- ELF64 header (64 bytes)
+    [ 0x7F # 8, 0x45 # 8, 0x4C # 8, 0x46 # 8, 2 # 8, 1 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8,
+      0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+    ++ toBytes (2 # 16)
+    ++ toBytes (EM_AARCH64 # 16)
+    ++ toBytes (1 # 32)
+    ++ toBytes (0x400078 # 64)
+    ++ toBytes (64 # 64)
+    ++ toBytes (0 # 64)
+    ++ toBytes (0 # 32)
+    ++ toBytes (64 # 16)
+    ++ toBytes (56 # 16)
+    ++ toBytes (1 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+    -- Program header 0: PT_LOAD, PF_R | PF_X, offset = 0, vaddr = paddr = 0x400000, size = 160
+    ++ toBytes (1 # 32)
+    ++ toBytes (5 # 32)
+    ++ toBytes (0 # 64)
+    ++ toBytes (0x400000 # 64)
+    ++ toBytes (0x400000 # 64)
+    ++ toBytes (160 # 64)
+    ++ toBytes (160 # 64)
+    ++ toBytes (4096 # 64)
+    -- Code (8 A64 instructions = 32 bytes at 0x400078..0x400097)
+    ++ toBytes (0xD2800020 # 32)
+    ++ toBytes (0x100000E1 # 32)
+    ++ toBytes (0xD2800062 # 32)
+    ++ toBytes (0xD2800808 # 32)
+    ++ toBytes (0xD4000001 # 32)
+    ++ toBytes (0xD2800000 # 32)
+    ++ toBytes (0xD2800BC8 # 32)
+    ++ toBytes (0xD4000001 # 32)
+    -- Data at 0x400098: "hi\n\0" + 4 zero bytes
+    ++ smokeMsg
+    ++ [ 0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+
+pub smokeElf : Elf.File
+smokeElf = Elf.File-ofList smokeElfBytes
+
+pub smokeLaunch : Loaded.Launch
+smokeLaunch = record {
+  path = [ 0x73 # 8 ];
+  args = [ [ 0x73 # 8 ] ];
+  env = [];
+  stackLimit = STK_LIM;
+  auxv = [];
+  blocked = 0 # 64;
+  ignored = 0 # 64;
+  seccomp = SeccompFilter-allowAll;
+  interpreter = Elf.File-ofList [];
+  fixedLayout = true;
+  descriptors = [ 0, 1, 2 ];
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+}
+
+pub smokeHost : Host.Host
+smokeHost = plainHost 0
+
+pub smokeBoot : Boot
+smokeBoot = Host.boot smokeHost
+
+pub smokeChoices : Load.LoaderChoices
+smokeChoices = record { random = 0 # 128; pid = 100 # 64 }
+
+-- Expected parsed segment and ELF for `smokeElf`.
+pub smokeSeg : Elf.Segment
+smokeSeg = record {
+  addr = 0x400000;
+  memSize = 160;
+  offset = 0;
+  fileSize = 160;
+  readable = true;
+  writable = false;
+  executable = true;
+}
+
+pub smokeParsed : Elf.Elf
+smokeParsed = record {
+  kind = Elf.Kind.exec;
+  entry = 0x400078;
+  segments = [ smokeSeg ];
+  emptySegments = [];
+  alignments = [ 4096 ];
+  phdr = 0x400040;
+  phnum = 1;
+  executableStack = false;
+  interpreter = none;
+}
+
+pub smokeProgram : Elf.Image
+smokeProgram = Load.program smokeBoot smokeLaunch smokeChoices smokeElf smokeParsed
+
+pub smokeImg : Loaded.ProcessImage
+smokeImg = Load.processImage smokeProgram none smokeBoot smokeLaunch smokeChoices
+
+pub smokeMachine : UserMachine interface State
+smokeMachine = Loaded.ProcessImage-machine smokeImg smokeBoot smokeLaunch
+
+-- Concrete World recording stdout `write` payloads and replying with the exact written byte count.
+pub smokeWriteReq : Request
+smokeWriteReq =
+    Request.syscall Sysno.write [ Arg.value (1 # 64), Arg.input smokeMsg, Arg.value (3 # 64) ] false
+
+pub smokeWriteReply : SyscallReply
+smokeWriteReply = record { result = 3 # 64; outputs = []; signal = none }
+
+pub smokeWriteReqEvent : Event interface
+smokeWriteReqEvent = Event.request 0 smokeWriteReq
+
+pub smokeWriteReplyEvent : Event interface
+unfolding smokeWriteReq
+smokeWriteReplyEvent = Event.reply 0 smokeWriteReq smokeWriteReply
+
+pub smokeWorld : World interface (List (List Byte))
+smokeWorld = record {
+  Initial = λ _ w. w ≡ [];
+  input = λ w ev. elim ev [
+    | Event.request _
+          (Request.syscall Sysno.write [ Arg.value _, Arg.input bs, Arg.value _ ] false) ↦
+        w ++ [ bs ]
+    | _ ↦ w
+  ];
+  describes = λ _ _ _. true;
+  Replies = λ w _ q r w'.
+      elim q as (λ q'. interface.Reply q' → List (List Byte) → Type 0) [
+        | Request.syscall Sysno.write [ Arg.value _, Arg.input bs, Arg.value _ ] false ↦ λ r' w''.
+            (r' ≡ record { result = ofNat64 (length bs); outputs = []; signal = none }) × (w'' ≡ w)
+        | _ ↦ λ _ _. ⊥
+      ]
+        r w';
+  willReply = λ _ _ _. true;
+  Samples = λ _ _ _ _ _. ⊥;
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+pub smokeStartState : Closed interface State (List (List Byte))
+smokeStartState = record { machine = smokeMachine; world = []; trace = [] }
+
+-- ## 2. Concrete stack/auxv/loader checks (`"aarch64"`, `-24`, `EM_AARCH64`, `Exec.Load.load`)
+
+pub execve_stack_and_loader_check :
+    let q = Load.stack smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let lay = ExecStack.Args-layout q taskSize in
+    let spVal = ExecStack.Args-sp q taskSize in
+    (nat_eqb (length AbiStack.platformName) 7
+      && nat_eqb (length (AbiStack.Layout-randomAndPlatform lay)) 24
+      && nat_eqb lay.randomAddr (lay.stringsAddr / 16 * 16 - 24)
+      && nat_eqb lay.randomAddr (Loaded.Launch-fixedRandom smokeLaunch)
+      && nat_eqb (spVal % 16) 0
+      && Loaded.Launch-valid smokeLaunch
+      && Loaded.Launch-loose smokeLaunch
+      && Loaded.Launch-argsFit smokeLaunch
+      && Loaded.loadable smokeElf smokeLaunch
+      && ExecStack.Args-valid q taskSize
+      && nat_eqb (Loaded.ProcessImage-sp smokeImg) (Loaded.ProcessImage-rsp smokeImg)
+      && nat_eqb (Loaded.ProcessImage-sp smokeImg) spVal
+      && bits_eqb smokeImg.regs.pc (0x400078 # 64)
+      && bits_eqb smokeImg.regs.sp (ofNat64 spVal)
+      && (elim (Elf.parse smokeElf) [ none ↦ false | some e ↦ nat_eqb e.entry 0x400078 ]))
+    ≡ true
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg
+execve_stack_and_loader_check = refl
+
+pub smoke_parse_eq : Elf.parse smokeElf ≡ some smokeParsed
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg smokeParsed
+smoke_parse_eq = refl
+
+pub smoke_load_eq : Load.load smokeBoot smokeElf smokeLaunch smokeChoices ≡ some smokeMachine
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg smokeMachine
+smoke_load_eq = refl
+
+-- ## 3. Constructive `byteAfter` / `Contents-write` helpers for `consecutive`
+
+byteAfter_consecutive_outside : (start : ℕ) (bs : List Byte) (a : ℕ)
+    → (a < start) ⊎ (start + length bs ≤ a)
+    → byteAfter (Load.consecutive start bs) a ≡ none
+unfolding Load.consecutive byteAfter
+byteAfter_consecutive_outside _ [] _ _ = refl
+byteAfter_consecutive_outside start (b ∷ rest) a out =
+    let ih : byteAfter (Load.consecutive (suc start) rest) a ≡ none =
+      byteAfter_consecutive_outside (suc start) rest a grind_qf in
+    let ne : nat_eqb start a ≡ false = grind in rw (ih, ne) refl
+
+byteAfter_consecutive_inside : (start : ℕ) (bs : List Byte) (i : ℕ)
+    → i < length bs
+    → byteAfter (Load.consecutive start bs) (start + i) ≡ get_elem? bs i
+unfolding Load.consecutive byteAfter
+byteAfter_consecutive_inside _ [] _ h = absurd omega
+byteAfter_consecutive_inside start (b ∷ rest) zero _ =
+    let out : byteAfter (Load.consecutive (suc start) rest) (start + 0) ≡ none =
+      byteAfter_consecutive_outside (suc start) rest (start + 0) (inl omega) in
+    let eq : nat_eqb start (start + 0) ≡ true = grind in rw (out, eq) refl
+byteAfter_consecutive_inside start (b ∷ rest) (suc i) h =
+    let shift : start + suc i ≡ suc start + i = omega in
+    let ih : byteAfter (Load.consecutive (suc start) rest) (start + suc i) ≡ get_elem? rest i =
+      rw (← shift) at (byteAfter_consecutive_inside (suc start) rest i omega) in
+    let (v, hv) = AArch64User.Proofs.Basics.get_elem?_of_lt rest i omega in
+    let ih' : byteAfter (Load.consecutive (suc start) rest) (start + suc i) ≡ some v = ih ∙ hv in
+    rw (ih', hv) refl
+
+-- Concrete stack layout constants for `smokeImg`.
+pub smokeStackArgs : ExecStack.Args
+smokeStackArgs = Load.stack smokeProgram none smokeBoot smokeLaunch smokeChoices
+
+pub smokeLayout : AbiStack.Layout
+smokeLayout = ExecStack.Args-layout smokeStackArgs taskSize
+
+pub smokeArgBlockBytes : List Byte
+smokeArgBlockBytes = ExecStack.Args-argBlock smokeStackArgs taskSize
+
+pub smokeExtrasBytes : List Byte
+smokeExtrasBytes = AbiStack.Layout-randomAndPlatform smokeLayout
+
+pub smokeStringsBytes : List Byte
+smokeStringsBytes = AbiStack.cStrings (ExecStack.Args-strings smokeStackArgs)
+
+pub smokeSp : ℕ
+smokeSp = ExecStack.Args-sp smokeStackArgs taskSize
+
+pub smokeStackLow : ℕ
+smokeStackLow = Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices
+
+-- Concrete numeric identities for `smokeImg`'s stack regions (evaluated once by `refl`).
+pub smoke_layout_numbers :
+    (smokeLayout.stringsAddr ≡ taskSize - 12)
+    × (smokeLayout.randomAddr ≡ taskSize - 40)
+    × (smokeSp ≡ taskSize - 240)
+    × (length smokeArgBlockBytes ≡ 192)
+    × (length smokeExtrasBytes ≡ 24)
+    × (length smokeStringsBytes ≡ 4)
+    × (smokeStackLow ≡ userPages - 33)
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeStackArgs smokeLayout smokeArgBlockBytes smokeExtrasBytes
+    smokeStringsBytes smokeSp smokeStackLow
+smoke_layout_numbers = (refl, refl, refl, refl, refl, refl, refl)
+
+-- `smokeImg.contents` equals three sequential `Contents-write`s over `Load.image`.
+pub smokeImg_contents_split : (a : ℕ)
+    → get smokeImg.contents a
+      ≡ get
+          (Contents-write
+            (Contents-write
+              (Contents-write
+                (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices)
+                (Load.consecutive smokeSp smokeArgBlockBytes))
+              (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes))
+            (Load.consecutive smokeLayout.stringsAddr smokeStringsBytes))
+          a
+smokeImg_contents_split a =
+    let img0 = Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let p1 = Load.consecutive smokeSp smokeArgBlockBytes in
+    let p2 = Load.consecutive smokeLayout.randomAddr smokeExtrasBytes in
+    let p3 = Load.consecutive smokeLayout.stringsAddr smokeStringsBytes in
+    let raw : smokeImg.contents ≡ Contents-write img0 (p1 ++ (p2 ++ (p3 ++ []))) =
+      unfold Load.processImage Load.contents Load.sp ExecStack.Args-pieces Load.stackTop flat_map
+        smokeImg smokeLaunch smokeStackArgs smokeLayout smokeArgBlockBytes smokeExtrasBytes
+        smokeStringsBytes smokeSp in
+      refl in
+    let nilEnd : p3 ++ [] ≡ p3 = std.List.append-nil p3 in
+    let step1 : Contents-write img0 (p1 ++ (p2 ++ p3))
+        ≡ Contents-write (Contents-write img0 p1) (p2 ++ p3) =
+      Contents-write_append img0 p1 (p2 ++ p3) in
+    let step2 : Contents-write (Contents-write img0 p1) (p2 ++ p3)
+        ≡ Contents-write (Contents-write (Contents-write img0 p1) p2) p3 =
+      Contents-write_append (Contents-write img0 p1) p2 p3 in
+    ap (λ c. get c a) (raw ∙ ap (λ z. Contents-write img0 (p1 ++ (p2 ++ z))) nilEnd ∙ step1 ∙ step2)
+
+-- Outside the three stack pieces (in particular for `a < smokeSp` or `taskSize ≤ a`),
+-- `smokeImg.contents` agrees with `Load.image`.
+pub smokeImg_contents_outside : (a : ℕ)
+    → (a < smokeSp) ⊎ (taskSize ≤ a)
+    → get smokeImg.contents a
+      ≡ get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a
+smokeImg_contents_outside a out =
+    let (hStr, hRnd, hSp, hLen1, hLen2, hLen3, _) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let c0 = Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let c1 = Contents-write c0 (Load.consecutive smokeSp smokeArgBlockBytes) in
+    let c2 = Contents-write c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) in
+    let e3 = written_outside c2 (Load.consecutive smokeLayout.stringsAddr smokeStringsBytes) a (
+      byteAfter_consecutive_outside smokeLayout.stringsAddr smokeStringsBytes a
+        (grind_qf (hStr, hSp, hLen3, hTask, out))) in
+    let e2 = written_outside c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) a (
+      byteAfter_consecutive_outside smokeLayout.randomAddr smokeExtrasBytes a
+        (grind_qf (hRnd, hSp, hLen2, hTask, out))) in
+    let e1 = written_outside c0 (Load.consecutive smokeSp smokeArgBlockBytes) a (
+      byteAfter_consecutive_outside smokeSp smokeArgBlockBytes a
+        (grind_qf (hSp, hLen1, hTask, out))) in
+    smokeImg_contents_split a ∙ e3 ∙ e2 ∙ e1
+
+-- Inside each of the three stack pieces, `smokeImg.contents` holds the exact byte.
+pub smokeImg_contents_argBlock : (i : ℕ)
+    → i < length smokeArgBlockBytes
+    → some (get smokeImg.contents (smokeSp + i)) ≡ get_elem? smokeArgBlockBytes i
+smokeImg_contents_argBlock i hi =
+    let (hStr, hRnd, hSp, hLen1, hLen2, hLen3, _) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let c0 = Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let c1 = Contents-write c0 (Load.consecutive smokeSp smokeArgBlockBytes) in
+    let c2 = Contents-write c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) in
+    let a = smokeSp + i in
+    let e3 = written_outside c2 (Load.consecutive smokeLayout.stringsAddr smokeStringsBytes) a (
+      byteAfter_consecutive_outside smokeLayout.stringsAddr smokeStringsBytes a
+        (inl (omega (hStr, hSp, hLen1, hTask, hi)))) in
+    let e2 = written_outside c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) a (
+      byteAfter_consecutive_outside smokeLayout.randomAddr smokeExtrasBytes a
+        (inl (omega (hRnd, hSp, hLen1, hTask, hi)))) in
+    let e1 = Contents-get_write c0 (Load.consecutive smokeSp smokeArgBlockBytes) a in
+    let (b, hb) = AArch64User.Proofs.Basics.get_elem?_of_lt smokeArgBlockBytes i hi in
+    let hba = byteAfter_consecutive_inside smokeSp smokeArgBlockBytes i hi ∙ hb in
+    ap some (smokeImg_contents_split a ∙ e3 ∙ e2 ∙ e1 ∙ rw hba refl) ∙ sym hb
+
+pub smokeImg_contents_extras : (i : ℕ)
+    → i < length smokeExtrasBytes
+    → some (get smokeImg.contents (smokeLayout.randomAddr + i)) ≡ get_elem? smokeExtrasBytes i
+smokeImg_contents_extras i hi =
+    let (hStr, hRnd, hSp, hLen1, hLen2, hLen3, _) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let c0 = Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let c1 = Contents-write c0 (Load.consecutive smokeSp smokeArgBlockBytes) in
+    let c2 = Contents-write c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) in
+    let a = smokeLayout.randomAddr + i in
+    let e3 = written_outside c2 (Load.consecutive smokeLayout.stringsAddr smokeStringsBytes) a (
+      byteAfter_consecutive_outside smokeLayout.stringsAddr smokeStringsBytes a
+        (inl (omega (hStr, hRnd, hLen2, hTask, hi)))) in
+    let e2 = Contents-get_write c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) a in
+    let (b, hb) = AArch64User.Proofs.Basics.get_elem?_of_lt smokeExtrasBytes i hi in
+    let hba = byteAfter_consecutive_inside smokeLayout.randomAddr smokeExtrasBytes i hi ∙ hb in
+    ap some (smokeImg_contents_split a ∙ e3 ∙ e2 ∙ rw hba refl) ∙ sym hb
+
+pub smokeImg_contents_strings : (i : ℕ)
+    → i < length smokeStringsBytes
+    → some (get smokeImg.contents (smokeLayout.stringsAddr + i)) ≡ get_elem? smokeStringsBytes i
+smokeImg_contents_strings i hi =
+    let c0 = Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices in
+    let c1 = Contents-write c0 (Load.consecutive smokeSp smokeArgBlockBytes) in
+    let c2 = Contents-write c1 (Load.consecutive smokeLayout.randomAddr smokeExtrasBytes) in
+    let a = smokeLayout.stringsAddr + i in
+    let e3 = Contents-get_write c2 (Load.consecutive smokeLayout.stringsAddr smokeStringsBytes) a in
+    let (b, hb) = AArch64User.Proofs.Basics.get_elem?_of_lt smokeStringsBytes i hi in
+    let hba = byteAfter_consecutive_inside smokeLayout.stringsAddr smokeStringsBytes i hi ∙ hb in
+    ap some (smokeImg_contents_split a ∙ e3 ∙ rw hba refl) ∙ sym hb
+
+-- ## 4. Constructive `Start smokeHost smokeWorld smokeElf smokeLaunch smokeStartState`
+
+-- Page lookup characterization for `smokeImg.pages`:
+-- maps stack pages `[smokeStackLow, userPages)` (RW) and ELF code page `1024` (RX); all else `none`.
+pub smokePages_stack : (p : ℕ)
+    → smokeStackLow ≤ p
+    → p < userPages
+    → get smokeImg.pages p
+      ≡ some (record {
+        frame = p;
+        readable = true;
+        writable = true;
+        executable = false;
+        state = pageNormal;
+      })
+unfolding Load.processImage Load.pages Load.pagesWith Load.program Load.stackTop PR.span PR.contains
+    PR.stop pageBytes taskSize userPages smokeImg smokeLaunch smokeStackLow smokeProgram smokeParsed
+smokePages_stack p hlo hhi =
+    let inStack : (leb (Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices) p
+          && ltb p (
+              Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices
+              + (2 ^ 48 / 4096
+                  - Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices)))
+        ≡ true =
+      let hSL : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices ≡ 2 ^ 36 - 33 =
+        smoke_layout_numbers.6 ∙ unfold userPages in refl in
+      rw hSL grind in
+    get_ofFn _ p ∙ rw inStack refl
+
+pub smokePages_code :
+    get smokeImg.pages 1024
+    ≡ some (record {
+      frame = 1024;
+      readable = true;
+      writable = false;
+      executable = true;
+      state = pageNormal;
+    })
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg
+smokePages_code = refl
+
+-- Clean concrete evaluation of `get smokeImg.pages p`.
+smokePages_eval : (p : ℕ)
+    → get smokeImg.pages p
+      ≡ cond
+          (leb (2 ^ 36 - 33) p && ltb p (2 ^ 36))
+          (some (record {
+            frame = p;
+            readable = true;
+            writable = true;
+            executable = false;
+            state = pageNormal;
+          }))
+          (cond
+            (leb 1024 p && ltb p 1025)
+            (some (record {
+              frame = p;
+              readable = true;
+              writable = false;
+              executable = true;
+              state = pageNormal;
+            }))
+            none)
+unfolding Load.processImage Load.pages Load.pagesWith Load.stackTop Load.mappingAt Load.segmentAt
+    Load.program Elf.Kind-eqb PR.span PR.contains PR.stop PR.nowhere Elf.Segment-contains
+    Elf.Segment-pageStart Elf.Segment-pageEnd AArch64User.Machine.AddressSpace.optOr
+    AArch64.Base.List.find? std.Option.bind pageBytes taskSize smokeImg smokeLaunch smokeProgram
+    smokeParsed smokeSeg
+smokePages_eval p =
+    let hSL : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices ≡ 2 ^ 36 - 33 =
+      unfold smokeStackLow userPages in smoke_layout_numbers.6 in
+    let hVdso : Load.vdsoPages smokeProgram none smokeBoot smokeLaunch smokeChoices ≡ PR.nowhere =
+      unfold unfoldAll smokeHost smokeBoot in refl in
+    let hNowhere : PR.contains PR.nowhere p ≡ false = grind in
+    let h0 : leb 0 (p * 4096) ≡ true = grind in
+    let sub0 : p * 4096 - 0 ≡ p * 4096 = omega in
+    let b1 : (leb (2 ^ 36 - 33) p && ltb p (2 ^ 36 - 33 + (2 ^ 36 - (2 ^ 36 - 33))))
+        ≡ (leb (2 ^ 36 - 33) p && ltb p (2 ^ 36)) =
+      grind in
+    let b2 : (leb 0x400000 (p * 4096) && ltb (p * 4096) 0x401000) ≡ (leb 1024 p && ltb p 1025) =
+      grind in
+    get_ofFn _ p ∙ rw (hSL, hVdso, hNowhere, h0, sub0, b1, b2) grind_qf
+
+-- Clean concrete evaluation of `get (Load.image ...) a`.
+smokeImage_eval : (a : ℕ)
+    → get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a
+      ≡ cond
+          (leb 1024 (a / 4096) && ltb (a / 4096) 1025)
+          (Elf.Segment-byte smokeSeg smokeElf a)
+          (0 # 8)
+unfolding Load.image Load.imageWith Load.byteOf Load.segmentAt Load.program Elf.Kind-eqb PR.contains
+    PR.stop PR.nowhere Elf.Segment-pageStart Elf.Segment-pageEnd Elf.Segment-contains
+    AArch64.Base.List.find? pageBytes smokeProgram smokeParsed smokeSeg
+smokeImage_eval a =
+    let hSpan : Loaded.imageSpan smokeProgram ≡ record { first = 1024; count = 1 } =
+      unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+        smokeSeg smokeParsed smokeProgram in
+      refl in
+    let hVdso : Load.vdsoPages smokeProgram none smokeBoot smokeLaunch smokeChoices ≡ PR.nowhere =
+      unfold unfoldAll smokeHost smokeBoot in refl in
+    let hNowhere : PR.contains PR.nowhere (a / 4096) ≡ false = grind in
+    let sub0 : a - 0 ≡ a = omega in
+    let h0 : leb 0 a ≡ true = grind in
+    let b1 : (leb 0x400000 a && ltb a 0x401000) ≡ (leb 1024 (a / 4096) && ltb (a / 4096) 1025) =
+      grind in
+    get_ofFn _ a ∙ rw (hSpan, hVdso, hNowhere, sub0, h0, b1) grind_qf
+
+pub smokePages_cases : (p : ℕ) (m : UserPage)
+    → get smokeImg.pages p ≡ some m
+    → (m.frame ≡ p) × ((p ≡ 1024) ⊎ ((smokeStackLow ≤ p) × (p < userPages)))
+unfolding smokeStackLow
+smokePages_cases p m h =
+    let hSL : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices ≡ 2 ^ 36 - 33 =
+      unfold userPages in smoke_layout_numbers.6 in
+    let h' = sym (smokePages_eval p) ∙ h in
+    by_cases {P = λ _. (m.frame ≡ p) × ((p ≡ 1024) ⊎ ((smokeStackLow ≤ p) × (p < userPages)))}
+      (leb (2 ^ 36 - 33) p && ltb p (2 ^ 36))
+      (λ ht.
+        let h1 = rw ht at h' in
+        let eqU : record {
+          frame = p;
+          readable = true;
+          writable = true;
+          executable = false;
+          state = pageNormal;
+        }
+            ≡ m =
+          cc h1 in
+        let mf : m.frame ≡ p = ap (λ u. u.frame) (sym eqU) in
+        let b : (2 ^ 36 - 33 ≤ p) × (p < 2 ^ 36) = grind in
+        (mf, inr (rw hSL b.0, unfold userPages in b.1)))
+      λ hf.
+        let h1 = rw hf at h' in
+        by_cases {P = λ _. (m.frame ≡ p) × ((p ≡ 1024) ⊎ ((smokeStackLow ≤ p) × (p < userPages)))}
+          (leb 1024 p && ltb p 1025)
+          (λ ht2.
+            let h2 = rw ht2 at h1 in
+            let eqU : record {
+              frame = p;
+              readable = true;
+              writable = false;
+              executable = true;
+              state = pageNormal;
+            }
+                ≡ m =
+              cc h2 in
+            let mf : m.frame ≡ p = ap (λ u. u.frame) (sym eqU) in (mf, inl grind))
+          λ hf2. absurd (cc (rw hf2 at h1))
+
+-- Helper: readable byte lookup on `smokeImg` for any address in the stack.
+smokeByteAt_stack : (a : ℕ)
+    → smokeStackLow * pageBytes ≤ a
+    → a < taskSize
+    → Loaded.ProcessImage-byteAt smokeImg a ≡ some (get smokeImg.contents a)
+smokeByteAt_stack a hlo hhi =
+    let hp : get smokeImg.pages (a / pageBytes)
+        ≡ some (record {
+          frame = a / pageBytes;
+          readable = true;
+          writable = true;
+          executable = false;
+          state = pageNormal;
+        }) =
+      smokePages_stack (a / pageBytes) (unfold pageBytes in omega)
+        unfold pageBytes taskSize userPages in omega in
+    let eqAddr : a / pageBytes * pageBytes + a % pageBytes ≡ a = unfold pageBytes in omega in
+    unfold Loaded.ProcessImage-byteAt AArch64User.Machine.AddressSpace.lookup
+      AArch64User.Linux.State.PageMap-space AArch64User.Linux.State.UserPage-promised
+      AArch64User.Linux.State.PageState-isNormal AArch64User.Machine.AddressSpace.Mapping-allows
+      AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.isRead in
+    rw (get_ofFn _ (a / pageBytes), hp, eqAddr) refl
+
+contains_of_mem_bits64 :
+    (k : Bits 64) (xs : List (Bits 64)) → Memᴰ k xs → contains ⦃d = Bits_discrete⦄ xs k ≡ true
+unfolding contains
+contains_of_mem_bits64 _ [] m = elim m [ ]
+contains_of_mem_bits64 k (y ∷ ys) (Memᴰ.head e) =
+    rw (← e)
+      (elim (Bits_discrete k k)
+        as (λ d.
+          cond (AArch64.Base.Table.isYes d) true (contains ⦃d = Bits_discrete⦄ ys k) ≡ true) [
+            | yes _ ↦ unfold AArch64.Base.Table.isYes in refl
+            | no ne ↦ absurd (ne refl)
+          ])
+contains_of_mem_bits64 k (y ∷ ys) (Memᴰ.tail m) =
+    elim (AArch64.Base.Table.isYes (Bits_discrete y k))
+      as (λ b. cond b true (contains ⦃d = Bits_discrete⦄ ys k) ≡ true) [
+        | true ↦ refl
+        | false ↦ contains_of_mem_bits64 k ys m
+      ]
+
+-- Helper: map `Memᴰ` through a projection (avoids deeply nested `elim`s).
+mem_map_fst : {A B : Type 0} (x : A × B) (xs : List (A × B))
+    → Memᴰ x xs
+    → Memᴰ x.0 (std.List.map (λ p. p.0) xs)
+mem_map_fst _ [] m = elim m [ ]
+mem_map_fst x (y ∷ ys) (Memᴰ.head e) = Memᴰ.head (ap (λ p. p.0) e)
+mem_map_fst x (y ∷ ys) (Memᴰ.tail m) = Memᴰ.tail (mem_map_fst x ys m)
+
+-- Helper: any key absent from `smokeImg.auxv` cannot appear in `smokeImg.auxv`.
+pub smokeAuxv_key_ne : (k : Bits 64)
+    → contains ⦃d = Bits_discrete⦄
+        [ AT_PLATFORM, AT_RANDOM, AT_EXECFN, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE,
+          AT_ENTRY ]
+        k
+      ≡ false
+    → (x : Bits 64 × Bits 64) → Memᴰ x smokeImg.auxv
+    → x.0 ≢ k
+smokeAuxv_key_ne k hno x mem eq =
+    let hKeys : std.List.map (λ (p : Bits 64 × Bits 64). p.0) smokeImg.auxv ≡ [ AT_PLATFORM,
+        AT_RANDOM, AT_EXECFN, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY ] =
+      unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+        smokeSeg smokeParsed smokeProgram smokeImg smokeStackArgs smokeLayout in
+      refl in
+    let hMem0 : Memᴰ x.0 [ AT_PLATFORM, AT_RANDOM, AT_EXECFN, AT_PHDR, AT_PHENT, AT_PHNUM,
+        AT_PAGESZ, AT_BASE, AT_ENTRY ] =
+      rw hKeys at (mem_map_fst x smokeImg.auxv mem) in
+    let hMem : Memᴰ k [ AT_PLATFORM, AT_RANDOM, AT_EXECFN, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ,
+        AT_BASE, AT_ENTRY ] =
+      rw eq at hMem0 in
+    let hIn : contains ⦃d = Bits_discrete⦄ [ AT_PLATFORM, AT_RANDOM, AT_EXECFN, AT_PHDR, AT_PHENT,
+            AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY ]
+          k
+        ≡ true =
+      contains_of_mem_bits64 k _ hMem in
+    absurd (cc (sym hIn ∙ hno))
+
+-- Helper: `ByteView-Contains` on `smokeImg`'s stack view for each of the 3 stack pieces.
+smoke_argBlock_initial :
+    AbiStack.Initial
+      (λ a.
+        cond (ltb (toNat a) smokeImg.stackTop) (Loaded.ProcessImage-byteAt smokeImg (toNat a)) none)
+      smokeImg.regs.sp smokeLaunch.path smokeLaunch.args smokeLaunch.env smokeImg.auxv
+unfolding smokeLaunch
+smoke_argBlock_initial =
+    let (hStr, hRnd, hSp, hLen1, hLen2, hLen3, hSL) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let hUser : userPages ≡ 2 ^ 36 = unfold userPages in refl in
+    let hPage : pageBytes ≡ 4096 = unfold pageBytes in refl in
+    let hTop : smokeImg.stackTop ≡ 2 ^ 48 =
+      unfold Load.processImage Load.stackTop taskSize smokeImg smokeLaunch in refl in
+    let hSpEq : toNat smokeImg.regs.sp ≡ smokeSp =
+      let eq1 : toNat smokeImg.regs.sp ≡ smokeSp % 2 ^ 64 =
+        unfold Load.processImage Load.regs Load.sp Load.stackTop smokeImg smokeLaunch smokeStackArgs
+          smokeSp in
+        toNat_ofNat 64 smokeSp in
+      eq1 ∙ mod-eq_of_lt (omega (hSp, hTask)) in
+    let readAt : (base i : ℕ)
+        → smokeStackLow * pageBytes ≤ base + i
+        → base + i < taskSize
+        → cond (ltb (toNat (ofNat 64 (base + i))) smokeImg.stackTop)
+            (Loaded.ProcessImage-byteAt smokeImg (toNat (ofNat 64 (base + i)))) none
+          ≡ some (get smokeImg.contents (base + i)) =
+      λ base i hlo hhi.
+        let hMod : toNat (ofNat 64 (base + i)) ≡ base + i =
+          toNat_ofNat 64 (base + i) ∙ mod-eq_of_lt (omega (hTask, hhi)) in
+        let hLt : ltb (base + i) smokeImg.stackTop ≡ true = rw hTop grind in
+        rw (hMod, hLt) (smokeByteAt_stack (base + i) hlo hhi) in
+    let hArgEq : AbiStack.argBlock smokeLayout.stringsAddr smokeLaunch.args smokeLaunch.env
+          smokeImg.auxv
+        ≡ smokeArgBlockBytes =
+      unfold Load.processImage Load.stack Load.stackTop ExecStack.Args-argBlock smokeImg smokeLaunch
+        smokeStackArgs smokeLayout smokeArgBlockBytes in
+      refl in
+    let hExEq : AbiStack.Layout-randomAndPlatform smokeLayout ≡ smokeExtrasBytes =
+      unfold smokeExtrasBytes in refl in
+    let hStrsEq : AbiStack.cStrings ((smokeLaunch.args ++ smokeLaunch.env) ++ [ smokeLaunch.path ])
+        ≡ smokeStringsBytes =
+      unfold smokeStringsBytes ExecStack.Args-strings Load.stack smokeStackArgs smokeLaunch in
+      refl in
+    let hStackLowBytes : smokeStackLow * pageBytes ≡ (2 ^ 36 - 33) * 4096 =
+      rw (hSL, hUser, hPage) refl in
+    (smokeLayout,
+      record {
+        aligned = rw (hSpEq, hSp, hTask) refl;
+        holdsArgBlock = (rw (hSpEq, hArgEq) (omega (hSp, hLen1, hTask)),
+            λ i hi.
+              let hi' : i < length smokeArgBlockBytes = rw hArgEq at hi in
+              rw (hSpEq, hArgEq)
+                (readAt smokeSp i (omega (hStackLowBytes, hSp, hTask))
+                    (omega (hSp, hLen1, hTask, hi'))
+                  ∙ smokeImg_contents_argBlock i hi'));
+        holdsExtras = (rw hExEq (omega (hRnd, hLen2, hTask)),
+            λ i hi.
+              let hi' : i < length smokeExtrasBytes = rw hExEq at hi in
+              rw hExEq (
+                readAt smokeLayout.randomAddr i (omega (hStackLowBytes, hRnd, hTask))
+                  (omega (hRnd, hLen2, hTask, hi'))
+                ∙ smokeImg_contents_extras i hi'));
+        holdsStrings = (rw hStrsEq (omega (hStr, hLen3, hTask)),
+            λ i hi.
+              let hi' : i < length smokeStringsBytes = rw hStrsEq at hi in
+              rw hStrsEq (
+                readAt smokeLayout.stringsAddr i (omega (hStackLowBytes, hStr, hTask))
+                  (omega (hStr, hLen3, hTask, hi'))
+                ∙ smokeImg_contents_strings i hi'));
+        argBlockFirst = rw (hSpEq, hArgEq) (omega (hSp, hRnd, hLen1, hTask));
+        stringsLast = rw hExEq (omega (hStr, hRnd, hLen2, hTask));
+        noZeroByte = λ s mem. elim mem [
+          | Memᴰ.head e ↦ rw e unfold unfoldAll in refl
+          | Memᴰ.tail m2 ↦ elim m2 [
+            | Memᴰ.head e ↦ rw e unfold unfoldAll in refl
+            | Memᴰ.tail m3 ↦ elim m3 [ ]
+          ]
+        ];
+        noZeroKey = smokeAuxv_key_ne AT_NULL unfold unfoldAll in refl;
+        platform =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot
+              smokeChoices smokeSeg smokeParsed smokeProgram smokeImg smokeStackArgs smokeLayout in
+            refl;
+        random =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot
+              smokeChoices smokeSeg smokeParsed smokeProgram smokeImg smokeStackArgs smokeLayout in
+            refl;
+        execfn =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot
+              smokeChoices smokeSeg smokeParsed smokeProgram smokeImg smokeStackArgs smokeLayout in
+            refl;
+      })
+
+-- Constructive proof of `ProcessImage-Valid` for `smokeImg`.
+pub smokeImg_valid : Loaded.ProcessImage-Valid smokeImg smokeBoot smokeElf smokeLaunch
+unfolding smokeImg smokeProgram smokeParsed smokeLaunch smokeBoot smokeHost Host.boot plainHost
+    Load.processImage Load.program Load.stackTop Load.mmapBase Load.legacyBase Elf.Kind-eqb
+smokeImg_valid =
+    let (hStr, hRnd, hSp, hLen1, hLen2, hLen3, hSL) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let hUser : userPages ≡ 2 ^ 36 = unfold userPages in refl in
+    let hPage : pageBytes ≡ 4096 = unfold pageBytes in refl in
+    let hSpEq : Loaded.ProcessImage-sp smokeImg ≡ smokeSp =
+      let eq1 : toNat smokeImg.regs.sp ≡ smokeSp % 2 ^ 64 =
+        unfold Load.regs Load.sp smokeStackArgs smokeSp in toNat_ofNat 64 smokeSp in
+      unfold Loaded.ProcessImage-sp in eq1 ∙ mod-eq_of_lt (omega (hSp, hTask)) in
+    let hStackLowEq : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices
+        ≡ 2 ^ 36 - 33 =
+      unfold smokeStackLow userPages in hSL in
+    let hStackLowBytes : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices
+          * pageBytes
+        ≡ (2 ^ 36 - 33) * 4096 =
+      rw (hStackLowEq, hPage) refl in
+    record {
+      loads = unfold unfoldAll smokeMsg smokeElfBytes smokeElf in refl;
+      settings = unfold unfoldAll smokeHost smokeBoot in refl;
+      parsed = (refl, smoke_parse_eq);
+      interpreter = refl;
+      placed = (unfold pageBytes taskSize in refl, λ _. refl);
+      found = λ h. absurd cc;
+      aligned = λ h. absurd cc;
+      segments = λ g a mem cov. elim mem [
+        | Memᴰ.head e ↦
+            let cov' : Elf.Segment-contains smokeSeg a ≡ true = rw e at cov in
+            let bounds : (0x400000 ≤ a) × (a < 0x401000) =
+              unfold Elf.Segment-contains Elf.Segment-pageStart Elf.Segment-pageEnd pageBytes
+                smokeSeg in
+              grind_qf
+                (native.Bool.leb-eq-true_iff 0x400000 a, native.Bool.ltb-eq-true_iff a 0x401000) in
+            let pEq : (0 + a) / pageBytes ≡ 1024 = unfold pageBytes in omega in
+            let addrEq : 1024 * pageBytes + (0 + a) % pageBytes ≡ a = unfold pageBytes in omega in
+            let hOut : get smokeImg.contents a
+                ≡ get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a =
+              smokeImg_contents_outside a (inl (omega (hSp, hTask))) in
+            let hImg : get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a
+                ≡ Elf.Segment-byte smokeSeg smokeElf a =
+              let h1 : leb 1024 (a / 4096) && ltb (a / 4096) 1025 ≡ true = grind in
+              smokeImage_eval a ∙ rw h1 refl in
+            (1024, rw (e, pEq) unfold smokeSeg in smokePages_code, rw (e, addrEq) (hOut ∙ hImg),
+              omega hStackLowBytes)
+        | Memᴰ.tail m2 ↦ elim m2 [ ]
+      ];
+      linked = λ _ h. absurd cc;
+      stack = λ a hlo hhi. (a / pageBytes,
+          smokePages_stack (a / pageBytes)
+            (unfold smokeStackLow in rw (hStackLowEq, hPage) (omega (hlo, hStackLowBytes)))
+            (rw (hUser, hPage) (omega (hhi, hTask))));
+      only = λ p h.
+          by_option
+            {P = λ _.
+              (get (Loaded.ProcessImage-imagePages smokeImg) p ≡ true)
+              ⊎ (PR.contains smokeImg.vdso p ≡ true)
+              ⊎ ((smokeImg.stackLow ≤ p) × (p * pageBytes < smokeImg.stackTop))}
+            (get smokeImg.pages p)
+            (λ hnone.
+              let hbad : false ≡ true =
+                unfold AArch64User.Machine.AddressSpace.optIsSome in rw hnone at h in
+              absurd (cc hbad))
+            λ m hm. elim (smokePages_cases p m hm).1 [
+              | inl p1024 ↦ inl (
+                  rw p1024
+                    unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot
+                        smokeChoices smokeSeg in
+                      refl)
+              | inr (hlo, hhi) ↦
+                  inr (inr (unfold smokeStackLow in hlo, rw (hPage, hTask) (omega (hhi, hUser))))
+            ];
+      low = λ p h.
+          by_option {P = λ _. p < userPages} (get smokeImg.pages p)
+            (λ hnone.
+              let hbad : false ≡ true =
+                unfold AArch64User.Machine.AddressSpace.optIsSome in rw hnone at h in
+              absurd (cc hbad))
+            λ m hm. elim (smokePages_cases p m hm).1 [
+              | inl p1024 ↦ rw p1024 unfold userPages in omega
+              | inr (_, hhi) ↦ hhi
+            ];
+      stackHigh = unfold unfoldAll in omega;
+      stackAbove =
+          rw hSpEq
+            unfold Loaded.Launch-aboveRsp Loaded.Launch-strings AbiStack.cStrings
+                AbiStack.loaderAuxKeys AArch64User.Abi.Limits.stackJitter taskSize in
+              omega (hSp, hTask);
+      path =
+          unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+            smokeSeg in
+          refl;
+      stackSize =
+          rw (hSpEq, hStackLowEq)
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+                smokeSeg smokeSp smokeStackArgs smokeLayout in
+              (refl, omega, omega, omega, inr omega);
+      stackRoom = λ p h hlt.
+          by_option
+            {P = λ _.
+              p + smokeBoot.guard + Loaded.Launch-stackPages smokeLaunch smokeBoot.settings
+              < smokeImg.stackTop / pageBytes}
+            (get smokeImg.pages p)
+            (λ hnone.
+              let hbad : false ≡ true =
+                unfold AArch64User.Machine.AddressSpace.optIsSome in rw hnone at h in
+              absurd (cc hbad))
+            λ m hm. elim (smokePages_cases p m hm).1 [
+              | inl p1024 ↦ rw p1024 unfold unfoldAll smokeHost smokeBoot in omega
+              | inr (hlo, _) ↦
+                  let hlo' : Load.stackLow smokeProgram none smokeBoot smokeLaunch smokeChoices
+                      ≤ p =
+                    unfold smokeStackLow in hlo in
+                  absurd (omega (hlo', hlt))
+            ];
+      argBlock = smoke_argBlock_initial;
+      describes = record {
+        phdr =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        phent =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        phnum =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        pagesz =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        base =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        entry =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+      };
+      givenAuxv =
+          unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+            smokeSeg in
+          refl;
+      vdso = (smokeAuxv_key_ne AT_SYSINFO_EHDR unfold unfoldAll in refl,
+          unfold unfoldAll smokeHost smokeBoot in refl,
+          unfold unfoldAll smokeHost smokeBoot in refl);
+      vdsoApart = λ p h.
+          let hNo : PR.contains smokeImg.vdso p ≡ false =
+            unfold Load.vdsoPages PR.contains PR.stop PR.nowhere in grind in
+          absurd (cc (sym hNo ∙ h));
+      vdsoFound = λ p h _.
+          let hNo : PR.contains smokeImg.vdso p ≡ false =
+            unfold Load.vdsoPages PR.contains PR.stop PR.nowhere in grind in
+          absurd (cc (sym hNo ∙ h));
+      regs = record {
+        pc = unfold Load.regs Elf.Image-entry in refl;
+        zeroed = λ g. unfold Load.regs zeroUserRegs in GprMap-get_const (zeroBits 64) g;
+        flags = unfold Load.regs zeroUserRegs in refl;
+        vec = unfold Load.regs zeroUserRegs in refl;
+        fpcr = unfold Load.regs zeroUserRegs in refl;
+        fpsr = unfold Load.regs zeroUserRegs in refl;
+        tpidr = unfold Load.regs zeroUserRegs in refl;
+      };
+      pid = unfold unfoldAll smokeChoices in refl;
+      heap = unfold unfoldAll smokeSeg in (refl, omega, omega);
+      mmapBase =
+          inr
+            (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+                  smokeSeg in
+                omega,
+              inl refl);
+      legacyBase = unfold unfoldAll smokeChoices in (omega, omega);
+      fixed = λ _. record {
+        stackTop = refl;
+        random =
+            unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+              smokeSeg in
+            refl;
+        rsp =
+            rw hSpEq
+              unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeHost smokeBoot smokeChoices
+                  smokeSeg smokeSp smokeStackArgs smokeLayout in
+                refl;
+        program = λ h _. absurd cc;
+        heap = unfold Loaded.minBrk Elf.Image-stop Elf.stop Elf.Segment-pageEnd smokeSeg in omega;
+        bases = (refl, unfold pageBytes TASK_UNMAPPED_BASE in refl);
+      };
+      unused =
+          (λ p m hm.
+              let (mf, cs) = smokePages_cases p m hm in
+              rw mf
+                (elim cs [ inl p1024 ↦ rw p1024 unfold userPages in omega | inr (_, hhi) ↦ hhi ]),
+            λ a ha.
+              let hFramesBytes : userPages * pageBytes ≡ taskSize =
+                unfold userPages pageBytes taskSize in refl in
+              let hOut = smokeImg_contents_outside a (inr (omega (ha, hFramesBytes))) in
+              let hZero : get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a
+                  ≡ 0 # 8 =
+                let h1 : leb 1024 (a / 4096) && ltb (a / 4096) 1025 ≡ false =
+                  grind (ha, hPage, hUser) in
+                smokeImage_eval a ∙ rw h1 refl in
+              hOut ∙ hZero);
+    }
+
+-- Constructive `WellFormed smokeMachine`.
+pub smokeMachine_wellFormed : Loaded.WellFormed smokeMachine
+unfolding std.List.all
+smokeMachine_wellFormed =
+    let hPage : pageBytes ≡ 4096 = unfold pageBytes in refl in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let hUser : userPages ≡ 2 ^ 36 = unfold userPages in refl in
+    let pageIn0 : (k p : ℕ) (m : UserPage)
+        → Loaded.State-pageIn smokeMachine.kernel k p ≡ some m
+        → (k ≡ 0) × (get smokeImg.pages p ≡ some m) =
+      λ k p m h.
+        elim k
+            as (λ k'.
+              Loaded.State-pageIn smokeMachine.kernel k' p ≡ some m
+              → (k' ≡ 0) × (get smokeImg.pages p ≡ some m)) [
+                | zero ↦ λ h0.
+                    let h0' : get smokeImg.pages p ≡ some m =
+                      unfold Loaded.State-pageIn spaces Loaded.ProcessImage-machine
+                        Loaded.ProcessImage-state std.Option.bind smokeMachine in
+                      h0 in
+                    (refl, h0')
+                | suc _ ↦ λ hs.
+                    let hAbs : none ≡ some m =
+                      unfold Loaded.State-pageIn spaces Loaded.ProcessImage-machine
+                        Loaded.ProcessImage-state std.Option.bind smokeMachine in
+                      hs in
+                    absurd (cc hAbs)
+              ]
+          h in
+    record {
+      pages = λ k p m h.
+          let (_, hm) = pageIn0 k p m h in
+          let (mf, cs) = smokePages_cases p m hm in
+          (elim cs [
+            | inl p1024 ↦ rw p1024 unfold unfoldAll in refl
+            | inr (hlo, hhi) ↦
+                let hSL = smoke_layout_numbers.6 in
+                unfold PR.valid PR.stop AArch64User.Abi.Limits.maxPages userPages in
+                grind (hlo, hhi, hSL)
+          ],
+            rw mf
+              unfold Loaded.ProcessImage-machine Loaded.ProcessImage-state Load.processImage
+                  smokeMachine smokeImg in
+                elim cs [
+                  | inl p1024 ↦ rw p1024 unfold userPages in omega
+                  | inr (_, hhi) ↦ omega (hhi, hUser)
+                ]);
+      privateApart = λ k l p q m m' hm hm' feq.
+          let (hk, hpm) = pageIn0 k p m hm in
+          let (hl, hqm) = pageIn0 l q m' hm' in
+          let (mf, _) = smokePages_cases p m hpm in
+          let (mf', _) = smokePages_cases q m' hqm in inl (hk ∙ sym hl, sym mf ∙ feq ∙ mf');
+      zeros = λ a ha.
+          let hGe : taskSize ≤ a =
+            unfold Loaded.ProcessImage-machine Loaded.ProcessImage-state Load.processImage pageBytes
+              taskSize userPages smokeMachine smokeImg in
+            omega ha in
+          let hOut = smokeImg_contents_outside a (inr hGe) in
+          let hZero : get (Load.image smokeProgram none smokeBoot smokeLaunch smokeChoices) a
+              ≡ 0 # 8 =
+            let h1 : leb 1024 (a / 4096) && ltb (a / 4096) 1025 ≡ false = grind (hGe, hTask) in
+            smokeImage_eval a ∙ rw h1 refl in
+          (unfold memContents Loaded.ProcessImage-machine Memory-init
+                AArch64.Machine.Memory.readByteLatest AArch64.Machine.Memory.readByteLatestAux
+                smokeMachine in
+              rw (get_ofFn _ a) (hOut ∙ hZero),
+            λ i.
+              unfold memAvoids Loaded.ProcessImage-machine Memory-init
+                AArch64.Machine.Memory.initThreadView smokeMachine in
+              rw (AArch64.Base.Table.get_const _ (Agent-thread i)) refl);
+    }
+
+pub smokeStart : Start smokeHost smokeWorld smokeElf smokeLaunch smokeStartState
+unfolding Host.boot smokeBoot Loaded.ProcessImage-machine smokeStartState smokeMachine smokeWorld
+smokeStart = record {
+  machine = (smokeImg, smokeImg_valid, refl, smokeMachine_wellFormed);
+  world = refl;
+  trace = refl;
+}
+
+-- ## 5. End-to-end `Closed.Step` execution (`MOVZ`/`ADR`/`SVC #0` `write` + `exit_group`)
+
+-- Fast read of any byte in the code/rodata segment `0x400000..0x400FFF` without traversing the
+-- stack `Contents-write` chain.
+pub smokeContents_code : (a : ℕ)
+    → 0x400000 ≤ a
+    → a < 0x401000
+    → get smokeImg.contents a ≡ Elf.Segment-byte smokeSeg smokeElf a
+smokeContents_code a hlo hhi =
+    let (_, _, hSp, _, _, _, _) = smoke_layout_numbers in
+    let hTask : taskSize ≡ 2 ^ 48 = unfold taskSize in refl in
+    let hOut = smokeImg_contents_outside a (inl (omega (hSp, hTask))) in
+    let h1 : leb 1024 (a / 4096) && ltb (a / 4096) 1025 ≡ true = grind in
+    hOut ∙ smokeImage_eval a ∙ rw h1 refl
+
+-- Core 0 index and initial `UserMode` for `smokeHost.config`.
+pub smokeCore0 : Idx (suc smokeHost.config.lastCore)
+unfolding smokeHost plainHost
+smokeCore0 = record { val = 0; isLt = tt }
+
+pub smokeSysRegs : AArch64.State.SystemRegs.SystemRegs
+smokeSysRegs = UserConfig-systemRegs smokeHost.config
+
+-- Exact state of `smokeMachine.kernel` (unchanged across user instructions and `write`).
+pub smokeKernelState : State
+smokeKernelState = Loaded.ProcessImage-state smokeImg smokeBoot smokeLaunch
+
+-- Initial `Memory ℕ` (log empty, initial contents = `smokeImg.contents`).
+pub smokeMem0 : Memory ℕ
+smokeMem0 = Memory-init smokeImg.contents
+
+-- Memory after `Memory-clearExcl` on thread 0 (log still empty, initial unchanged).
+pub smokeMem1 : Memory ℕ
+smokeMem1 = Memory-clearExcl ⦃d = native.Decide.ℕ_discrete⦄ smokeMem0 (Agent-thread 0)
+
+-- Reachability shorthand between two closed states along `closedLts`.
+abbrev SmokeReach : (s1 s2 : Closed interface State (List (List Byte))) → Type 0
+SmokeReach s1 s2 =
+    (ls : List Label) × Steps
+      (closedLts aarch64Isa smokeHost.config linux smokeWorld smokeStartState) s1 ls s2
+
+smokeReach_single : {s1 s2 : Closed interface State (List (List Byte))} {l : Label}
+    → ClosedStep aarch64Isa smokeHost.config linux smokeWorld s1 l s2
+    → SmokeReach s1 s2
+unfolding closedLts
+smokeReach_single {l} st = ([ l ], Steps-single st)
+
+smokeReach_trans : {s1 s2 s3 : Closed interface State (List (List Byte))}
+    → SmokeReach s1 s2
+    → SmokeReach s2 s3
+    → SmokeReach s1 s3
+smokeReach_trans (l1, p1) (l2, p2) = (l1 ++ l2, Steps-trans p1 p2)
+
+-- Helper: `seenBy linux` on single-process `smokeKernelState` is identity.
+pub smoke_seenBy_id : (t : Thread interface State) (m : Memory ℕ)
+    → seenBy linux (record { threads = [ t ]; kernel = smokeKernelState; mem = m; status = none }) 0
+      ≡ record { threads = [ t ]; kernel = smokeKernelState; mem = m; status = none }
+unfolding seenBy linux AArch64User.Linux.Kernel.kernel AArch64User.Linux.State.switchTo
+    AArch64User.Linux.State.onProcess AArch64User.Linux.State.onProcessOf
+    AArch64User.Linux.State.focus AArch64User.Linux.State.spaces AArch64User.Linux.State.eraseFirst
+    AArch64.Base.List.find? contains AArch64.Base.Table.isYes native.Decide.ℕ_discrete std.List.any
+    std.Option.bind Loaded.ProcessImage-state smokeKernelState
+smoke_seenBy_id t m = refl
+
+-- Helper: single-byte `AddressSpace.translateByte` on `smokeKernelState` inside `0x400000..0x400FFF`
+-- for `execute` (RX) or `read`.
+pub smoke_translate_byte_code :
+    (ts : List (Thread interface State)) (m : Memory ℕ) (k : AArch64.State.Translation.AccessKind)
+    → (k ≡ AArch64.State.Translation.execute) ⊎ (k ≡ read)
+    → (a : ℕ) → 0x400000 ≤ a
+    → a < 0x401000
+    → AArch64User.Machine.AddressSpace.translateByte
+        (machineSpace linux
+          (record { threads = ts; kernel = smokeKernelState; mem = m; status = none }))
+        k a
+      ≡ some a
+unfolding AArch64User.Machine.AddressSpace.translateByte AArch64User.Machine.AddressSpace.lookup
+    AArch64User.Machine.AddressSpace.Mapping-allows AArch64User.Machine.AddressSpace.optFilter
+    AArch64User.Machine.AddressSpace.isRead machineSpace linux AArch64User.Linux.Kernel.kernel
+    AArch64User.Linux.Mm.Touch.residentSpace AArch64User.Linux.Mm.Allocator.any
+    AArch64User.Linux.State.space AArch64User.Linux.State.PageMap-space
+    AArch64User.Linux.State.UserPage-promised AArch64User.Linux.State.PageState-isNormal
+    Loaded.ProcessImage-state get pageBytes smokeKernelState
+smoke_translate_byte_code ts m k hk a hlo hhi =
+    let hP : a / 4096 ≡ 1024 = omega in
+    let hA : 1024 * 4096 + a % 4096 ≡ a = omega in
+    elim hk [
+      | inl hx ↦ rw (hx, get_ofFn _ (a / 4096), hP, smokePages_code, hA) refl
+      | inr hr ↦ rw (hr, get_ofFn _ (a / 4096), hP, smokePages_code, hA) refl
+    ]
+
+-- Helper: `AddressSpace.translate` for a 4-byte fetch inside `0x400000..0x400FFC` on `smokeKernelState`.
+pub smoke_translate_fetch : (ts : List (Thread interface State)) (m : Memory ℕ) (pc : ℕ)
+    → 0x400000 ≤ pc
+    → pc + 4 ≤ 0x401000
+    → spaceTranslate
+        (machineSpace linux
+          (record { threads = ts; kernel = smokeKernelState; mem = m; status = none }))
+        (ofNat 64 pc)
+        4
+        (Access-fetch el0)
+      ≡ ok [ pc, pc + 1, pc + 2, pc + 3 ] normal
+unfolding spaceTranslate AArch64User.Machine.AddressSpace.translateBytes AArch64.Base.List.range
+    AArch64.Base.List.rangeFrom AArch64.Base.Bits.toNat AArch64.Base.Bits.ofNat Access-fetch
+smoke_translate_fetch ts m pc hlo hhi =
+    let hMod : pc % 2 ^ 64 ≡ pc = mod-eq_of_lt omega in
+    let b0 =
+      smoke_translate_byte_code ts m AArch64.State.Translation.execute (inl refl) pc omega omega in
+    let b1 =
+      smoke_translate_byte_code ts m AArch64.State.Translation.execute (inl refl) (suc pc) omega
+        omega in
+    let b2 =
+      smoke_translate_byte_code ts m AArch64.State.Translation.execute (inl refl) (suc (suc pc))
+        omega omega in
+    let b3 =
+      smoke_translate_byte_code ts m AArch64.State.Translation.execute (inl refl)
+        (suc (suc (suc pc))) omega omega in
+    let e1 : suc pc ≡ pc + 1 = omega in
+    let e2 : suc (suc pc) ≡ pc + 2 = omega in
+    let e3 : suc (suc (suc pc)) ≡ pc + 3 = omega in rw (hMod, b0, b1, b2, b3, e3, e2, e1) refl
+
+-- Helper: `stepFetchFresh` on a 4-byte instruction word in `0x400000..0x400FFC` when `m.log ≡ []`
+-- and `m.initial ≡ smokeImg.contents`.
+pub smoke_fetch_fresh : (m : Memory ℕ)
+    → m.initial ≡ smokeImg.contents
+    → m.log ≡ []
+    → (pc : ℕ) → 0x400000 ≤ pc
+    → pc + 4 ≤ 0x401000
+    → (word : Bits 32)
+    → ofBytes 32 [ Elf.Segment-byte smokeSeg smokeElf pc,
+        Elf.Segment-byte smokeSeg smokeElf (pc + 1), Elf.Segment-byte smokeSeg smokeElf (pc + 2),
+        Elf.Segment-byte smokeSeg smokeElf (pc + 3) ]
+      ≡ word
+    → stepFetchFresh ⦃d = native.Decide.ℕ_discrete⦄ smokeHost.config.cfg.profile m
+        (Agent-thread 0)
+        [ pc, pc + 1, pc + 2, pc + 3 ]
+      ≡ some word
+unfolding stepFetchFresh AArch64.Machine.Memory.locAllowsFresh
+    AArch64.Machine.Memory.byteAllowsFresh AArch64.Machine.Memory.readByteLatest
+    AArch64.Machine.Memory.readByteLatestAux AArch64.State.RegFile.zeroView fetchLatestVal
+    std.List.all
+smoke_fetch_fresh m hInit hLog pc hlo hhi word hWord =
+    let h0 = smokeContents_code pc omega omega in
+    let h1 = smokeContents_code (pc + 1) omega omega in
+    let h2 = smokeContents_code (pc + 2) omega omega in
+    let h3 = smokeContents_code (pc + 3) omega omega in rw (hInit, hLog, h0, h1, h2, h3, hWord) refl
+
+-- Generic 4-step helper executing one plain A64 instruction (`start`, `translate`, `fetch`, `commit`)
+-- on `smokeKernelState` with empty log `m`!
+pub smoke_step_plain :
+    (m : Memory ℕ) (w : List (List Byte)) (evTrace : List (Event interface)) (u u' : UserRegs)
+    (v v' : RegViews) (pc : ℕ) (word : Bits 32)
+    → m.initial ≡ smokeImg.contents
+    → m.log ≡ []
+    → u.pc ≡ ofNat 64 pc
+    → 0x400000 ≤ pc
+    → pc + 4 ≤ 0x401000
+    → ofBytes 32 [ Elf.Segment-byte smokeSeg smokeElf pc,
+        Elf.Segment-byte smokeSeg smokeElf (pc + 1), Elf.Segment-byte smokeSeg smokeElf (pc + 2),
+        Elf.Segment-byte smokeSeg smokeElf (pc + 3) ]
+      ≡ word
+    → let r0 : Regs = record { user = u; views = v; sys = smokeSysRegs; hidden = initHiddenRegs } in
+      let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+      (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+            (Loc-Value [ pc, pc + 1, pc + 2, pc + 3 ])
+          → Prog Regs)
+        × (prog0 ≡ progStep (reqTranslate (ofNat 64 pc) 4 (Access-fetch el0)) k1)
+        × (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal)
+            ≡ progStep (reqFetch [ pc, pc + 1, pc + 2, pc + 3 ]) k2)
+        × (k2 (some word)
+            ≡ done (record { user = u'; views = v'; sys = smokeSysRegs; hidden = initHiddenRegs }))
+      → SmokeReach
+          (record {
+            machine = record {
+              threads = [ ready u v ];
+              kernel = smokeKernelState;
+              mem = m;
+              status = none;
+            };
+            world = w;
+            trace = evTrace;
+          })
+          (record {
+            machine = record {
+              threads = [ ready u' v' ];
+              kernel = smokeKernelState;
+              mem = m;
+              status = none;
+            };
+            world = w;
+            trace = evTrace;
+          })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get smokeSysRegs UserConfig-systemRegs
+smoke_step_plain m w evTrace u u' v v' pc word hInit hLog hPc hlo hhi hWord
+      (k1, k2, hProg0, hK1, hK2) =
+    let r0 : Regs = record { user = u; views = v; sys = smokeSysRegs; hidden = initHiddenRegs } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    let mkState : Thread interface State → Closed interface State (List (List Byte)) = λ t. record {
+      machine = record { threads = [ t ]; kernel = smokeKernelState; mem = m; status = none };
+      world = w;
+      trace = evTrace;
+    } in
+    let sA = mkState (ready u v) in
+    let sB = mkState (running r0 false prog0) in
+    let sC = mkState (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal))) in
+    let sD = mkState (running r0 false (k2 (some word))) in
+    let sE = mkState (ready u' v') in
+    let st1 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sA _ sB =
+      ofMachine {l = Activity.progress 0} (
+        MachineStep.user {i = 0} refl (
+          rw (smoke_seenBy_id (ready u v) m) (
+            UserStep.start {r = r0} smokeCore0 (UserConfig-systemRegs_userMode smokeHost.config)
+              tt))) in
+    let uAnsTr : UserStep aarch64Isa smokeHost.config linux (seenBy linux sB.machine 0) 0
+        (running r0 false prog0) (Activity.progress 0, none)
+        (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal))) m =
+      rw (hProg0, smoke_seenBy_id _ m,
+          ← smoke_translate_fetch
+            [ running r0 false (progStep (reqTranslate (ofNat 64 pc) 4 (Access-fetch el0)) k1) ] m
+            pc hlo hhi)
+        (UserStep.answer UserAnswer.translate) in
+    let st2 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sB _ sC =
+      ofMachine (MachineStep.user {i = 0} refl uAnsTr) in
+    let hFetch : Serve ⦃d = native.Decide.ℕ_discrete⦄ smokeHost.config.cfg.profile m
+        (Agent-thread 0) (AArch64.Machine.Memory.evFetch [ pc, pc + 1, pc + 2, pc + 3 ] (some word))
+        m =
+      serveFetchFresh (smoke_fetch_fresh m hInit hLog pc hlo hhi word hWord) in
+    let uAnsFetch : UserStep aarch64Isa smokeHost.config linux (seenBy linux sC.machine 0) 0
+        (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal)))
+        (Activity.progress 0, none) (running r0 false (k2 (some word))) m =
+      rw (smoke_seenBy_id _ m, hK1) (UserStep.answer (UserAnswer.fetch hFetch)) in
+    let st3 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sC _ sD =
+      ofMachine (MachineStep.user {i = 0} refl uAnsFetch) in
+    let uCommit : UserStep aarch64Isa smokeHost.config linux (seenBy linux sD.machine 0) 0
+        (running r0 false (k2 (some word))) (Activity.commit 0, none) (ready u' v') m =
+      rw (smoke_seenBy_id _ m, hK2) UserStep.commit in
+    let st4 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sD _ sE =
+      ofMachine (MachineStep.user {i = 0} refl uCommit) in
+    smokeReach_trans (smokeReach_single st1) (
+      smokeReach_trans (smokeReach_single st2)
+        (smokeReach_trans (smokeReach_single st3) (smokeReach_single st4)))
+
+-- Generic 4-step helper executing `SVC #0` (`start`, `translate`, `fetch`, `UserStep.svc`)
+-- on `smokeKernelState` with empty log `m` and empty promises!
+pub smoke_step_svc :
+    (m : Memory ℕ) (w : List (List Byte)) (evTrace : List (Event interface)) (u : UserRegs)
+    (v : RegViews) (pc : ℕ)
+    → m.initial ≡ smokeImg.contents
+    → m.log ≡ []
+    → (get m.local (Agent-thread 0)).prom ≡ []
+    → u.pc ≡ ofNat 64 pc
+    → 0x400000 ≤ pc
+    → pc + 4 ≤ 0x401000
+    → ofBytes 32 [ Elf.Segment-byte smokeSeg smokeElf pc,
+        Elf.Segment-byte smokeSeg smokeElf (pc + 1), Elf.Segment-byte smokeSeg smokeElf (pc + 2),
+        Elf.Segment-byte smokeSeg smokeElf (pc + 3) ]
+      ≡ (0xD4000001 # 32)
+    → let r0 : Regs = record { user = u; views = v; sys = smokeSysRegs; hidden = initHiddenRegs } in
+      let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+      (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+            (Loc-Value [ pc, pc + 1, pc + 2, pc + 3 ])
+          → Prog Regs)
+        × (prog0 ≡ progStep (reqTranslate (ofNat 64 pc) 4 (Access-fetch el0)) k1)
+        × (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal)
+            ≡ progStep (reqFetch [ pc, pc + 1, pc + 2, pc + 3 ]) k2)
+        × (k2 (some (0xD4000001 # 32)) ≡ progExit (Exit.raise (excSvc (0 # 16))))
+      → SmokeReach
+          (record {
+            machine = record {
+              threads = [ ready u v ];
+              kernel = smokeKernelState;
+              mem = m;
+              status = none;
+            };
+            world = w;
+            trace = evTrace;
+          })
+          (record {
+            machine = record {
+              threads =
+                  [ inKernel Pins-empty (svcViews v) (
+                      linux.enter 0
+                        (svcContext (record {
+                          user = u;
+                          views = v;
+                          sys = smokeSysRegs;
+                          hidden = initHiddenRegs;
+                        }))
+                        KernelEntry.syscall) ];
+              kernel = smokeKernelState;
+              mem = Memory-clearExcl ⦃d = native.Decide.ℕ_discrete⦄ m (Agent-thread 0);
+              status = none;
+            };
+            world = w;
+            trace = evTrace;
+          })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.UserMachine.Thread-entering
+    smokeSysRegs UserConfig-systemRegs
+smoke_step_svc m w evTrace u v pc hInit hLog hProm hPc hlo hhi hWord (k1, k2, hProg0, hK1, hK2) =
+    let r0 : Regs = record { user = u; views = v; sys = smokeSysRegs; hidden = initHiddenRegs } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    let mkState : Thread interface State → Closed interface State (List (List Byte)) = λ t. record {
+      machine = record { threads = [ t ]; kernel = smokeKernelState; mem = m; status = none };
+      world = w;
+      trace = evTrace;
+    } in
+    let sA = mkState (ready u v) in
+    let sB = mkState (running r0 false prog0) in
+    let sC = mkState (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal))) in
+    let sD = mkState (running r0 false (k2 (some (0xD4000001 # 32)))) in
+    let sE : Closed interface State (List (List Byte)) = record {
+      machine = record {
+        threads =
+            [ inKernel Pins-empty (svcViews v)
+                (linux.enter 0 (svcContext r0) KernelEntry.syscall) ];
+        kernel = smokeKernelState;
+        mem = Memory-clearExcl ⦃d = native.Decide.ℕ_discrete⦄ m (Agent-thread 0);
+        status = none;
+      };
+      world = w;
+      trace = evTrace;
+    } in
+    let st1 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sA _ sB =
+      ofMachine {l = Activity.progress 0} (
+        MachineStep.user {i = 0} refl (
+          rw (smoke_seenBy_id (ready u v) m) (
+            UserStep.start {r = r0} smokeCore0 (UserConfig-systemRegs_userMode smokeHost.config)
+              tt))) in
+    let uAnsTr : UserStep aarch64Isa smokeHost.config linux (seenBy linux sB.machine 0) 0
+        (running r0 false prog0) (Activity.progress 0, none)
+        (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal))) m =
+      rw (hProg0, smoke_seenBy_id _ m,
+          ← smoke_translate_fetch
+            [ running r0 false (progStep (reqTranslate (ofNat 64 pc) 4 (Access-fetch el0)) k1) ] m
+            pc hlo hhi)
+        (UserStep.answer UserAnswer.translate) in
+    let st2 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sB _ sC =
+      ofMachine (MachineStep.user {i = 0} refl uAnsTr) in
+    let hFetch : Serve ⦃d = native.Decide.ℕ_discrete⦄ smokeHost.config.cfg.profile m
+        (Agent-thread 0)
+        (AArch64.Machine.Memory.evFetch [ pc, pc + 1, pc + 2, pc + 3 ] (some (0xD4000001 # 32))) m =
+      serveFetchFresh (smoke_fetch_fresh m hInit hLog pc hlo hhi (0xD4000001 # 32) hWord) in
+    let uAnsFetch : UserStep aarch64Isa smokeHost.config linux (seenBy linux sC.machine 0) 0
+        (running r0 false (k1 (ok [ pc, pc + 1, pc + 2, pc + 3 ] normal)))
+        (Activity.progress 0, none) (running r0 false (k2 (some (0xD4000001 # 32)))) m =
+      rw (smoke_seenBy_id _ m, hK1) (UserStep.answer (UserAnswer.fetch hFetch)) in
+    let st3 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sC _ sD =
+      ofMachine (MachineStep.user {i = 0} refl uAnsFetch) in
+    let uSvc : UserStep aarch64Isa smokeHost.config linux (seenBy linux sD.machine 0) 0
+        (running r0 false (k2 (some (0xD4000001 # 32)))) (Activity.commit 0, none)
+        (inKernel Pins-empty (svcViews v) (linux.enter 0 (svcContext r0) KernelEntry.syscall))
+        (Memory-clearExcl ⦃d = native.Decide.ℕ_discrete⦄ m (Agent-thread 0)) =
+      rw (smoke_seenBy_id _ m, hK2) (UserStep.svc hProm) in
+    let st4 : ClosedStep aarch64Isa smokeHost.config linux smokeWorld sD _ sE =
+      ofMachine (MachineStep.user {i = 0} refl uSvc) in
+    smokeReach_trans (smokeReach_single st1) (
+      smokeReach_trans (smokeReach_single st2)
+        (smokeReach_trans (smokeReach_single st3) (smokeReach_single st4)))
+
+-- ## 6. Stepping the 8 A64 instructions + `write(1, "hi\n", 3)` + `exit_group(0)`
+
+-- Concrete architectural register states along the execution of `smokeElf`.
+pub smokeU0 : UserRegs
+smokeU0 = record zeroUserRegs { pc = 0x400078 # 64; sp = ofNat 64 (2 ^ 48 - 240) }
+
+pub smokeU1 : UserRegs
+smokeU1 = record smokeU0 { pc = 0x40007C # 64; gpr = GprMap-set smokeU0.gpr x0 (1 # 64) }
+
+pub smokeU2 : UserRegs
+smokeU2 = record smokeU1 { pc = 0x400080 # 64; gpr = GprMap-set smokeU1.gpr x1 (0x400098 # 64) }
+
+pub smokeU3 : UserRegs
+smokeU3 = record smokeU2 { pc = 0x400084 # 64; gpr = GprMap-set smokeU2.gpr x2 (3 # 64) }
+
+pub smokeU4 : UserRegs
+smokeU4 = record smokeU3 { pc = 0x400088 # 64; gpr = GprMap-set smokeU3.gpr x8 (64 # 64) }
+
+-- `UserRegs` passed to `linux.enter` on the first `SVC #0` (`pc = 0x40008C`, `write(1, 0x400098, 3)`).
+pub smokeU4Svc : UserRegs
+smokeU4Svc = record smokeU4 { pc = 0x40008C # 64 }
+
+-- `UserRegs` returned from `write` (`x0 = 3`, `pc = 0x40008C`).
+pub smokeU5 : UserRegs
+smokeU5 = record smokeU4Svc { gpr = GprMap-set smokeU4Svc.gpr x0 (3 # 64) }
+
+pub smokeU6 : UserRegs
+smokeU6 = record smokeU5 { pc = 0x400090 # 64; gpr = GprMap-set smokeU5.gpr x0 (0 # 64) }
+
+pub smokeU7 : UserRegs
+smokeU7 = record smokeU6 { pc = 0x400094 # 64; gpr = GprMap-set smokeU6.gpr x8 (94 # 64) }
+
+-- `UserRegs` passed to `linux.enter` on the second `SVC #0` (`pc = 0x400098`, `exit_group(0)`).
+pub smokeU7Svc : UserRegs
+smokeU7Svc = record smokeU7 { pc = 0x400098 # 64 }
+
+-- Initial loaded `UserRegs` equals `smokeU0`.
+pub smoke_regs0_eq : smokeImg.regs ≡ smokeU0
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg smokeU0
+smoke_regs0_eq = refl
+
+-- `svcViews zeroViews` equals `zeroViews`.
+pub smoke_svcViews_zero : svcViews zeroViews ≡ zeroViews
+unfolding unfoldAll
+smoke_svcViews_zero = refl
+
+-- Empty promises on `smokeMem0` and `smokeMem1`.
+pub smoke_prom_empty0 : (get smokeMem0.local (Agent-thread 0)).prom ≡ []
+unfolding smokeMem0 Memory-init AArch64.Machine.Memory.initThreadView
+smoke_prom_empty0 = rw (AArch64.Base.Table.get_const _ (Agent-thread 0)) refl
+
+pub smoke_prom_empty1 : (get smokeMem1.local (Agent-thread 0)).prom ≡ []
+unfolding smokeMem1 smokeMem0 Memory-clearExcl Memory-init AArch64.Machine.Memory.initThreadView
+smoke_prom_empty1 =
+    rw
+      (AArch64.Base.Table.get_set_same
+        ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = native.Decide.ℕ_discrete⦄⦄ _
+        (Agent-thread 0) _)
+      (rw (AArch64.Base.Table.get_const _ (Agent-thread 0)) refl)
+
+-- Helper: `aarch64Isa` executes each of the 8 instructions (scoped to `unfoldInt` — zero FpSimd!).
+pub smoke_isa_1 :
+    let r0 : Regs = record {
+      user = smokeU0;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400078, 0x400078 + 1, 0x400078 + 2, 0x400078 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400078) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400078, 0x400078 + 1, 0x400078 + 2, 0x400078 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400078, 0x400078 + 1, 0x400078 + 2, 0x400078 + 3 ]) k2)
+    × (k2 (some (0xD2800020 # 32))
+        ≡ done (record {
+          user = smokeU1;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1
+smoke_isa_1 = (_, _, refl, refl, refl)
+
+pub smoke_isa_2 :
+    let r0 : Regs = record {
+      user = smokeU1;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x40007C, 0x40007C + 1, 0x40007C + 2, 0x40007C + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x40007C) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x40007C, 0x40007C + 1, 0x40007C + 2, 0x40007C + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x40007C, 0x40007C + 1, 0x40007C + 2, 0x40007C + 3 ]) k2)
+    × (k2 (some (0x100000E1 # 32))
+        ≡ done (record {
+          user = smokeU2;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2
+smoke_isa_2 = (_, _, refl, refl, refl)
+
+pub smoke_isa_3 :
+    let r0 : Regs = record {
+      user = smokeU2;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400080, 0x400080 + 1, 0x400080 + 2, 0x400080 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400080) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400080, 0x400080 + 1, 0x400080 + 2, 0x400080 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400080, 0x400080 + 1, 0x400080 + 2, 0x400080 + 3 ]) k2)
+    × (k2 (some (0xD2800062 # 32))
+        ≡ done (record {
+          user = smokeU3;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3
+smoke_isa_3 = (_, _, refl, refl, refl)
+
+pub smoke_isa_4 :
+    let r0 : Regs = record {
+      user = smokeU3;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400084, 0x400084 + 1, 0x400084 + 2, 0x400084 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400084) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400084, 0x400084 + 1, 0x400084 + 2, 0x400084 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400084, 0x400084 + 1, 0x400084 + 2, 0x400084 + 3 ]) k2)
+    × (k2 (some (0xD2800808 # 32))
+        ≡ done (record {
+          user = smokeU4;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+smoke_isa_4 = (_, _, refl, refl, refl)
+
+pub smoke_isa_5 :
+    let r0 : Regs = record {
+      user = smokeU4;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400088, 0x400088 + 1, 0x400088 + 2, 0x400088 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400088) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400088, 0x400088 + 1, 0x400088 + 2, 0x400088 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400088, 0x400088 + 1, 0x400088 + 2, 0x400088 + 3 ]) k2)
+    × (k2 (some (0xD4000001 # 32)) ≡ progExit (Exit.raise (excSvc (0 # 16))))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+smoke_isa_5 = (_, _, refl, refl, refl)
+
+pub smoke_isa_6 :
+    let r0 : Regs = record {
+      user = smokeU5;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x40008C, 0x40008C + 1, 0x40008C + 2, 0x40008C + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x40008C) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x40008C, 0x40008C + 1, 0x40008C + 2, 0x40008C + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x40008C, 0x40008C + 1, 0x40008C + 2, 0x40008C + 3 ]) k2)
+    × (k2 (some (0xD2800000 # 32))
+        ≡ done (record {
+          user = smokeU6;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+    smokeU4Svc smokeU5 smokeU6
+smoke_isa_6 = (_, _, refl, refl, refl)
+
+pub smoke_isa_7 :
+    let r0 : Regs = record {
+      user = smokeU6;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400090, 0x400090 + 1, 0x400090 + 2, 0x400090 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400090) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400090, 0x400090 + 1, 0x400090 + 2, 0x400090 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400090, 0x400090 + 1, 0x400090 + 2, 0x400090 + 3 ]) k2)
+    × (k2 (some (0xD2800BC8 # 32))
+        ≡ done (record {
+          user = smokeU7;
+          views = zeroViews;
+          sys = smokeSysRegs;
+          hidden = initHiddenRegs;
+        }))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+    smokeU4Svc smokeU5 smokeU6 smokeU7
+smoke_isa_7 = (_, _, refl, refl, refl)
+
+pub smoke_isa_8 :
+    let r0 : Regs = record {
+      user = smokeU7;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    } in
+    let prog0 = aarch64Isa (smokeHost.config.cfg.cpu smokeCore0) r0 epInstruction in
+    (k1 : AArch64.State.Translation.Translation → Prog Regs) × (k2 : Option
+        (Loc-Value [ 0x400094, 0x400094 + 1, 0x400094 + 2, 0x400094 + 3 ])
+      → Prog Regs)
+    × (prog0 ≡ progStep (reqTranslate (ofNat 64 0x400094) 4 (Access-fetch el0)) k1)
+    × (k1 (ok [ 0x400094, 0x400094 + 1, 0x400094 + 2, 0x400094 + 3 ] normal)
+        ≡ progStep (reqFetch [ 0x400094, 0x400094 + 1, 0x400094 + 2, 0x400094 + 3 ]) k2)
+    × (k2 (some (0xD4000001 # 32)) ≡ progExit (Exit.raise (excSvc (0 # 16))))
+unfolding unfoldInt AArch64User.Exec.PlainHost.plainHost AArch64User.Exec.PlainHost.plainCpu
+    UserConfig-systemRegs smokeHost smokeCore0 smokeSysRegs smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+    smokeU4Svc smokeU5 smokeU6 smokeU7
+smoke_isa_8 = (_, _, refl, refl, refl)
+
+-- Helper: `pinRead` of `0x400098..0x40009A` on `smokeKernelState`/`smokeMem1` yields `smokeMsg`.
+pub smoke_pinRead_msg : (t : Thread interface State)
+    → std.List.map
+        (get (
+          memView
+            (record { threads = [ t ]; kernel = smokeKernelState; mem = smokeMem1; status = none })
+            0))
+        (AArch64User.Machine.UserMachine.loc linux
+          (record { threads = [ t ]; kernel = smokeKernelState; mem = smokeMem1; status = none })
+          (record { start = 0x400098 # 64; size = 3; kind = read }))
+      ≡ smokeMsg
+unfolding memView memContents AArch64User.Machine.UserMachine.loc
+    AArch64User.Machine.UserMachine.reach AArch64User.Machine.Kernel.reach
+    AArch64User.Machine.AddressSpace.Buffer-loc AArch64User.Machine.AddressSpace.Buffer-addresses
+    AArch64User.Machine.AddressSpace.lookup AArch64User.Machine.AddressSpace.Mapping-allows
+    AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.optOr
+    AArch64User.Machine.AddressSpace.isRead AArch64User.Linux.Kernel.kernel linux
+    AArch64User.Linux.Mm.Touch.residentSpace AArch64User.Linux.Mm.Allocator.any
+    AArch64User.Linux.State.space AArch64User.Linux.State.PageMap-space
+    AArch64User.Linux.State.UserPage-promised AArch64User.Linux.State.PageState-isNormal
+    AArch64.Machine.Memory.readByteLatest AArch64.Machine.Memory.readByteLatestAux
+    AArch64.Base.List.range AArch64.Base.List.rangeFrom std.List.filter_map AArch64.Base.Bits.toNat
+    AArch64.Base.Bits.ofNat AArch64.Base.Bits.◌#◌ AArch64.Base.Bits.erase AArch64.Base.Table.ofFn
+    get pageBytes Loaded.ProcessImage-state Memory-clearExcl Memory-init smokeKernelState smokeMem1
+    smokeMem0 smokeMsg
+smoke_pinRead_msg t =
+    let h0 = smokeContents_code 0x400098 omega omega in
+    let h1 = smokeContents_code 0x400099 omega omega in
+    let h2 = smokeContents_code 0x40009A omega omega in
+    let hc : [ Elf.Segment-byte smokeSeg smokeElf 0x400098,
+          Elf.Segment-byte smokeSeg smokeElf 0x400099, Elf.Segment-byte smokeSeg smokeElf 0x40009A ]
+        ≡ smokeMsg =
+      unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl in
+    rw (get_ofFn {K = ℕ} _ 1024, smokePages_code, get_ofFn {K = ℕ} _ 0x400098,
+        get_ofFn {K = ℕ} _ 0x400099, get_ofFn {K = ℕ} _ 0x40009A, h0, h1, h2, hc)
+      refl
+
+-- Small `KernelStep` combinators on `smokeKernelState` + `smokeMem1` for `write` and `exit_group`.
+kStep_getModify :
+    (m : Memory ℕ) (w : List (List Byte)) (evTrace : List (Event interface)) (pins : Pins)
+    (v : RegViews) (f : State → State) (k : State → KernelProg interface State UserRegs)
+    → f smokeKernelState ≡ smokeKernelState
+    → SmokeReach
+        (record {
+          machine = record {
+            threads = [ inKernel pins v (ask (KernelReq.getModify f) k) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+        (record {
+          machine = record {
+            threads =
+                [ inKernel
+                    (record {
+                      held = pins.held;
+                      written = pins.written;
+                      contested = pins.contested;
+                    })
+                    v
+                    (k smokeKernelState) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.Pins.KernelReq-pinsAfter
+    AArch64User.Machine.Pins.KernelReq-pinnedAfter AArch64User.Machine.Pins.KernelReq-contestedAfter
+    AArch64User.Machine.Pins.KernelReq-viewsAfter
+kStep_getModify m w evTrace pins v f k hf =
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (ask (KernelReq.getModify f) k) ];
+      kernel = smokeKernelState;
+      mem = m;
+      status = none;
+    } in
+    let pins' : Pins = record {
+      held = pins.held;
+      written = pins.written;
+      contested = pins.contested;
+    } in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v
+        (ask (KernelReq.getModify f) k) none
+        (record {
+          threads = [ inKernel pins' v (k smokeKernelState) ];
+          kernel = smokeKernelState;
+          mem = m;
+          status = none;
+        }) =
+      rw (smoke_seenBy_id _ m)
+        let ans : KernelAnswer smokeHost.config linux s0 0 (KernelReq.getModify f) smokeKernelState
+              none (record s0 { kernel = f smokeKernelState }) =
+            KernelAnswer.getModify in
+          let ans' : KernelAnswer smokeHost.config linux s0 0 (KernelReq.getModify f)
+              smokeKernelState none s0 =
+            rw hf at ans in
+          KernelStep.answer ans' in
+    smokeReach_single (ofMachine (MachineStep.kernel {i = 0} refl ks))
+
+kStep_pinLoose_msg :
+    (w : List (List Byte)) (evTrace : List (Event interface)) (pins : Pins) (v : RegViews)
+    (k : List Byte → KernelProg interface State UserRegs)
+    → let buf : AArch64User.Machine.AddressSpace.Buffer = record {
+      start = 0x400098 # 64;
+      size = 3;
+      kind = read;
+    } in
+      let s0 : UserMachine interface State = record {
+        threads = [ inKernel pins v (ask (KernelReq.pinLoose buf) k) ];
+        kernel = smokeKernelState;
+        mem = smokeMem1;
+        status = none;
+      } in
+      let pins' =
+        AArch64User.Machine.Pins.KernelReq-pinsAfter {I = interface} {κ = State}
+          (AArch64User.Machine.UserMachine.reach linux s0)
+          pins
+          (KernelReq.pinLoose buf) in
+      SmokeReach
+        (record { machine = s0; world = w; trace = evTrace })
+        (record {
+          machine = record {
+            threads = [ inKernel pins' v (k smokeMsg) ];
+            kernel = smokeKernelState;
+            mem = smokeMem1;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.Pins.KernelReq-viewsAfter
+    AArch64User.Machine.Pins.UserMachine-input AArch64User.Machine.Pins.Pin-isLooseInput
+    AArch64User.Machine.Pins.AccessKind-eqb AArch64.Base.List.filterBool
+    AArch64.Base.Address.Contents-write std.List.flat_map
+kStep_pinLoose_msg w evTrace pins v k =
+    let buf : AArch64User.Machine.AddressSpace.Buffer = record {
+      start = 0x400098 # 64;
+      size = 3;
+      kind = read;
+    } in
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (ask (KernelReq.pinLoose buf) k) ];
+      kernel = smokeKernelState;
+      mem = smokeMem1;
+      status = none;
+    } in
+    let pins' =
+      AArch64User.Machine.Pins.KernelReq-pinsAfter {I = interface} {κ = State}
+        (AArch64User.Machine.UserMachine.reach linux s0) pins (KernelReq.pinLoose buf) in
+    let hMsg = smoke_pinRead_msg (inKernel pins v (ask (KernelReq.pinLoose buf) k)) in
+    let hNil : AArch64User.Machine.UserMachine.loc linux s0 buf ++ []
+        ≡ AArch64User.Machine.UserMachine.loc linux s0 buf =
+      std.List.append-nil _ in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v
+        (ask (KernelReq.pinLoose buf) k) none
+        (record {
+          threads = [ inKernel pins' v (k smokeMsg) ];
+          kernel = smokeKernelState;
+          mem = smokeMem1;
+          status = none;
+        }) =
+      rw (smoke_seenBy_id _ smokeMem1, ← hMsg, ← hNil)
+        (KernelStep.answer (KernelAnswer.pinLoose [])) in
+    smokeReach_single (ofMachine (MachineStep.kernel {i = 0} refl ks))
+
+kStep_send_write :
+    (m : Memory ℕ) (pins : Pins) (v : RegViews) (f : State → State)
+    (k : Unit {0} → KernelProg interface State UserRegs)
+    → f smokeKernelState ≡ smokeKernelState
+    → SmokeReach
+        (record {
+          machine = record {
+            threads = [ inKernel pins v (ask (KernelReq.send smokeWriteReq f) k) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = [];
+          trace = [];
+        })
+        (record {
+          machine = record {
+            threads =
+                [ inKernel
+                    (record {
+                      held = pins.held;
+                      written = pins.written;
+                      contested = pins.contested;
+                    })
+                    v
+                    (k tt) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = [ smokeMsg ];
+          trace = [ smokeWriteReqEvent ];
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.Pins.KernelReq-pinsAfter
+    AArch64User.Machine.Pins.KernelReq-pinnedAfter AArch64User.Machine.Pins.KernelReq-contestedAfter
+    AArch64User.Machine.Pins.KernelReq-viewsAfter smokeWorld smokeWriteReq smokeWriteReqEvent
+kStep_send_write m pins v f k hf =
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (ask (KernelReq.send smokeWriteReq f) k) ];
+      kernel = smokeKernelState;
+      mem = m;
+      status = none;
+    } in
+    let pins' : Pins = record {
+      held = pins.held;
+      written = pins.written;
+      contested = pins.contested;
+    } in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v
+        (ask (KernelReq.send smokeWriteReq f) k) (some (Event.request 0 smokeWriteReq))
+        (record {
+          threads = [ inKernel pins' v (k tt) ];
+          kernel = smokeKernelState;
+          mem = m;
+          status = none;
+        }) =
+      rw (smoke_seenBy_id _ m)
+        let ans : KernelAnswer smokeHost.config linux s0 0 (KernelReq.send smokeWriteReq f) tt
+              (some (Event.request 0 smokeWriteReq)) (record s0 { kernel = f smokeKernelState }) =
+            KernelAnswer.send in
+          let ans' : KernelAnswer smokeHost.config linux s0 0 (KernelReq.send smokeWriteReq f) tt
+              (some (Event.request 0 smokeWriteReq)) s0 =
+            rw hf at ans in
+          KernelStep.answer ans' in
+    smokeReach_single (sync (MachineStep.kernel {i = 0} refl ks) WorldStep.request)
+
+kStep_receive_write :
+    (m : Memory ℕ) (pins : Pins) (v : RegViews) (admit : SyscallReply → State → Option State)
+    (isReady : State → Bool) (k : Option SyscallReply → KernelProg interface State UserRegs)
+    → admit (record { result = 3 # 64; outputs = []; signal = none }) smokeKernelState
+      ≡ some smokeKernelState
+    → let req =
+        Request.syscall Sysno.write
+          [ Arg.value (1 # 64), Arg.input smokeMsg, Arg.value (3 # 64) ]
+          false in
+      let rep : SyscallReply = record { result = 3 # 64; outputs = []; signal = none } in
+      SmokeReach
+        (record {
+          machine = record {
+            threads = [ inKernel pins v (ask (KernelReq.receive req admit isReady) k) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = [ smokeMsg ];
+          trace = [ smokeWriteReqEvent ];
+        })
+        (record {
+          machine = record {
+            threads =
+                [ inKernel
+                    (record {
+                      held = pins.held;
+                      written = pins.written;
+                      contested = pins.contested;
+                    })
+                    v
+                    (k (some rep)) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = [ smokeMsg ];
+          trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get AArch64User.Machine.Pins.KernelReq-pinsAfter
+    AArch64User.Machine.Pins.KernelReq-pinnedAfter AArch64User.Machine.Pins.KernelReq-contestedAfter
+    AArch64User.Machine.Pins.KernelReq-viewsAfter smokeWorld smokeWriteReq smokeWriteReqEvent
+    smokeWriteReplyEvent smokeWriteReply smokeMsg
+kStep_receive_write m pins v admit isReady k hAdmit =
+    let req =
+      Request.syscall Sysno.write [ Arg.value (1 # 64), Arg.input smokeMsg, Arg.value (3 # 64) ]
+        false in
+    let rep : SyscallReply = record { result = 3 # 64; outputs = []; signal = none } in
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (ask (KernelReq.receive req admit isReady) k) ];
+      kernel = smokeKernelState;
+      mem = m;
+      status = none;
+    } in
+    let pins' : Pins = record {
+      held = pins.held;
+      written = pins.written;
+      contested = pins.contested;
+    } in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v
+        (ask (KernelReq.receive req admit isReady) k) (some (Event.reply 0 req rep))
+        (record {
+          threads = [ inKernel pins' v (k (some rep)) ];
+          kernel = smokeKernelState;
+          mem = m;
+          status = none;
+        }) =
+      rw (smoke_seenBy_id _ m) (KernelStep.answer (KernelAnswer.receive hAdmit)) in
+    let ws : WorldStep smokeWorld [ smokeMsg ] (none, some (Event.reply 0 req rep)) [ smokeMsg ] =
+      WorldStep.reply (unfold unfoldAll in refl, refl) in
+    smokeReach_single (sync (MachineStep.kernel {i = 0} refl ks) ws)
+
+kStep_resume :
+    (m : Memory ℕ) (w : List (List Byte)) (evTrace : List (Event interface)) (pins : Pins)
+    (v : RegViews) (u : UserRegs)
+    → SmokeReach
+        (record {
+          machine = record {
+            threads = [ inKernel pins v (ret u) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+        (record {
+          machine = record {
+            threads = [ ready u v ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get
+kStep_resume m w evTrace pins v u =
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (ret u) ];
+      kernel = smokeKernelState;
+      mem = m;
+      status = none;
+    } in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v (ret u) none
+        (record { threads = [ ready u v ]; kernel = smokeKernelState; mem = m; status = none }) =
+      rw (smoke_seenBy_id _ m) KernelStep.resume in
+    smokeReach_single (ofMachine (MachineStep.kernel {i = 0} refl ks))
+
+kStep_endAll :
+    (m : Memory ℕ) (w : List (List Byte)) (evTrace : List (Event interface)) (pins : Pins)
+    (v : RegViews) (last : State → AArch64User.Machine.KernelProg.ThreadEnd interface State)
+    (st : ExitStatus)
+    → (last smokeKernelState).status ≡ some st
+    → (last smokeKernelState).notice ≡ none
+    → SmokeReach
+        (record {
+          machine = record {
+            threads = [ inKernel pins v (kExit (KernelExit.thread last)) ];
+            kernel = smokeKernelState;
+            mem = m;
+            status = none;
+          };
+          world = w;
+          trace = evTrace;
+        })
+        (record {
+          machine = record { threads = []; kernel = smokeKernelState; mem = m; status = some st };
+          world = w;
+          trace = evTrace;
+        })
+unfolding setThread AArch64User.Machine.UserMachine.Threads-set
+    AArch64User.Machine.UserMachine.Threads-get
+kStep_endAll m w evTrace pins v last st hSt hNot =
+    let s0 : UserMachine interface State = record {
+      threads = [ inKernel pins v (kExit (KernelExit.thread last)) ];
+      kernel = smokeKernelState;
+      mem = m;
+      status = none;
+    } in
+    let hOpt : std.Option.map {B = Event interface} (λ (n : interface.Notice). Event.notice 0 n)
+          (last smokeKernelState).notice
+        ≡ none =
+      rw hNot refl in
+    let ks : KernelStep smokeHost.config linux (seenBy linux s0 0) 0 pins v
+        (kExit (KernelExit.thread last)) none
+        (record { threads = []; kernel = smokeKernelState; mem = m; status = some st }) =
+      rw (smoke_seenBy_id _ m, ← hOpt) (KernelStep.endAll hSt) in
+    smokeReach_single (ofMachine (MachineStep.kernel {i = 0} refl ks))
+
+-- Step through `write(1, 0x400098, 3)` inside `linux.enter` from `inKernel` back to `ready smokeU5 zeroViews`.
+pub smoke_kernel_write :
+    SmokeReach
+      (record {
+        machine = record {
+          threads =
+              [ inKernel Pins-empty zeroViews (linux.enter 0 smokeU4Svc KernelEntry.syscall) ];
+          kernel = smokeKernelState;
+          mem = smokeMem1;
+          status = none;
+        };
+        world = [];
+        trace = [];
+      })
+      (record {
+        machine = record {
+          threads = [ ready smokeU5 zeroViews ];
+          kernel = smokeKernelState;
+          mem = smokeMem1;
+          status = none;
+        };
+        world = [ smokeMsg ];
+        trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+      })
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg smokeKernelState smokeU0 smokeU1 smokeU2 smokeU3
+    smokeU4 smokeU4Svc smokeU5 smokeWriteReq smokeWriteReqEvent smokeWriteReplyEvent
+smoke_kernel_write =
+    -- 1. get (syscall)
+    smokeReach_trans (kStep_getModify smokeMem1 [] [] _ _ _ _ refl) (
+      -- 2. get (Signature-perform)
+      smokeReach_trans (kStep_getModify smokeMem1 [] [] _ _ _ _ refl) (
+        -- 3. get (marshalArg)
+        smokeReach_trans (kStep_getModify smokeMem1 [] [] _ _ _ _ refl) (
+          -- 4. pinLoose (0x400098, 3, read) -> smokeMsg
+          smokeReach_trans (kStep_pinLoose_msg [] [] _ _ _) (
+            -- 5. get (drainThenSend)
+            smokeReach_trans (kStep_getModify smokeMem1 [] [] _ _ _ _ refl) (
+              -- 6. getModify (sendAndReceive: expose 0 = id on single-threaded)
+              smokeReach_trans (kStep_getModify smokeMem1 [] [] _ _ _ _ refl) (
+                -- 7. send smokeWriteReq -> WorldStep.request
+                smokeReach_trans (kStep_send_write smokeMem1 _ _ _ _ refl) (
+                  -- 8. receive smokeWriteReq -> WorldStep.reply (result = 3)
+                  smokeReach_trans (kStep_receive_write smokeMem1 _ _ _ _ _ refl) (
+                    -- 9. get (syscallReturn)
+                    smokeReach_trans (kStep_getModify smokeMem1 [ smokeMsg ] _ _ _ _ _ refl) (
+                      -- 10. get (unlessGroupExit)
+                      smokeReach_trans (kStep_getModify smokeMem1 [ smokeMsg ] _ _ _ _ _ refl) (
+                        -- 11. resume -> ready smokeU5 zeroViews
+                        kStep_resume smokeMem1 [ smokeMsg ] _ _ _ smokeU5))))))))))
+
+-- Final memory after second `SVC #0` (`Memory-clearExcl` on `smokeMem1`).
+pub smokeMem2 : Memory ℕ
+smokeMem2 = Memory-clearExcl ⦃d = native.Decide.ℕ_discrete⦄ smokeMem1 (Agent-thread 0)
+
+-- Final closed state after `exit_group(0)`.
+pub smokeEndState : Closed interface State (List (List Byte))
+smokeEndState = record {
+  machine = record {
+    threads = [];
+    kernel = smokeKernelState;
+    mem = smokeMem2;
+    status = some (ExitStatus.exited (0 # 8));
+  };
+  world = [ smokeMsg ];
+  trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+}
+
+-- Step through `exit_group(0)` inside `linux.enter` to clean exit `ExitStatus.exited (0 # 8)`.
+pub smoke_kernel_exit :
+    SmokeReach
+      (record {
+        machine = record {
+          threads =
+              [ inKernel Pins-empty zeroViews (linux.enter 0 smokeU7Svc KernelEntry.syscall) ];
+          kernel = smokeKernelState;
+          mem = smokeMem2;
+          status = none;
+        };
+        world = [ smokeMsg ];
+        trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+      })
+      smokeEndState
+unfolding unfoldAll smokeMsg smokeElfBytes smokeElf smokeLaunch smokeHost smokeBoot smokeChoices
+    smokeSeg smokeParsed smokeProgram smokeImg smokeKernelState smokeU0 smokeU1 smokeU2 smokeU3
+    smokeU4 smokeU4Svc smokeU5 smokeU6 smokeU7 smokeU7Svc smokeEndState
+smoke_kernel_exit =
+    -- 1. get (syscall)
+    smokeReach_trans (kStep_getModify smokeMem2 [ smokeMsg ] _ _ _ _ _ refl) (
+      -- 2. get (exitGroup)
+      smokeReach_trans (kStep_getModify smokeMem2 [ smokeMsg ] _ _ _ _ _ refl) (
+        -- 3. endAll -> ExitStatus.exited (0 # 8)
+        kStep_endAll smokeMem2 [ smokeMsg ] _ _ _ _ (ExitStatus.exited (0 # 8)) refl refl))
+
+-- Complete end-to-end constructive smoke theorem:
+-- loads `smokeElf` via `Start`, executes all 8 A64 instructions (`MOVZ`/`ADR`/`SVC #0` `write` +
+-- `exit_group`) through `Closed.Step`, records `"hi\n"` in `World` and `trace`, and exits `0`.
+pub smoke_end_to_end :
+    (sEnd : Closed interface State (List (List Byte))) × Start smokeHost smokeWorld smokeElf
+      smokeLaunch smokeStartState
+    × Reachable aarch64Isa smokeHost.config linux smokeWorld smokeStartState sEnd
+    × (sEnd.status ≡ some (ExitStatus.exited (0 # 8)))
+    × (sEnd.world ≡ [ smokeMsg ])
+    × (sEnd.trace ≡ [ smokeWriteReqEvent, smokeWriteReplyEvent ])
+unfolding ◌#◌
+smoke_end_to_end =
+    let r1 : SmokeReach
+        (record {
+          machine = record {
+            threads = [ ready smokeU0 zeroViews ];
+            kernel = smokeKernelState;
+            mem = smokeMem0;
+            status = none;
+          };
+          world = [];
+          trace = [];
+        })
+        (record {
+          machine = record {
+            threads = [ ready smokeU1 zeroViews ];
+            kernel = smokeKernelState;
+            mem = smokeMem0;
+            status = none;
+          };
+          world = [];
+          trace = [];
+        }) =
+      smoke_step_plain smokeMem0 [] [] smokeU0 smokeU1 zeroViews zeroViews 0x400078
+        (0xD2800020 # 32) (unfold smokeMem0 Memory-init in refl)
+        (unfold smokeMem0 Memory-init in refl) (unfold smokeU0 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_1 in
+    let r2 =
+      smoke_step_plain smokeMem0 [] [] smokeU1 smokeU2 zeroViews zeroViews 0x40007C
+        (0x100000E1 # 32) (unfold smokeMem0 Memory-init in refl)
+        (unfold smokeMem0 Memory-init in refl) (unfold smokeU1 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_2 in
+    let r3 =
+      smoke_step_plain smokeMem0 [] [] smokeU2 smokeU3 zeroViews zeroViews 0x400080
+        (0xD2800062 # 32) (unfold smokeMem0 Memory-init in refl)
+        (unfold smokeMem0 Memory-init in refl) (unfold smokeU2 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_3 in
+    let r4 =
+      smoke_step_plain smokeMem0 [] [] smokeU3 smokeU4 zeroViews zeroViews 0x400084
+        (0xD2800808 # 32) (unfold smokeMem0 Memory-init in refl)
+        (unfold smokeMem0 Memory-init in refl) (unfold smokeU3 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_4 in
+    let r5 =
+      smoke_step_svc smokeMem0 [] [] smokeU4 zeroViews 0x400088
+        (unfold smokeMem0 Memory-init in refl) (unfold smokeMem0 Memory-init in refl)
+        smoke_prom_empty0 (unfold smokeU4 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_5 in
+    let hSvc1 : svcContext (record {
+      user = smokeU4;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    })
+        ≡ smokeU4Svc =
+      unfold unfoldInt AArch64User.Machine.Entry.svcContext smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+        smokeU4Svc in
+      refl in
+    let r5' : SmokeReach
+        (record {
+          machine = record {
+            threads = [ ready smokeU4 zeroViews ];
+            kernel = smokeKernelState;
+            mem = smokeMem0;
+            status = none;
+          };
+          world = [];
+          trace = [];
+        })
+        (record {
+          machine = record {
+            threads =
+                [ inKernel Pins-empty zeroViews (linux.enter 0 smokeU4Svc KernelEntry.syscall) ];
+            kernel = smokeKernelState;
+            mem = smokeMem1;
+            status = none;
+          };
+          world = [];
+          trace = [];
+        }) =
+      unfold smokeMem1 in rw (hSvc1, smoke_svcViews_zero) at r5 in
+    let r6 =
+      smoke_step_plain smokeMem1 [ smokeMsg ] [ smokeWriteReqEvent, smokeWriteReplyEvent ] smokeU5
+        smokeU6 zeroViews zeroViews 0x40008C (0xD2800000 # 32)
+        (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl)
+        (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl)
+        (unfold smokeU5 smokeU4Svc in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_6 in
+    let r7 =
+      smoke_step_plain smokeMem1 [ smokeMsg ] [ smokeWriteReqEvent, smokeWriteReplyEvent ] smokeU6
+        smokeU7 zeroViews zeroViews 0x400090 (0xD2800BC8 # 32)
+        (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl)
+        (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl) (unfold smokeU6 in refl)
+        omega omega (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl)
+        smoke_isa_7 in
+    let r8 =
+      smoke_step_svc smokeMem1 [ smokeMsg ] [ smokeWriteReqEvent, smokeWriteReplyEvent ] smokeU7
+        zeroViews 0x400094 (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl)
+        (unfold smokeMem1 smokeMem0 Memory-clearExcl Memory-init in refl) smoke_prom_empty1
+        (unfold smokeU7 in refl) omega omega
+        (unfold unfoldAll smokeMsg smokeElfBytes smokeElf smokeSeg in refl) smoke_isa_8 in
+    let hSvc2 : svcContext (record {
+      user = smokeU7;
+      views = zeroViews;
+      sys = smokeSysRegs;
+      hidden = initHiddenRegs;
+    })
+        ≡ smokeU7Svc =
+      unfold unfoldInt AArch64User.Machine.Entry.svcContext smokeU0 smokeU1 smokeU2 smokeU3 smokeU4
+        smokeU4Svc smokeU5 smokeU6 smokeU7 smokeU7Svc in
+      refl in
+    let r8' : SmokeReach
+        (record {
+          machine = record {
+            threads = [ ready smokeU7 zeroViews ];
+            kernel = smokeKernelState;
+            mem = smokeMem1;
+            status = none;
+          };
+          world = [ smokeMsg ];
+          trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+        })
+        (record {
+          machine = record {
+            threads =
+                [ inKernel Pins-empty zeroViews (linux.enter 0 smokeU7Svc KernelEntry.syscall) ];
+            kernel = smokeKernelState;
+            mem = smokeMem2;
+            status = none;
+          };
+          world = [ smokeMsg ];
+          trace = [ smokeWriteReqEvent, smokeWriteReplyEvent ];
+        }) =
+      unfold smokeMem2 in rw (hSvc2, smoke_svcViews_zero) at r8 in
+    let allSteps = smokeReach_trans r1 (
+      smokeReach_trans r2 (
+        smokeReach_trans r3 (
+          smokeReach_trans r4 (
+            smokeReach_trans r5' (
+              smokeReach_trans smoke_kernel_write (
+                smokeReach_trans r6
+                  (smokeReach_trans r7 (smokeReach_trans r8' smoke_kernel_exit)))))))) in
+    let hStartEq : smokeStartState ≡ record {
+      machine = record {
+        threads = [ ready smokeU0 zeroViews ];
+        kernel = smokeKernelState;
+        mem = smokeMem0;
+        status = none;
+      };
+      world = [];
+      trace = [];
+    } =
+      unfold smokeStartState smokeMachine Loaded.ProcessImage-machine smokeKernelState smokeMem0 in
+      rw smoke_regs0_eq refl in
+    let allFromStart : SmokeReach smokeStartState smokeEndState = rw (sym hStartEq) at allSteps in
+    let reach : Reachable aarch64Isa smokeHost.config linux smokeWorld smokeStartState
+        smokeEndState =
+      (smokeStartState, allFromStart.0, unfold closedLts in refl, allFromStart.1) in
+    (smokeEndState, smokeStart, reach, unfold smokeEndState in refl, unfold smokeEndState in refl,
+      unfold smokeEndState in refl)

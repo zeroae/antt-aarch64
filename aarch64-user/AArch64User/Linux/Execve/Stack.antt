@@ -1,0 +1,103 @@
+-- The initial user stack on which Linux 6.18 AArch64 starts a program (AAPCS64 / Linux `execve`).
+-- Uses the `"aarch64"` platform string (7 bytes + NUL = 8 bytes; `randomAddr` lies 24 bytes below
+-- the 16-byte-aligned `stringsAddr`).
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Bits, Byte, discrete as Bits_discrete, eqb as bits_eqb, ofNat, toBytes, toNat, ◌#◌
+from AArch64.Base.List use contains, filterBool
+from AArch64User.Abi.Elf use Image, Image-entry, phentsize
+from AArch64User.Abi.ElfNumbers use
+    AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM,
+    AT_RANDOM, AT_SYSINFO_EHDR
+from AArch64User.Linux.Interface use Auxv
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use get_elem?, length
+from std.Bool use false
+from std.List use List, Memᴰ, [], flat_map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, get_or as optGetOr, map as optMap
+from std.Path use ◌≡◌
+
+-- The readable bytes of an address space.
+abbrev pub ByteView : Type 0
+ByteView = U64 → Option Byte
+
+abbrev pub ByteView-Contains : (read : ByteView) (a : ℕ) (bytes : List Byte) → Type 0
+ByteView-Contains read a bytes =
+    (a + length bytes ≤ 2 ^ 64)
+    × ((i : ℕ) → i < length bytes → read (ofNat 64 (a + i)) ≡ get_elem? bytes i)
+
+-- `key` occurs once, with this value.
+abbrev pub Auxv-Maps : (auxv : Auxv) (key : U64) (value : ℕ) → Type 0
+Auxv-Maps auxv key value = filterBool (λ x. bits_eqb x.0 key) auxv ≡ [ (key, ofNat 64 value) ]
+
+-- What a process is told about its program and interpreter.
+pub record Auxv-Describes (auxv : Auxv) (program : Image) (interpreter : Option Image)
+    : Type 0 where
+  pub phdr : Auxv-Maps auxv AT_PHDR (program.base + program.elf.phdr)
+  pub phent : Auxv-Maps auxv AT_PHENT phentsize
+  pub phnum : Auxv-Maps auxv AT_PHNUM program.elf.phnum
+  pub pagesz : Auxv-Maps auxv AT_PAGESZ pageBytes
+  pub base : Auxv-Maps auxv AT_BASE (optGetOr (optMap (λ i. i.base) interpreter) 0)
+  pub entry : Auxv-Maps auxv AT_ENTRY (Image-entry program)
+
+-- The end mark, and the keys for the file, the stack and the vDSO.
+unfoldable pub loaderAuxKeys : List U64
+loaderAuxKeys = [ AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY, AT_PLATFORM,
+    AT_RANDOM, AT_EXECFN, AT_SYSINFO_EHDR ]
+
+-- Strings one after the other, each ended by a zero.
+unfoldable pub cStrings : (strings : List (List Byte)) → List Byte
+cStrings strings = flat_map (λ s. s ++ [ 0 # 8 ]) strings
+
+-- The addresses of strings packed from `a`, then a null pointer.
+unfoldable pub pointers : (a : ℕ) → List (List Byte) → List U64
+pointers _ [] = [ 0 # 64 ]
+pointers a (s ∷ rest) = ofNat 64 a ∷ pointers (a + length s + 1) rest
+
+unfoldable pub auxWords : (auxv : Auxv) → List U64
+auxWords auxv = flat_map (λ x. [ x.0, x.1 ]) auxv ++ [ AT_NULL, 0 # 64 ]
+
+-- What the stack pointer points at, if `args` and then `env` are packed from `a`.
+unfoldable pub argBlock : (a : ℕ) (args env : List (List Byte)) (auxv : Auxv) → List Byte
+argBlock a args env auxv =
+    let words = (pointers a args ++ pointers (a + length (cStrings args)) env) ++ auxWords auxv in
+    flat_map toBytes (ofNat 64 (length args) ∷ words)
+
+-- "aarch64" (7 bytes; NUL-terminated = 8 bytes, so random (16) + platform (8) = 24 bytes).
+unfoldable pub platformName : List Byte
+platformName = [ 0x61 # 8, 0x61 # 8, 0x72 # 8, 0x63 # 8, 0x68 # 8, 0x36 # 8, 0x34 # 8 ]
+
+-- What the kernel chooses.
+pub record Layout : Type 0 where
+  pub random : Bits 128
+  -- The address of the random bytes, which the platform name follows.
+  pub randomAddr : ℕ
+  -- The address of the arguments, which the environment and the path follow.
+  pub stringsAddr : ℕ
+
+unfoldable pub Layout-randomAndPlatform : (l : Layout) → List Byte
+Layout-randomAndPlatform l = toBytes l.random ++ cStrings [ platformName ]
+
+pub record LaidOut (read : ByteView) (sp : U64) (path : List Byte) (args env : List (List Byte))
+    (auxv : Auxv) (l : Layout) : Type 0 where
+  pub aligned : toNat sp % 16 ≡ 0
+  pub holdsArgBlock : ByteView-Contains read (toNat sp) (argBlock l.stringsAddr args env auxv)
+  pub holdsExtras : ByteView-Contains read l.randomAddr (Layout-randomAndPlatform l)
+  pub holdsStrings : ByteView-Contains read l.stringsAddr (cStrings ((args ++ env) ++ [ path ]))
+  pub argBlockFirst : toNat sp + length (argBlock l.stringsAddr args env auxv) ≤ l.randomAddr
+  pub stringsLast : l.randomAddr + length (Layout-randomAndPlatform l) ≤ l.stringsAddr
+  pub noZeroByte : (s : List Byte)
+      → Memᴰ s ((args ++ env) ++ [ path ])
+      → contains ⦃d = Bits_discrete⦄ s (0 # 8) ≡ false
+  pub noZeroKey : (x : U64 × U64) → Memᴰ x auxv → x.0 ≢ AT_NULL
+  pub platform : Auxv-Maps auxv AT_PLATFORM (l.randomAddr + 16)
+  pub random : Auxv-Maps auxv AT_RANDOM l.randomAddr
+  pub execfn : Auxv-Maps auxv AT_EXECFN (l.stringsAddr + length (cStrings (args ++ env)))
+
+abbrev pub Initial :
+    (read : ByteView) (sp : U64) (path : List Byte) (args env : List (List Byte)) (auxv : Auxv)
+    → Type 0
+Initial read sp path args env auxv = (l : Layout) × LaidOut read sp path args env auxv l
