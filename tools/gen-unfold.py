@@ -123,6 +123,8 @@ def module_name_for(path: Path) -> str:
 def classify_subsystem(mod: str) -> str:
     if mod.startswith("AArch64.Base."):
         return "Base"
+    if mod.startswith("AArch64.Theory."):
+        return "Theory"
     if mod == "AArch64.Arith.Crc":
         return "Int"
     if (
@@ -341,6 +343,7 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
         "Int": {},
         "Mem": {},
         "FpSimd": {},
+        "Theory": {},
         "Other": {},
     }
     for mod, decls in unfoldables.items():
@@ -376,6 +379,12 @@ def generate_expected_files(unfoldables: dict[str, list[str]]) -> dict[Path, str
             "FpSimd",
             "fpsimd",
             "Scoped unfold bundle for AArch64 floating-point and AdvSIMD semantics.",
+            [("AArch64.Proofs.Unfold.Mem", "mem")],
+        ),
+        (
+            "Theory",
+            "theory",
+            "Scoped unfold bundle for AArch64.Theory reference memory models.",
             [("AArch64.Proofs.Unfold.Mem", "mem")],
         ),
     ]:
