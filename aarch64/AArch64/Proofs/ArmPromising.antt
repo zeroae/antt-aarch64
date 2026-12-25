@@ -1,0 +1,2568 @@
+-- Bidirectional simulation between `armMemory p` and `armPromisingMemory` (`MemoryIsArmPromising`).
+-- Zero axioms, constructive Type 0, keeping shared helpers shut for fast checking.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Loc, Loc-Value, Loc-place, PAddr, byteAfter
+from AArch64.Base.Bits use ofBytes, ◌#◌
+from AArch64.Base.Lts use Steps, cons, nil
+from AArch64.Base.Table use
+    Table, const, get, get_const, get_map, get_set_other, get_set_same, map as tableMap, set
+from AArch64.Config.Choice use spuriousExclFail, staleCode, staleOwnCode
+from AArch64.Config.Profile use Profile, Profile-allows, Profile-permissive, Profile-strict
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, Agent-eqb, FwdItem, Internal, MemEvent, Memory, Memory-clearExcl,
+    Memory-init, Msg, Serve, ThreadView, WriteMode, armMemory, bytePrefetchOk, bytesEq, cohMax,
+    evBarrier, evBranch, evCacheOp, evClearExcl, evFetch, evLoad, evRmw, evStore, evStoreExcl,
+    exclusive, fulfill, fulfillAt, immediate, initThreadView, intPrefetch, intPromise, isAcqRel,
+    isAcquire, isCacheSyncDsb, isGlobalDomain, isRelease, locEq, mergeTableMax, msgAt, msgAtAux,
+    noPromisesUntil, optView, processor, readByteAt, readByteAtAux, readBytesFrom, read_from,
+    serveBarrier, serveBranch, serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched,
+    serveFetchStale, serveLoad, serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail,
+    serveStoreExclOk, stepBarrier, stepBranch, stepLoad, stepPrefetch, stepPromise, stepRmwReadOnly,
+    stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk, updateCoh, updateFwdb
+from AArch64.Machine.Request use
+    Barrier, MemOrder, acquire, dcCvau, dmb, dsb, full, isb, ld, plain, release, st, sy
+from AArch64.State.RegFile use View, zeroView
+from AArch64.Theory.ArmPromising use
+    ArmPromising, ArmPromising-clearExcl, ArmPromising-init, ArmPromisingFollows,
+    ArmPromisingToMemory, ArmPromisingTrailsToMemory, Bytes-outside, Bytes-within, Loc-outside,
+    Loc-within, MemEvent-foreign, MemEvent-outside, MemEvent-within, Memory-Mirrors,
+    MemoryToArmPromising, PromInternal, PromServe, PromThreadView, Trace-noForeign, Trace-within,
+    Trails, armPromisingMemory, emit, eventsOf, initPromThreadView, internal, liftMemory,
+    liftThreadView, outside, promIntPromise, promServeBarrier, promServeBranch, promServeClearExcl,
+    promServeLoad, promServeRmwReadOnly, promServeRmwUpdate, promServeStore, promServeStoreExclFail,
+    promServeStoreExclOk, promStepBarrier, promStepBranch, promStepLoad, promStepPromise,
+    promStepRmwReadOnly, promStepRmwUpdate, promStepStore, promStepStoreExclFail,
+    promStepStoreExclOk, stripMemory, stripThreadView
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Basic `Memory-Mirrors` and `Trails` structural lemmas
+-- ---------------------------------------------------------------------------
+
+pub Memory-Mirrors_init : {π : Type 0} (shared : PAddr → Bool) (c₁ c₂ : Contents)
+    → ((a : PAddr) → shared a ≡ true → get c₁ a ≡ get c₂ a)
+    → Memory-Mirrors {π = π} shared (Memory-init c₁) (ArmPromising-init c₂)
+unfolding Memory-init ArmPromising-init initThreadView initPromThreadView stripThreadView
+Memory-Mirrors_init _ c₁ c₂ hInit =
+    (hInit, refl, λ i. rw (get_const initThreadView i, get_const initPromThreadView i) refl)
+
+pub Memory-Mirrors_strip :
+    {π : Type 0} (shared : PAddr → Bool) (m : Memory π) → Memory-Mirrors shared m (stripMemory m)
+unfolding stripMemory
+Memory-Mirrors_strip _ m = (λ _ _. refl, refl, λ i. sym (get_map stripThreadView m.local i))
+
+pub Memory-Mirrors_lift : {π : Type 0} (shared : PAddr → Bool) (s : ArmPromising π)
+    → Memory-Mirrors shared (liftMemory s) s
+unfolding liftMemory stripThreadView liftThreadView
+Memory-Mirrors_lift _ s = (λ _ _. refl, refl, λ i. rw (get_map liftThreadView s.local i) refl)
+
+someInj : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+someInj {a = a} {b = b} h = some-injective a b h
+
+splitBool : {R : Type 0} (b : Bool) → (b ≡ true → R) → (b ≡ false → R) → R
+splitBool true ft _ = ft refl
+splitBool false _ ff = ff refl
+
+splitOpt : {A R : Type 0} (o : Option A) → (o ≡ none → R) → ((a : A) → o ≡ some a → R) → R
+splitOpt none fn _ = fn refl
+splitOpt (some a) _ fs = fs a refl
+
+stripThreadView_set :
+    {π : Type 0} ⦃d : Discrete π⦄ (lm : Table (Agent π) ThreadView)
+    (ls : Table (Agent π) PromThreadView) (i : Agent π) (tv' : ThreadView) (ptv' : PromThreadView)
+    → ((j : Agent π) → stripThreadView (get lm j) ≡ get ls j)
+    → stripThreadView tv' ≡ ptv'
+    → (j : Agent π)
+    → stripThreadView (get (set ⦃d = Agent-discrete⦄ lm i tv') j)
+      ≡ get (set ⦃d = Agent-discrete⦄ ls i ptv') j
+stripThreadView_set lm ls i tv' ptv' hLoc hEq j = elim (Agent-discrete j i) [
+  | yes p ↦ rw p (
+      rw (get_set_same ⦃d = Agent-discrete⦄ lm i tv', get_set_same ⦃d = Agent-discrete⦄ ls i ptv')
+        hEq)
+  | no ne ↦
+      rw (get_set_other ⦃d = Agent-discrete⦄ lm tv' ne,
+          get_set_other ⦃d = Agent-discrete⦄ ls ptv' ne)
+        (hLoc j)
+]
+
+pub Trails-trans :
+    {π : Type 0} ⦃d : Discrete π⦄ {shared : PAddr → Bool} {s₁ s₂ s₃ : ArmPromising π}
+    {es₁ es₂ : List (Agent π × MemEvent)}
+    → Trails shared s₁ es₁ s₂
+    → Trails shared s₂ es₂ s₃
+    → Trails shared s₁ (es₁ ++ es₂) s₃
+Trails-trans Trails.nil q = q
+Trails-trans (internal h p) q = internal h (Trails-trans p q)
+Trails-trans (outside ho h p) q = outside ho h (Trails-trans p q)
+Trails-trans (emit hw h p) q = emit hw h (Trails-trans p q)
+
+-- ---------------------------------------------------------------------------
+-- Initial-contents agreement lemmas for `readByteAt`, `readBytesFrom`, `read_from`
+-- ---------------------------------------------------------------------------
+
+readByteAtAux_time_indep :
+    {π : Type 0} (init₁ init₂ : Contents) (k : ℕ) (log : List (Msg π)) (t : View) (a : PAddr)
+    → (readByteAtAux init₁ k log t a).1 ≡ (readByteAtAux init₂ k log t a).1
+unfolding readByteAtAux
+readByteAtAux_time_indep _ _ _ [] _ _ = refl
+readByteAtAux_time_indep _ _ zero (_ ∷ _) _ _ = refl
+readByteAtAux_time_indep init₁ init₂ (suc k) (m ∷ ms) t a =
+    go (nat_leb (suc k) t) (byteAfter m.bytes a) (readByteAtAux_time_indep init₁ init₂ k ms t a)
+  where
+    go : (c : Bool) (ob : Option _)
+        → (readByteAtAux init₁ k ms t a).1 ≡ (readByteAtAux init₂ k ms t a).1
+        → (cond c
+            (elim ob [ some b ↦ (b, suc k) | none ↦ readByteAtAux init₁ k ms t a ])
+            (readByteAtAux init₁ k ms t a)).1
+          ≡ (cond c
+              (elim ob [ some b ↦ (b, suc k) | none ↦ readByteAtAux init₂ k ms t a ])
+              (readByteAtAux init₂ k ms t a)).1
+    go true (some _) _ = refl
+    go true none ih = ih
+    go false _ ih = ih
+
+readByteAt_time_indep :
+    {π : Type 0} (init₁ init₂ : Contents) (log : List (Msg π)) (t : View) (a : PAddr)
+    → (readByteAt init₁ log t a).1 ≡ (readByteAt init₂ log t a).1
+unfolding readByteAt
+readByteAt_time_indep init₁ init₂ log t a =
+    readByteAtAux_time_indep init₁ init₂ (length log) log t a
+
+readByteAtAux_eq_of_get :
+    {π : Type 0} (init₁ init₂ : Contents) (k : ℕ) (log : List (Msg π)) (t : View) (a : PAddr)
+    → get init₁ a ≡ get init₂ a
+    → readByteAtAux init₁ k log t a ≡ readByteAtAux init₂ k log t a
+unfolding readByteAtAux
+readByteAtAux_eq_of_get _ _ _ [] _ _ hg = ap (λ b. (b, zeroView)) hg
+readByteAtAux_eq_of_get _ _ zero (_ ∷ _) _ _ hg = ap (λ b. (b, zeroView)) hg
+readByteAtAux_eq_of_get init₁ init₂ (suc k) (m ∷ ms) t a hg =
+    go (nat_leb (suc k) t) (byteAfter m.bytes a) (readByteAtAux_eq_of_get init₁ init₂ k ms t a hg)
+  where
+    go : (c : Bool) (ob : Option _)
+        → readByteAtAux init₁ k ms t a ≡ readByteAtAux init₂ k ms t a
+        → cond c
+            (elim ob [ some b ↦ (b, suc k) | none ↦ readByteAtAux init₁ k ms t a ])
+            (readByteAtAux init₁ k ms t a)
+          ≡ cond c
+              (elim ob [ some b ↦ (b, suc k) | none ↦ readByteAtAux init₂ k ms t a ])
+              (readByteAtAux init₂ k ms t a)
+    go true (some _) _ = refl
+    go true none ih = ih
+    go false _ ih = ih
+
+readByteAt_eq_of_get :
+    {π : Type 0} (init₁ init₂ : Contents) (log : List (Msg π)) (t : View) (a : PAddr)
+    → get init₁ a ≡ get init₂ a
+    → readByteAt init₁ log t a ≡ readByteAt init₂ log t a
+unfolding readByteAt
+readByteAt_eq_of_get init₁ init₂ log t a hg =
+    readByteAtAux_eq_of_get init₁ init₂ (length log) log t a hg
+
+readBytesFrom_view_coh_indep :
+    {π : Type 0} (init₁ init₂ : Contents) (log : List (Msg π)) (fwdb : Table PAddr (Option FwdItem))
+    (coh : Table PAddr View) (ord : MemOrder) (loc : Loc) (tread : View)
+    → ((readBytesFrom init₁ log fwdb coh ord loc tread).1
+        ≡ (readBytesFrom init₂ log fwdb coh ord loc tread).1)
+      × ((readBytesFrom init₁ log fwdb coh ord loc tread).2
+          ≡ (readBytesFrom init₂ log fwdb coh ord loc tread).2)
+unfolding readBytesFrom
+readBytesFrom_view_coh_indep _ _ _ _ _ _ [] _ = (refl, refl)
+readBytesFrom_view_coh_indep init₁ init₂ log fwdb coh ord (a ∷ rest) tread =
+    let ht = readByteAt_time_indep init₁ init₂ log tread a in
+    let tw = (readByteAt init₁ log tread a).1 in
+    let vb : View = elim (get fwdb a) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw) (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ] in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) tw) in
+    let ih = readBytesFrom_view_coh_indep init₁ init₂ log fwdb coh1 ord rest tread in
+    (rw (sym ht) (ap (λ v. max vb v) ih.0), rw (sym ht) ih.1)
+
+readBytesFrom_eq_of_within :
+    {π : Type 0} (shared : PAddr → Bool) (init₁ init₂ : Contents) (log : List (Msg π))
+    (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder) (loc : Loc)
+    (tread : View)
+    → ((a : PAddr) → shared a ≡ true → get init₁ a ≡ get init₂ a)
+    → Loc-within shared loc ≡ true
+    → readBytesFrom init₁ log fwdb coh ord loc tread
+      ≡ readBytesFrom init₂ log fwdb coh ord loc tread
+unfolding readBytesFrom Loc-within all
+readBytesFrom_eq_of_within _ _ _ _ _ _ _ [] _ _ _ = refl
+readBytesFrom_eq_of_within shared init₁ init₂ log fwdb coh ord (a ∷ rest) tread hInit hLoc =
+    let hPair = (and-eq-true_iff (shared a) (all rest shared)).0 hLoc in
+    let hb = readByteAt_eq_of_get init₁ init₂ log tread a (hInit a hPair.0) in
+    let tw = (readByteAt init₁ log tread a).1 in
+    let vb : View = elim (get fwdb a) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw) (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ] in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) tw) in
+    let ih =
+      readBytesFrom_eq_of_within shared init₁ init₂ log fwdb coh1 ord rest tread hInit hPair.1 in
+    rw (sym hb) (ap (λ r. ((readByteAt init₁ log tread a).0 ∷ r.0, max vb r.1, r.2)) ih)
+
+read_from_view_coh_indep :
+    {π : Type 0} (init₁ init₂ : Contents) (log : List (Msg π)) (fwdb : Table PAddr (Option FwdItem))
+    (coh : Table PAddr View) (ord : MemOrder) (loc : Loc) (tread : View)
+    → ((read_from init₁ log fwdb coh ord loc tread).1
+        ≡ (read_from init₂ log fwdb coh ord loc tread).1)
+      × ((read_from init₁ log fwdb coh ord loc tread).2
+          ≡ (read_from init₂ log fwdb coh ord loc tread).2)
+unfolding read_from
+read_from_view_coh_indep init₁ init₂ log fwdb coh ord loc tread =
+    readBytesFrom_view_coh_indep init₁ init₂ log fwdb coh ord loc tread
+
+read_from_eq_of_within :
+    {π : Type 0} (shared : PAddr → Bool) (init₁ init₂ : Contents) (log : List (Msg π))
+    (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder) (loc : Loc)
+    (tread : View)
+    → ((a : PAddr) → shared a ≡ true → get init₁ a ≡ get init₂ a)
+    → Loc-within shared loc ≡ true
+    → read_from init₁ log fwdb coh ord loc tread ≡ read_from init₂ log fwdb coh ord loc tread
+unfolding read_from
+read_from_eq_of_within shared init₁ init₂ log fwdb coh ord loc tread hInit hLoc =
+    ap (λ r. (ofBytes (8 * length loc) r.0, r.1, r.2))
+      (readBytesFrom_eq_of_within shared init₁ init₂ log fwdb coh ord loc tread hInit hLoc)
+
+-- ---------------------------------------------------------------------------
+-- Forward single-step simulation: `armMemory p` → `armPromisingMemory`
+-- ---------------------------------------------------------------------------
+
+stepLoad_to_prom_within :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (excl : Bool) (av cv tread pv : View)
+    (val : Loc-Value loc)
+    → Memory-Mirrors shared m s
+    → Loc-within shared loc ≡ true
+    → stepLoad m i loc ord excl av cv tread ≡ some (val, pv, m')
+    → (s' : ArmPromising π) × (promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepLoad promStepLoad stripThreadView
+stepLoad_to_prom_within shared m m' s i loc ord excl av cv tread pv val (hInit, hLog, hLoc) hW h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hOk.
+        let hEq : _ ≡ some (val, pv, m') = rw hOk at h in
+        let hTup = someInj hEq in
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hRd : rd ≡ rdS =
+          read_from_eq_of_within shared m.initial s.initial m.log tv.fwdb tv.coh ord loc tread hInit
+            hW in
+        let ptv' : PromThreadView = record (stripThreadView tv) {
+          coh = rd.2;
+          vrd = max tv.vrd (max vpre rd.1);
+          vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+          vcap = vcap';
+          xclb =
+              cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+        } in
+        let s' : ArmPromising _ = record s { local = set ⦃d = Agent-discrete⦄ s.local i ptv' } in
+        let hStep : promStepLoad s i loc ord excl av cv tread ≡ some (rd.0, max vpre rd.1, s') =
+          rw (sym hLog, sym (hLoc i), hOk, sym hRd) refl in
+        let hStep' : promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s') =
+          hStep ∙ ap (λ t. some (t.0, t.1, s')) hTup in
+        let hMirRes : Memory-Mirrors shared
+            (record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                coh = rd.2;
+                vrd = max tv.vrd (max vpre rd.1);
+                vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+                vcap = vcap';
+                xclb =
+                    cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 }))
+                      tv.xclb;
+              });
+            })
+            s' =
+          (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+        (s', hStep', subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup) hMirRes))
+      λ hOk. absurd (cc (rw hOk at h))
+
+stepLoad_to_prom_any :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (excl : Bool) (av cv tread pv : View)
+    (val : Loc-Value loc)
+    → Memory-Mirrors shared m s
+    → stepLoad m i loc ord excl av cv tread ≡ some (val, pv, m')
+    → (val' : Loc-Value loc) × (s' : ArmPromising π) × (promStepLoad s i loc ord excl av cv tread
+        ≡ some (val', pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepLoad promStepLoad stripThreadView
+stepLoad_to_prom_any shared m m' s i loc ord excl av cv tread pv val (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hOk.
+        let hEq : _ ≡ some (val, pv, m') = rw hOk at h in
+        let hTup = someInj hEq in
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hIndep =
+          read_from_view_coh_indep m.initial s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let ptv' : PromThreadView = record (stripThreadView tv) {
+          coh = rd.2;
+          vrd = max tv.vrd (max vpre rd.1);
+          vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+          vcap = vcap';
+          xclb =
+              cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+        } in
+        let s' : ArmPromising _ = record s { local = set ⦃d = Agent-discrete⦄ s.local i ptv' } in
+        let hStep : promStepLoad s i loc ord excl av cv tread ≡ some (rdS.0, max vpre rd.1, s') =
+          rw (sym hLog, sym (hLoc i), hOk, sym hIndep.0, sym hIndep.1) refl in
+        let hStep' : promStepLoad s i loc ord excl av cv tread ≡ some (rdS.0, pv, s') =
+          hStep ∙ ap (λ t. some (rdS.0, t.1, s')) hTup in
+        let hMirRes : Memory-Mirrors shared
+            (record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                coh = rd.2;
+                vrd = max tv.vrd (max vpre rd.1);
+                vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+                vcap = vcap';
+                xclb =
+                    cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 }))
+                      tv.xclb;
+              });
+            })
+            s' =
+          (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+        (rdS.0, s', hStep', subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup) hMirRes))
+      λ hOk. absurd (cc (rw hOk at h))
+
+stepStore_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (bs : Bytes) (ord : MemOrder) (av dv cv : View) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → stepStore m i bs ord av dv cv mode ≡ some m'
+    → (s' : ArmPromising π) × (promStepStore s i bs ord av dv cv mode ≡ some s')
+      × Memory-Mirrors shared m' s'
+unfolding stepStore promStepStore stripThreadView
+stepStore_to_prom shared m m' s i bs ord av dv cv mode (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        let h1 = rw hProm at h in
+        elim mode
+            as (λ md.
+              stepStore m i bs ord av dv cv md ≡ some m'
+              → (s' : ArmPromising _) × (promStepStore s i bs ord av dv cv md ≡ some s')
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hM.
+                      let twrite = suc (length m.log) in
+                      splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+                        (λ hOk.
+                          let hEq = rw (hProm, hOk) at hM in
+                          let hM' = someInj hEq in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            coh = updateCoh tv.coh loc twrite;
+                            vwr = max tv.vwr twrite;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            log = msg ∷ s.log;
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepStore s i bs ord av dv cv immediate ≡ some s' =
+                            rw (sym hLog, sym (hLoc i), hProm, hOk) refl in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                log = msg ∷ m.log;
+                                local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                  coh = updateCoh tv.coh loc twrite;
+                                  vwr = max tv.vwr twrite;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                });
+                              })
+                              s' =
+                            (hInit, ap (λ l. msg ∷ l) hLog,
+                              stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+                        λ hOk. absurd (cc (rw (hProm, hOk) at hM))
+                  | fulfillAt twrite ↦ λ hM.
+                      splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+                        (λ hOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hProm, hOk, hFul) at hM)))
+                            λ prom' hFul.
+                              let hEq = rw (hProm, hOk, hFul) at hM in
+                              let hM' = someInj hEq in
+                              let ptv' : PromThreadView = record (stripThreadView tv) {
+                                coh = updateCoh tv.coh loc twrite;
+                                vwr = max tv.vwr twrite;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                prom = prom';
+                              } in
+                              let s' : ArmPromising _ = record s {
+                                local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                              } in
+                              let hStep : promStepStore s i bs ord av dv cv (fulfillAt twrite)
+                                  ≡ some s' =
+                                rw (sym hLog, sym (hLoc i), hProm, hOk, hFul) refl in
+                              let hMirRes : Memory-Mirrors shared
+                                  (record m {
+                                    local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                      coh = updateCoh tv.coh loc twrite;
+                                      vwr = max tv.vwr twrite;
+                                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                      vcap = vcap';
+                                      fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                      prom = prom';
+                                    });
+                                  })
+                                  s' =
+                                (hInit, hLog,
+                                  stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                              (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+                        λ hOk. absurd (cc (rw (hProm, hOk) at hM))
+                ]
+          h)
+      λ hProm. absurd (cc (rw hProm at h))
+
+stepPromise_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s : ArmPromising π)
+    (i : Agent π) (bs : Bytes)
+    → Memory-Mirrors shared m s
+    → Memory-Mirrors shared (stepPromise m i bs) (promStepPromise s i bs)
+unfolding stepPromise promStepPromise stripThreadView
+stepPromise_to_prom _ m s i bs (hInit, hLog, hLoc) =
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    let tv = get m.local i in
+    let ptv' : PromThreadView = record (get s.local i) {
+      prom = suc (length s.log) ∷ (get s.local i).prom;
+    } in
+    (hInit, ap (λ l. msg ∷ l) hLog,
+      stripThreadView_set m.local s.local i (record tv { prom = suc (length m.log) ∷ tv.prom }) ptv'
+        hLoc (rw (sym hLog, sym (hLoc i)) refl))
+
+clearExcl_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s : ArmPromising π)
+    (i : Agent π)
+    → Memory-Mirrors shared m s
+    → Memory-Mirrors shared (Memory-clearExcl m i) (ArmPromising-clearExcl s i)
+unfolding Memory-clearExcl ArmPromising-clearExcl stripThreadView
+clearExcl_to_prom _ m s i (hInit, hLog, hLoc) = (hInit, hLog,
+    stripThreadView_set m.local s.local i (record (get m.local i) { xclb = none })
+      (record (get s.local i) { xclb = none }) hLoc (rw (sym (hLoc i)) refl))
+
+stepStoreExclOk_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) (m m' : Memory π)
+    (s : ArmPromising π) (i : Agent π) (bs : Bytes) (ord : MemOrder) (av dv cv pv : View)
+    (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → stepStoreExclOk p m i bs ord av dv cv mode ≡ some (pv, m')
+    → (s' : ArmPromising π) × (promStepStoreExclOk s i bs ord av dv cv mode ≡ some (pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepStoreExclOk promStepStoreExclOk stripThreadView
+stepStoreExclOk_to_prom shared p m m' s i bs ord av dv cv pv mode (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    splitBool (Profile-allows p spuriousExclFail false && noPromisesUntil vcap' tv.prom)
+      (λ hGuard.
+        let hProm =
+          ((and-eq-true_iff (Profile-allows p spuriousExclFail false)
+              (noPromisesUntil vcap' tv.prom)).0
+            hGuard).1 in
+        splitOpt tv.xclb (λ hXcl. absurd (cc (rw (hGuard, hXcl) at h)))
+          λ xcl hXcl.
+            splitBool (locEq xcl.loc loc)
+              (λ hLocEq.
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                elim mode
+                    as (λ md.
+                      stepStoreExclOk p m i bs ord av dv cv md ≡ some (pv, m')
+                      → (s' : ArmPromising _) × (promStepStoreExclOk s i bs ord av dv cv md
+                          ≡ some (pv, s'))
+                        × Memory-Mirrors shared m' s') [
+                          | immediate ↦ λ hM.
+                              let twrite = suc (length m.log) in
+                              splitBool
+                                (exclusive i loc xcl.time twrite m.log
+                                  && nat_ltb vpre twrite
+                                  && nat_ltb (cohMax tv.coh loc) twrite)
+                                (λ hOk.
+                                  let hEq = rw (hGuard, hXcl, hLocEq, hOk) at hM in
+                                  let hTup = someInj hEq in
+                                  let msg : Msg _ = record { tid = i; bytes = bs } in
+                                  let ptv' : PromThreadView = record (stripThreadView tv) {
+                                    coh = updateCoh tv.coh loc twrite;
+                                    vwr = max tv.vwr twrite;
+                                    vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                    vcap = vcap';
+                                    fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                    xclb = none;
+                                  } in
+                                  let s' : ArmPromising _ = record s {
+                                    log = msg ∷ s.log;
+                                    local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                                  } in
+                                  let hStep : promStepStoreExclOk s i bs ord av dv cv immediate
+                                      ≡ some (vpostStatus, s') =
+                                    rw (sym hLog, sym (hLoc i), hProm, hXcl, hLocEq, hOk) refl in
+                                  let hStep' : promStepStoreExclOk s i bs ord av dv cv immediate
+                                      ≡ some (pv, s') =
+                                    hStep ∙ ap (λ t. some (t.0, s')) hTup in
+                                  let hMirRes : Memory-Mirrors shared
+                                      (record m {
+                                        log = msg ∷ m.log;
+                                        local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                          coh = updateCoh tv.coh loc twrite;
+                                          vwr = max tv.vwr twrite;
+                                          vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                          vcap = vcap';
+                                          fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                          xclb = none;
+                                        });
+                                      })
+                                      s' =
+                                    (hInit, ap (λ l. msg ∷ l) hLog,
+                                      stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                                  (s', hStep',
+                                    subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.1) hTup)
+                                      hMirRes))
+                                λ hOk. absurd (cc (rw (hGuard, hXcl, hLocEq, hOk) at hM))
+                          | fulfillAt twrite ↦ λ hM.
+                              splitBool
+                                (exclusive i loc xcl.time twrite m.log
+                                  && nat_ltb vpre twrite
+                                  && nat_ltb (cohMax tv.coh loc) twrite)
+                                (λ hOk.
+                                  splitOpt (fulfill i bs twrite tv.prom m.log)
+                                    (λ hFul.
+                                      absurd (cc (rw (hGuard, hXcl, hLocEq, hOk, hFul) at hM)))
+                                    λ prom' hFul.
+                                      let hEq = rw (hGuard, hXcl, hLocEq, hOk, hFul) at hM in
+                                      let hTup = someInj hEq in
+                                      let ptv' : PromThreadView = record (stripThreadView tv) {
+                                        coh = updateCoh tv.coh loc twrite;
+                                        vwr = max tv.vwr twrite;
+                                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                        vcap = vcap';
+                                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                        xclb = none;
+                                        prom = prom';
+                                      } in
+                                      let s' : ArmPromising _ = record s {
+                                        local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                                      } in
+                                      let hStep : promStepStoreExclOk s i bs ord av dv cv
+                                            (fulfillAt twrite)
+                                          ≡ some (vpostStatus, s') =
+                                        rw (sym hLog, sym (hLoc i), hProm, hXcl, hLocEq, hOk, hFul)
+                                          refl in
+                                      let hStep' : promStepStoreExclOk s i bs ord av dv cv
+                                            (fulfillAt twrite)
+                                          ≡ some (pv, s') =
+                                        hStep ∙ ap (λ t. some (t.0, s')) hTup in
+                                      let hMirRes : Memory-Mirrors shared
+                                          (record m {
+                                            local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                              coh = updateCoh tv.coh loc twrite;
+                                              vwr = max tv.vwr twrite;
+                                              vrel =
+                                                  cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                              vcap = vcap';
+                                              fwdb =
+                                                  updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                              xclb = none;
+                                              prom = prom';
+                                            });
+                                          })
+                                          s' =
+                                        (hInit, hLog,
+                                          stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                                      (s', hStep',
+                                        subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.1) hTup)
+                                          hMirRes))
+                                λ hOk. absurd (cc (rw (hGuard, hXcl, hLocEq, hOk) at hM))
+                        ]
+                  h)
+              λ hLocEq. absurd (cc (rw (hGuard, hXcl, hLocEq) at h)))
+      λ hGuard. absurd (cc (rw hGuard at h))
+
+stepStoreExclFail_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) (m m' : Memory π)
+    (s : ArmPromising π) (i : Agent π) (bs : Bytes) (av cv pv : View)
+    → Memory-Mirrors shared m s
+    → stepStoreExclFail p m i bs av cv ≡ some (pv, m')
+    → (s' : ArmPromising π) × (promStepStoreExclFail s i av cv ≡ some (pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepStoreExclFail promStepStoreExclFail stripThreadView
+stepStoreExclFail_to_prom shared p m m' s i bs av cv pv (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let xclValid : Bool = elim tv.xclb [
+      | none ↦ false
+      | some xcl ↦ locEq xcl.loc loc && exclusive i loc xcl.time (suc (length m.log)) m.log
+    ] in
+    let canFail = cond xclValid (Profile-allows p spuriousExclFail true) true in
+    splitBool (noPromisesUntil vcap' tv.prom && canFail)
+      (λ hGuard.
+        let hProm = ((and-eq-true_iff (noPromisesUntil vcap' tv.prom) canFail).0 hGuard).0 in
+        let hEq = rw hGuard at h in
+        let hTup = someInj hEq in
+        let ptv' : PromThreadView = record (stripThreadView tv) { vcap = vcap'; xclb = none } in
+        let s' : ArmPromising _ = record s { local = set ⦃d = Agent-discrete⦄ s.local i ptv' } in
+        let hStep : promStepStoreExclFail s i av cv ≡ some (vpostStatus, s') =
+          rw (sym (hLoc i), hProm) refl in
+        let hStep' : promStepStoreExclFail s i av cv ≡ some (pv, s') =
+          hStep ∙ ap (λ t. some (t.0, s')) hTup in
+        let hMirRes : Memory-Mirrors shared
+            (record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i (record tv { vcap = vcap'; xclb = none });
+            })
+            s' =
+          (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+        (s', hStep', subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.1) hTup) hMirRes))
+      λ hGuard. absurd (cc (rw hGuard at h))
+
+stepRmwUpdate_to_prom_within :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (readDataDep : Bool) (av dv cv tread pv : View)
+    (oldVal newVal : Loc-Value loc) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → Loc-within shared loc ≡ true
+    → stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+    → (s' : ArmPromising π) × (promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode
+        ≡ some (oldVal, pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepRmwUpdate promStepRmwUpdate stripThreadView
+stepRmwUpdate_to_prom_within shared m m' s i loc ord readDataDep av dv cv tread pv oldVal newVal
+      mode (hInit, hLog, hLoc) hW h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hROk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hRd : rd ≡ rdS =
+          read_from_eq_of_within shared m.initial s.initial m.log tv.fwdb tv.coh ord loc tread hInit
+            hW in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode
+            as (λ md.
+              stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread md ≡ some (oldVal, pv, m')
+              → (s' : ArmPromising _) × (promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                    tread md
+                  ≡ some (oldVal, pv, s'))
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hM.
+                      let twrite = suc (length m.log) in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          let hEq = rw (hROk, hWOk) at hM in
+                          let hTup = someInj hEq in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            coh = updateCoh rd.2 loc twrite;
+                            vrd = vrdMid;
+                            vwr = max tv.vwr twrite;
+                            vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            log = msg ∷ s.log;
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                tread immediate
+                              ≡ some (rd.0, vpostRead, s') =
+                            rw (sym hLog, sym (hLoc i), hROk, sym hRd, hWOk) refl in
+                          let hStep' : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                tread immediate
+                              ≡ some (oldVal, pv, s') =
+                            hStep ∙ ap (λ t. some (t.0, t.1, s')) hTup in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                log = msg ∷ m.log;
+                                local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                  coh = updateCoh rd.2 loc twrite;
+                                  vrd = vrdMid;
+                                  vwr = max tv.vwr twrite;
+                                  vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                });
+                              })
+                              s' =
+                            (hInit, ap (λ l. msg ∷ l) hLog,
+                              stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (s', hStep',
+                            subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup) hMirRes))
+                        λ hWOk. absurd (cc (rw (hROk, hWOk) at hM))
+                  | fulfillAt twrite ↦ λ hM.
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hROk, hWOk, hFul) at hM)))
+                            λ prom' hFul.
+                              let hEq = rw (hROk, hWOk, hFul) at hM in
+                              let hTup = someInj hEq in
+                              let ptv' : PromThreadView = record (stripThreadView tv) {
+                                coh = updateCoh rd.2 loc twrite;
+                                vrd = vrdMid;
+                                vwr = max tv.vwr twrite;
+                                vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                prom = prom';
+                              } in
+                              let s' : ArmPromising _ = record s {
+                                local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                              } in
+                              let hStep : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rd.0, vpostRead, s') =
+                                rw (sym hLog, sym (hLoc i), hROk, sym hRd, hWOk, hFul) refl in
+                              let hStep' : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (oldVal, pv, s') =
+                                hStep ∙ ap (λ t. some (t.0, t.1, s')) hTup in
+                              let hMirRes : Memory-Mirrors shared
+                                  (record m {
+                                    local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                      coh = updateCoh rd.2 loc twrite;
+                                      vrd = vrdMid;
+                                      vwr = max tv.vwr twrite;
+                                      vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                      vcap = vcap';
+                                      fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                      prom = prom';
+                                    });
+                                  })
+                                  s' =
+                                (hInit, hLog,
+                                  stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                              (s', hStep',
+                                subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup)
+                                  hMirRes))
+                        λ hWOk. absurd (cc (rw (hROk, hWOk) at hM))
+                ]
+          h)
+      λ hROk. absurd (cc (rw hROk at h))
+
+stepRmwUpdate_to_prom_any :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (readDataDep : Bool) (av dv cv tread pv : View)
+    (oldVal newVal : Loc-Value loc) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+    → (oldVal' : Loc-Value loc) × (s' : ArmPromising π) × (promStepRmwUpdate s i loc ord readDataDep
+          av dv cv newVal tread mode
+        ≡ some (oldVal', pv, s'))
+      × Memory-Mirrors shared m' s'
+unfolding stepRmwUpdate promStepRmwUpdate stripThreadView
+stepRmwUpdate_to_prom_any shared m m' s i loc ord readDataDep av dv cv tread pv oldVal newVal mode
+      (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hROk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hIndep =
+          read_from_view_coh_indep m.initial s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode
+            as (λ md.
+              stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread md ≡ some (oldVal, pv, m')
+              → (oldVal' : Loc-Value loc) × (s' : ArmPromising _) × (promStepRmwUpdate s i loc ord
+                    readDataDep av dv cv newVal tread md
+                  ≡ some (oldVal', pv, s'))
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hM.
+                      let twrite = suc (length m.log) in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          let hEq = rw (hROk, hWOk) at hM in
+                          let hTup = someInj hEq in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            coh = updateCoh rd.2 loc twrite;
+                            vrd = vrdMid;
+                            vwr = max tv.vwr twrite;
+                            vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            log = msg ∷ s.log;
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                tread immediate
+                              ≡ some (rdS.0, vpostRead, s') =
+                            rw (sym hLog, sym (hLoc i), hROk, sym hIndep.0, sym hIndep.1, hWOk)
+                              refl in
+                          let hStep' : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                tread immediate
+                              ≡ some (rdS.0, pv, s') =
+                            hStep ∙ ap (λ t. some (rdS.0, t.1, s')) hTup in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                log = msg ∷ m.log;
+                                local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                  coh = updateCoh rd.2 loc twrite;
+                                  vrd = vrdMid;
+                                  vwr = max tv.vwr twrite;
+                                  vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                });
+                              })
+                              s' =
+                            (hInit, ap (λ l. msg ∷ l) hLog,
+                              stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (rdS.0, s', hStep',
+                            subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup) hMirRes))
+                        λ hWOk. absurd (cc (rw (hROk, hWOk) at hM))
+                  | fulfillAt twrite ↦ λ hM.
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hROk, hWOk, hFul) at hM)))
+                            λ prom' hFul.
+                              let hEq = rw (hROk, hWOk, hFul) at hM in
+                              let hTup = someInj hEq in
+                              let ptv' : PromThreadView = record (stripThreadView tv) {
+                                coh = updateCoh rd.2 loc twrite;
+                                vrd = vrdMid;
+                                vwr = max tv.vwr twrite;
+                                vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                prom = prom';
+                              } in
+                              let s' : ArmPromising _ = record s {
+                                local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                              } in
+                              let hStep : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rdS.0, vpostRead, s') =
+                                rw (sym hLog, sym (hLoc i), hROk, sym hIndep.0, sym hIndep.1, hWOk,
+                                    hFul)
+                                  refl in
+                              let hStep' : promStepRmwUpdate s i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rdS.0, pv, s') =
+                                hStep ∙ ap (λ t. some (rdS.0, t.1, s')) hTup in
+                              let hMirRes : Memory-Mirrors shared
+                                  (record m {
+                                    local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                      coh = updateCoh rd.2 loc twrite;
+                                      vrd = vrdMid;
+                                      vwr = max tv.vwr twrite;
+                                      vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                      vcap = vcap';
+                                      fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                      prom = prom';
+                                    });
+                                  })
+                                  s' =
+                                (hInit, hLog,
+                                  stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                              (rdS.0, s', hStep',
+                                subst (λ x. Memory-Mirrors shared x s') (ap (λ t. t.2) hTup)
+                                  hMirRes))
+                        λ hWOk. absurd (cc (rw (hROk, hWOk) at hM))
+                ]
+          h)
+      λ hROk. absurd (cc (rw hROk at h))
+
+stepBarrier_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (b : Barrier)
+    → Memory-Mirrors shared m s
+    → stepBarrier m i b ≡ some m'
+    → (s' : ArmPromising π) × (promStepBarrier s i b ≡ some s') × Memory-Mirrors shared m' s'
+unfolding stepBarrier promStepBarrier stripThreadView
+stepBarrier_to_prom shared m m' s i (dmb dom kind) (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hGlob.
+        elim kind
+            as (λ k.
+              stepBarrier m i (dmb dom k) ≡ some m'
+              → (s' : ArmPromising _) × (promStepBarrier s i (dmb dom k) ≡ some s')
+                × Memory-Mirrors shared m' s') [
+                  | ld ↦ λ hB.
+                      splitBool (noPromisesUntil tv.vrd tv.prom)
+                        (λ hProm.
+                          let hM' = someInj (rw (hGlob, hProm) at hB) in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            vdmb = max tv.vdmb tv.vrd;
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepBarrier s i (dmb dom ld) ≡ some s' =
+                            rw (sym (hLoc i), hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                local =
+                                    set ⦃d = Agent-discrete⦄ m.local i
+                                      (record tv { vdmb = max tv.vdmb tv.vrd });
+                              })
+                              s' =
+                            (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+                        λ hProm. absurd (cc (rw (hGlob, hProm) at hB))
+                  | st ↦ λ hB.
+                      splitBool (noPromisesUntil tv.vwr tv.prom)
+                        (λ hProm.
+                          let hM' = someInj (rw (hGlob, hProm) at hB) in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            vdmbst = max tv.vdmbst tv.vwr;
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepBarrier s i (dmb dom st) ≡ some s' =
+                            rw (sym (hLoc i), hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                local =
+                                    set ⦃d = Agent-discrete⦄ m.local i
+                                      (record tv { vdmbst = max tv.vdmbst tv.vwr });
+                              })
+                              s' =
+                            (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+                        λ hProm. absurd (cc (rw (hGlob, hProm) at hB))
+                  | full ↦ λ hB.
+                      splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+                        (λ hProm.
+                          let hM' = someInj (rw (hGlob, hProm) at hB) in
+                          let ptv' : PromThreadView = record (stripThreadView tv) {
+                            vdmb = max tv.vdmb (max tv.vrd tv.vwr);
+                          } in
+                          let s' : ArmPromising _ = record s {
+                            local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+                          } in
+                          let hStep : promStepBarrier s i (dmb dom full) ≡ some s' =
+                            rw (sym (hLoc i), hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared
+                              (record m {
+                                local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                                  vdmb = max tv.vdmb (max tv.vrd tv.vwr);
+                                  vdmbRd = max tv.vdmbRd tv.vrd;
+                                });
+                              })
+                              s' =
+                            (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+                          (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+                        λ hProm. absurd (cc (rw (hGlob, hProm) at hB))
+                ]
+          h)
+      λ hGlob.
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hProm.
+            let hM' = someInj (rw (hGlob, hProm) at h) in
+            let hStep : promStepBarrier s i (dmb dom kind) ≡ some s =
+              rw (sym (hLoc i), hGlob, hProm) refl in
+            (s, hStep, subst (λ x. Memory-Mirrors shared x s) hM' (hInit, hLog, hLoc)))
+          λ hProm. absurd (cc (rw (hGlob, hProm) at h))
+stepBarrier_to_prom shared m m' s i (dsb dom kind) (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let syncCache = isCacheSyncDsb kind in
+    let dcPendI = get m.dcPending i in
+    let icPendI = get m.icPending i in
+    let dcPending' =
+      cond syncCache (set ⦃d = Agent-discrete⦄ m.dcPending i (const zeroView)) m.dcPending in
+    let dcCvau' = cond syncCache (mergeTableMax m.dcCvau dcPendI) m.dcCvau in
+    let icPending' =
+      cond syncCache (set ⦃d = Agent-discrete⦄ m.icPending i (const zeroView)) m.icPending in
+    splitBool (isGlobalDomain dom)
+      (λ hGlob.
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        let vRd : View = elim kind [ ld ↦ tv.vrd | st ↦ zeroView | full ↦ tv.vrd ] in
+        let icComp' =
+          cond syncCache (tableMap (λ t. mergeTableMax t icPendI) m.icCompleted) m.icCompleted in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hProm.
+            let hM' = someInj (rw (hGlob, hProm) at h) in
+            let ptv' : PromThreadView = record (stripThreadView tv) { vdmb = max tv.vdmb v } in
+            let s' : ArmPromising _ = record s {
+              local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+            } in
+            let hStep : promStepBarrier s i (dsb dom kind) ≡ some s' =
+              rw (sym (hLoc i), hGlob, hProm) refl in
+            let hMirRes : Memory-Mirrors shared
+                (record m {
+                  local =
+                      set ⦃d = Agent-discrete⦄ m.local i
+                        (record tv { vdmb = max tv.vdmb v; vdmbRd = max tv.vdmbRd vRd });
+                  dcPending = dcPending';
+                  dcCvau = dcCvau';
+                  icPending = icPending';
+                  icCompleted = icComp';
+                })
+                s' =
+              (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+            (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+          λ hProm. absurd (cc (rw (hGlob, hProm) at h)))
+      λ hGlob.
+        let icComp' =
+          cond syncCache
+            (set ⦃d = Agent-discrete⦄ m.icCompleted i (mergeTableMax (get m.icCompleted i) icPendI))
+            m.icCompleted in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hProm.
+            let hM' = someInj (rw (hGlob, hProm) at h) in
+            let ptv' : PromThreadView = stripThreadView tv in
+            let s' : ArmPromising _ = record s {
+              local = set ⦃d = Agent-discrete⦄ s.local i ptv';
+            } in
+            let hStep : promStepBarrier s i (dsb dom kind) ≡ some s' =
+              rw (sym (hLoc i), hGlob, hProm) refl in
+            let hMirRes : Memory-Mirrors shared
+                (record m {
+                  local = set ⦃d = Agent-discrete⦄ m.local i tv;
+                  dcPending = dcPending';
+                  dcCvau = dcCvau';
+                  icPending = icPending';
+                  icCompleted = icComp';
+                })
+                s' =
+              (hInit, hLog, stripThreadView_set m.local s.local i tv ptv' hLoc refl) in
+            (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+          λ hProm. absurd (cc (rw (hGlob, hProm) at h))
+stepBarrier_to_prom shared m m' s i isb (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let icIvauI' = mergeTableMax (get m.icIvau i) (get m.icCompleted i) in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hProm.
+        let hM' = someInj (rw hProm at h) in
+        let ptv' : PromThreadView = record (stripThreadView tv) { visb = max tv.visb tv.vcap } in
+        let s' : ArmPromising _ = record s { local = set ⦃d = Agent-discrete⦄ s.local i ptv' } in
+        let hStep : promStepBarrier s i isb ≡ some s' = rw (sym (hLoc i), hProm) refl in
+        let hMirRes : Memory-Mirrors shared
+            (record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i (record tv { visb = max tv.visb tv.vcap });
+              icCompleted = set ⦃d = Agent-discrete⦄ m.icCompleted i (const zeroView);
+              icIvau = set ⦃d = Agent-discrete⦄ m.icIvau i icIvauI';
+              prefetched = set ⦃d = Agent-discrete⦄ m.prefetched i [];
+            })
+            s' =
+          (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+        (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+      λ hProm. absurd (cc (rw hProm at h))
+
+stepBranch_to_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m m' : Memory π) (s : ArmPromising π)
+    (i : Agent π) (cv : View)
+    → Memory-Mirrors shared m s
+    → stepBranch m i cv ≡ some m'
+    → (s' : ArmPromising π) × (promStepBranch s i cv ≡ some s') × Memory-Mirrors shared m' s'
+unfolding stepBranch promStepBranch stripThreadView
+stepBranch_to_prom shared m m' s i cv (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap cv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        let hM' = someInj (rw hProm at h) in
+        let ptv' : PromThreadView = record (stripThreadView tv) { vcap = vcap' } in
+        let s' : ArmPromising _ = record s { local = set ⦃d = Agent-discrete⦄ s.local i ptv' } in
+        let hStep : promStepBranch s i cv ≡ some s' = rw (sym (hLoc i), hProm) refl in
+        let hMirRes : Memory-Mirrors shared
+            (record m { local = set ⦃d = Agent-discrete⦄ m.local i (record tv { vcap = vcap' }) })
+            s' =
+          (hInit, hLog, stripThreadView_set m.local s.local i _ ptv' hLoc refl) in
+        (s', hStep, subst (λ x. Memory-Mirrors shared x s') hM' hMirRes))
+      λ hProm. absurd (cc (rw hProm at h))
+
+stepPrefetch_preserves_mirrors :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) (m m' : Memory π)
+    (s : ArmPromising π) (i : Agent π) (loc : Loc) (tread : View)
+    → Memory-Mirrors shared m s
+    → stepPrefetch p m i loc tread ≡ some m'
+    → Memory-Mirrors shared m' s
+unfolding stepPrefetch
+stepPrefetch_preserves_mirrors shared p m m' s i loc tread mir h =
+    let allowed = Profile-allows p staleCode true || Profile-allows p staleOwnCode true in
+    splitBool (allowed && nat_leb tread (length m.log) && all loc (bytePrefetchOk p m i tread))
+      (λ hOk. let hM' = someInj (rw hOk at h) in subst (λ x. Memory-Mirrors shared x s) hM' mir)
+      λ hOk. absurd (cc (rw hOk at h))
+
+-- Helper: if a data location is not `within` and not `foreign`, then it is `outside`.
+outside_of_not_within_not_foreign :
+    (w o : Bool) → w ≡ false → (not w && not o) ≡ false → (not w && o) ≡ true
+outside_of_not_within_not_foreign true _ hw _ = absurd (cc hw)
+outside_of_not_within_not_foreign false true _ _ = refl
+outside_of_not_within_not_foreign false false _ hf = absurd (cc hf)
+
+pub Serve_to_Trails :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) {m : Memory π} {i : Agent π}
+    {ev : MemEvent} {m' : Memory π} (s : ArmPromising π)
+    → Memory-Mirrors shared m s
+    → MemEvent-foreign shared ev ≡ false
+    → Serve p m i ev m'
+    → (s' : ArmPromising π) × Trails shared s (eventsOf shared [ (i, some ev) ]) s'
+      × Memory-Mirrors shared m' s'
+unfolding eventsOf MemEvent-within MemEvent-outside MemEvent-foreign
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir hNoF
+      (serveLoad {loc} {ord} {excl} {av} {cv} {val} {pv} tread h) =
+    splitBool (Loc-within shared loc)
+      (λ hW.
+        let res =
+          stepLoad_to_prom_within shared m m' s i loc ord excl av cv tread pv val mir hW h in
+        rw hW (res.0, emit hW (promServeLoad tread res.1) Trails.nil, res.2))
+      λ hW.
+        let res = stepLoad_to_prom_any shared m m' s i loc ord excl av cv tread pv val mir h in
+        let hOut : (not (Loc-within shared loc) && Loc-outside shared loc) ≡ true =
+          outside_of_not_within_not_foreign (Loc-within shared loc) (Loc-outside shared loc) hW
+            hNoF in
+        rw hW (res.1, outside hOut (promServeLoad tread res.2) Trails.nil, res.3)
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir hNoF
+      (serveStore {bs} {ord} {av} {dv} {cv} mode h) =
+    let res = stepStore_to_prom shared m m' s i bs ord av dv cv mode mir h in
+    splitBool (Bytes-within shared bs)
+      (λ hW. rw hW (res.0, emit hW (promServeStore mode res.1) Trails.nil, res.2))
+      λ hW.
+        let hOut : (not (Bytes-within shared bs) && Bytes-outside shared bs) ≡ true =
+          outside_of_not_within_not_foreign (Bytes-within shared bs) (Bytes-outside shared bs) hW
+            hNoF in
+        rw hW (res.0, outside hOut (promServeStore mode res.1) Trails.nil, res.2)
+Serve_to_Trails shared p {m} {i} {m' = m'} s mir hNoF
+      (serveStoreExclOk {bs} {ord} {av} {dv} {cv} {pv} mode h) =
+    let res = stepStoreExclOk_to_prom shared p m m' s i bs ord av dv cv pv mode mir h in
+    splitBool (Bytes-within shared bs)
+      (λ hW. rw hW (res.0, emit hW (promServeStoreExclOk mode res.1) Trails.nil, res.2))
+      λ hW.
+        let hOut : (not (Bytes-within shared bs) && Bytes-outside shared bs) ≡ true =
+          outside_of_not_within_not_foreign (Bytes-within shared bs) (Bytes-outside shared bs) hW
+            hNoF in
+        rw hW (res.0, outside hOut (promServeStoreExclOk mode res.1) Trails.nil, res.2)
+Serve_to_Trails shared p {m} {i} {m' = m'} s mir hNoF
+      (serveStoreExclFail {bs} {ord} {av} {dv} {cv} {pv} h) =
+    let res = stepStoreExclFail_to_prom shared p m m' s i bs av cv pv mir h in
+    splitBool (Bytes-within shared bs)
+      (λ hW. rw hW (res.0,
+        emit hW (promServeStoreExclFail {bs = bs} {ord = ord} {dv = dv} res.1) Trails.nil, res.2))
+      λ hW.
+        let hOut : (not (Bytes-within shared bs) && Bytes-outside shared bs) ≡ true =
+          outside_of_not_within_not_foreign (Bytes-within shared bs) (Bytes-outside shared bs) hW
+            hNoF in
+        rw hW (res.0,
+          outside hOut (promServeStoreExclFail {bs = bs} {ord = ord} {dv = dv} res.1) Trails.nil,
+          res.2)
+Serve_to_Trails shared _ {m} {i} s mir _ serveClearExcl = (ArmPromising-clearExcl s i,
+    emit refl promServeClearExcl Trails.nil, clearExcl_to_prom shared m s i mir)
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir hNoF
+      (serveRmwReadOnly {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {pv} tread h) =
+    let hLoad : stepLoad m i loc ord false av cv tread ≡ some (oldVal, pv, m') =
+      unfold stepRmwReadOnly in h in
+    splitBool (Loc-within shared loc)
+      (λ hW.
+        let res =
+          stepLoad_to_prom_within shared m m' s i loc ord false av cv tread pv oldVal mir hW
+            hLoad in
+        let hRmw : promStepRmwReadOnly s i loc ord av cv tread ≡ some (oldVal, pv, res.0) =
+          unfold promStepRmwReadOnly in res.1 in
+        rw hW (res.0,
+          emit hW (promServeRmwReadOnly {readDataDep = readDataDep} {dv = dv} tread hRmw)
+            Trails.nil,
+          res.2))
+      λ hW.
+        let res =
+          stepLoad_to_prom_any shared m m' s i loc ord false av cv tread pv oldVal mir hLoad in
+        let hRmw : promStepRmwReadOnly s i loc ord av cv tread ≡ some (res.0, pv, res.1) =
+          unfold promStepRmwReadOnly in res.2 in
+        let hOut : (not (Loc-within shared loc) && Loc-outside shared loc) ≡ true =
+          outside_of_not_within_not_foreign (Loc-within shared loc) (Loc-outside shared loc) hW
+            hNoF in
+        rw hW (res.1,
+          outside hOut (promServeRmwReadOnly {readDataDep = readDataDep} {dv = dv} tread hRmw)
+            Trails.nil,
+          res.3)
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir hNoF
+      (serveRmwUpdate {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {newVal} {pv} tread mode
+        h) =
+    splitBool (Loc-within shared loc)
+      (λ hW.
+        let res =
+          stepRmwUpdate_to_prom_within shared m m' s i loc ord readDataDep av dv cv tread pv oldVal
+            newVal mode mir hW h in
+        rw hW (res.0, emit hW (promServeRmwUpdate tread mode res.1) Trails.nil, res.2))
+      λ hW.
+        let res =
+          stepRmwUpdate_to_prom_any shared m m' s i loc ord readDataDep av dv cv tread pv oldVal
+            newVal mode mir h in
+        let hOut : (not (Loc-within shared loc) && Loc-outside shared loc) ≡ true =
+          outside_of_not_within_not_foreign (Loc-within shared loc) (Loc-outside shared loc) hW
+            hNoF in
+        rw hW (res.1, outside hOut (promServeRmwUpdate tread mode res.2) Trails.nil, res.3)
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir _ (serveBarrier {b} h) =
+    let res = stepBarrier_to_prom shared m m' s i b mir h in
+    (res.0, emit refl (promServeBarrier res.1) Trails.nil, res.2)
+Serve_to_Trails shared _ {m} {i} {m' = m'} s mir _ (serveBranch {cv} h) =
+    let res = stepBranch_to_prom shared m m' s i cv mir h in
+    (res.0, emit refl (promServeBranch res.1) Trails.nil, res.2)
+Serve_to_Trails _ _ _ _ hNoF (serveCacheOp _) = absurd (cc hNoF)
+Serve_to_Trails _ _ s mir _ (serveFetchFresh _) = (s, Trails.nil, mir)
+Serve_to_Trails _ _ s mir _ (serveFetchPrefetched _ _) = (s, Trails.nil, mir)
+Serve_to_Trails _ _ s mir _ (serveFetchStale _) = (s, Trails.nil, mir)
+
+pub Internal_to_Trails :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) {m : Memory π} {i : Agent π}
+    {m' : Memory π} (s : ArmPromising π)
+    → Memory-Mirrors shared m s
+    → Internal p m i m'
+    → (s' : ArmPromising π) × Trails shared s [] s' × Memory-Mirrors shared m' s'
+Internal_to_Trails shared _ {m} {i} s mir (intPromise bs) = (promStepPromise s i bs,
+    internal (promIntPromise bs) Trails.nil, stepPromise_to_prom shared m s i bs mir)
+Internal_to_Trails shared p {m} {i} {m'} s mir (intPrefetch {loc} tread h) =
+    (s, Trails.nil, stepPrefetch_preserves_mirrors shared p m m' s i loc tread mir h)
+
+not_eq_true_to_false : (b : Bool) → not b ≡ true → b ≡ false
+not_eq_true_to_false false _ = refl
+not_eq_true_to_false true h = absurd (cc h)
+
+eventsOf_cons_eq_append :
+    {π : Type 0} (shared : PAddr → Bool) (l : Agent π × Option MemEvent)
+    (ls : List (Agent π × Option MemEvent))
+    → eventsOf shared (l ∷ ls) ≡ eventsOf shared [ l ] ++ eventsOf shared ls
+unfolding eventsOf
+eventsOf_cons_eq_append _ (_, none) _ = refl
+eventsOf_cons_eq_append shared (i, some ev) ls = go (MemEvent-within shared ev)
+  where
+    go : (b : Bool)
+        → cond b ((i, ev) ∷ eventsOf shared ls) (eventsOf shared ls)
+          ≡ cond b [ (i, ev) ] [] ++ eventsOf shared ls
+    go true = refl
+    go false = refl
+
+pub MemoryToArmPromising_proved :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (shared : PAddr → Bool)
+    → MemoryToArmPromising {π = π} p shared
+unfolding armMemory eventsOf
+MemoryToArmPromising_proved _ _ _ _ s₀ [] mir _ nil = (s₀, Trails.nil, mir)
+MemoryToArmPromising_proved p shared m₀ m s₀ ((i, none) ∷ ls) mir hNoF (cons stp rest) =
+    let hRest : Trace-noForeign shared ls ≡ true = unfold Trace-noForeign all in hNoF in
+    let step1 = Internal_to_Trails shared p s₀ mir stp in
+    let step2 = MemoryToArmPromising_proved p shared _ m step1.0 ls step1.2 hRest rest in
+    (step2.0, Trails-trans step1.1 step2.1, step2.2)
+MemoryToArmPromising_proved p shared m₀ m s₀ ((i, some ev) ∷ ls) mir hNoF (cons stp rest) =
+    let hPair =
+      (and-eq-true_iff (not (MemEvent-foreign shared ev)) (Trace-noForeign shared ls)).0
+        unfold Trace-noForeign all in hNoF in
+    let hNoF1 = not_eq_true_to_false (MemEvent-foreign shared ev) hPair.0 in
+    let step1 = Serve_to_Trails shared p s₀ mir hNoF1 stp in
+    let step2 = MemoryToArmPromising_proved p shared _ m step1.0 ls step1.2 hPair.1 rest in
+    let hTr : Trails shared s₀ (eventsOf shared ((i, some ev) ∷ ls)) step2.0 =
+      subst (λ es. Trails shared s₀ es step2.0)
+        (sym (eventsOf_cons_eq_append shared (i, some ev) ls)) (Trails-trans step1.1 step2.1) in
+    (step2.0, hTr, step2.2)
+
+pub MemoryToArmPromising_follows :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (shared : PAddr → Bool) (m₀ m : Memory π)
+    (s₀ : ArmPromising π) (ls : List (Agent π × Option MemEvent))
+    → Memory-Mirrors shared m₀ s₀
+    → Trace-noForeign shared ls ≡ true
+    → Steps (armMemory p) m₀ ls m
+    → ArmPromisingFollows shared s₀ (eventsOf shared ls)
+MemoryToArmPromising_follows p shared m₀ m s₀ ls mir hNoF steps =
+    let res = MemoryToArmPromising_proved p shared m₀ m s₀ ls mir hNoF steps in (res.0, res.1)
+
+-- ---------------------------------------------------------------------------
+-- Reverse single-step simulation: `armPromisingMemory` → `armMemory p`
+-- (guarded by `Choice.spuriousExclFail` allowing both `false` and `true`)
+-- ---------------------------------------------------------------------------
+
+promStepLoad_to_mem_within :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (excl : Bool) (av cv tread pv : View)
+    (val : Loc-Value loc)
+    → Memory-Mirrors shared m s
+    → Loc-within shared loc ≡ true
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → (m' : Memory π) × (stepLoad m i loc ord excl av cv tread ≡ some (val, pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepLoad promStepLoad stripThreadView
+promStepLoad_to_mem_within shared m s s' i loc ord excl av cv tread pv val (hInit, hLog, hLoc) hW
+      h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let h' = rw (sym hLog, sym (hLoc i)) at h in
+    splitBool ok
+      (λ hOk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hRd : rd ≡ rdS =
+          read_from_eq_of_within shared m.initial s.initial m.log tv.fwdb tv.coh ord loc tread hInit
+            hW in
+        let hEq = rw (hOk, sym hRd) at h' in
+        let hTup = someInj hEq in
+        let tv' : ThreadView = record tv {
+          coh = rd.2;
+          vrd = max tv.vrd (max vpre rd.1);
+          vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+          vcap = vcap';
+          xclb =
+              cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+        } in
+        let m' : Memory _ = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+        let hStep : stepLoad m i loc ord excl av cv tread ≡ some (rd.0, max vpre rd.1, m') =
+          rw hOk refl in
+        let hStep' : stepLoad m i loc ord excl av cv tread ≡ some (val, pv, m') =
+          hStep ∙ ap (λ t. some (t.0, t.1, m')) hTup in
+        let hMirRes : Memory-Mirrors shared m' (record s {
+          log = m.log;
+          local = set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+            coh = rd.2;
+            vrd = max tv.vrd (max vpre rd.1);
+            vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+            vcap = vcap';
+            xclb =
+                cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+          });
+        }) =
+          (hInit, refl, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+        (m', hStep', subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup) hMirRes))
+      λ hOk. absurd (cc (rw hOk at h'))
+
+promStepLoad_to_mem_any :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (excl : Bool) (av cv tread pv : View)
+    (val : Loc-Value loc)
+    → Memory-Mirrors shared m s
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → (val' : Loc-Value loc) × (m' : Memory π) × (stepLoad m i loc ord excl av cv tread
+        ≡ some (val', pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepLoad promStepLoad stripThreadView
+promStepLoad_to_mem_any shared m s s' i loc ord excl av cv tread pv val (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let h' = rw (sym hLog, sym (hLoc i)) at h in
+    splitBool ok
+      (λ hOk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hIndep =
+          read_from_view_coh_indep m.initial s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hEq = rw (hOk, sym hIndep.0, sym hIndep.1) at h' in
+        let hTup = someInj hEq in
+        let tv' : ThreadView = record tv {
+          coh = rd.2;
+          vrd = max tv.vrd (max vpre rd.1);
+          vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+          vcap = vcap';
+          xclb =
+              cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+        } in
+        let m' : Memory _ = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+        let hStep : stepLoad m i loc ord excl av cv tread ≡ some (rd.0, max vpre rd.1, m') =
+          rw hOk refl in
+        let hStep' : stepLoad m i loc ord excl av cv tread ≡ some (rd.0, pv, m') =
+          hStep ∙ ap (λ t. some (rd.0, t.1, m')) hTup in
+        let hMirRes : Memory-Mirrors shared m' (record s {
+          log = m.log;
+          local = set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+            coh = rd.2;
+            vrd = max tv.vrd (max vpre rd.1);
+            vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+            vcap = vcap';
+            xclb =
+                cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+          });
+        }) =
+          (hInit, refl, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+        (rd.0, m', hStep', subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup) hMirRes))
+      λ hOk. absurd (cc (rw hOk at h'))
+
+promStepStore_to_mem :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (bs : Bytes) (ord : MemOrder) (av dv cv : View) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → promStepStore s i bs ord av dv cv mode ≡ some s'
+    → (m' : Memory π) × (stepStore m i bs ord av dv cv mode ≡ some m') × Memory-Mirrors shared m' s'
+unfolding stepStore promStepStore stripThreadView
+promStepStore_to_mem shared m s s' i bs ord av dv cv mode (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        elim mode
+            as (λ md.
+              promStepStore s i bs ord av dv cv md ≡ some s'
+              → (m' : Memory _) × (stepStore m i bs ord av dv cv md ≡ some m')
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hS.
+                      let hS' = rw (sym hLog, sym (hLoc i), hProm) at hS in
+                      let twrite = suc (length m.log) in
+                      splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+                        (λ hOk.
+                          let hS'' = someInj (rw hOk at hS') in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let tv' : ThreadView = record tv {
+                            coh = updateCoh tv.coh loc twrite;
+                            vwr = max tv.vwr twrite;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                          } in
+                          let m' : Memory _ = record m {
+                            log = msg ∷ m.log;
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepStore m i bs ord av dv cv immediate ≡ some m' =
+                            rw (hProm, hOk) refl in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            log = msg ∷ m.log;
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+                                  coh = updateCoh tv.coh loc twrite;
+                                  vwr = max tv.vwr twrite;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                });
+                          }) =
+                            (hInit, refl, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS'' hMirRes))
+                        λ hOk. absurd (cc (rw hOk at hS'))
+                  | fulfillAt twrite ↦ λ hS.
+                      let hS' = rw (sym hLog, sym (hLoc i), hProm) at hS in
+                      splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+                        (λ hOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hOk, hFul) at hS')))
+                            λ prom' hFul.
+                              let hS'' = someInj (rw (hOk, hFul) at hS') in
+                              let tv' : ThreadView = record tv {
+                                coh = updateCoh tv.coh loc twrite;
+                                vwr = max tv.vwr twrite;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                prom = prom';
+                              } in
+                              let m' : Memory _ = record m {
+                                local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                              } in
+                              let hStep : stepStore m i bs ord av dv cv (fulfillAt twrite)
+                                  ≡ some m' =
+                                rw (hProm, hOk, hFul) refl in
+                              let hMirRes : Memory-Mirrors shared m' (record s {
+                                log = m.log;
+                                local =
+                                    set ⦃d = Agent-discrete⦄ s.local i
+                                      (record (stripThreadView tv) {
+                                        coh = updateCoh tv.coh loc twrite;
+                                        vwr = max tv.vwr twrite;
+                                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                        vcap = vcap';
+                                        fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                                        prom = prom';
+                                      });
+                              }) =
+                                (hInit, refl,
+                                  stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                              (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS'' hMirRes))
+                        λ hOk. absurd (cc (rw hOk at hS'))
+                ]
+          h)
+      λ hProm. absurd (cc (rw (sym (hLoc i), hProm) at h))
+
+promStepStoreExclOk_to_mem :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) (m : Memory π)
+    (s s' : ArmPromising π) (i : Agent π) (bs : Bytes) (ord : MemOrder) (av dv cv pv : View)
+    (mode : WriteMode)
+    → Profile-allows p spuriousExclFail false ≡ true
+    → Memory-Mirrors shared m s
+    → promStepStoreExclOk s i bs ord av dv cv mode ≡ some (pv, s')
+    → (m' : Memory π) × (stepStoreExclOk p m i bs ord av dv cv mode ≡ some (pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepStoreExclOk promStepStoreExclOk stripThreadView
+promStepStoreExclOk_to_mem shared p m s s' i bs ord av dv cv pv mode hOkProf (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        splitOpt tv.xclb (λ hXcl. absurd (cc (rw (sym (hLoc i), hProm, hXcl) at h)))
+          λ xcl hXcl.
+            splitBool (locEq xcl.loc loc)
+              (λ hLocEq.
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                elim mode
+                    as (λ md.
+                      promStepStoreExclOk s i bs ord av dv cv md ≡ some (pv, s')
+                      → (m' : Memory _) × (stepStoreExclOk p m i bs ord av dv cv md ≡ some (pv, m'))
+                        × Memory-Mirrors shared m' s') [
+                          | immediate ↦ λ hS.
+                              let hS' = rw (sym hLog, sym (hLoc i), hProm, hXcl, hLocEq) at hS in
+                              let twrite = suc (length m.log) in
+                              splitBool
+                                (exclusive i loc xcl.time twrite m.log
+                                  && nat_ltb vpre twrite
+                                  && nat_ltb (cohMax tv.coh loc) twrite)
+                                (λ hOk.
+                                  let hTup = someInj (rw hOk at hS') in
+                                  let msg : Msg _ = record { tid = i; bytes = bs } in
+                                  let tv' : ThreadView = record tv {
+                                    coh = updateCoh tv.coh loc twrite;
+                                    vwr = max tv.vwr twrite;
+                                    vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                    vcap = vcap';
+                                    fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                    xclb = none;
+                                  } in
+                                  let m' : Memory _ = record m {
+                                    log = msg ∷ m.log;
+                                    local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                                  } in
+                                  let hStep : stepStoreExclOk p m i bs ord av dv cv immediate
+                                      ≡ some (vpostStatus, m') =
+                                    rw (hOkProf, hProm, hXcl, hLocEq, hOk) refl in
+                                  let hStep' : stepStoreExclOk p m i bs ord av dv cv immediate
+                                      ≡ some (pv, m') =
+                                    hStep ∙ ap (λ t. some (t.0, m')) hTup in
+                                  let hMirRes : Memory-Mirrors shared m' (record s {
+                                    log = msg ∷ m.log;
+                                    local =
+                                        set ⦃d = Agent-discrete⦄ s.local i
+                                          (record (stripThreadView tv) {
+                                            coh = updateCoh tv.coh loc twrite;
+                                            vwr = max tv.vwr twrite;
+                                            vrel =
+                                                cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                            vcap = vcap';
+                                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                            xclb = none;
+                                          });
+                                  }) =
+                                    (hInit, refl,
+                                      stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                                  (m', hStep',
+                                    subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.1) hTup)
+                                      hMirRes))
+                                λ hOk. absurd (cc (rw hOk at hS'))
+                          | fulfillAt twrite ↦ λ hS.
+                              let hS' = rw (sym hLog, sym (hLoc i), hProm, hXcl, hLocEq) at hS in
+                              splitBool
+                                (exclusive i loc xcl.time twrite m.log
+                                  && nat_ltb vpre twrite
+                                  && nat_ltb (cohMax tv.coh loc) twrite)
+                                (λ hOk.
+                                  splitOpt (fulfill i bs twrite tv.prom m.log)
+                                    (λ hFul. absurd (cc (rw (hOk, hFul) at hS')))
+                                    λ prom' hFul.
+                                      let hTup = someInj (rw (hOk, hFul) at hS') in
+                                      let tv' : ThreadView = record tv {
+                                        coh = updateCoh tv.coh loc twrite;
+                                        vwr = max tv.vwr twrite;
+                                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                        vcap = vcap';
+                                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                        xclb = none;
+                                        prom = prom';
+                                      } in
+                                      let m' : Memory _ = record m {
+                                        local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                                      } in
+                                      let hStep : stepStoreExclOk p m i bs ord av dv cv
+                                            (fulfillAt twrite)
+                                          ≡ some (vpostStatus, m') =
+                                        rw (hOkProf, hProm, hXcl, hLocEq, hOk, hFul) refl in
+                                      let hStep' : stepStoreExclOk p m i bs ord av dv cv
+                                            (fulfillAt twrite)
+                                          ≡ some (pv, m') =
+                                        hStep ∙ ap (λ t. some (t.0, m')) hTup in
+                                      let hMirRes : Memory-Mirrors shared m' (record s {
+                                        log = m.log;
+                                        local =
+                                            set ⦃d = Agent-discrete⦄ s.local i
+                                              (record (stripThreadView tv) {
+                                                coh = updateCoh tv.coh loc twrite;
+                                                vwr = max tv.vwr twrite;
+                                                vrel =
+                                                    cond (isRelease ord) (max tv.vrel twrite)
+                                                      tv.vrel;
+                                                vcap = vcap';
+                                                fwdb =
+                                                    updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                                xclb = none;
+                                                prom = prom';
+                                              });
+                                      }) =
+                                        (hInit, refl,
+                                          stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                                      (m', hStep',
+                                        subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.1) hTup)
+                                          hMirRes))
+                                λ hOk. absurd (cc (rw hOk at hS'))
+                        ]
+                  h)
+              λ hLocEq. absurd (cc (rw (sym (hLoc i), hProm, hXcl, hLocEq) at h)))
+      λ hProm. absurd (cc (rw (sym (hLoc i), hProm) at h))
+
+cond_true_true : (b : Bool) → cond b true true ≡ true
+cond_true_true true = refl
+cond_true_true false = refl
+
+promStepStoreExclFail_to_mem :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) (m : Memory π)
+    (s s' : ArmPromising π) (i : Agent π) (bs : Bytes) (av cv pv : View)
+    → Profile-allows p spuriousExclFail true ≡ true
+    → Memory-Mirrors shared m s
+    → promStepStoreExclFail s i av cv ≡ some (pv, s')
+    → (m' : Memory π) × (stepStoreExclFail p m i bs av cv ≡ some (pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepStoreExclFail promStepStoreExclFail stripThreadView
+promStepStoreExclFail_to_mem shared p m s s' i bs av cv pv hFailProf (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let xclValid : Bool = elim tv.xclb [
+      | none ↦ false
+      | some xcl ↦ locEq xcl.loc loc && exclusive i loc xcl.time (suc (length m.log)) m.log
+    ] in
+    let hCanFail : cond xclValid (Profile-allows p spuriousExclFail true) true ≡ true =
+      rw hFailProf (cond_true_true xclValid) in
+    let h' = rw (sym (hLoc i)) at h in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        let hTup = someInj (rw hProm at h') in
+        let tv' : ThreadView = record tv { vcap = vcap'; xclb = none } in
+        let m' : Memory _ = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+        let hStep : stepStoreExclFail p m i bs av cv ≡ some (vpostStatus, m') =
+          rw (hProm, hCanFail) refl in
+        let hStep' : stepStoreExclFail p m i bs av cv ≡ some (pv, m') =
+          hStep ∙ ap (λ t. some (t.0, m')) hTup in
+        let hMirRes : Memory-Mirrors shared m' (record s {
+          local =
+              set ⦃d = Agent-discrete⦄ s.local i
+                (record (stripThreadView tv) { vcap = vcap'; xclb = none });
+        }) =
+          (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+        (m', hStep', subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.1) hTup) hMirRes))
+      λ hProm. absurd (cc (rw hProm at h'))
+
+promStepRmwUpdate_to_mem_within :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (readDataDep : Bool) (av dv cv tread pv : View)
+    (oldVal newVal : Loc-Value loc) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → Loc-within shared loc ≡ true
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, s')
+    → (m' : Memory π) × (stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode
+        ≡ some (oldVal, pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepRmwUpdate promStepRmwUpdate stripThreadView
+promStepRmwUpdate_to_mem_within shared m s s' i loc ord readDataDep av dv cv tread pv oldVal newVal
+      mode (hInit, hLog, hLoc) hW h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hROk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let rdS = read_from s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hRd : rd ≡ rdS =
+          read_from_eq_of_within shared m.initial s.initial m.log tv.fwdb tv.coh ord loc tread hInit
+            hW in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode
+            as (λ md.
+              promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread md
+                ≡ some (oldVal, pv, s')
+              → (m' : Memory _) × (stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread md
+                  ≡ some (oldVal, pv, m'))
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hS.
+                      let hS' = rw (sym hLog, sym (hLoc i), hROk, sym hRd) at hS in
+                      let twrite = suc (length m.log) in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          let hTup = someInj (rw hWOk at hS') in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let tv' : ThreadView = record tv {
+                            coh = updateCoh rd.2 loc twrite;
+                            vrd = vrdMid;
+                            vwr = max tv.vwr twrite;
+                            vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                          } in
+                          let m' : Memory _ = record m {
+                            log = msg ∷ m.log;
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread
+                                immediate
+                              ≡ some (rd.0, vpostRead, m') =
+                            rw (hROk, hWOk) refl in
+                          let hStep' : stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread
+                                immediate
+                              ≡ some (oldVal, pv, m') =
+                            hStep ∙ ap (λ t. some (t.0, t.1, m')) hTup in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            log = msg ∷ m.log;
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+                                  coh = updateCoh rd.2 loc twrite;
+                                  vrd = vrdMid;
+                                  vwr = max tv.vwr twrite;
+                                  vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                });
+                          }) =
+                            (hInit, refl, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (m', hStep',
+                            subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup) hMirRes))
+                        λ hWOk. absurd (cc (rw hWOk at hS'))
+                  | fulfillAt twrite ↦ λ hS.
+                      let hS' = rw (sym hLog, sym (hLoc i), hROk, sym hRd) at hS in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hWOk, hFul) at hS')))
+                            λ prom' hFul.
+                              let hTup = someInj (rw (hWOk, hFul) at hS') in
+                              let tv' : ThreadView = record tv {
+                                coh = updateCoh rd.2 loc twrite;
+                                vrd = vrdMid;
+                                vwr = max tv.vwr twrite;
+                                vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                prom = prom';
+                              } in
+                              let m' : Memory _ = record m {
+                                local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                              } in
+                              let hStep : stepRmwUpdate m i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rd.0, vpostRead, m') =
+                                rw (hROk, hWOk, hFul) refl in
+                              let hStep' : stepRmwUpdate m i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (oldVal, pv, m') =
+                                hStep ∙ ap (λ t. some (t.0, t.1, m')) hTup in
+                              let hMirRes : Memory-Mirrors shared m' (record s {
+                                log = m.log;
+                                local =
+                                    set ⦃d = Agent-discrete⦄ s.local i
+                                      (record (stripThreadView tv) {
+                                        coh = updateCoh rd.2 loc twrite;
+                                        vrd = vrdMid;
+                                        vwr = max tv.vwr twrite;
+                                        vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                        vcap = vcap';
+                                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                        prom = prom';
+                                      });
+                              }) =
+                                (hInit, refl,
+                                  stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                              (m', hStep',
+                                subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup)
+                                  hMirRes))
+                        λ hWOk. absurd (cc (rw hWOk at hS'))
+                ]
+          h)
+      λ hROk. absurd (cc (rw (sym hLog, sym (hLoc i), hROk) at h))
+
+promStepRmwUpdate_to_mem_any :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (loc : Loc) (ord : MemOrder) (readDataDep : Bool) (av dv cv tread pv : View)
+    (oldVal newVal : Loc-Value loc) (mode : WriteMode)
+    → Memory-Mirrors shared m s
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, s')
+    → (oldVal' : Loc-Value loc) × (m' : Memory π) × (stepRmwUpdate m i loc ord readDataDep av dv cv
+          newVal tread mode
+        ≡ some (oldVal', pv, m'))
+      × Memory-Mirrors shared m' s'
+unfolding stepRmwUpdate promStepRmwUpdate stripThreadView
+promStepRmwUpdate_to_mem_any shared m s s' i loc ord readDataDep av dv cv tread pv oldVal newVal
+      mode (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hROk.
+        let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+        let hIndep =
+          read_from_view_coh_indep m.initial s.initial m.log tv.fwdb tv.coh ord loc tread in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        elim mode
+            as (λ md.
+              promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread md
+                ≡ some (oldVal, pv, s')
+              → (oldVal' : Loc-Value loc) × (m' : Memory _) × (stepRmwUpdate m i loc ord readDataDep
+                    av dv cv newVal tread md
+                  ≡ some (oldVal', pv, m'))
+                × Memory-Mirrors shared m' s') [
+                  | immediate ↦ λ hS.
+                      let hS' =
+                        rw (sym hLog, sym (hLoc i), hROk, sym hIndep.0, sym hIndep.1) at hS in
+                      let twrite = suc (length m.log) in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          let hTup = someInj (rw hWOk at hS') in
+                          let msg : Msg _ = record { tid = i; bytes = bs } in
+                          let tv' : ThreadView = record tv {
+                            coh = updateCoh rd.2 loc twrite;
+                            vrd = vrdMid;
+                            vwr = max tv.vwr twrite;
+                            vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                            vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                            vcap = vcap';
+                            fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                          } in
+                          let m' : Memory _ = record m {
+                            log = msg ∷ m.log;
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread
+                                immediate
+                              ≡ some (rd.0, vpostRead, m') =
+                            rw (hROk, hWOk) refl in
+                          let hStep' : stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread
+                                immediate
+                              ≡ some (rd.0, pv, m') =
+                            hStep ∙ ap (λ t. some (rd.0, t.1, m')) hTup in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            log = msg ∷ m.log;
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+                                  coh = updateCoh rd.2 loc twrite;
+                                  vrd = vrdMid;
+                                  vwr = max tv.vwr twrite;
+                                  vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                  vcap = vcap';
+                                  fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                });
+                          }) =
+                            (hInit, refl, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (rd.0, m', hStep',
+                            subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup) hMirRes))
+                        λ hWOk. absurd (cc (rw hWOk at hS'))
+                  | fulfillAt twrite ↦ λ hS.
+                      let hS' =
+                        rw (sym hLog, sym (hLoc i), hROk, sym hIndep.0, sym hIndep.1) at hS in
+                      splitBool
+                        (exclusive i loc tread twrite m.log
+                          && nat_ltb vpreWrite twrite
+                          && nat_ltb (cohMax rd.2 loc) twrite)
+                        (λ hWOk.
+                          splitOpt (fulfill i bs twrite tv.prom m.log)
+                            (λ hFul. absurd (cc (rw (hWOk, hFul) at hS')))
+                            λ prom' hFul.
+                              let hTup = someInj (rw (hWOk, hFul) at hS') in
+                              let tv' : ThreadView = record tv {
+                                coh = updateCoh rd.2 loc twrite;
+                                vrd = vrdMid;
+                                vwr = max tv.vwr twrite;
+                                vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                vcap = vcap';
+                                fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                prom = prom';
+                              } in
+                              let m' : Memory _ = record m {
+                                local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                              } in
+                              let hStep : stepRmwUpdate m i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rd.0, vpostRead, m') =
+                                rw (hROk, hWOk, hFul) refl in
+                              let hStep' : stepRmwUpdate m i loc ord readDataDep av dv cv newVal
+                                    tread (fulfillAt twrite)
+                                  ≡ some (rd.0, pv, m') =
+                                hStep ∙ ap (λ t. some (rd.0, t.1, m')) hTup in
+                              let hMirRes : Memory-Mirrors shared m' (record s {
+                                log = m.log;
+                                local =
+                                    set ⦃d = Agent-discrete⦄ s.local i
+                                      (record (stripThreadView tv) {
+                                        coh = updateCoh rd.2 loc twrite;
+                                        vrd = vrdMid;
+                                        vwr = max tv.vwr twrite;
+                                        vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                                        vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                                        vcap = vcap';
+                                        fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                                        prom = prom';
+                                      });
+                              }) =
+                                (hInit, refl,
+                                  stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                              (rd.0, m', hStep',
+                                subst (λ x. Memory-Mirrors shared m' x) (ap (λ t. t.2) hTup)
+                                  hMirRes))
+                        λ hWOk. absurd (cc (rw hWOk at hS'))
+                ]
+          h)
+      λ hROk. absurd (cc (rw (sym hLog, sym (hLoc i), hROk) at h))
+
+promStepBarrier_to_mem :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (b : Barrier)
+    → Memory-Mirrors shared m s
+    → promStepBarrier s i b ≡ some s'
+    → (m' : Memory π) × (stepBarrier m i b ≡ some m') × Memory-Mirrors shared m' s'
+unfolding stepBarrier promStepBarrier stripThreadView
+promStepBarrier_to_mem shared m s s' i (dmb dom kind) (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hGlob.
+        elim kind
+            as (λ k.
+              promStepBarrier s i (dmb dom k) ≡ some s'
+              → (m' : Memory _) × (stepBarrier m i (dmb dom k) ≡ some m')
+                × Memory-Mirrors shared m' s') [
+                  | ld ↦ λ hB.
+                      let hB' = rw (sym (hLoc i), hGlob) at hB in
+                      splitBool (noPromisesUntil tv.vrd tv.prom)
+                        (λ hProm.
+                          let hS' = someInj (rw hProm at hB') in
+                          let tv' : ThreadView = record tv { vdmb = max tv.vdmb tv.vrd } in
+                          let m' : Memory _ = record m {
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepBarrier m i (dmb dom ld) ≡ some m' =
+                            rw (hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i
+                                  (record (stripThreadView tv) { vdmb = max tv.vdmb tv.vrd });
+                          }) =
+                            (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+                        λ hProm. absurd (cc (rw hProm at hB'))
+                  | st ↦ λ hB.
+                      let hB' = rw (sym (hLoc i), hGlob) at hB in
+                      splitBool (noPromisesUntil tv.vwr tv.prom)
+                        (λ hProm.
+                          let hS' = someInj (rw hProm at hB') in
+                          let tv' : ThreadView = record tv { vdmbst = max tv.vdmbst tv.vwr } in
+                          let m' : Memory _ = record m {
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepBarrier m i (dmb dom st) ≡ some m' =
+                            rw (hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i
+                                  (record (stripThreadView tv) { vdmbst = max tv.vdmbst tv.vwr });
+                          }) =
+                            (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+                        λ hProm. absurd (cc (rw hProm at hB'))
+                  | full ↦ λ hB.
+                      let hB' = rw (sym (hLoc i), hGlob) at hB in
+                      splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+                        (λ hProm.
+                          let hS' = someInj (rw hProm at hB') in
+                          let tv' : ThreadView = record tv {
+                            vdmb = max tv.vdmb (max tv.vrd tv.vwr);
+                            vdmbRd = max tv.vdmbRd tv.vrd;
+                          } in
+                          let m' : Memory _ = record m {
+                            local = set ⦃d = Agent-discrete⦄ m.local i tv';
+                          } in
+                          let hStep : stepBarrier m i (dmb dom full) ≡ some m' =
+                            rw (hGlob, hProm) refl in
+                          let hMirRes : Memory-Mirrors shared m' (record s {
+                            local =
+                                set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) {
+                                  vdmb = max tv.vdmb (max tv.vrd tv.vwr);
+                                });
+                          }) =
+                            (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+                          (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+                        λ hProm. absurd (cc (rw hProm at hB'))
+                ]
+          h)
+      λ hGlob.
+        let h' = rw (sym (hLoc i), hGlob) at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hProm.
+            let hS' = someInj (rw hProm at h') in
+            let hStep : stepBarrier m i (dmb dom kind) ≡ some m = rw (hGlob, hProm) refl in
+            (m, hStep, subst (λ x. Memory-Mirrors shared m x) hS' (hInit, hLog, hLoc)))
+          λ hProm. absurd (cc (rw hProm at h'))
+promStepBarrier_to_mem shared m s s' i (dsb dom kind) (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let syncCache = isCacheSyncDsb kind in
+    let dcPendI = get m.dcPending i in
+    let icPendI = get m.icPending i in
+    let dcPending' =
+      cond syncCache (set ⦃d = Agent-discrete⦄ m.dcPending i (const zeroView)) m.dcPending in
+    let dcCvau' = cond syncCache (mergeTableMax m.dcCvau dcPendI) m.dcCvau in
+    let icPending' =
+      cond syncCache (set ⦃d = Agent-discrete⦄ m.icPending i (const zeroView)) m.icPending in
+    splitBool (isGlobalDomain dom)
+      (λ hGlob.
+        let h' = rw (sym (hLoc i), hGlob) at h in
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        let vRd : View = elim kind [ ld ↦ tv.vrd | st ↦ zeroView | full ↦ tv.vrd ] in
+        let icComp' =
+          cond syncCache (tableMap (λ t. mergeTableMax t icPendI) m.icCompleted) m.icCompleted in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hProm.
+            let hS' = someInj (rw hProm at h') in
+            let tv' : ThreadView = record tv { vdmb = max tv.vdmb v; vdmbRd = max tv.vdmbRd vRd } in
+            let m' : Memory _ = record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i tv';
+              dcPending = dcPending';
+              dcCvau = dcCvau';
+              icPending = icPending';
+              icCompleted = icComp';
+            } in
+            let hStep : stepBarrier m i (dsb dom kind) ≡ some m' = rw (hGlob, hProm) refl in
+            let hMirRes : Memory-Mirrors shared m' (record s {
+              local =
+                  set ⦃d = Agent-discrete⦄ s.local i
+                    (record (stripThreadView tv) { vdmb = max tv.vdmb v });
+            }) =
+              (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+            (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+          λ hProm. absurd (cc (rw hProm at h')))
+      λ hGlob.
+        let h' = rw (sym (hLoc i), hGlob) at h in
+        let icComp' =
+          cond syncCache
+            (set ⦃d = Agent-discrete⦄ m.icCompleted i (mergeTableMax (get m.icCompleted i) icPendI))
+            m.icCompleted in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hProm.
+            let hS' = someInj (rw hProm at h') in
+            let m' : Memory _ = record m {
+              local = set ⦃d = Agent-discrete⦄ m.local i tv;
+              dcPending = dcPending';
+              dcCvau = dcCvau';
+              icPending = icPending';
+              icCompleted = icComp';
+            } in
+            let hStep : stepBarrier m i (dsb dom kind) ≡ some m' = rw (hGlob, hProm) refl in
+            let hMirRes : Memory-Mirrors shared m'
+                (record s { local = set ⦃d = Agent-discrete⦄ s.local i (stripThreadView tv) }) =
+              (hInit, hLog, stripThreadView_set m.local s.local i tv _ hLoc refl) in
+            (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+          λ hProm. absurd (cc (rw hProm at h'))
+promStepBarrier_to_mem shared m s s' i isb (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let icIvauI' = mergeTableMax (get m.icIvau i) (get m.icCompleted i) in
+    let h' = rw (sym (hLoc i)) at h in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hProm.
+        let hS' = someInj (rw hProm at h') in
+        let tv' : ThreadView = record tv { visb = max tv.visb tv.vcap } in
+        let m' : Memory _ = record m {
+          local = set ⦃d = Agent-discrete⦄ m.local i tv';
+          icCompleted = set ⦃d = Agent-discrete⦄ m.icCompleted i (const zeroView);
+          icIvau = set ⦃d = Agent-discrete⦄ m.icIvau i icIvauI';
+          prefetched = set ⦃d = Agent-discrete⦄ m.prefetched i [];
+        } in
+        let hStep : stepBarrier m i isb ≡ some m' = rw hProm refl in
+        let hMirRes : Memory-Mirrors shared m' (record s {
+          local =
+              set ⦃d = Agent-discrete⦄ s.local i
+                (record (stripThreadView tv) { visb = max tv.visb tv.vcap });
+        }) =
+          (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+        (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+      λ hProm. absurd (cc (rw hProm at h'))
+
+promStepBranch_to_mem :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (m : Memory π) (s s' : ArmPromising π)
+    (i : Agent π) (cv : View)
+    → Memory-Mirrors shared m s
+    → promStepBranch s i cv ≡ some s'
+    → (m' : Memory π) × (stepBranch m i cv ≡ some m') × Memory-Mirrors shared m' s'
+unfolding stepBranch promStepBranch stripThreadView
+promStepBranch_to_mem shared m s s' i cv (hInit, hLog, hLoc) h =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap cv in
+    let h' = rw (sym (hLoc i)) at h in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hProm.
+        let hS' = someInj (rw hProm at h') in
+        let tv' : ThreadView = record tv { vcap = vcap' } in
+        let m' : Memory _ = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+        let hStep : stepBranch m i cv ≡ some m' = rw hProm refl in
+        let hMirRes : Memory-Mirrors shared m' (record s {
+          local = set ⦃d = Agent-discrete⦄ s.local i (record (stripThreadView tv) { vcap = vcap' });
+        }) =
+          (hInit, hLog, stripThreadView_set m.local s.local i tv' _ hLoc refl) in
+        (m', hStep, subst (λ x. Memory-Mirrors shared m' x) hS' hMirRes))
+      λ hProm. absurd (cc (rw hProm at h'))
+
+pub PromServe_to_Serve_within :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) {s : ArmPromising π}
+    {i : Agent π} {ev : MemEvent} {s' : ArmPromising π} (m : Memory π)
+    → Profile-allows p spuriousExclFail false ≡ true
+    → Profile-allows p spuriousExclFail true ≡ true
+    → Memory-Mirrors shared m s
+    → MemEvent-within shared ev ≡ true
+    → PromServe s i ev s'
+    → (m' : Memory π) × Serve p m i ev m' × Memory-Mirrors shared m' s'
+unfolding MemEvent-within
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir hW
+      (promServeLoad {loc} {ord} {excl} {av} {cv} {val} {pv} tread h) =
+    let res = promStepLoad_to_mem_within shared m s s' i loc ord excl av cv tread pv val mir hW h in
+    (res.0, serveLoad tread res.1, res.2)
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir _
+      (promServeStore {bs} {ord} {av} {dv} {cv} mode h) =
+    let res = promStepStore_to_mem shared m s s' i bs ord av dv cv mode mir h in
+    (res.0, serveStore mode res.1, res.2)
+PromServe_to_Serve_within shared p {s} {i} {s' = s'} m hOk _ mir _
+      (promServeStoreExclOk {bs} {ord} {av} {dv} {cv} {pv} mode h) =
+    let res = promStepStoreExclOk_to_mem shared p m s s' i bs ord av dv cv pv mode hOk mir h in
+    (res.0, serveStoreExclOk mode res.1, res.2)
+PromServe_to_Serve_within shared p {s} {i} {s' = s'} m _ hFail mir _
+      (promServeStoreExclFail {bs} {ord} {av} {dv} {cv} {pv} h) =
+    let res = promStepStoreExclFail_to_mem shared p m s s' i bs av cv pv hFail mir h in
+    (res.0, serveStoreExclFail {ord = ord} {dv = dv} res.1, res.2)
+PromServe_to_Serve_within shared _ {s} {i} m _ _ mir _ promServeClearExcl =
+    (Memory-clearExcl m i, serveClearExcl, clearExcl_to_prom shared m s i mir)
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir hW
+      (promServeRmwReadOnly {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {pv} tread h) =
+    let hLoad : promStepLoad s i loc ord false av cv tread ≡ some (oldVal, pv, s') =
+      unfold promStepRmwReadOnly in h in
+    let res =
+      promStepLoad_to_mem_within shared m s s' i loc ord false av cv tread pv oldVal mir hW hLoad in
+    let hRmw : stepRmwReadOnly m i loc ord av cv tread ≡ some (oldVal, pv, res.0) =
+      unfold stepRmwReadOnly in res.1 in
+    (res.0, serveRmwReadOnly {readDataDep = readDataDep} {dv = dv} tread hRmw, res.2)
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir hW
+      (promServeRmwUpdate {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {newVal} {pv} tread mode
+        h) =
+    let res =
+      promStepRmwUpdate_to_mem_within shared m s s' i loc ord readDataDep av dv cv tread pv oldVal
+        newVal mode mir hW h in
+    (res.0, serveRmwUpdate tread mode res.1, res.2)
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir _ (promServeBarrier {b} h) =
+    let res = promStepBarrier_to_mem shared m s s' i b mir h in (res.0, serveBarrier res.1, res.2)
+PromServe_to_Serve_within shared _ {s} {i} {s' = s'} m _ _ mir _ (promServeBranch {cv} h) =
+    let res = promStepBranch_to_mem shared m s s' i cv mir h in (res.0, serveBranch res.1, res.2)
+
+-- Helper: outside events are neither within nor foreign.
+within_false_of_outside :
+    (w o : Bool) → (not w && o) ≡ true → (w ≡ false) × ((not w && not o) ≡ false)
+within_false_of_outside false true _ = (refl, refl)
+within_false_of_outside true _ h = absurd (cc h)
+within_false_of_outside false false h = absurd (cc h)
+
+PromServe_to_Serve_outside :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) {s : ArmPromising π}
+    {i : Agent π} {ev : MemEvent} {s' : ArmPromising π} (m : Memory π)
+    → Profile-allows p spuriousExclFail false ≡ true
+    → Profile-allows p spuriousExclFail true ≡ true
+    → Memory-Mirrors shared m s
+    → MemEvent-outside shared ev ≡ true
+    → PromServe s i ev s'
+    → (ev' : MemEvent) × (m' : Memory π) × Serve p m i ev' m'
+      × (MemEvent-within shared ev' ≡ false)
+      × (MemEvent-foreign shared ev' ≡ false)
+      × Memory-Mirrors shared m' s'
+unfolding MemEvent-within MemEvent-outside MemEvent-foreign
+PromServe_to_Serve_outside shared _ {s} {i} {s' = s'} m _ _ mir hOut
+      (promServeLoad {loc} {ord} {excl} {av} {cv} {val} {pv} tread h) =
+    let res = promStepLoad_to_mem_any shared m s s' i loc ord excl av cv tread pv val mir h in
+    let wf = within_false_of_outside (Loc-within shared loc) (Loc-outside shared loc) hOut in
+    (evLoad loc ord excl av cv res.0 pv, res.1, serveLoad tread res.2, wf.0, wf.1, res.3)
+PromServe_to_Serve_outside shared _ {s} {i} {s' = s'} m _ _ mir hOut
+      (promServeStore {bs} {ord} {av} {dv} {cv} mode h) =
+    let res = promStepStore_to_mem shared m s s' i bs ord av dv cv mode mir h in
+    let wf = within_false_of_outside (Bytes-within shared bs) (Bytes-outside shared bs) hOut in
+    (evStore bs ord av dv cv, res.0, serveStore mode res.1, wf.0, wf.1, res.2)
+PromServe_to_Serve_outside shared p {s} {i} {s' = s'} m hOk _ mir hOut
+      (promServeStoreExclOk {bs} {ord} {av} {dv} {cv} {pv} mode h) =
+    let res = promStepStoreExclOk_to_mem shared p m s s' i bs ord av dv cv pv mode hOk mir h in
+    let wf = within_false_of_outside (Bytes-within shared bs) (Bytes-outside shared bs) hOut in
+    (evStoreExcl bs ord av dv cv true pv, res.0, serveStoreExclOk mode res.1, wf.0, wf.1, res.2)
+PromServe_to_Serve_outside shared p {s} {i} {s' = s'} m _ hFail mir hOut
+      (promServeStoreExclFail {bs} {ord} {av} {dv} {cv} {pv} h) =
+    let res = promStepStoreExclFail_to_mem shared p m s s' i bs av cv pv hFail mir h in
+    let wf = within_false_of_outside (Bytes-within shared bs) (Bytes-outside shared bs) hOut in
+    (evStoreExcl bs ord av dv cv false pv, res.0, serveStoreExclFail {ord = ord} {dv = dv} res.1,
+      wf.0, wf.1, res.2)
+PromServe_to_Serve_outside _ _ _ _ _ _ hOut promServeClearExcl = absurd (cc hOut)
+PromServe_to_Serve_outside shared _ {s} {i} {s' = s'} m _ _ mir hOut
+      (promServeRmwReadOnly {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {pv} tread h) =
+    let hLoad : promStepLoad s i loc ord false av cv tread ≡ some (oldVal, pv, s') =
+      unfold promStepRmwReadOnly in h in
+    let res =
+      promStepLoad_to_mem_any shared m s s' i loc ord false av cv tread pv oldVal mir hLoad in
+    let hRmw : stepRmwReadOnly m i loc ord av cv tread ≡ some (res.0, pv, res.1) =
+      unfold stepRmwReadOnly in res.2 in
+    let wf = within_false_of_outside (Loc-within shared loc) (Loc-outside shared loc) hOut in
+    (evRmw loc ord readDataDep av dv cv res.0 none pv, res.1,
+      serveRmwReadOnly {readDataDep = readDataDep} {dv = dv} tread hRmw, wf.0, wf.1, res.3)
+PromServe_to_Serve_outside shared _ {s} {i} {s' = s'} m _ _ mir hOut
+      (promServeRmwUpdate {loc} {ord} {readDataDep} {av} {dv} {cv} {oldVal} {newVal} {pv} tread mode
+        h) =
+    let res =
+      promStepRmwUpdate_to_mem_any shared m s s' i loc ord readDataDep av dv cv tread pv oldVal
+        newVal mode mir h in
+    let wf = within_false_of_outside (Loc-within shared loc) (Loc-outside shared loc) hOut in
+    (evRmw loc ord readDataDep av dv cv res.0 (some newVal) pv, res.1,
+      serveRmwUpdate tread mode res.2, wf.0, wf.1, res.3)
+PromServe_to_Serve_outside _ _ _ _ _ _ hOut (promServeBarrier _) = absurd (cc hOut)
+PromServe_to_Serve_outside _ _ _ _ _ _ hOut (promServeBranch _) = absurd (cc hOut)
+
+pub PromInternal_to_Internal :
+    {π : Type 0} ⦃d : Discrete π⦄ (shared : PAddr → Bool) (p : Profile) {s : ArmPromising π}
+    {i : Agent π} {s' : ArmPromising π} (m : Memory π)
+    → Memory-Mirrors shared m s
+    → PromInternal s i s'
+    → (m' : Memory π) × Internal p m i m' × Memory-Mirrors shared m' s'
+PromInternal_to_Internal shared _ {s} {i} m mir (promIntPromise bs) =
+    (stepPromise m i bs, intPromise bs, stepPromise_to_prom shared m s i bs mir)
+
+pub ArmPromisingToMemory_proved :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (shared : PAddr → Bool)
+    → ArmPromisingToMemory {π = π} p shared
+unfolding armMemory armPromisingMemory
+ArmPromisingToMemory_proved _ _ _ _ m₀ _ _ [] mir _ nil = (m₀, nil, mir)
+ArmPromisingToMemory_proved p shared hOk hFail m₀ s₀ s ((i, none) ∷ ls) mir hW (cons stp rest) =
+    let hRest : Trace-within shared ls ≡ true = unfold Trace-within all in hW in
+    let step1 = PromInternal_to_Internal shared p m₀ mir stp in
+    let step2 = ArmPromisingToMemory_proved p shared hOk hFail step1.0 _ s ls step1.2 hRest rest in
+    (step2.0, cons step1.1 step2.1, step2.2)
+ArmPromisingToMemory_proved p shared hOk hFail m₀ s₀ s ((i, some ev) ∷ ls) mir hW (cons stp rest) =
+    let hPair =
+      (and-eq-true_iff (MemEvent-within shared ev) (Trace-within shared ls)).0
+        unfold Trace-within all in hW in
+    let step1 = PromServe_to_Serve_within shared p m₀ hOk hFail mir hPair.0 stp in
+    let step2 =
+      ArmPromisingToMemory_proved p shared hOk hFail step1.0 _ s ls step1.2 hPair.1 rest in
+    (step2.0, cons step1.1 step2.1, step2.2)
+
+not_foreign_of_within : (shared : PAddr → Bool) (ev : MemEvent)
+    → MemEvent-within shared ev ≡ true
+    → MemEvent-foreign shared ev ≡ false
+unfolding MemEvent-within MemEvent-foreign
+not_foreign_of_within shared (evLoad loc _ _ _ _ _ _) hW = rw hW refl
+not_foreign_of_within shared (evStore bs _ _ _ _) hW = rw hW refl
+not_foreign_of_within shared (evStoreExcl bs _ _ _ _ _ _) hW = rw hW refl
+not_foreign_of_within _ evClearExcl _ = refl
+not_foreign_of_within shared (evRmw loc _ _ _ _ _ _ _ _) hW = rw hW refl
+not_foreign_of_within _ (evBarrier _) _ = refl
+not_foreign_of_within _ (evBranch _) _ = refl
+not_foreign_of_within _ (evCacheOp _ _) hW = absurd (cc hW)
+not_foreign_of_within _ (evFetch _ _) hW = absurd (cc hW)
+
+pub ArmPromisingTrailsToMemory_proved :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (shared : PAddr → Bool)
+    → ArmPromisingTrailsToMemory {π = π} p shared
+unfolding armMemory eventsOf Trace-noForeign all
+ArmPromisingTrailsToMemory_proved _ _ _ _ m₀ _ _ [] mir Trails.nil = ([], m₀, nil, refl, refl, mir)
+ArmPromisingTrailsToMemory_proved p shared hOk hFail m₀ s₀ s es mir (internal {i = i} stp rest) =
+    let step1 = PromInternal_to_Internal shared p m₀ mir stp in
+    let step2 = ArmPromisingTrailsToMemory_proved p shared hOk hFail step1.0 _ s es step1.2 rest in
+    ((i, none) ∷ step2.0, step2.1, cons step1.1 step2.2, step2.3, step2.4, step2.5)
+ArmPromisingTrailsToMemory_proved p shared hOk hFail m₀ s₀ s es mir
+      (outside {i = i} hOut stp rest) =
+    let step1 = PromServe_to_Serve_outside shared p m₀ hOk hFail mir hOut stp in
+    let step2 = ArmPromisingTrailsToMemory_proved p shared hOk hFail step1.1 _ s es step1.5 rest in
+    let hEv : eventsOf shared ((i, some step1.0) ∷ step2.0) ≡ es = rw step1.3 step2.3 in
+    let hNoF : Trace-noForeign shared ((i, some step1.0) ∷ step2.0) ≡ true =
+      rw (step1.4, step2.4) refl in
+    ((i, some step1.0) ∷ step2.0, step2.1, cons step1.2 step2.2, hEv, hNoF, step2.5)
+ArmPromisingTrailsToMemory_proved p shared hOk hFail m₀ s₀ s ((i, ev) ∷ es) mir (emit hW stp rest) =
+    let step1 = PromServe_to_Serve_within shared p m₀ hOk hFail mir hW stp in
+    let step2 = ArmPromisingTrailsToMemory_proved p shared hOk hFail step1.0 _ s es step1.2 rest in
+    let hEv : eventsOf shared ((i, some ev) ∷ step2.0) ≡ (i, ev) ∷ es =
+      rw hW (ap (λ l. (i, ev) ∷ l) step2.3) in
+    let hNoF1 = not_foreign_of_within shared ev hW in
+    let hNoF : Trace-noForeign shared ((i, some ev) ∷ step2.0) ≡ true = rw (hNoF1, step2.4) refl in
+    ((i, some ev) ∷ step2.0, step2.1, cons step1.1 step2.2, hEv, hNoF, step2.5)
+
+-- ---------------------------------------------------------------------------
+-- Headline bidirectional theorem: `MemoryIsArmPromising`
+-- ---------------------------------------------------------------------------
+
+pub MemoryIsArmPromising : {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (shared : PAddr → Bool)
+    → MemoryToArmPromising {π = π} p shared × ArmPromisingToMemory {π = π} p shared
+MemoryIsArmPromising p shared =
+    (MemoryToArmPromising_proved p shared, ArmPromisingToMemory_proved p shared)
+
+-- ---------------------------------------------------------------------------
+-- Concrete seam checks for predicates, LTS steps, and bidirectional theorem
+-- ---------------------------------------------------------------------------
+
+pub armPromising_predicates_check :
+    let shared : PAddr → Bool = λ a. nat_ltb a 100 in
+    let p0 : Agent ℕ = processor 0 in
+    let evIn = evStore [ (10, 1 # 8), (11, 2 # 8) ] plain 0 0 0 in
+    let evOut = evStore [ (200, 3 # 8) ] plain 0 0 0 in
+    let evStraddle = evStore [ (10, 1 # 8), (200, 3 # 8) ] plain 0 0 0 in
+    let evEmpty = evLoad [] plain false 0 0 (0 # 0) 0 in
+    let evCache = evCacheOp (dcCvau 10) 0 in
+    let evF = evFetch [ 10 ] (some (0 # 8)) in
+    let evBar = evBarrier (dmb sy full) in
+    let evBr = evBranch 0 in
+    let trace : List (Agent ℕ × Option MemEvent) = [
+      (p0, none),
+      (p0, some evOut),
+      (p0, some evIn),
+      (p0, some evF),
+      (p0, some evBar),
+      (p0, some evBr),
+      (p0, some evClearExcl),
+    ] in
+    (Bytes-within shared [ (10, 1 # 8), (11, 2 # 8) ] ≡ true)
+    × (Bytes-outside shared [ (200, 3 # 8) ] ≡ true)
+    × (MemEvent-within shared evIn ≡ true)
+    × (MemEvent-outside shared evIn ≡ false)
+    × (MemEvent-foreign shared evIn ≡ false)
+    × (MemEvent-within shared evOut ≡ false)
+    × (MemEvent-outside shared evOut ≡ true)
+    × (MemEvent-foreign shared evOut ≡ false)
+    × (MemEvent-within shared evStraddle ≡ false)
+    × (MemEvent-outside shared evStraddle ≡ false)
+    × (MemEvent-foreign shared evStraddle ≡ true)
+    × (MemEvent-within shared evEmpty ≡ true)
+    × (MemEvent-outside shared evEmpty ≡ false)
+    × (MemEvent-foreign shared evEmpty ≡ false)
+    × (MemEvent-within shared evCache ≡ false)
+    × (MemEvent-foreign shared evCache ≡ true)
+    × (MemEvent-within shared evF ≡ false)
+    × (MemEvent-foreign shared evF ≡ false)
+    × (Trace-noForeign shared trace ≡ true)
+    × (Trace-noForeign shared [ (p0, some evStraddle) ] ≡ false)
+    × (Trace-noForeign shared [ (p0, some evCache) ] ≡ false)
+    × (eventsOf shared trace ≡ [ (p0, evIn), (p0, evBar), (p0, evBr), (p0, evClearExcl) ])
+unfolding Bytes-within Bytes-outside Loc-within Loc-outside Bytes-loc MemEvent-within
+    MemEvent-outside MemEvent-foreign Trace-noForeign eventsOf all
+armPromising_predicates_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub armPromising_lts_check :
+    let shared : PAddr → Bool = λ _. true in
+    let c0 : Contents = const (0 # 8) in
+    let p0 : Agent ℕ = processor 0 in
+    let m0 : Memory ℕ = Memory-init c0 in
+    let s0 : ArmPromising ℕ = ArmPromising-init c0 in
+    let sProm = promStepPromise ⦃d = ℕ_discrete⦄ s0 p0 [ (8, 42 # 8) ] in
+    -- Forward works for strict profile; reverse works for permissive profile (allows spuriousExclFail true & false).
+    (MemoryToArmPromising {π = ℕ} ⦃d = ℕ_discrete⦄ Profile-strict shared)
+    × (ArmPromisingToMemory {π = ℕ} ⦃d = ℕ_discrete⦄ Profile-permissive shared)
+    × (length sProm.log ≡ 1)
+    × ((get sProm.local p0).prom ≡ [ 1 ])
+    × (elim (promStepStoreExclFail ⦃d = ℕ_discrete⦄ s0 p0 0 0) [
+      | none ↦ false
+      | some res ↦ nat_eqb res.0 0
+    ]
+        ≡ true)
+    × (elim (promStepBarrier ⦃d = ℕ_discrete⦄ s0 p0 (dsb sy full)) [ none ↦ false | some _ ↦ true ]
+        ≡ true)
+    × (elim (promStepBarrier ⦃d = ℕ_discrete⦄ s0 p0 isb) [ none ↦ false | some _ ↦ true ] ≡ true)
+    × (elim (promStepBranch ⦃d = ℕ_discrete⦄ s0 p0 0) [ none ↦ false | some _ ↦ true ] ≡ true)
+    × (elim (promStepStore ⦃d = ℕ_discrete⦄ sProm p0 [ (8, 42 # 8) ] release 0 0 0 (fulfillAt 1)) [
+      | none ↦ false
+      | some s1 ↦ elim (promStepLoad ⦃d = ℕ_discrete⦄ s1 p0 [ 8 ] acquire true 0 0 1) [
+        | none ↦ false
+        | some _ ↦ true
+      ]
+    ]
+        ≡ true)
+    × (Memory-Mirrors shared m0 s0)
+unfolding ArmPromising-init initPromThreadView promStepPromise promStepStoreExclFail promStepBarrier
+    promStepBranch promStepStore promStepLoad noPromisesUntil isGlobalDomain isRelease isAcquire
+    Bytes-loc cohMax fulfill msgAt msgAtAux Agent-discrete Agent-eqb bytesEq updateCoh updateFwdb
+    read_from readBytesFrom readByteAt readByteAtAux byteAfter get set const
+    AArch64.Base.Table.isYes AArch64.Machine.Memory.removeFirstNat AArch64.Base.Bits.eqb
+    AArch64.Base.Bits.ofBytes AArch64.Base.Bits.ofBytesNat AArch64.Base.Bits.ofNat
+    AArch64.Base.Bits.erase ℕ_discrete all zeroView ◌#◌
+armPromising_lts_check =
+    let shared : PAddr → Bool = λ _. true in
+    let c0 : Contents = const (0 # 8) in
+    ((MemoryIsArmPromising {π = ℕ} ⦃d = ℕ_discrete⦄ Profile-strict shared).0,
+      (MemoryIsArmPromising {π = ℕ} ⦃d = ℕ_discrete⦄ Profile-permissive shared).1, refl, refl, refl,
+      refl, refl, refl, refl, Memory-Mirrors_init shared c0 c0 λ _ _. refl)
