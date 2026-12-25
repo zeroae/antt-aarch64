@@ -1,0 +1,319 @@
+-- `madvise` for Linux 6.18 AArch64.
+-- Enforces empty Promises and clears `xclb` via `drainSpace` on `MADV_DONTNEED`/`MADV_FREE`.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use eqb as bits_eqb, ofNat64, slice, toNat, ◌#◌
+from AArch64.Base.List use contains, filterBool, find?, range
+from AArch64.Base.Table use get
+from AArch64.State.Translation use write
+from AArch64User.Abi.Elf use optIsNone
+from AArch64User.Abi.Errno use
+    EACCES, EAGAIN, EBADF, EBUSY, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, ERESTARTNOINTR, Errno
+from AArch64User.Abi.Flags use
+    MADV_COLD, MADV_COLLAPSE, MADV_DOFORK, MADV_DONTFORK, MADV_DONTNEED, MADV_DONTNEED_LOCKED,
+    MADV_FREE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE, MADV_HUGEPAGE, MADV_HWPOISON, MADV_KEEPONFORK,
+    MADV_MERGEABLE, MADV_NOHUGEPAGE, MADV_PAGEOUT, MADV_POPULATE_READ, MADV_POPULATE_WRITE,
+    MADV_REMOVE, MADV_SOFT_OFFLINE, MADV_UNMERGEABLE, MADV_WILLNEED, MADV_WIPEONFORK
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use Arg, Notice, Request, SyscallReply, interface
+from AArch64User.Linux.Interface.Chance use fails, featureMissing
+from AArch64User.Linux.Interface.KernelChoice use upTo
+from AArch64User.Linux.Mm.Allocator use
+    Allocator, askAllocator, askAndVisit, grantOrFail, lastingAdvice
+use AArch64User.Linux.Mm.FileMap as FM
+from AArch64User.Linux.Mm.FileMap use
+    MmState-showsFile, MmState-stillMaps, MmState-stillMapsIn, Notice-mapsAnew, demandCopiesStay,
+    optNatEqb, releaseFileMaps
+from AArch64User.Linux.Mm.Freed use MmState-unsealedStack, advising, dropLazyFree, zeroPages
+from AArch64User.Linux.Mm.Mmap use populateFromFile
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use inBytes, misaligned, nowhere
+from AArch64User.Linux.Mm.Pages use
+    MmState-anonymousAt, MmState-anonymousOrFree, MmState-asLoaded, MmState-isStack,
+    MmState-mayBeLocked, MmState-mustFault, MmState-rightsAt, MmState-surelyFree, PageState-eqb,
+    editPages, endDiscard, failAtHole, hasPageState, mapFresh, noteChange, onPages, readWrite,
+    setForkAdvice, setPageState, spareVdso
+from AArch64User.Linux.Mm.Remapping use drainSpace
+from AArch64User.Linux.Mm.Touch use faultIn
+from AArch64User.Linux.Monad use
+    M, askWorld, boundedChance, chance, demand, drain, fail, failAmong, failIf, forM, getMm,
+    getModifyMm, isErrno, modifyMm, modifyState, notify, ofWord, onFail, orUnmodelled, scanMm, void,
+    when
+from AArch64User.Linux.State use
+    AllocRequest, FileMap, ForkAdvice, MmState, PageRange, PageState, State, SyscallArgs,
+    ThreadGroup-dying, UserPage, UserPage-lingers, listIsEmpty, updateTask
+from AArch64User.Linux.State.PageState use
+    discarding, guard, guarding, inTransition, lazyFree, lost, normal, unguarding
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get as getState, request
+from AArch64User.Machine.KernelProg use KernelReq, KernelReq-Ans, interpret, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, foldr, map, ◌∷◌
+from std.Option use none, some
+
+abbrev pub PageTest : Type 0
+PageTest = MmState → ℕ → Bool
+
+unfoldable pub never : PageTest
+never = λ _ _. false
+
+-- Advice goes up through the pages. It stops with EINVAL at one that `may` refuse it, or at the
+-- first that `must`. It skips holes, then fails with ENOMEM. `c` gets the pages reached.
+unfoldable pub untilRefused :
+    (may must : PageTest) (c : PageRange → M (Unit {0})) (p : PageRange) → M (Unit {0})
+untilRefused may must c p = getMm >>= λ x.
+    let first = PR.find p λ page. not (MmState-surelyFree x page) in
+    choose (upTo (cond (any (PR.toList p) (may x)) p.count 0)) >>= λ passed.
+    let endPage = min (PR.find (PR.drop p passed) (may x)) (PR.find p (must x)) in
+    when (ltb first endPage)
+      (demand (PR.valid (PR.span first endPage)) >> c (PR.span first endPage))
+    >> failIf (not (nat_eqb endPage (PR.stop p))) EINVAL
+    >> failAtHole x p p
+
+-- Locked pages refuse it too.
+unfoldable pub untilLocked :
+    (may : PageTest) → PageTest → (PageRange → M (Unit {0})) → PageRange → M (Unit {0})
+untilLocked may = untilRefused λ x page. may x page || MmState-mayBeLocked x page
+
+-- The pages are stack, or each is anonymous or has a file. Holes are sure, and none is getting a
+-- guard.
+unfoldable pub MmState-discardable : (x : MmState) (p : PageRange) → Bool
+MmState-discardable x p =
+    let stack = MmState-unsealedStack x p in
+    all (PR.toList p) λ page. elim (get x.pages page) [
+      | none ↦ MmState-surelyFree x page
+      | some m ↦
+          not (PageState-eqb m.state guarding)
+          && (stack
+              || MmState-anonymousAt x page
+              || MmState-showsFile x page
+              || MmState-asLoaded x page)
+    ]
+
+-- The page joins the first range if it lies just below it and has the same rights.
+unfoldable pub MmState-joinRun : (x : MmState) (page : ℕ) → List PageRange → List PageRange
+MmState-joinRun _ page [] = [ record { first = page; count = 1 } ]
+MmState-joinRun x page (q ∷ rest) =
+    cond
+      (nat_eqb q.first (page + 1)
+        && bits_eqb (MmState-rightsAt x page) (MmState-rightsAt x q.first))
+      (record { first = page; count = q.count + 1 } ∷ rest)
+      (record { first = page; count = 1 } ∷ q ∷ rest)
+
+-- The pages become a new mapping of the file of `v`.
+unfoldable pub mapAnew : (v : FileMap) (p : PageRange) → M (Unit {0})
+mapAnew v p =
+    notify (Notice-mapsAnew v.number (PR.address p) (inBytes p.count))
+    >> getModifyMm (λ y. record (setForkAdvice p (get y.forkAdvice) (mapFresh p readWrite y)) {
+      locked = y.locked;
+    })
+    >>= λ x.
+        let prot = MmState-rightsAt x p.first in
+        demand (
+          all (PR.toList p) λ page.
+            MmState-stillMaps x v page
+            && get x.rightsExact page
+            && bits_eqb (MmState-rightsAt x page) prot)
+        >> populateFromFile (PR.address p) (inBytes p.count) prot v.file
+            (inBytes (FM.filePage v p.first)) false false false
+        >> releaseFileMaps x p
+
+unfoldable pub AllocRequest-protects : (page : ℕ) → AllocRequest → Bool
+AllocRequest-protects page (AllocRequest.modify cause p) =
+    sysno_eqb cause.call Sysno.mprotect && PR.contains p page
+AllocRequest-protects _ _ = false
+
+-- The page cannot be written, and no `mprotect` has named it.
+unfoldable pub MmState-alwaysReadOnly : (x : MmState) (page : ℕ) → Bool
+MmState-alwaysReadOnly x page =
+    MmState-mustFault x write (inBytes page)
+    && not (any x.allocHistory λ y. AllocRequest-protects page y.0)
+
+-- Pages go out of use, but for those that follow a file. Anonymous ones get zeros, and loaded ones
+-- that may have been written are lost.
+unfoldable pub startDiscard : (p : PageRange) (x : MmState) → MmState
+startDiscard p x =
+    let files = filterBool (λ v. FM.tracksFile v && MmState-stillMapsIn x p v) x.files in
+    let st : ℕ → UserPage → PageState = λ page m.
+      cond
+        (any files (λ y. MmState-stillMaps x y page)
+          || not (hasPageState [ normal, lazyFree ] m.state))
+        m.state
+        (cond (MmState-asLoaded x page) (cond (MmState-alwaysReadOnly x page) m.state lost) (
+          cond (MmState-anonymousAt x page || MmState-isStack x page) (discarding m.frame)
+            inTransition)) in
+    zeroPages p (editPages p (λ page m. record m { state = st page m }) x)
+
+-- Copies of a file are read again, and pages that follow one may refuse. Linux goes page by page,
+-- so it may discard what another call has put back into use meanwhile.
+unfoldable pub madviseDontneed : (evenLocked : Bool) (p : PageRange) → M (Unit {0})
+madviseDontneed evenLocked p = spareVdso p >> getMm >>= λ x.
+    let files = filterBool (MmState-stillMapsIn x p) x.files in
+    demand (MmState-discardable x p) >> drainSpace >> chance fails >>= λ mayFailFile.
+    let unsure = cond mayFailFile (filterBool FM.tracksFile files) [] in
+    let discard : PageRange → M (Unit {0}) = λ q.
+      let copies : FileMap → List PageRange =
+        λ v. foldr (MmState-joinRun x) [] (filterBool (MmState-stillMaps x v) (PR.toList q)) in
+      modifyMm (startDiscard q)
+      >> forM (λ v. forM (mapAnew v) (copies v)) (filterBool (λ v. not (FM.tracksFile v)) files)
+      >> modifyMm (startDiscard q)
+      >> getModifyMm (endDiscard q)
+      >>= λ after. demand (MmState-discardable after q) in
+    let special : PageTest = λ _ page. any unsure λ y. MmState-stillMaps x y page in
+    cond evenLocked (untilRefused special never discard p) (untilLocked special never discard p)
+
+-- Ask the world while `kept` continues to hold at every step, expecting result 0 or an error.
+unfoldable pub askMadviseRemoveWhile : (kept : State → Bool) (args : List Arg) → M U64
+askMadviseRemoveWhile kept args =
+    let check : (q : KernelReq interface State) → M (KernelReq-Ans q) =
+      λ q. getState >>= λ st. demand (kept st) >> request q in
+    let fits : SyscallReply → Bool =
+      λ r. (bits_eqb r.result (0 # 64) || isErrno r.result) && listIsEmpty r.outputs in
+    let req : M U64 =
+      drain
+      >> askWorld (Request.syscall Sysno.madvise args false) fits (λ st. ThreadGroup-dying st.group)
+      >>= elim [ some r ↦ ofWord r.result | none ↦ fail EINTR ] in
+    interpret check req
+
+-- The world makes a hole in the file. The request names the mapping, the offset in the file and the
+-- size. The mapping must stay until the reply.
+unfoldable pub madviseRemove : (i : ℕ) (p : PageRange) → M (Unit {0})
+madviseRemove _ p = getMm >>= λ x.
+    failIf (MmState-anonymousAt x p.first) EINVAL
+    >> orUnmodelled (find? (λ y. MmState-stillMaps x y p.first) x.files)
+    >>= λ v.
+        when (not v.shared) (failAmong EACCES [ EINVAL ])
+        >> let words =
+            map ofNat64 [ v.number, FM.filePage v p.first * pageBytes, p.count * pageBytes ] in
+          void (
+            askMadviseRemoveWhile (λ y. all (PR.toList p) (MmState-stillMaps y.mm v))
+              (map Arg.value words))
+
+-- A freed page of zeros is back in use, since dropping it changes nothing.
+unfoldable pub unfreeZeroPages : (p : PageRange) (used : ℕ → Bool) → MmState → MmState
+unfreeZeroPages p used = editPages p λ _ m. record m {
+  state = cond (optNatEqb (UserPage-lingers m) (some m.frame) && not (used m.frame)) normal m.state;
+}
+
+-- Files cannot be freed. Linux goes page by page, so a page used during the call may still be
+-- freed: marking and dropping repeat, and a last marking follows. Pages in swap go at once.
+unfoldable pub freePages : (p : PageRange) → M (Unit {0})
+freePages p =
+    modifyMm (λ x. record x { hasFreed = true })
+    >> drainSpace
+    >> let free : PageRange → M (Unit {0}) = λ q.
+      let mark = advising q [ guarding ] (setPageState q [ normal ] lazyFree) in
+      let round : ℕ → M (Unit {0}) = λ _. mark >> forM dropLazyFree (PR.toList q) in
+      choose (upTo q.count) >>= λ k.
+      forM round (range (k + 1)) >> mark >> scanMm (unfreeZeroPages q) in
+      untilLocked never MmState-showsFile free p
+
+unfoldable pub madviseGuardRemove : (p : PageRange) → M (Unit {0})
+madviseGuardRemove p =
+    advising p [ guarding ] (setPageState p [ guard ] unguarding)
+    >> advising p [ guarding ] (setPageState p [ unguarding ] normal)
+
+-- Advice that Linux may be built without.
+unfoldable pub optionalAdvice : List ℕ
+optionalAdvice = [ MADV_UNMERGEABLE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_COLLAPSE ]
+
+-- Other advice is unknown to Linux, or is modelled only when it names no bytes.
+unfoldable pub probeAdvice : (kind : ℕ) (size : U64) → M (Unit {0})
+probeAdvice kind size =
+    failIf
+      (not (contains ⦃d = ℕ_discrete⦄ [ MADV_MERGEABLE, MADV_HWPOISON, MADV_SOFT_OFFLINE ] kind))
+      EINVAL
+    >> demand (bits_eqb size (0 # 64))
+    >> chance featureMissing
+    >>= λ missing. failIf missing EINVAL
+
+-- It may start again half way if pages come back, but not for ever.
+unfoldable pub madviseGuardInstall : (i : ℕ) (p : PageRange) → M (Unit {0})
+madviseGuardInstall i p =
+    advising p [ inTransition, guarding, unguarding ] (λ x.
+      noteChange Sysno.madvise nowhere
+        (setPageState p [ normal, lazyFree, guard, lost ] guarding (endDiscard p x)))
+    >> boundedChance i Sysno.madvise fails
+    >>= λ restart.
+        when restart (
+          modifyMm (setPageState p [ guarding ] lost)
+          >> notify Notice.guardsRestart
+          >> modifyState (updateTask i λ t. record t { sigpending = true })
+          >> fail ERESTARTNOINTR)
+        >> modifyMm λ x. setPageState p [ guarding ] guard (zeroPages p x)
+
+-- Lasting advice may lack room to split a mapping. `others` are not for anonymous pages.
+unfoldable pub setAdvice :
+    (A : Allocator) (cause : SyscallArgs) (others : List Errno) (give : MmState → MmState)
+    (p : PageRange)
+    → M (Unit {0})
+setAdvice A cause others give p = getMm >>= λ m.
+    let plain = MmState-anonymousOrFree m p in
+    grantOrFail A (AllocRequest.modify cause p) EAGAIN (cond plain [] others) give
+
+-- A failure has changed the pages before some page.
+unfoldable pub madviseFork :
+    (A : Allocator) (cause : SyscallArgs) (f : ForkAdvice → ForkAdvice) (p : PageRange)
+    → M (Unit {0})
+madviseFork A cause f p =
+    spareVdso p
+    >> let mark : ℕ → MmState → MmState = λ count x.
+      setForkAdvice (record { first = p.first; count = count }) (λ page. f (get x.forkAdvice page))
+        x in
+      onFail (setAdvice A cause [ EPERM, EINVAL ] (mark p.count) p)
+        λ _. choose (upTo (p.count - 1)) >>= λ k. modifyMm (mark k)
+
+unfoldable pub madviseWipeOnFork :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) → M (Unit {0})
+madviseWipeOnFork A cause p = getMm >>= λ x.
+    demand (all (PR.toList p) λ k. optIsNone (get x.pages k) || MmState-anonymousAt x k)
+    >> madviseFork A cause (λ (m : ForkAdvice). record m { wipeOnFork = true }) p
+
+-- Advice to page out. Pages that are not anonymous may refuse it.
+unfoldable pub madviseCold : (A : Allocator) (cause : SyscallArgs) (p : PageRange) → M (Unit {0})
+madviseCold A cause p =
+    getMm >>= λ m. when (not (MmState-anonymousOrFree m p)) (askAllocator A cause p EINVAL [])
+
+unfoldable pub populate : (A : Allocator) (cause : SyscallArgs) (p : PageRange) → M (Unit {0})
+populate A cause p =
+    demandCopiesStay p >> askAndVisit A cause ENOMEM [ EFAULT, EINVAL ] p >> faultIn A p
+
+unfoldable pub madvise :
+    (A : Allocator) (cause : SyscallArgs) (i : ℕ) (a size advice : U64) → M (Unit {0})
+madvise A cause i a size advice =
+    let kind = toNat (slice 0 32 advice) in
+    let on = onPages a size in
+    let walk : PageTest → (PageRange → M (Unit {0})) → M (Unit {0}) =
+      λ must c. on (untilRefused never must c) in
+    failIf (misaligned a) EINVAL
+    >> when (contains ⦃d = ℕ_discrete⦄ optionalAdvice kind) (askAllocator A cause nowhere EINVAL [])
+    >> cond (nat_eqb kind MADV_POPULATE_READ || nat_eqb kind MADV_POPULATE_WRITE)
+        (on (populate A cause))
+        (cond (nat_eqb kind MADV_WILLNEED) (on (askAndVisit A cause EBADF [])) (
+          cond (nat_eqb kind MADV_COLLAPSE)
+            (on (askAndVisit A cause ENOMEM [ EAGAIN, EBUSY, EINVAL ]))
+            (cond (nat_eqb kind MADV_COLD || nat_eqb kind MADV_PAGEOUT)
+              (on (untilLocked never never (madviseCold A cause)))
+              (cond (nat_eqb kind MADV_DONTFORK || nat_eqb kind MADV_DOFORK)
+                (walk never (
+                  madviseFork A cause
+                    λ (m : ForkAdvice). record m { dontFork = nat_eqb kind MADV_DONTFORK }))
+                (cond (nat_eqb kind MADV_KEEPONFORK)
+                  (walk never
+                    (madviseFork A cause λ (m : ForkAdvice). record m { wipeOnFork = false }))
+                  (cond (nat_eqb kind MADV_WIPEONFORK)
+                    (walk MmState-showsFile (madviseWipeOnFork A cause))
+                    (cond (contains ⦃d = ℕ_discrete⦄ lastingAdvice kind)
+                      (walk never (setAdvice A cause [ EINVAL ] λ x. x))
+                      (cond (nat_eqb kind MADV_DONTNEED || nat_eqb kind MADV_DONTNEED_LOCKED)
+                        (on (madviseDontneed (nat_eqb kind MADV_DONTNEED_LOCKED)))
+                        (cond (nat_eqb kind MADV_REMOVE) (on λ _. madviseRemove i (PR.of a size)) (
+                          cond (nat_eqb kind MADV_FREE) (on freePages) (
+                            cond (nat_eqb kind MADV_GUARD_INSTALL)
+                              (on (untilLocked never never (madviseGuardInstall i)))
+                              (cond (nat_eqb kind MADV_GUARD_REMOVE) (walk never madviseGuardRemove)
+                                (probeAdvice kind size)))))))))))))

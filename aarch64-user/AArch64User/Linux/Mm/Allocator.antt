@@ -1,0 +1,429 @@
+-- The allocator, a parameter of the model that places or refuses each request for memory, and how
+-- calls ask it.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat
+from AArch64.Base.List use contains, countP as listCountP, filterBool, find?, rangeFrom
+from AArch64.Base.Table use get
+from AArch64User.Abi.Elf use optAny, optFilter
+from AArch64User.Abi.Errno use EAGAIN, ENOMEM, Errno
+from AArch64User.Abi.Flags use
+    MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK, MADV_HUGEPAGE, MADV_KEEPONFORK,
+    MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_UNMERGEABLE, MADV_WIPEONFORK,
+    MAP_ANONYMOUS, MAP_DROPPABLE, MAP_LOCKED, MAP_NORESERVE, MAP_SHARED, PROT_GROWSDOWN, PROT_NONE,
+    PROT_READ, PROT_WRITE, has
+from AArch64User.Abi.Limits use userPages
+from AArch64User.Abi.Sysno use eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use brk, madvise, mincore, mmap, mprotect, mremap
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use AllocPurpose, AllocVerdict, KernelChoice, Notice
+from AArch64User.Linux.Interface.AllocPurpose use call, faultIn as purposeFaultIn, stack
+from AArch64User.Linux.Interface.AllocVerdict use allow, refuse
+from AArch64User.Linux.Mm.FileMap use releaseFileMaps
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use nowhere
+from AArch64User.Linux.Mm.Pages use
+    MmState-allPages, MmState-mappedSinceExec, MmState-movable, MmState-surelyUnmapped,
+    State-steady, failAtHole, unmap
+from AArch64User.Linux.Mm.Placement use
+    AllocRequest-outcome, AllocRequest-place, MmState-roomBelowBase, MmState-roomBetween,
+    MmState-takesHint, SyscallArgs-arg, linuxAllows, usualPlace
+from AArch64User.Linux.Mm.Stack use
+    MmState-inWholeStack, MmState-mustGrowTo, head?, liftStack, splitStack
+from AArch64User.Linux.Monad use M, fail, getMm, getModifyMm, notify
+from AArch64User.Linux.State use
+    AllocRequest, MmState, PageRange, State, SyscallArgs, eraseFirst, onMm
+from AArch64User.Linux.State.AllocRequest use faultIn, growStack, map, modify, thread
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get as getState, getModifyState
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any as listAny, foldl, foldr, map as listMap, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, map as optMap, none, some
+
+unfoldable pub dropWhile {ℓ} : {A : Type ℓ} → (A → Bool) → List A → List A
+dropWhile _ [] = []
+dropWhile p (x ∷ xs) = cond (p x) (dropWhile p xs) (x ∷ xs)
+
+-- How requests for memory are answered. Answers may depend on the past, through `allocHistory`.
+pub record Allocator : Type 0 where
+  -- The answers that stand if chosen.
+  pub allows : State → AllocRequest → AllocVerdict → Bool
+  -- What it gives in place of any other.
+  pub usual : State → AllocRequest → AllocVerdict
+  -- Without this, `faultIn` is not asked, and `growStack` only for a probe.
+  pub demandPaged : Bool
+
+-- An arbitrary `choice` stands if it is allowed.
+unfoldable pub answer :
+    (A : Allocator) (x : State) (w : AllocRequest) (choice : AllocVerdict) → AllocVerdict
+answer A x w choice = cond (A.allows x w choice) choice (A.usual x w)
+
+unfoldable pub MmState-untouched : (x : MmState) (p : PageRange) → ℕ
+MmState-untouched x p =
+    PR.countP p λ page. optAny (λ y. not (get x.touched y.frame)) (get x.pages page)
+
+-- What it adds to `mapped` and `resident`.
+unfoldable pub AllocRequest-cost : (x : MmState) → AllocRequest → ℕ × ℕ
+AllocRequest-cost x (map _ moved removed new _) =
+    (new.count
+        - PR.countP moved (MmState-mappedSinceExec x)
+        - PR.countP removed (MmState-mappedSinceExec x),
+      0)
+AllocRequest-cost _ (AllocRequest.unmap _ _) = (0, 0)
+AllocRequest-cost _ (modify _ _) = (0, 0)
+AllocRequest-cost _ (thread _ _) = (0, 0)
+AllocRequest-cost _ (growStack gained) = (gained.count, 0)
+AllocRequest-cost x (faultIn used) = (0,
+    PR.countP used λ page.
+      optAny (λ m. not (get x.touched m.frame) && not (get x.shared m.frame)) (get x.pages page))
+
+-- Advice that a mapping keeps, so it may split one.
+unfoldable pub lastingAdvice : List ℕ
+lastingAdvice = [ MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_DONTFORK, MADV_DOFORK,
+    MADV_UNMERGEABLE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_DONTDUMP, MADV_DODUMP, MADV_WIPEONFORK,
+    MADV_KEEPONFORK ]
+
+unfoldable pub AllocRequest-removed : AllocRequest → PageRange
+AllocRequest-removed (map _ _ p _ _) = p
+AllocRequest-removed (AllocRequest.unmap _ p) = p
+AllocRequest-removed _ = nowhere
+
+-- Where it may split a mapping, even if it is refused.
+unfoldable pub AllocRequest-splits : AllocRequest → PageRange
+AllocRequest-splits (modify cause p) =
+    let spares =
+      sysno_eqb cause.call mincore
+      || (sysno_eqb cause.call madvise
+          && not (
+              contains ⦃d = ℕ_discrete⦄ lastingAdvice
+                (toNat (slice 0 32 (SyscallArgs-arg cause 2)))))
+      || (sysno_eqb cause.call mprotect && has (SyscallArgs-arg cause 2) PROT_GROWSDOWN) in
+    cond spares nowhere p
+AllocRequest-splits w = AllocRequest-removed w
+
+unfoldable pub AllocRequest-purpose : AllocRequest → AllocPurpose
+AllocRequest-purpose (map cause _ _ _ _) = call cause.call
+AllocRequest-purpose (AllocRequest.unmap cause _) = call cause.call
+AllocRequest-purpose (modify cause _) = call cause.call
+AllocRequest-purpose (thread cause _) = call cause.call
+AllocRequest-purpose (growStack _) = stack
+AllocRequest-purpose (faultIn _) = purposeFaultIn
+
+unfoldable pub AllocRequest-refusal : (x : MmState) (w : AllocRequest) (error : Errno) → Notice
+AllocRequest-refusal x w error =
+    Notice.allocRefused (AllocRequest-purpose w) (x.mapped + (AllocRequest-cost x w).0)
+      (x.resident + (AllocRequest-cost x w).1) error
+
+-- ## Allocators
+
+-- Any call may be refused, and any place chosen that Linux may choose.
+unfoldable pub any : Allocator
+any = record { allows = linuxAllows; usual = usualPlace; demandPaged = false }
+
+-- A grant, at a place outside `p`.
+unfoldable pub grantsOutside : (p : PageRange) → AllocVerdict → Bool
+grantsOutside p (allow first) = not (PR.contains p first)
+grantsOutside _ (refuse _) = false
+
+unfoldable pub AllocRequest-withoutHint : AllocRequest → AllocRequest
+AllocRequest-withoutHint (map cause moved removed new room) =
+    map cause moved removed (record { first = 0; count = new.count }) room
+AllocRequest-withoutHint w = w
+
+unfoldable pub AllocRequest-growsInDoubt : (x : MmState) → AllocRequest → Bool
+AllocRequest-growsInDoubt x (growStack gained) =
+    not (nat_eqb gained.count 0) && not (MmState-mustGrowTo x gained.first)
+AllocRequest-growsInDoubt _ _ = false
+
+-- Refuses only if a total would pass its limit, in pages, or room is not sure. It prefers places
+-- away from the heap, even against a hint that Linux takes. Tables, caches and buffers of the
+-- kernel are not counted.
+unfoldable pub limited : (mapped resident : ℕ) → Allocator
+limited mapped resident =
+    let within : State → AllocRequest → Bool = λ x w.
+      leb (AllocRequest-cost x.mm w).0 (mapped - x.mapped)
+      && leb (AllocRequest-cost x.mm w).1 (resident - x.resident) in
+    let away : State → AllocVerdict → Bool = λ x.
+      grantsOutside (record { first = x.startBrk / pageBytes - mapped; count = 2 * mapped + 1 }) in
+    let place : State → AllocRequest → AllocVerdict =
+      λ x w. usualPlace x (cond (away x (usualPlace x w)) w (AllocRequest-withoutHint w)) in
+    record {
+      allows = λ x w v.
+          within x w && linuxAllows x w v && (away x v || AllocRequest-growsInDoubt x.mm w);
+      usual = λ x w. cond (within x w) (place x w) (refuse ENOMEM);
+      demandPaged = true;
+    }
+
+-- The pages that Linux may weigh against memory and swap for `mmap`, `brk`, `mprotect` or the
+-- stack. A shared `mmap` of a descriptor, even of `/dev/zero`, is left to the world.
+unfoldable pub AllocRequest-commits : AllocRequest → ℕ
+AllocRequest-commits (map cause _ _ new _) =
+    let flag = has (SyscallArgs-arg cause 3) in
+    let charged =
+      cond (flag MAP_SHARED) (flag MAP_ANONYMOUS) (has (SyscallArgs-arg cause 2) PROT_WRITE) in
+    cond (sysno_eqb cause.call brk || (charged && not (flag MAP_NORESERVE))) new.count 0
+AllocRequest-commits (modify cause p) = cond (has (SyscallArgs-arg cause 2) PROT_WRITE) p.count 0
+AllocRequest-commits (growStack gained) = gained.count
+AllocRequest-commits _ = 0
+
+-- Add the page below `p` and its last page.
+unfoldable pub addEnds : (p : PageRange) (ends : List ℕ) → List ℕ
+addEnds p ends =
+    foldl (λ l page. page ∷ eraseFirst (nat_eqb page) l) ends [ p.first - 1, PR.stop p - 1 ]
+
+-- The pages that `mremap` starts from.
+unfoldable pub SyscallArgs-source : (cause : SyscallArgs) → PageRange
+SyscallArgs-source cause =
+    cond (sysno_eqb cause.call mremap) (PR.of (SyscallArgs-arg cause 0) (SyscallArgs-arg cause 1))
+      nowhere
+
+-- One step of `endsOf`. A request may split mappings at its edges, even if refused. New pages are
+-- one mapping, unless `mremap` brings several, which cannot grow.
+unfoldable pub endsAfter : AllocRequest × Option PageRange → List ℕ → List ℕ
+endsAfter (map cause _ removed _ _, pages) ends =
+    let new = optGetOr pages nowhere in
+    let old =
+      cond (ltb (SyscallArgs-source cause).count new.count) nowhere (SyscallArgs-source cause) in
+    let split = addEnds (SyscallArgs-source cause) (addEnds removed ends) in
+    let brought = listMap (λ y. y - old.first + new.first) (filterBool (PR.contains old) split) in
+    addEnds new
+      (filterBool (PR.contains new) brought ++ filterBool (λ y. not (PR.contains new y)) split)
+endsAfter (growStack _, _) ends = ends
+endsAfter (w, _) ends = addEnds (AllocRequest-place 0 w) ends
+
+-- It may change what is mapped at the page.
+unfoldable pub meets : (page : ℕ) → AllocRequest × Option PageRange → Bool
+meets page (map cause _ removed _ _, pages) =
+    listAny [ SyscallArgs-source cause, removed, optGetOr pages nowhere ] λ y. PR.contains y page
+meets page (w, _) = PR.contains (AllocRequest-place 0 w) page
+
+-- It moves nothing, changes no locks elsewhere, and merges no used pages with ones that have no
+-- rights.
+unfoldable pub AllocRequest-calm : AllocRequest → Bool
+AllocRequest-calm (map c _ _ _ _) =
+    sysno_eqb c.call brk || (sysno_eqb c.call mmap && has (SyscallArgs-arg c 2) PROT_READ)
+AllocRequest-calm (modify c _) =
+    sysno_eqb c.call mmap || (sysno_eqb c.call mprotect && has (SyscallArgs-arg c 2) PROT_READ)
+AllocRequest-calm _ = true
+
+-- The page was granted to a call that passes the test.
+unfoldable pub gave :
+    (page : ℕ) (test : SyscallArgs → Bool) → AllocRequest × Option PageRange → Bool
+gave page test (map cause _ _ _ _, pages) = optAny (λ y. PR.contains y page) pages && test cause
+gave page test (modify cause _, pages) = optAny (λ y. PR.contains y page) pages && test cause
+gave _ _ _ = false
+
+unfoldable pub isPrivateZeros : (flags : U64) → Bool
+isPrivateZeros flags = has flags MAP_ANONYMOUS && not (has flags MAP_SHARED)
+
+-- Private zeros that are not droppable.
+unfoldable pub SyscallArgs-mapsZeros : (c : SyscallArgs) → Bool
+SyscallArgs-mapsZeros c =
+    sysno_eqb c.call mmap
+    && isPrivateZeros (SyscallArgs-arg c 3)
+    && not (has (SyscallArgs-arg c 3) MAP_DROPPABLE)
+
+-- Both are `brk`, or give the same rights, by `mprotect` or to zeros with the same flags.
+unfoldable pub SyscallArgs-like : (c d : SyscallArgs) → Bool
+SyscallArgs-like c d =
+    sysno_eqb c.call d.call
+    && (sysno_eqb c.call brk
+        || (bits_eqb (SyscallArgs-arg c 2) (SyscallArgs-arg d 2)
+            && (sysno_eqb c.call mprotect
+                || (SyscallArgs-mapsZeros c
+                    && bits_eqb (SyscallArgs-arg c 3) (SyscallArgs-arg d 3)))))
+
+-- Linux merges what `cause` gets at the next page with `page`, if the last request that `meets`
+-- `page` was a `like` grant and all since are `calm`. For `mprotect`, both pages were mapped
+-- together as zeros without rights, and nothing else has met them.
+unfoldable pub joins :
+    (page : ℕ) (past : List (AllocRequest × Option PageRange)) (cause : SyscallArgs) → Bool
+joins page past cause =
+    let since = dropWhile (λ y. AllocRequest-calm y.0 && not (meets page y)) past in
+    let reserves =
+      λ (c : SyscallArgs). SyscallArgs-mapsZeros c && bits_eqb (SyscallArgs-arg c 2) PROT_NONE in
+    optAny (gave page (SyscallArgs-like cause)) (head? since)
+    && (not (sysno_eqb cause.call mprotect)
+        || (optAny (gave page reserves) (find? (meets (page + 1)) past)
+            && optAny (gave (page + 1) reserves) (find? (meets page) (drop 1 since))))
+
+-- The pages that may end a mapping after these requests, newest first.
+unfoldable pub endsOf : (loaded : List ℕ) → List (AllocRequest × Option PageRange) → List ℕ
+endsOf loaded [] = loaded
+endsOf loaded (y ∷ past) =
+    filterBool (λ page. not (gave (page + 1) (joins page past) y))
+      (endsAfter y (endsOf loaded past))
+
+-- How many pages may be the last of a mapping, other than of one that ends as it was loaded.
+unfoldable pub MmState-mappingEnds : (x : MmState) → ℕ
+MmState-mappingEnds x =
+    listCountP (λ y. not (MmState-surelyUnmapped x y))
+      (endsOf (foldr addEnds [] x.bss) x.allocHistory)
+
+-- Where Linux may choose, it surely finds room. A given place is from `lowestPage` up: a growing
+-- heap has a page and the `guard` to spare, and a mapping replaces what is there or goes on free
+-- pages.
+unfoldable pub MmState-hasPlace :
+    (x : MmState) (cause : SyscallArgs) (removed new : PageRange) → Option PageRange → Bool
+MmState-hasPlace x cause _ new (some room) =
+    PR.isAnywhere room
+    && (MmState-takesHint x cause nowhere new room
+        || MmState-roomBelowBase x new.count
+        || MmState-roomBetween x x.stack.legacyBase userPages new.count)
+MmState-hasPlace x cause removed new none =
+    let free : ℕ → Bool = λ count. all (rangeFrom new.first count) (MmState-surelyUnmapped x) in
+    leb x.boot.lowestPage new.first
+    && cond (sysno_eqb cause.call brk)
+        (MmState-movable x removed && (nat_eqb new.count 0 || free (new.count + 1 + x.boot.guard)))
+        (free (new.count - removed.count))
+
+-- The pages that the call maps may be locked.
+unfoldable pub MmState-mapsLocked : (x : MmState) (cause : SyscallArgs) → Bool
+MmState-mapsLocked x cause =
+    x.locksNew || (sysno_eqb cause.call mmap && has (SyscallArgs-arg cause 3) MAP_LOCKED)
+
+-- Mapping by `mmap` or `brk` that `hasPlace` and is not locked, unmapping other than by `mremap`,
+-- `mprotect` of `movable` pages or to read only, growing a whole stack, `clone`, or the first
+-- request of `replaceData`.
+unfoldable pub AllocRequest-needsOnlyRoom : (x : MmState) → AllocRequest → Bool
+AllocRequest-needsOnlyRoom x (map cause _ removed new room) =
+    (sysno_eqb cause.call brk || sysno_eqb cause.call mmap)
+    && not (MmState-mapsLocked x cause)
+    && MmState-hasPlace x cause removed new room
+AllocRequest-needsOnlyRoom _ (AllocRequest.unmap cause _) = not (sysno_eqb cause.call mremap)
+AllocRequest-needsOnlyRoom x (modify cause p) =
+    sysno_eqb cause.call mmap
+    || (sysno_eqb cause.call mprotect
+        && (MmState-movable x p
+            || (bits_eqb (SyscallArgs-arg cause 2) PROT_READ && MmState-allPages x p optIsSome)))
+AllocRequest-needsOnlyRoom x (growStack gained) =
+    MmState-inWholeStack x (record { first = PR.stop gained; count = 1 })
+    && (nat_eqb gained.count 0 || MmState-mustGrowTo x gained.first)
+AllocRequest-needsOnlyRoom _ (thread _ _) = true
+AllocRequest-needsOnlyRoom _ _ = false
+
+-- Grants what `needsOnlyRoom` within bounds on the pages mapped, on what one call `commits` and
+-- on `mappingEnds`.
+unfoldable pub grantingUpTo : (mapped committed mappings : ℕ) → Allocator
+grantingUpTo mapped committed mappings = record {
+  allows = λ x w v.
+      linuxAllows x w v
+      && (grantsOutside nowhere v
+          || not (AllocRequest-needsOnlyRoom x.mm w)
+          || ltb mapped ((AllocRequest-cost x.mm w).0 + x.mapped)
+          || ltb committed (AllocRequest-commits w)
+          || ltb mappings (MmState-mappingEnds x.mm));
+  usual = usualPlace;
+  demandPaged = false;
+}
+
+-- ## Asking
+
+-- With the memory as it was when the allocator was asked.
+pub data AllocResult : Type 0 where
+  granted : (old : MmState) (pages : PageRange) → AllocResult
+  -- With no error if it was allowed but does not fit or is `barred`.
+  refused : (old : MmState) (error : Option Errno) → AllocResult
+
+-- Fail with the allocator's error if it is in `others`, and otherwise with `usual`.
+unfoldable pub failRefused :
+    {α : Type 0} (usual : Errno) (others : List Errno) (error : Option Errno) → M α
+failRefused usual others error =
+    fail (optGetOr (optFilter (contains ⦃d = ℕ_discrete⦄ others) error) usual)
+
+-- What comes of a request in one state.
+pub record Settlement : Type 0 where
+  pub verdict : AllocVerdict
+  pub pages : Option PageRange
+
+unfoldable pub settle :
+    (A : Allocator) (want : MmState → AllocRequest) (choice : AllocVerdict) (x : State) → Settlement
+settle A want choice x =
+    let verdict = answer A x (want x.mm) choice in
+    record { verdict = verdict; pages = AllocRequest-outcome x (want x.mm) verdict }
+
+-- Ask, and hand over in the same step. What is granted but does not fit fails with no notice.
+unfoldable pub allocate :
+    (A : Allocator) (hint : PageRange) (limit : Option ℕ) (want : MmState → AllocRequest)
+    (give : PageRange → MmState → MmState)
+    → M AllocResult
+allocate A hint limit want give =
+    choose (KernelChoice.verdict hint.first hint.count limit) >>= λ choice.
+    let settled = settle A want choice in
+    let handOver : Settlement → MmState → MmState = λ s x.
+      let given =
+        optMap (λ p. liftStack (PR.contains (AllocRequest-removed (want x))) (give p x)) s.pages in
+      let z = splitStack (AllocRequest-splits (want x)) (optGetOr given x) in
+      record z { allocHistory = (want x, s.pages) ∷ x.allocHistory } in
+    getModifyState (λ x. onMm (handOver (settled x)) x) >>= λ x.
+    let s = settled x in finish x s.verdict s.pages
+  where
+    finish : (x : State) → AllocVerdict → Option PageRange → M AllocResult
+    finish x (allow _) (some p) =
+        releaseFileMaps x.mm (AllocRequest-removed (want x.mm)) >> pure (granted x.mm p)
+    finish x (allow _) none = pure (refused x.mm none)
+    finish x (refuse error) _ =
+        notify (AllocRequest-refusal x.mm (want x.mm) error) >> pure (refused x.mm (some error))
+
+-- For pages whose place is given.
+unfoldable pub allocateAt :
+    (A : Allocator) (want : MmState → AllocRequest) (give : MmState → MmState) → M AllocResult
+allocateAt A want give = allocate A nowhere none want λ _. give
+
+-- For pages that may go elsewhere in `room`, and remove none.
+unfoldable pub allocateIn :
+    (A : Allocator) (cause : SyscallArgs) (moved new : PageRange) (room : Option PageRange)
+    (give : PageRange → MmState → MmState)
+    → M AllocResult
+allocateIn A cause moved new room give =
+    allocate A new (optMap PR.stop room) (λ _. map cause moved nowhere new room) give
+
+-- Apply `give` if the allocator grants `w`, or fail.
+unfoldable pub grantOrFail :
+    (A : Allocator) (w : AllocRequest) (usual : Errno) (others : List Errno)
+    (give : MmState → MmState)
+    → M (Unit {0})
+grantOrFail A w usual others give =
+    allocateAt A (λ _. w) give
+    >>= elim [ granted _ _ ↦ pure tt | refused _ error ↦ failRefused usual others error ]
+
+-- Fail unless the allocator allows a new thread or process.
+unfoldable pub mayStart : (A : Allocator) (cause : SyscallArgs) (flags : U64) → M (Unit {0})
+mayStart A cause flags = grantOrFail A (thread cause flags) EAGAIN (rangeFrom 1 511) λ x. x
+
+unfoldable pub modifyOrFail :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (others : List Errno)
+    (give : MmState → MmState)
+    → M (Unit {0})
+modifyOrFail A cause p others give = grantOrFail A (modify cause p) ENOMEM others give
+
+-- Fail unless the allocator allows the call.
+unfoldable pub askAllocator :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (usual : Errno) (others : List Errno)
+    → M (Unit {0})
+askAllocator A cause p usual others = grantOrFail A (modify cause p) usual others λ x. x
+
+-- For a call that changes no mapping and may unlock the space on its way.
+unfoldable pub askAndVisit :
+    (A : Allocator) (cause : SyscallArgs) (usual : Errno) (others : List Errno) (p : PageRange)
+    → M (Unit {0})
+askAndVisit A cause usual others p =
+    askAllocator A cause p usual others >> getState >>= λ x. failAtHole x.mm p (State-steady x p)
+
+-- Remove the pages before some page, the first sealed one at the latest.
+unfoldable pub unmapPrefix : (p : PageRange) → M (Unit {0})
+unmapPrefix p = choose (KernelChoice.upTo p.count) >>= λ k.
+    let endPage = PR.stop p - k in
+    getMm >>= λ x0.
+    let q = PR.span p.first (min endPage (PR.find p (get x0.sealed))) in
+    getModifyMm (λ x. splitStack q (liftStack (PR.contains q) (unmap q x))) >>= λ old.
+    releaseFileMaps old q
+  where
+    min : ℕ → ℕ → ℕ
+    min a b = Prim.Native.Nat.min a b

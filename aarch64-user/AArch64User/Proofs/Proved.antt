@@ -38,6 +38,14 @@ use AArch64User.Linux.Attr as Attr
 use AArch64User.Linux.Descriptors as Desc
 use AArch64User.Linux.Host as Host
 use AArch64User.Linux.Interface as LinuxIface
+use AArch64User.Linux.Mm.Allocator as MmAlloc
+use AArch64User.Linux.Mm.Madvise as MmMadvise
+use AArch64User.Linux.Mm.Mmap as MmMmap
+use AArch64User.Linux.Mm.Mprotect as MmMprotect
+use AArch64User.Linux.Mm.Mremap as MmMremap
+use AArch64User.Linux.Mm.PageRange as MmPR
+use AArch64User.Linux.Mm.Pages as MmPages
+use AArch64User.Linux.Mm.Remapping as MmRemap
 use AArch64User.Linux.Monad as Monad
 use AArch64User.Linux.Settings as Settings
 use AArch64User.Linux.State as LinuxState
@@ -46,7 +54,9 @@ from AArch64User.Machine.AddressSpace use
 from AArch64User.Machine.Entry use svcContext, svcViews
 from AArch64User.Machine.Interface use Interface
 from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
-from AArch64User.Machine.KernelProg use KernelReq, ask, drain, drainOther, flushCode, ret, store
+from AArch64User.Machine.KernelProg use
+    KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode, ret,
+    store
 from AArch64User.Machine.Pins use KernelReq-viewsAfter
 from AArch64User.Machine.Step use
     Activity, KernelAnswer, KernelStep, Step, UserStep, act as stepAct, applyCopyOut, copyOut,
@@ -61,8 +71,8 @@ from AArch64User.Machine.UserMachine use
 pub from AArch64User.Proofs.Fair use admits_value, answerExists
 from AArch64User.Proofs.Unfold use all
 pub from AArch64User.Proofs.ValidHost use valid, validHostExists
-from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
-from native.Bool use eqb, ltb
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
+from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -842,6 +852,492 @@ pub linux_host_plainhost_check :
     ≡ true
 unfolding all tinyDynElfBytes
 linux_host_plainhost_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #67: Linux 6.18 AArch64 virtual memory subsystem (`AArch64User.Linux.Mm.*`) checks
+-- ---------------------------------------------------------------------------
+
+-- Minimal 2-thread Linux `State` builder for concrete `Mm.*` operational checks.
+-- `spaceThreads` is `[ 0, 1 ]` so AddressSpace-shrinking checks verify both `drain` and
+-- `drainOther` across sibling threads.
+pub sampleMmState : Bool → LinuxState.State
+sampleMmState isVa52 =
+    let boot : LinuxState.Boot = record {
+      settings = Settings.usual 1;
+      va52 = isVa52;
+      vdsoFile = none;
+    } in
+    let stack : LinuxState.MainStack = record {
+      low = 0x100000;
+      top = 0x100010;
+      seam = 0x100010;
+      frames = [ record { first = 100; count = 0x100000 } ];
+      mmapBase = 0x80000;
+      legacyBase = 0x40000;
+      limit = 0x800000 # 64;
+    } in
+    let vm : LinuxState.Vm = record {
+      pages = const none;
+      maybeMapped = [];
+      runEnds = [];
+      remapping = [];
+      expectedFaults = [];
+      borrowed = const false;
+      hasFreed = false;
+      rightsExact = const false;
+      forkAdvice = const (record { dontFork = false; wipeOnFork = false });
+      initialFrames = record { first = 1; count = 10 };
+      bss = [];
+      immovable = [];
+      sealed = const false;
+      locked = const false;
+      locksNew = false;
+      files = [];
+      nextMapping = 1;
+      lastMapping = const 0;
+      startBrk = 0x100000;
+      brk = 0x100000;
+      stack = stack;
+      savedAuxv = [];
+      futexQueue = [];
+      waitingOnMany = [];
+      piLocks = [];
+      barriers = [];
+      mapped = 0;
+      resident = 0;
+      allocHistory = [];
+      boot = boot;
+    } in
+    let frames : LinuxState.Frames = record {
+      nextFrame = 0x200000;
+      shared = const false;
+      pageCache = [];
+      touched = const false;
+    } in
+    let signals : LinuxState.Signals = record {
+      actions = const (LinuxState.Sigaction-initial false);
+      pending = [];
+      timers = const LinuxIface.TimerState.stale;
+      spuriouslyWoken = [];
+      picked = none;
+      wokenFor = [];
+      halting = [];
+      stopped = false;
+      unkillable = false;
+    } in
+    let t0 = LinuxState.KernelTask-new 0 (100 # 64) (0 # 64) (0 # 64) in
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let group : LinuxState.ThreadGroup = record {
+      pid = 100 # 64;
+      isRoot = true;
+      threads = [ 0, 1 ];
+      tasks = [ t0, t1 ];
+      ending = [];
+      unborn = [];
+      lastMasks = [];
+      lastStacks = [];
+      groupExit = none;
+      addingFilter = [];
+      inVfork = false;
+      madeBy = 0 # 64;
+      firstThread = 0;
+      parent = none;
+      unshared = 0 # 64;
+      wakeFirst = [];
+      endsLate = false;
+      fds = none;
+      openFiles = LinuxState.OpenFiles-empty;
+      lowestFds = true;
+      fdLimit = none;
+      refusals = [];
+      keepsIds = false;
+      readings = [];
+    } in
+    let vdsoMap : LinuxState.VdsoMap = record {
+      vdso = record { first = 0x200000; count = 2 };
+      vdsoEntries = [];
+      interruptedVdso = [];
+      seeds = [];
+    } in
+    record {
+      mm = record { frames = frames; vm = vm };
+      vdsoMap = vdsoMap;
+      current = record { signals = signals; group = group };
+      sharers = [];
+      otherSpaces = [];
+      rootStatus = none;
+      family = LinuxState.Family-empty;
+    }
+
+-- Deterministic concrete stepper outcome for `KernelProg LinuxIface.interface LinuxState.State α`,
+-- recording `drain`, `drainOther`, and `flushCode` boundary steps.
+pub data MmOutcome (α : Type 0) : Type 0 where
+  ok : (val : α) (st : LinuxState.State) (drains : ℕ) (drainedOthers : List ℕ) (flushes : ℕ)
+      → MmOutcome α
+  failed : (err : Errno.Errno) (st : LinuxState.State) → MmOutcome α
+  unmod : MmOutcome α
+  stuck : MmOutcome α
+
+pub defaultChoiceAnswer : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+defaultChoiceAnswer (LinuxIface.KernelChoice.chance _) = false
+defaultChoiceAnswer (LinuxIface.KernelChoice.errno usual _) = usual
+defaultChoiceAnswer LinuxIface.KernelChoice.anyErrno = Errno.EINVAL
+defaultChoiceAnswer (LinuxIface.KernelChoice.verdict hint _ _) = LinuxIface.AllocVerdict.allow hint
+defaultChoiceAnswer (LinuxIface.KernelChoice.upTo _) = 0
+defaultChoiceAnswer (LinuxIface.KernelChoice.cpu _) = 0
+defaultChoiceAnswer (LinuxIface.KernelChoice.index _) = 0
+defaultChoiceAnswer LinuxIface.KernelChoice.retries = 0
+defaultChoiceAnswer (LinuxIface.KernelChoice.growth _) = []
+defaultChoiceAnswer LinuxIface.KernelChoice.uid = 0 # 32
+defaultChoiceAnswer (LinuxIface.KernelChoice.faultCode _) = 0 # 64
+defaultChoiceAnswer (LinuxIface.KernelChoice.bits w) = AArch64.Base.Bits.zeroBits w
+defaultChoiceAnswer (LinuxIface.KernelChoice.bytes _) = []
+
+pub runMmProg : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → ℕ
+    → List ℕ
+    → ℕ
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → MmOutcome α
+runMmProg zero _ _ _ _ _ = MmOutcome.stuck
+runMmProg (suc _) st d o f (ret a) = MmOutcome.ok a st d o f
+runMmProg (suc _) st _ _ _ (kProgExit (KernelExit.fail err)) = MmOutcome.failed err st
+runMmProg (suc _) _ _ _ _ (kProgExit KernelExit.unmodelled) = MmOutcome.unmod
+runMmProg (suc _) _ _ _ _ (kProgExit (KernelExit.thread _)) = MmOutcome.stuck
+runMmProg (suc fuel) st d o f (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State _)
+          → MmOutcome _) [
+            | KernelReq.choose c ↦ λ cont. runMmProg fuel st d o f (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont. runMmProg fuel (g st) d o f (cont st)
+            | KernelReq.scanNonzero g ↦ λ cont. runMmProg fuel (g (λ _. true) st) d o f (cont tt)
+            | KernelReq.drain ↦ λ cont. runMmProg fuel st (suc d) o f (cont tt)
+            | KernelReq.drainOther j ↦ λ cont. runMmProg fuel st d (j ∷ o) f (cont tt)
+            | KernelReq.flushCode _ ↦ λ cont. runMmProg fuel st d o (suc f) (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runMmProg fuel st d o f (cont tt)
+            | _ ↦ λ _. MmOutcome.stuck
+          ]
+      k
+
+pub hasNat : List ℕ → ℕ → Bool
+hasNat [] _ = false
+hasNat (x ∷ xs) y = cond (eqb x y) true (hasNat xs y)
+
+-- 1. 48-bit default VA (`userPages = 2^36`), 52-bit LPA2 `va52` (`maxPages = 2^40`), zero
+--    `vsyscall` page (`0xFFFFFFFFFF600`) exemption, and zero `MAP_32BIT` (`0x40`) in `LEGACY_MAP_MASK`.
+pub mm_va_bounds_and_vsyscall_check :
+    let s48 = sampleMmState false in
+    let s52 = sampleMmState true in
+    let highPage : LinuxState.PageRange = record { first = Limits.userPages; count = 1 } in
+    let vsyscallAddr = ofNat64 (0xFFFFFFFFFF600 * 4096) in
+    let past52Addr = ofNat64 (Limits.maxPages * 4096) in
+    let map32Bit = AArch64.Base.Bits.◌|||◌ Flags.MAP_SHARED_VALIDATE (0x40 # 64) in
+    (eqb (MmPages.State-spacePages s48) Limits.userPages
+      && eqb (MmPages.State-spacePages s52) Limits.maxPages
+      && not (MmPages.State-inSpace s48 highPage)
+      && MmPages.State-inSpace s52 highPage
+      && not (MmPages.State-isHigh s48 highPage)
+      && MmPages.State-isHigh s52 highPage
+      && eqb (MmPages.State-roomFor s48 highPage).count MmPR.anywhere.count
+      && eqb (MmPages.State-roomFor s52 highPage).count MmPR.everywhere.count
+      -- Zero `vsyscall` page exemption on AArch64: `0xFFFFFFFFFF600` MUST fault!
+      && MmPages.MmState-mustFault s48.mm AArch64.State.Translation.read vsyscallAddr
+      && MmPages.MmState-mustFault s52.mm AArch64.State.Translation.read vsyscallAddr
+      && MmPages.MmState-mustFault s52.mm AArch64.State.Translation.read past52Addr
+      -- Zero `MAP_32BIT` bit (`0x40`) support in `MAP_SHARED_VALIDATE`!
+      && (elim (MmMmap.badMapFlags map32Bit) [
+        | some err ↦ eqb err Errno.EOPNOTSUPP
+        | none ↦ false
+      ]))
+    ≡ true
+unfolding all sampleMmState
+mm_va_bounds_and_vsyscall_check = refl
+
+-- 2. `PROT_BTI` and `PROT_MTE` cleanly return `unmodelled` in BOTH `Mmap.mmap` and
+--    `Mprotect.mprotect` (before `EINVAL` checks), while unknown prot bits return `EINVAL`.
+pub mm_prot_bti_mte_unmodelled_check :
+    let s0 = sampleMmState false in
+    let causeMmap : LinuxState.SyscallArgs = record { call = Sysno.Sysno.mmap; args = [] } in
+    let causeMprot : LinuxState.SyscallArgs = record { call = Sysno.Sysno.mprotect; args = [] } in
+    let privAnon = AArch64.Base.Bits.◌|||◌ Flags.MAP_PRIVATE Flags.MAP_ANONYMOUS in
+    let protBti = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_BTI in
+    let protMte = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_MTE in
+    let protBad = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ (0x80 # 64) in
+    let isUnmod : (α : Type 0) → MmOutcome α → Bool =
+      λ _. elim [ MmOutcome.unmod ↦ true | _ ↦ false ] in
+    let isEinval : (α : Type 0) → MmOutcome α → Bool =
+      λ _. elim [ MmOutcome.failed err _ ↦ eqb err Errno.EINVAL | _ ↦ false ] in
+    (isUnmod _ (
+        runMmProg 20 s0 0 [] 0 (
+          MmMmap.mmap MmAlloc.any causeMmap
+            (0x200000 # 64)
+            (4096 # 64)
+            protBti privAnon
+            (0 # 64)
+            (0 # 64)))
+      && isUnmod _ (
+          runMmProg 20 s0 0 [] 0 (
+            MmMmap.mmap MmAlloc.any causeMmap
+              (0x200000 # 64)
+              (4096 # 64)
+              protMte privAnon
+              (0 # 64)
+              (0 # 64)))
+      && isUnmod _ (
+          runMmProg 20 s0 0 [] 0
+            (MmMprotect.mprotect MmAlloc.any causeMprot (0x200000 # 64) (4096 # 64) protBti))
+      && isUnmod _ (
+          runMmProg 20 s0 0 [] 0
+            (MmMprotect.mprotect MmAlloc.any causeMprot (0x200000 # 64) (4096 # 64) protMte))
+      && isEinval _ (
+          runMmProg 20 s0 0 [] 0
+            (MmMprotect.mprotect MmAlloc.any causeMprot (0x200000 # 64) (4096 # 64) protBad)))
+    ≡ true
+unfolding all sampleMmState runMmProg defaultChoiceAnswer
+mm_prot_bti_mte_unmodelled_check = refl
+
+-- 3. `brk` grow & `brk` shrink: verifies heap page allocation, shrink unmapping, and `drain` +
+--    `drainOther` on both threads `0` and `1` across `brk` shrink.
+pub mm_brk_check :
+    let s0 = sampleMmState false in
+    let cause : LinuxState.SyscallArgs = record { call = Sysno.Sysno.brk; args = [] } in
+    elim (runMmProg 40 s0 0 [] 0 (MmMmap.brk MmAlloc.any cause (0x102000 # 64))) [
+      | MmOutcome.ok r1 s1 _ _ _ ↦
+          bits_eqb r1 (0x102000 # 64)
+          && eqb s1.brk 0x102000
+          && eqb s1.mapped 2
+          && (elim (get s1.pages 256) [ some m ↦ m.readable && m.writable | none ↦ false ])
+          && (elim (get s1.pages 257) [ some m ↦ m.readable && m.writable | none ↦ false ])
+          && elim (runMmProg 40 s1 0 [] 0 (MmMmap.brk MmAlloc.any cause (0x101000 # 64))) [
+            | MmOutcome.ok r2 s2 d2 o2 _ ↦
+                bits_eqb r2 (0x101000 # 64)
+                && eqb s2.brk 0x101000
+                && eqb s2.mapped 1
+                && (elim (get s2.pages 256) [ some _ ↦ true | none ↦ false ])
+                && (elim (get s2.pages 257) [ none ↦ true | some _ ↦ false ])
+                && leb 1 d2
+                && hasNat o2 0
+                && hasNat o2 1
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ]
+    ≡ true
+unfolding all sampleMmState runMmProg defaultChoiceAnswer hasNat
+mm_brk_check = refl
+
+-- 4. `mmap` (48-bit & 52-bit `va52`), `mprotect`, and `munmap` via `Remapping.remapping` /
+--    `changingSpace`: verifies page rights transitions, `drain` + `drainOther` + `flushCode` on
+--    both sibling threads, and 52-bit `MAP_FIXED` acceptance vs 48-bit `ENOMEM` rejection.
+pub mm_mmap_mprotect_munmap_check :
+    let s0 = sampleMmState false in
+    let s52 = sampleMmState true in
+    let rw = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_WRITE in
+    let privAnon = AArch64.Base.Bits.◌|||◌ Flags.MAP_PRIVATE Flags.MAP_ANONYMOUS in
+    let fixedAnon = AArch64.Base.Bits.◌|||◌ privAnon Flags.MAP_FIXED in
+    let causeMmap : LinuxState.SyscallArgs = record {
+      call = Sysno.Sysno.mmap;
+      args = [ 0x200000 # 64, 8192 # 64, rw, privAnon ];
+    } in
+    let causeMprot : LinuxState.SyscallArgs = record {
+      call = Sysno.Sysno.mprotect;
+      args = [ 0x200000 # 64, 8192 # 64, Flags.PROT_READ ];
+    } in
+    let causeMunmap : LinuxState.SyscallArgs = record {
+      call = Sysno.Sysno.munmap;
+      args = [ 0x200000 # 64, 4096 # 64 ];
+    } in
+    let highAddr = ofNat64 (Limits.userPages * 4096) in
+    let va52Ok =
+      (elim (runMmProg 40 s52 0 [] 0
+        (MmMmap.mmap MmAlloc.any causeMmap highAddr (4096 # 64) rw fixedAnon (0 # 64) (0 # 64))) [
+          | MmOutcome.ok r s' _ _ _ ↦
+              bits_eqb r highAddr
+              && (elim (get s'.pages Limits.userPages) [ some m ↦ m.writable | none ↦ false ])
+          | _ ↦ false
+        ])
+      && (elim (runMmProg 40 s0 0 [] 0
+          (MmMmap.mmap MmAlloc.any causeMmap highAddr (4096 # 64) rw fixedAnon (0 # 64) (0 # 64))) [
+            | MmOutcome.failed err _ ↦ eqb err Errno.ENOMEM
+            | _ ↦ false
+          ]) in
+    va52Ok
+      && elim (runMmProg 50 s0 0 [] 0 (
+          MmRemap.remapping 0
+            (λ _. MmPR.nowhere)
+            (MmMmap.mmap MmAlloc.any causeMmap
+              (0x200000 # 64)
+              (8192 # 64)
+              rw privAnon
+              (0 # 64)
+              (0 # 64)))) [
+                | MmOutcome.ok r1 s1 _ _ _ ↦
+                    bits_eqb r1 (0x200000 # 64)
+                    && (elim s1.remapping [ [] ↦ true | _ ↦ false ])
+                    && (elim (get s1.pages 512) [
+                      | some m ↦ m.readable && m.writable
+                      | none ↦ false
+                    ])
+                    && (elim (get s1.pages 513) [
+                      | some m ↦ m.readable && m.writable
+                      | none ↦ false
+                    ])
+                    && elim (runMmProg 60 s1 0 [] 0 (
+                        MmRemap.changingSpace (Monad.returnZero (
+                          MmMprotect.mprotect MmAlloc.any causeMprot
+                            (0x200000 # 64)
+                            (8192 # 64)
+                            Flags.PROT_READ)))) [
+                              | MmOutcome.ok _ s2 d2 o2 f2 ↦
+                                  leb 1 d2
+                                  && hasNat o2 0
+                                  && hasNat o2 1
+                                  && leb 2 f2
+                                  && (elim (get s2.pages 512) [
+                                    | some m ↦ m.readable && not m.writable && not m.executable
+                                    | none ↦ false
+                                  ])
+                                  && elim (runMmProg 60 s2 0 [] 0 (
+                                      MmRemap.remapping 0
+                                        (λ _. MmPR.of (0x200000 # 64) (4096 # 64))
+                                        (Monad.returnZero (
+                                          MmMmap.munmap MmAlloc.any causeMunmap
+                                            (0x200000 # 64)
+                                            (4096 # 64))))) [
+                                              | MmOutcome.ok _ s3 d3 o3 _ ↦
+                                                  leb 1 d3
+                                                  && hasNat o3 0
+                                                  && hasNat o3 1
+                                                  && (elim s3.remapping [ [] ↦ true | _ ↦ false ])
+                                                  && (elim (get s3.pages 512) [
+                                                    | none ↦ true
+                                                    | some _ ↦ false
+                                                  ])
+                                                  && (elim (get s3.pages 513) [
+                                                    | some m ↦ m.readable
+                                                    | none ↦ false
+                                                  ])
+                                              | _ ↦ false
+                                            ]
+                              | _ ↦ false
+                            ]
+                | _ ↦ false
+              ]
+    ≡ true
+unfolding all sampleMmState runMmProg defaultChoiceAnswer hasNat
+mm_mmap_mprotect_munmap_check = refl
+
+-- 5. `mremap` (shrink in place + `MREMAP_MAYMOVE | MREMAP_FIXED` move): verifies frame
+--    preservation, old-page unmapping, and `drain` + `drainOther` across sibling threads.
+pub mm_mremap_check :
+    let s0 = sampleMmState false in
+    let rw = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_WRITE in
+    let s1 = LinuxState.onMm (MmPages.mapFresh (record { first = 768; count = 2 }) rw) s0 in
+    let f0 = MmPages.MmState-frame s1.mm 768 in
+    let causeShrink : LinuxState.SyscallArgs = record {
+      call = Sysno.Sysno.mremap;
+      args = [ 0x300000 # 64, 8192 # 64, 4096 # 64, 0 # 64 ];
+    } in
+    let moveFlags = AArch64.Base.Bits.◌|||◌ Flags.MREMAP_MAYMOVE Flags.MREMAP_FIXED in
+    let causeMove : LinuxState.SyscallArgs = record {
+      call = Sysno.Sysno.mremap;
+      args = [ 0x300000 # 64, 4096 # 64, 4096 # 64, moveFlags, 0x310000 # 64 ];
+    } in
+    elim (runMmProg 60 s1 0 [] 0 (
+      MmMremap.mremap MmAlloc.any causeShrink 0
+        (0x300000 # 64)
+        (8192 # 64)
+        (4096 # 64)
+        (0 # 64)
+        (0 # 64))) [
+          | MmOutcome.ok r2 s2 d2 o2 _ ↦
+              bits_eqb r2 (0x300000 # 64)
+              && leb 1 d2
+              && hasNat o2 0
+              && hasNat o2 1
+              && (elim (get s2.pages 768) [ some m ↦ eqb m.frame f0 | none ↦ false ])
+              && (elim (get s2.pages 769) [ none ↦ true | some _ ↦ false ])
+              && elim (runMmProg 60 s2 0 [] 0 (
+                  MmMremap.mremap MmAlloc.any causeMove 0
+                    (0x300000 # 64)
+                    (4096 # 64)
+                    (4096 # 64)
+                    moveFlags
+                    (0x310000 # 64))) [
+                      | MmOutcome.ok r3 s3 d3 o3 _ ↦
+                          bits_eqb r3 (0x310000 # 64)
+                          && leb 1 d3
+                          && hasNat o3 0
+                          && hasNat o3 1
+                          && (elim (get s3.pages 768) [ none ↦ true | some _ ↦ false ])
+                          && (elim (get s3.pages 784) [ some m ↦ eqb m.frame f0 | none ↦ false ])
+                      | _ ↦ false
+                    ]
+          | _ ↦ false
+        ]
+    ≡ true
+unfolding all sampleMmState runMmProg defaultChoiceAnswer hasNat
+mm_mremap_check = refl
+
+-- 6. `madvise` (`MADV_DONTFORK`, `MADV_DONTNEED`, `MADV_FREE`, `MADV_GUARD_INSTALL`,
+--    `MADV_GUARD_REMOVE`): verifies fork advice, fresh-frame discard, lazy-free marking,
+--    guard fault/restore transitions, and `drain` + `drainOther` across sibling threads.
+pub mm_madvise_check :
+    let s0 = sampleMmState false in
+    let rw = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_WRITE in
+    let s1 = LinuxState.onMm (MmPages.mapFresh (record { first = 1024; count = 1 }) rw) s0 in
+    let f0 = MmPages.MmState-frame s1.mm 1024 in
+    let runAdv : LinuxState.State → ℕ → MmOutcome (Unit {0}) = λ st adv.
+      let cause : LinuxState.SyscallArgs = record {
+        call = Sysno.Sysno.madvise;
+        args = [ 0x400000 # 64, 4096 # 64, ofNat64 adv ];
+      } in
+      runMmProg 60 st 0 [] 0
+        (MmMadvise.madvise MmAlloc.any cause 0 (0x400000 # 64) (4096 # 64) (ofNat64 adv)) in
+    elim (runAdv s1 Flags.MADV_DONTFORK) [
+      | MmOutcome.ok _ s2 _ _ _ ↦
+          (get s2.forkAdvice 1024).dontFork && elim (runAdv s2 Flags.MADV_DONTNEED) [
+            | MmOutcome.ok _ s3 d3 o3 _ ↦
+                leb 1 d3
+                && hasNat o3 0
+                && hasNat o3 1
+                && (elim (get s3.pages 1024) [
+                  | some m ↦
+                      not (eqb m.frame f0)
+                      && MmPages.PageState-eqb m.state LinuxState.PageState.normal
+                  | none ↦ false
+                ])
+                && elim (runAdv s3 Flags.MADV_FREE) [
+                  | MmOutcome.ok _ s4 d4 o4 _ ↦
+                      s4.hasFreed
+                      && leb 1 d4
+                      && hasNat o4 0
+                      && hasNat o4 1
+                      && elim (runAdv s4 Flags.MADV_GUARD_INSTALL) [
+                        | MmOutcome.ok _ s5 _ _ _ ↦
+                            MmPages.MmState-mustFault s5.mm AArch64.State.Translation.read
+                              (0x400000 # 64)
+                            && elim (runAdv s5 Flags.MADV_GUARD_REMOVE) [
+                              | MmOutcome.ok _ s6 _ _ _ ↦ not (
+                                  MmPages.MmState-mustFault s6.mm AArch64.State.Translation.read
+                                    (0x400000 # 64))
+                              | _ ↦ false
+                            ]
+                        | _ ↦ false
+                      ]
+                  | _ ↦ false
+                ]
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ]
+    ≡ true
+unfolding all sampleMmState runMmProg defaultChoiceAnswer hasNat
+mm_madvise_check = refl
 
 pub proved_ok : Unit {0}
 proved_ok = tt

@@ -1,0 +1,107 @@
+-- The first use of a page, and probes of whether it can be read.
+
+from AArch64.Base.Bits use add as bits_add, ◌#◌
+from AArch64.Base.Table use get, ofFn, set as tableSet
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use read
+from AArch64User.Abi.Elf use optFilter
+from AArch64User.Abi.Errno use EFAULT
+from AArch64User.Abi.Signal use SIGKILL
+from AArch64User.Linux.Interface use ExitStatus, interface
+from AArch64User.Linux.Interface.Chance use countsAsMapped, failsLate
+from AArch64User.Linux.Mm.Allocator use Allocator, MmState-untouched, allocateAt
+from AArch64User.Linux.Mm.Allocator.AllocResult use granted, refused
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use
+    MmState-mayGrowTo, MmState-mustFault, MmState-surelyFree, updateTotals
+from AArch64User.Linux.Mm.Stack use MmState-mustGrowTo, extendStack, growingStack
+from AArch64User.Linux.Monad use M, chance, demand, failIf, forM, getMm, modifyState, when
+from AArch64User.Linux.State use
+    AllocRequest, MmState, PageMap-space, PageRange, State, onMm, setGroupExit, space
+from AArch64User.Machine.AddressSpace use AddressSpace, Buffer, Buffer-accessible
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get as getState, request
+from AArch64User.Machine.KernelProg use
+    KernelReq, KernelReq-Ans, KernelReq-ranges, interpret, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], filter_map, foldl
+from std.Option use map as optMap
+
+unfoldable pub setTouched : (p : PageRange) (x : MmState) → MmState
+setTouched p x =
+    let frms = filter_map (λ page. optMap (λ m. m.frame) (get x.pages page)) (PR.toList p) in
+    updateTotals p x
+      (record x { touched = foldl (λ t y. tableSet ⦃d = ℕ_discrete⦄ t y true) x.touched frms })
+
+-- False if the allocator refuses.
+unfoldable pub askToGrow : (A : Allocator) (page : ℕ) → M Bool
+askToGrow A page =
+    allocateAt A (λ x. AllocRequest.growStack (PR.span page x.stack.low)) (extendStack page)
+    >>= elim [ granted _ _ ↦ pure true | refused _ _ ↦ pure false ]
+
+-- A process that is refused pages is killed, and has them while it ends.
+unfoldable pub chargePages : (A : Allocator) (p : PageRange) → M (Unit {0})
+chargePages A p = allocateAt A (λ _. AllocRequest.faultIn p) (setTouched p) >>= elim [
+  | granted _ _ ↦ pure tt
+  | refused _ _ ↦ modifyState λ x. setGroupExit (ExitStatus.killed SIGKILL) (onMm (setTouched p) x)
+]
+
+unfoldable pub faultIn : (A : Allocator) (p : PageRange) → M (Unit {0})
+faultIn A p =
+    when A.demandPaged
+      (getMm >>= λ x. when (not (nat_eqb (MmState-untouched x p) 0)) (chargePages A p))
+
+-- Fail with EFAULT if `A` does not let the stack grow to the page. If that is in doubt, Linux may
+-- find it mapped.
+unfoldable pub probeBelowStack : (A : Allocator) (page : ℕ) → M (Unit {0})
+probeBelowStack A page = getMm >>= λ x. when (MmState-mayGrowTo x page) (
+    chance countsAsMapped >>= λ mapped.
+    when (MmState-surelyFree x page || not mapped)
+      (askToGrow A page >>= λ grew. failIf (not grew) EFAULT))
+
+-- Probe a word, its pages in any order. If it is not promised, this may fail with EFAULT, and does
+-- if both ends are sure to fault or still free.
+unfoldable pub probeReadable : (A : Allocator) (a : U64) → M (Unit {0})
+probeReadable A a =
+    let p = PR.around a 8 in
+    let upper : M (Unit {0}) =
+      when (not (nat_eqb p.count 1))
+        (chance failsLate >>= λ late. when late (probeBelowStack A (p.first + 1))) in
+    upper >> probeBelowStack A p.first >> upper >> getMm >>= λ x.
+    when
+      (not
+        (Buffer-accessible (record { start = a; size = 8; kind = read }) (PageMap-space x.pages)))
+      (let sure : U64 → Bool = λ b. MmState-mustFault x read b || MmState-surelyFree x (pageOf b) in
+        failIf (sure a && sure (bits_add a (7 # 64))) EFAULT >> chance countsAsMapped >>= λ mapped.
+        failIf (not mapped) EFAULT)
+    >> faultIn A p
+
+unfoldable pub faultInRange : (A : Allocator) (x : Buffer) → M (Unit {0})
+faultInRange A x = when (not (nat_eqb x.size 0)) (
+    getMm >>= λ m.
+    when (MmState-mustGrowTo m (pageOf x.start)) (askToGrow A (pageOf x.start) >>= demand)
+    >> faultIn A (PR.around x.start x.size))
+
+-- A look touches what is promised, but does not grow the stack.
+unfoldable pub faultInPeeked : (A : Allocator) → KernelReq interface State → M (Unit {0})
+faultInPeeked A (KernelReq.peek r) =
+    getState >>= λ st. when (Buffer-accessible r (space st)) (faultInRange A r)
+faultInPeeked _ _ = pure tt
+
+-- A call touches the whole of each buffer before it uses it.
+unfoldable pub faultingIn : (A : Allocator) (q : KernelReq interface State) → M (KernelReq-Ans q)
+faultingIn A q = faultInPeeked A q >> forM (faultInRange A) (KernelReq-ranges q) >> request q
+
+-- What the buffers of a stay in the kernel do to the pages under them.
+unfoldable pub touchingBuffers : (A : Allocator) (c : M UserRegs) → M UserRegs
+touchingBuffers A c = cond A.demandPaged (interpret (faultingIn A) c) (growingStack [] c)
+
+-- What user code can use without a fault.
+unfoldable pub residentSpace : (A : Allocator) (x : State) → AddressSpace
+residentSpace A x =
+    cond A.demandPaged (ofFn λ page. optFilter (λ y. get x.touched y.frame) (get (space x) page))
+      (space x)

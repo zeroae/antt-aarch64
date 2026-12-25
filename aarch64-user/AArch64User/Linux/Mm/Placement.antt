@@ -1,0 +1,202 @@
+-- Where a request for memory may go, and how Linux 6.18 AArch64 looks for room.
+-- Uses 48-bit default VA (`userPages = 2^36`) plus optional 52-bit LPA2 (`maxPages = 2^40`),
+-- with zero x86 `MAP_32BIT`/`gibPages`/`MAP_ABOVE4G` special cases.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use ◌#◌
+from AArch64.Base.List use contains
+from AArch64.Base.Table use get
+from AArch64User.Abi.Elf use optFilter, optIsNone
+from AArch64User.Abi.Errno use ENOMEM
+from AArch64User.Abi.Flags use MAP_ANONYMOUS, has
+from AArch64User.Abi.Limits use hugePage, maxPages, userPages
+from AArch64User.Abi.Sysno use Sysno-discrete, eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use brk, mlock, mlock2, mmap, mprotect, mseal, munlock
+from AArch64User.Linux.Interface use AllocVerdict
+from AArch64User.Linux.Interface.AllocVerdict use allow, refuse
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use nowhere
+from AArch64User.Linux.Mm.Pages use
+    MmState-clearBelowStack, MmState-isStack, MmState-sealedIn, MmState-stackFloor,
+    MmState-surelyFree, MmState-surelyUnmapped, State-inSpace, State-isHigh
+from AArch64User.Linux.State use AllocRequest, MmState, PageRange, State, SyscallArgs
+from AArch64User.Linux.State.AllocRequest use faultIn, growStack, map, modify, thread, unmap
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, ◌∷◌
+from std.Option use Option, none, some
+
+-- Each page of `new` is free or in `old`.
+unfoldable pub State-fits : (x : State) (old : List PageRange) (new : PageRange) → Bool
+State-fits x old new =
+    State-inSpace x new
+    && all (PR.toList new) λ page. any old (λ p. PR.contains p page) || optIsNone (get x.pages page)
+
+-- A mapping needs free pages. Changing rights, seals or locks fails on `surelyFree` ones.
+unfoldable pub AllocRequest-fits : (x : State) (p : PageRange) → AllocRequest → Bool
+AllocRequest-fits x p (map _ moved removed new _) =
+    State-fits x (cond (nat_eqb p.first new.first) [ moved, removed ] []) p
+AllocRequest-fits x p (modify cause _) =
+    not (contains ⦃d = Sysno-discrete⦄ [ mprotect, mseal, mlock, mlock2, munlock ] cause.call)
+    || nat_eqb p.count 0
+    || (State-inSpace x p && not (any (PR.toList p) (MmState-surelyFree x.mm)))
+AllocRequest-fits _ _ _ = true
+
+-- The pages for a request, given the choice `first`. With no `room` there is no choice.
+unfoldable pub AllocRequest-place : (first : ℕ) → AllocRequest → PageRange
+AllocRequest-place first (map _ _ _ new (some _)) = record { first = first; count = new.count }
+AllocRequest-place _ (map _ _ _ p none) = p
+AllocRequest-place _ (unmap _ p) = p
+AllocRequest-place _ (modify _ p) = p
+AllocRequest-place _ (growStack p) = p
+AllocRequest-place _ (faultIn p) = p
+AllocRequest-place _ (thread _ _) = nowhere
+
+unfoldable pub AllocRequest-inRoom : (p : PageRange) → AllocRequest → Bool
+AllocRequest-inRoom p (map _ _ _ _ (some room)) =
+    leb room.first p.first && leb (PR.stop p) (PR.stop room)
+AllocRequest-inRoom _ _ = true
+
+-- Where Linux searches for room it keeps the gap below the stack free, and for the heap a page
+-- more. A mapping at a fixed address may go there.
+unfoldable pub AllocRequest-sparesGap : (x : State) (p : PageRange) → AllocRequest → Bool
+AllocRequest-sparesGap x p (map cause moved _ _ room) =
+    let searched =
+      sysno_eqb cause.call brk || (optIsSome room && not (nat_eqb p.first moved.first)) in
+    let gap = x.boot.guard + cond (sysno_eqb cause.call brk) 1 0 in
+    not searched
+    || not (MmState-isStack x.mm x.stack.low)
+    || PR.disjoint p (PR.span (x.stack.low - gap) x.stack.low)
+    || ltb p.first (MmState-stackFloor x.mm)
+    || not (MmState-clearBelowStack x.mm x.stack.low)
+AllocRequest-sparesGap _ _ _ = true
+
+unfoldable pub SyscallArgs-arg : (cause : SyscallArgs) (k : ℕ) → U64
+SyscallArgs-arg cause k = get_or cause.args k (0 # 64)
+
+-- A seal is in the way.
+unfoldable pub AllocRequest-barred : (x : MmState) → AllocRequest → Bool
+AllocRequest-barred x (map _ moved removed _ _) =
+    MmState-sealedIn x moved || MmState-sealedIn x removed
+AllocRequest-barred x (unmap _ p) = MmState-sealedIn x p
+AllocRequest-barred x (modify cause p) = sysno_eqb cause.call mprotect && MmState-sealedIn x p
+AllocRequest-barred _ _ = false
+
+-- The pages given, if allowed, in the room, fitting, clear of the gap and not `barred`.
+unfoldable pub AllocRequest-outcome :
+    (x : State) (w : AllocRequest) → AllocVerdict → Option PageRange
+AllocRequest-outcome x w (allow first) =
+    optFilter
+      (λ p.
+        AllocRequest-inRoom p w
+        && AllocRequest-fits x p w
+        && AllocRequest-sparesGap x p w
+        && not (AllocRequest-barred x.mm w))
+      (some (AllocRequest-place first w))
+AllocRequest-outcome _ _ (refuse _) = none
+
+-- ## The search for room
+
+-- The highest place that fits up to `page`, or zero.
+unfoldable pub lastFit : (fits : ℕ → Bool) (page : ℕ) → ℕ
+lastFit _ zero = 0
+lastFit fits (suc page) = cond (fits (page + 1)) (page + 1) (lastFit fits page)
+
+-- The further pages that a search may need, for alignment.
+unfoldable pub slack : ℕ
+slack = hugePage / pageBytes
+
+-- The pages are free, outside `maybeMapped` and from `lowestPage` up.
+unfoldable pub MmState-roomAt : (x : MmState) (p : PageRange) → Bool
+MmState-roomAt x p =
+    PR.valid p
+    && leb x.boot.lowestPage p.first
+    && all x.maybeMapped (λ y. PR.disjoint y p)
+    && nat_eqb (lastFit (λ k. optIsSome (get x.pages (p.first + k - 1))) p.count) 0
+
+-- Where room from `low` up ends. Below 48 bits, that is `guard` pages below the stack.
+unfoldable pub MmState-roomEnd : (x : MmState) (low : ℕ) → ℕ
+MmState-roomEnd x low = cond (ltb low userPages) (x.stack.low - x.boot.guard) maxPages
+
+-- `count` pages surely fit between `low` and `high`.
+unfoldable pub MmState-roomBetween : (x : MmState) (low high count : ℕ) → Bool
+MmState-roomBetween x low high count =
+    let size = count + slack in
+    let slots = (min high (MmState-roomEnd x low) - low) / size in
+    not (
+      nat_eqb
+        (lastFit (λ k. MmState-roomAt x (record { first = low + (k - 1) * size; count = size }))
+          slots)
+        0)
+
+-- The search down below `mmapBase` surely succeeds (down to `lowestPage`).
+unfoldable pub MmState-roomBelowBase : (x : MmState) (count : ℕ) → Bool
+MmState-roomBelowBase x count = MmState-roomBetween x x.boot.lowestPage x.stack.mmapBase count
+
+-- Linux takes the highest room below `mmapBase`, or else the lowest from `legacyBase` up. A place
+-- is possible unless the search surely finds room before it.
+unfoldable pub MmState-mayFind : (x : MmState) (first count : ℕ) → Bool
+MmState-mayFind x first count =
+    (leb (first + count) x.stack.mmapBase
+      && not (MmState-roomBetween x (first + 1) x.stack.mmapBase count))
+    || (leb x.stack.legacyBase first
+        && not (MmState-roomBelowBase x count)
+        && not (MmState-roomBetween x x.stack.legacyBase (first + count - 1) count))
+
+-- After a hint past 48 bits (`va52`), the search down starts well below the 52-bit end.
+unfoldable pub MmState-mayFindHigh : (x : MmState) (first count : ℕ) → Bool
+MmState-mayFindHigh x first count =
+    leb userPages first || not (MmState-roomBetween x userPages (maxPages - userPages) count)
+
+-- Linux takes a hint that has room, with `slack` for a file. Pages that grow stay if there is room
+-- above them, unless their mapping may start below `lowestPage`.
+unfoldable pub MmState-takesHint :
+    (x : MmState) (cause : SyscallArgs) (moved hint room : PageRange) → Bool
+MmState-takesHint x cause moved hint room =
+    let padded = sysno_eqb cause.call mmap && not (has (SyscallArgs-arg cause 3) MAP_ANONYMOUS) in
+    let p : PageRange = PR.span (hint.first + moved.count) (PR.stop hint + cond padded slack 0) in
+    leb (PR.stop p) (min (PR.stop room) (MmState-roomEnd x hint.first))
+    && MmState-roomAt x p
+    && (nat_eqb moved.count 0
+        || (nat_eqb moved.first hint.first && MmState-surelyUnmapped x (x.boot.lowestPage - 1)))
+
+-- Linux may refuse, or place a mapping where it fits: at `new`, up to `lowestPage` if it raises a
+-- low hint, or where it may find room (zero `MAP_32BIT`/`gibPages` special cases).
+unfoldable pub linuxAllows : (x : State) (w : AllocRequest) (v : AllocVerdict) → Bool
+linuxAllows x w v = match w v
+  where
+    match : AllocRequest → AllocVerdict → Bool
+    match (map cause moved _ new (some room)) (allow first) =
+        let raised = ltb 0 new.first && ltb new.first first && leb first x.boot.lowestPage in
+        let found : ℕ → Bool = λ count.
+          MmState-mayFind x.mm first count
+          || (State-isHigh x new && MmState-mayFindHigh x.mm first count) in
+        optIsSome (AllocRequest-outcome x w v)
+        && (nat_eqb first new.first
+            || raised
+            || (not (MmState-takesHint x.mm cause moved new room)
+                && cond (PR.isAnywhere room) (found new.count) (leb room.first first)))
+    match _ _ = true
+
+-- The hint if it must be taken, or else the first place that fits in the order of a search with
+-- no hint, or ENOMEM. `upFrom` is the lowest fit from a page up.
+unfoldable pub usualPlace : (x : State) (w : AllocRequest) → AllocVerdict
+usualPlace x w = elim w as (λ _. AllocVerdict) [
+  | map cause moved _ new (some room) ↦
+      let fits : ℕ → Bool = λ page. optIsSome (AllocRequest-outcome x w (allow page)) in
+      let stop = PR.stop room - new.count + 1 in
+      let upFrom : ℕ → ℕ = λ low. stop - lastFit (λ k. fits (stop - k)) (stop - low) in
+      let low = cond (PR.isAnywhere room) x.stack.legacyBase (max room.first x.boot.lowestPage) in
+      let first =
+        cond (AllocRequest-barred x.mm w || MmState-takesHint x.mm cause moved new room) new.first (
+          cond
+            (PR.isAnywhere room
+              && (MmState-roomBelowBase x.mm new.count || not (fits (upFrom low))))
+            (lastFit fits (x.stack.mmapBase - new.count)) (upFrom low)) in
+      cond (fits first) (allow first) (refuse ENOMEM)
+  | _ ↦ allow 0
+]

@@ -1,0 +1,159 @@
+-- `mprotect` and `mseal` for Linux 6.18 AArch64.
+-- Maps `PROT_BTI` and `PROT_MTE` cleanly to `unmodelled` before any `EINVAL` check (ARMv9.2-A
+-- monotonicity); enforces empty Promises and clears `xclb` on every thread in `spaceThreads` via
+-- `drain`, `KernelReq.drainOther`, and `KernelReq.flushCode`.
+
+from AArch64.Base.Bits use eqb as bits_eqb, toNat, ~~~◌, ◌#◌, ◌&&&◌, ◌|||◌
+from AArch64.Base.List use range
+from AArch64.Base.Table use get
+from AArch64User.Abi.Elf use optAll, optIsNone
+from AArch64User.Abi.Errno use EACCES, EINVAL, ENOMEM, EPERM
+from AArch64User.Abi.Flags use
+    PROT_EXEC, PROT_GROWSDOWN, PROT_GROWSUP, PROT_NONE, PROT_SEM, PROT_WRITE, has, hasFlags
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface.KernelChoice use upTo
+from AArch64User.Linux.Mm.Allocator use Allocator, allocateAt, failRefused, grantOrFail
+from AArch64User.Linux.Mm.Allocator.AllocResult use granted, refused
+from AArch64User.Linux.Mm.FileMap use
+    MmState-mayStillRun, MmState-stillMapsIn, State-cannotRun, makeWritable
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use misaligned, pagesFor
+from AArch64User.Linux.Mm.Pages use
+    MmState-allPages, MmState-changeError, MmState-isStack, MmState-rightsAt, MmState-surelyFree,
+    MmState-surelyUnmapped, hasUnmodelledProt, isProtection, markImmovable, onPages, readWrite,
+    restrictProt, setProt, spareVdso
+from AArch64User.Linux.Mm.Stack use splitStack, takeWhile
+from AArch64User.Linux.Monad use
+    M, demand, drain, fail, failAmong, failIf, getMm, getModifyMm, inAnyOrder, modifyMm, when
+from AArch64User.Linux.State use
+    MmState, PageRange, State, SyscallArgs, UserPage, onMm, spaceThreads
+from AArch64User.Linux.State.AllocRequest use modify
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get as getState, request
+from AArch64User.Machine.KernelProg use KernelReq, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use [], any, ◌∷◌
+
+-- The frame is private, and behind a page of `p` that passes the test.
+unfoldable pub MmState-backsPrivatePage :
+    (x : MmState) (p : PageRange) (test : UserPage → Bool) (frame : ℕ) → Bool
+MmState-backsPrivatePage x p test frame =
+    not (MmState-allPages x p λ y. optAll (λ m. not (nat_eqb m.frame frame) || not (test m)) y)
+    && not (get x.shared frame)
+
+-- Rights are withdrawn first. One by one, threads drain Promises/`xclb` via `drainOther` and drop
+-- prefetched code via `flushCode` from pages that end up not executable, or private and no longer
+-- writable. A file may be mapped meanwhile.
+unfoldable pub changeProtection : (p : PageRange) (prot : U64) → M (Unit {0})
+changeProtection p prot = getModifyMm (restrictProt p prot) >>= λ old.
+    demand (not (has prot PROT_EXEC) || not (any (PR.toList p) (MmState-mayStillRun old)))
+    >> let closed = MmState-backsPrivatePage old p λ x. x.writable && not (has prot PROT_WRITE) in
+      when (has prot PROT_WRITE) (makeWritable p λ x. x)
+      >> let drops : ℕ → State → ℕ → ℕ → Bool = λ j x thread frame.
+        nat_eqb thread j
+        && (State-cannotRun (onMm (setProt p prot) x) thread frame
+            || MmState-backsPrivatePage x.mm p (λ _. not (has prot PROT_EXEC)) frame
+            || closed frame) in
+        getState >>= λ st.
+        let threads = spaceThreads st in
+        inAnyOrder
+          (λ j. request (KernelReq.drainOther j) >> request (KernelReq.flushCode (drops j))) threads
+          (length threads)
+        >> cond (has prot PROT_WRITE) (makeWritable p (setProt p prot)) (modifyMm (setProt p prot))
+
+-- A failure has changed the pages before some page, the first hole or seal at the latest.
+unfoldable pub mprotectPages :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (prot : U64) → M (Unit {0})
+mprotectPages A cause p prot =
+    spareVdso p >> drain >> allocateAt A (λ _. modify cause p) (λ x. x) >>= elim [
+      | granted _ _ ↦ changeProtection p prot
+      | refused x error ↦
+          let last = PR.find p λ page. MmState-surelyFree x page || get x.sealed page in
+          choose (upTo (p.count - 1)) >>= λ part.
+          let endPage = cond (optIsNone error) last (min last (p.first + part)) in
+          changeProtection (PR.span p.first endPage) prot
+          >> failIf (MmState-surelyFree x endPage) ENOMEM
+          >> failRefused (MmState-changeError x (record { first = endPage; count = 1 }))
+              [ EPERM, EACCES ] error
+    ]
+
+-- The lowest page that may be in one mapping with this page of the stack.
+unfoldable pub MmState-stackPartFrom : (x : MmState) (page : ℕ) → ℕ
+MmState-stackPartFrom x page =
+    let alike : ℕ → Bool = λ q.
+      optIsNone (get x.pages q)
+      || (MmState-isStack x q
+          && (bits_eqb (MmState-rightsAt x q) (MmState-rightsAt x page)
+              || not (get x.rightsExact q)
+              || not (get x.rightsExact page))) in
+    page + 1 - length (takeWhile (λ k. alike (page - k)) (range (page + 1 - x.stack.low)))
+
+-- `PROT_GROWSDOWN` starts where the first mapping in `p` starts, which must be stack. A failure
+-- within one mapping changes nothing. What the stack gains meanwhile changes too.
+unfoldable pub mprotectStack :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (prot : U64) → M (Unit {0})
+mprotectStack A cause p prot = drain >> getMm >>= λ x.
+    let found = PR.find p λ page. not (MmState-surelyUnmapped x page) in
+    demand (nat_eqb found (PR.stop p) || optIsSome (get x.pages found))
+    >> when (nat_eqb found (PR.stop p)) (failAmong ENOMEM [ EINVAL ])
+    >> when (not (MmState-isStack x found)) (failAmong EINVAL [ ENOMEM ])
+    >> let least = MmState-stackPartFrom x found in
+      (cond (ltb found x.stack.seam) (pure x.stack.low)
+        (choose (upTo (found - least)) >>= λ offset. pure (least + offset)))
+      >>= λ first.
+          let q = PR.span first (PR.stop p) in
+          let gained =
+            when (nat_eqb first x.stack.low)
+              (modifyMm λ y. setProt (PR.span y.stack.low first) prot y) in
+          cond (leb (PR.stop p) x.stack.seam)
+            (grantOrFail A (modify cause q) (MmState-changeError x q) [ EPERM, EACCES ]
+                (splitStack q)
+              >> changeProtection q prot
+              >> gained)
+            (modifyMm (splitStack q) >> mprotectPages A cause q prot >> gained)
+
+-- `PROT_BTI` and `PROT_MTE` cleanly map to `unmodelled` before any `EINVAL` check (ARMv9.2-A
+-- monotonicity). `PROT_SEM` is ignored, and no mapping grows up.
+unfoldable pub mprotect : (A : Allocator) (cause : SyscallArgs) (a size prot : U64) → M (Unit {0})
+mprotect A cause a size prot =
+    demand (not (hasUnmodelledProt prot))
+    >> let rights = prot &&& ~~~ (PROT_SEM ||| PROT_GROWSDOWN ||| PROT_GROWSUP) in
+      failIf (misaligned a || (has prot PROT_GROWSDOWN && has prot PROT_GROWSUP)) EINVAL
+      >> when (not (bits_eqb size (0 # 64))) (
+          failIf (PR.wraps (PR.of a size)) ENOMEM
+          >> failIf (not (hasFlags rights PROT_NONE (readWrite ||| PROT_EXEC))) EINVAL
+          >> when (has prot PROT_GROWSUP) (failAmong EINVAL [ ENOMEM ])
+          >> demand (isProtection rights)
+          >> cond (not (has prot PROT_GROWSDOWN))
+              (failIf (bits_eqb a (0 # 64)) ENOMEM
+                >> onPages a size λ p. mprotectPages A cause p rights)
+              (onPages a size λ p. mprotectStack A cause p rights))
+
+unfoldable pub sealPages : (p : PageRange) (x : MmState) → MmState
+sealPages p x = let z = markImmovable p x in record z { sealed = PR.cover p (λ _. true) x.sealed }
+
+-- A refusal has sealed the pages before some page.
+unfoldable pub mseal : (A : Allocator) (cause : SyscallArgs) (a size flags : U64) → M (Unit {0})
+mseal A cause a size flags =
+    failIf (not (bits_eqb flags (0 # 64))) EINVAL
+    >> onPages a size λ p. getMm >>= λ x.
+        failIf
+          (not (nat_eqb p.count (pagesFor (toNat size)))
+            || any (PR.toList p) (MmState-surelyFree x))
+          ENOMEM
+        >> spareVdso p
+        >> demand (
+            not (any (PR.toList p) λ page. (get x.forkAdvice page).wipeOnFork)
+            && not (any x.files λ v. v.segment && MmState-stillMapsIn x p v))
+        >> allocateAt A (λ _. modify cause p) (sealPages p)
+        >>= elim [
+          | granted _ _ ↦ pure tt
+          | refused _ error ↦ choose (upTo (p.count - 1)) >>= λ part.
+              when (optIsSome error)
+                (modifyMm (sealPages (record { first = p.first; count = part })))
+              >> fail ENOMEM
+        ]
