@@ -47,7 +47,7 @@ from AArch64User.Linux.Monad use
     validError, void, when
 from AArch64User.Linux.State use
     AllocRequest, FileMap, MmState, PageRange, SyscallArgs, ThreadGroup-dying, UserPage, onMm,
-    singleThreaded
+    singleThreaded, spaceThreads
 from AArch64User.Linux.State.AllocRequest use map as allocMap
 from AArch64User.Linux.State.PageState use droppable, inTransition, normal, pastEnd
 from AArch64User.Machine.AddressSpace use optIsSome
@@ -208,7 +208,7 @@ mapFixed A cause p prot late = drainSpace >> getModifyMm (restrictProt p PROT_NO
           drainSpace >> modifyMm (restoreProt held (mapFresh held prot old)) >> pure (PR.address p)
       | refused x error ↦
           modifyMm (restoreProt p old)
-          >> when (late && not (MmState-sealedIn x p)) (drainSpace >> unmapPrefix p)
+          >> when (late && not (MmState-sealedIn x p)) (drainSpace >> unmapPrefix p >> drainSpace)
           >> failRefused (MmState-changeError x p) (ENOMEM ∷ MmState-mapErrors x cause) error
     ]
 
@@ -220,6 +220,7 @@ replaceData A cause p prot =
     modifyOrFail A cause nowhere mapDenied (λ x. x) >> drainSpace >> getMm >>= λ m.
     grantOrFail A (allocMap cause nowhere p p none) ENOMEM (MmState-mapErrors m cause)
       (mapFresh p prot)
+    >> drainSpace
     >> pure (PR.address p)
 
 -- An address that is not fixed is only a hint, and zero is none. Flags are tested after the place.
@@ -275,7 +276,8 @@ mayUnmapOld A cause flags a size late =
             >> when (State-isPageRange x a size) (
                 spareVdso p
                 >> drainSpace
-                >> void (allocateAt A (λ _. AllocRequest.unmap cause p) (unmap p)))))
+                >> void (allocateAt A (λ _. AllocRequest.unmap cause p) (unmap p))
+                >> drainSpace)))
 
 -- The world names the file. It must refuse huge pages, and need not reply in a dying process.
 -- `MAP_ANONYMOUS` ignores the descriptor and offset.
@@ -349,7 +351,8 @@ munmap A cause a size =
         when (not (all (PR.toList p) (MmState-surelyUnmapped x))) (
           drainSpace
           >> grantOrFail A (AllocRequest.unmap cause p) (MmState-changeError x p)
-              (cond unseen [ ENOMEM, EPERM ] [ ENOMEM ]) (unmap p)))
+              (cond unseen [ ENOMEM, EPERM ] [ ENOMEM ]) (unmap p)
+          >> drainSpace))
 
 unfoldable pub askSegment : (id flags : U64) → M (Option (OrError (U64 × U64)))
 askSegment id flags =
@@ -401,15 +404,17 @@ shmdt A cause i a = getMm >>= λ x.
         >> drainSpace
         >> allocateAt A (λ _. AllocRequest.unmap cause v.pages) (unmap v.pages)
         >>= elim [
-          | granted y _ ↦ demand (MmState-wholeSegment y v)
-          | refused _ _ ↦ drainSpace >> unmapPrefix v.pages
+          | granted y _ ↦ drainSpace >> demand (MmState-wholeSegment y v)
+          | refused _ _ ↦ drainSpace >> unmapPrefix v.pages >> drainSpace
         ]
 
 -- The result is the new end of the heap, or the old one. A heap grows only if a page stays free
 -- above it. Shrinking across page boundaries enforces empty Promises and clears `xclb` via
--- `drainSpace` BEFORE unmapping shrunk pages.
+-- `drainSpace` before and after unmapping shrunk pages (checking multi-threaded concurrency before
+-- `allocateAt` and allocation-time `y.brk` after so concurrent sibling raises cannot skip drains).
 unfoldable pub brk : (A : Allocator) (cause : SyscallArgs) (to : U64) → M U64
-brk A cause to = getMm >>= λ x.
+brk A cause to = getState >>= λ st.
+    let x = st.mm in
     let toNatVal = toNat to in
     let above = pagesFor toNatVal in
     let taken = optIsSome (get x.pages above) in
@@ -418,9 +423,13 @@ brk A cause to = getMm >>= λ x.
     cond
       (ltb toNatVal x.startBrk || nat_eqb toNatVal x.brk || (ltb (pagesFor x.brk) above && taken))
       (pure (ofNat64 x.brk))
-      (when (ltb 0 (PR.between toNatVal x.brk).count) drainSpace
+      (when (ltb 0 (PR.between toNatVal x.brk).count || not (nat_eqb (length (spaceThreads st)) 1))
+          drainSpace
         >> allocateAt A want (setBrk toNatVal)
         >>= elim [
-          | granted _ gained ↦ demandCopiesStay gained >> pure to
+          | granted y gained ↦
+              when (ltb 0 (PR.between toNatVal y.brk).count) drainSpace
+              >> demandCopiesStay gained
+              >> pure to
           | refused y _ ↦ pure (ofNat64 y.brk)
         ])

@@ -7,7 +7,7 @@
 from AArch64.Base.Address use
     Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter,
     pageBytes
-from AArch64.Base.Bits use Bits, Byte, eqb as bits_eqb, ofNat, ofNat32
+from AArch64.Base.Bits use Bits, Byte, eqb as bits_eqb, ofNat, ofNat32, ofNat64
 from AArch64.Base.List use contains, filterBool, range
 from AArch64.Base.Table use const, get, ofFn, set
 from AArch64.Config.Choice use Choice
@@ -22,7 +22,7 @@ from AArch64.Machine.Memory use
     stepStoreExclFail, stepStoreExclOk, updateCoh, updateFwdb
 from AArch64.Machine.Prog use Prog, done, exit, step
 from AArch64.Machine.Request use
-    Barrier, CacheOp, Exit, MemOrder, PlatformReq, Req, Resp, acqRel, barrier as reqBarrier,
+    Barrier, CacheOp, Exit, MemOrder, PlatformReq, Req, Resp, Stop, acqRel, barrier as reqBarrier,
     branch as reqBranch, cacheOp as reqCacheOp, choice as reqChoice, clearExcl as reqClearExcl,
     counter as prCounter, fetch as reqFetch, load as reqLoad, plain, platform, random as prRandom,
     readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl,
@@ -39,7 +39,8 @@ from AArch64.State.SystemRegs use SystemRegs, initHiddenRegs
 from AArch64.State.Translation use
     AbortCause, Access, Translation, execute, fault as trFault, normal, ok, read, write as trWrite
 from AArch64User.Machine.AddressSpace use
-    AddressSpace, Buffer, Buffer-forStore, Buffer-word32, Permits, translate as spaceTranslate
+    AddressSpace, Buffer, Buffer-forStore, Buffer-word32, Permits, SpacePreserved,
+    translate as spaceTranslate
 from AArch64User.Machine.Entry use NothingPending, isSvc, svcContext, svcViews
 from AArch64User.Machine.Interface use
     Event, Interface, SampleSource, SampleSource-Value, U64, notice, reply, request
@@ -64,9 +65,9 @@ from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, Memᴰ, [], all, any as listAny, flat_map, foldl, map, reverse, ◌++◌, ◌∷◌
-from std.Logic use ◌≢◌
+from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use Option, get_or as optGetOr, map as optMap, none, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- What a step does for a thread. Fairness counts `commit` and `signal`.
 pub data Activity : Type 0 where
@@ -304,6 +305,16 @@ pub data UserStep {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K 
           (Activity.commit i, none)
           (ready r.user r.views)
           s.mem
+  -- Resumable `WFE` low-power hint (`SCTLR_EL1.nTWE = 1`): advances `pc` by 4 and zeroes `pc`
+  -- Dependency View (`Step.user` re-certifies automatically).
+  wfe : {saved : Regs} {d : Bool}
+      → UserStep isa h K s i
+          (running saved d (exit (Exit.stop Stop.wfe)))
+          (Activity.commit i, none)
+          (ready
+            (record saved.user { pc = ofNat64 (saved.user.pc.val + 4) })
+            (record saved.views { pc = zeroView }))
+          s.mem
   -- Unified `SVC #imm16` syscall entry (any `imm16`): enforces empty Promises, clears `xclb`,
   -- sets `returnPc = saved.pc + 4`, and zeroes `x0`/`pc` Dependency Views while preserving others.
   svc :
@@ -443,6 +454,11 @@ userStepCert isa h j sys _ _ t m certStart = elim t [
 ]
 userStepCert _ _ _ _ _ _ t m certDone = elim t [
   | running _ _ (done r') ↦ some (ready r'.user r'.views, m)
+  | running saved _ (exit (Exit.stop Stop.wfe)) ↦
+      some
+        (ready (record saved.user { pc = ofNat64 (saved.user.pc.val + 4) })
+            (record saved.views { pc = zeroView }),
+          m)
   | _ ↦ none
 ]
 userStepCert _ h _ _ sp i t m (certAnswer act) = elim t [
@@ -470,19 +486,80 @@ userRunCert isa h j sys sp i t m (a ∷ rest) = elim (userStepCert isa h j sys s
 ]
 
 -- Constructive thread-local Certification witness in `Type 0` reaching `(local (processor i)).prom ≡ []`.
-abbrev pub UserCertify : {I : Interface} {κ : Type 0}
-    → Isa
-    → UserConfig
-    → AddressSpace
-    → ℕ
-    → Thread I κ
-    → Memory ℕ
-    → List CertAction
-    → Type 0
-UserCertify {I} {κ} isa h sp i t m cert =
-    (j : Idx (suc h.lastCore)) × (sys : SystemRegs) × UserMode h sys
-    × (t' : Thread I κ) × (m' : Memory ℕ) × (userRunCert isa h j sys sp i t m cert ≡ some (t', m'))
-    × ((get m'.local (Agent-thread i)).prom ≡ [])
+-- Non-sampling requests advance via `userStepCert` (`userStepAnswer` returns `none` for `prCounter`
+-- and `prRandom`); sampling requests require universal certification across every `v : Bits 64`.
+pub data UserCertify {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig)
+    (space : AddressSpace) (i : ℕ) : Thread I κ → Memory ℕ → List CertAction → Type 0 where
+  done : {t : Thread I κ} {m : Memory ℕ} (empty : (get m.local (Agent-thread i)).prom ≡ [])
+      → UserCertify isa h space i t m []
+  step :
+      {t t' : Thread I κ} {m m' : Memory ℕ} {a : CertAction} {rest : List CertAction}
+      (j : Idx (suc h.lastCore)) (sys : SystemRegs) (mode : UserMode h sys)
+      (ok : userStepCert isa h j sys space i t m a ≡ some (t', m'))
+      (more : UserCertify isa h space i t' m' rest)
+      → UserCertify isa h space i t m (a ∷ rest)
+  sample :
+      {r : Regs} {d : Bool} {x : SampleSource} {k : Bits 64 → Prog Regs} {m : Memory ℕ}
+      {v0 : Bits 64} {rest : List CertAction}
+      (allSamples : (v : Bits 64) → UserCertify isa h space i (running r d (k v)) m rest)
+      → UserCertify isa h space i
+          (running r d (step (platform (SampleSource-req x)) k))
+          m
+          (certAnswer (actPlatform v0) ∷ rest)
+
+-- Lift a deterministic non-sampling `userRunCert` prefix followed by an arbitrary `UserCertify` tail.
+pub userCertifyPrefix :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} (j : Idx (suc h.lastCore))
+    (sys : SystemRegs) (mode : UserMode h sys) {sp : AddressSpace} {i : ℕ} {t tMid : Thread I κ}
+    {m mMid : Memory ℕ} (prefix rest : List CertAction)
+    → userRunCert isa h j sys sp i t m prefix ≡ some (tMid, mMid)
+    → UserCertify isa h sp i tMid mMid rest
+    → UserCertify isa h sp i t m (prefix ++ rest)
+unfolding userRunCert
+userCertifyPrefix _ _ _ {t = t} {tMid = tMid} {m = m} {mMid = mMid} [] _ hRun tail =
+    let hT : t ≡ tMid = cc hRun in let hM : m ≡ mMid = cc hRun in rw (hT, hM) tail
+userCertifyPrefix {I = I} {κ = κ} {isa = isa} {h = h} j sys mode {sp = sp} {i = i} {t = t}
+      {tMid = tMid} {m = m} {mMid = mMid} (a ∷ prefix) rest hRun tail =
+    go (userStepCert isa h j sys sp i t m a) refl hRun
+      λ t1 m1 hRest. userCertifyPrefix j sys mode prefix rest hRest tail
+  where
+    go : (o : Option (Thread I κ × Memory ℕ))
+        → userStepCert isa h j sys sp i t m a ≡ o
+        → elim o [ none ↦ none | some tm ↦ userRunCert isa h j sys sp i tm.0 tm.1 prefix ]
+          ≡ some (tMid, mMid)
+        → ((t1 : Thread I κ) (m1 : Memory ℕ)
+            → userRunCert isa h j sys sp i t1 m1 prefix ≡ some (tMid, mMid)
+            → UserCertify isa h sp i t1 m1 (prefix ++ rest))
+        → UserCertify isa h sp i t m (a ∷ (prefix ++ rest))
+    go none _ h _ = absurd (cc h)
+    go (some (t1, m1)) hStep hRest rec = UserCertify.step j sys mode hStep (rec t1 m1 hRest)
+
+-- Lift a complete deterministic non-sampling `userRunCert` reaching `prom ≡ []` into `UserCertify`.
+pub userCertifyOfRun :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} (j : Idx (suc h.lastCore))
+    (sys : SystemRegs) (mode : UserMode h sys) {sp : AddressSpace} {i : ℕ} {t t' : Thread I κ}
+    {m m' : Memory ℕ} (cert : List CertAction)
+    → userRunCert isa h j sys sp i t m cert ≡ some (t', m')
+    → (get m'.local (Agent-thread i)).prom ≡ []
+    → UserCertify isa h sp i t m cert
+unfolding userRunCert
+userCertifyOfRun _ _ _ {m = m} {m' = m'} [] hRun hEmpty =
+    let hM : m ≡ m' = cc hRun in UserCertify.done (rw hM hEmpty)
+userCertifyOfRun {I = I} {κ = κ} {isa = isa} {h = h} j sys mode {sp = sp} {i = i} {t = t} {t' = t'}
+      {m = m} {m' = m'} (a ∷ rest) hRun hEmpty =
+    go (userStepCert isa h j sys sp i t m a) refl hRun
+      λ t1 m1 hRest. userCertifyOfRun j sys mode rest hRest hEmpty
+  where
+    go : (o : Option (Thread I κ × Memory ℕ))
+        → userStepCert isa h j sys sp i t m a ≡ o
+        → elim o [ none ↦ none | some tm ↦ userRunCert isa h j sys sp i tm.0 tm.1 rest ]
+          ≡ some (t', m')
+        → ((t1 : Thread I κ) (m1 : Memory ℕ)
+            → userRunCert isa h j sys sp i t1 m1 rest ≡ some (t', m')
+            → UserCertify isa h sp i t1 m1 rest)
+        → UserCertify isa h sp i t m (a ∷ rest)
+    go none _ h _ = absurd (cc h)
+    go (some (t1, m1)) hStep hRest rec = UserCertify.step j sys mode hStep (rec t1 m1 hRest)
 
 -- ## In the kernel
 
@@ -509,19 +586,30 @@ UserMachine-afterExec s i y = record s {
         (Agent-thread i);
 }
 
+-- Atomic empty-promise guard: any live thread whose `AddressSpace` loses a valid byte translation
+-- across `s.kernel -> next` must have no pending Promises at the moment `s.kernel` transitions.
+abbrev pub NoDanglingPromises :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (next : κ) → Type 0
+NoDanglingPromises K s next =
+    (j : ℕ)
+    → nat_ltb j (length s.threads) ≡ true
+    → SpacePreserved (K.space (K.viewOf j s.kernel)) (K.space (K.viewOf j next))
+      ⊎ ((get s.mem.local (Agent-thread j)).prom ≡ [])
+
 -- The answer to a request of kernel code, with the event shown and the new state.
 pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
     (s : UserMachine I κ) (i : ℕ)
     : (q : KernelReq I κ) → KernelReq-Ans q → Option (Event I) → UserMachine I κ → Type 0 where
   choose : {x : I.Choice} {a : I.Answer x} (allowed : I.allows x a ≡ true)
       → KernelAnswer h K s i (KernelReq.choose x) a none s
-  getModify : {f : κ → κ}
+  getModify : {f : κ → κ} (noDangling : NoDanglingPromises K s (f s.kernel))
       → KernelAnswer h K s i
           (KernelReq.getModify f)
           s.kernel none
           (record s { kernel = f s.kernel })
   scanNonzero :
       {f : (ℕ → Bool) → κ → κ} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
+      (noDangling : NoDanglingPromises K s (f (UserMachine-nonzero s ts) s.kernel))
       → KernelAnswer h K s i
           (KernelReq.scanNonzero f)
           tt none
@@ -551,6 +639,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
       (served : Serves h s i
         (evLoad (machineLoc K s (Buffer-word32 a read)) plain false zeroView zeroView val pv)
         m)
+      (noDangling : NoDanglingPromises K s (f (ofNat32 val.val) s.kernel))
       → KernelAnswer h K s i
           (KernelReq.load a f)
           (ofNat32 val.val)
@@ -577,6 +666,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
               (f (ofNat32 old.val, s.kernel)).0.val))
           pv)
         m)
+      (noDangling : NoDanglingPromises K s (f (ofNat32 old.val, s.kernel)).1)
       → KernelAnswer h K s i
           (KernelReq.rmw a f)
           (ofNat32 old.val, s.kernel)
@@ -604,7 +694,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
   -- The first return to user code drops what was fetched early; child starts with `zeroViews`.
   spawn :
       {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
-      {j : ℕ} {x : κ} (can : CanStart s admit j x)
+      {j : ℕ} {x : κ} (can : CanStart s admit j x) (noDangling : NoDanglingPromises K s x)
       → KernelAnswer h K s i
           (KernelReq.spawn n admit child hold)
           true
@@ -623,6 +713,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
       (can : CanStart s (ForkChild-join child) j x)
       (pinned : all (Bytes-loc junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s))
         ≡ true)
+      (noDangling : NoDanglingPromises K s x)
       → KernelAnswer h K s i
           (KernelReq.fork child)
           true
@@ -642,6 +733,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
   exec :
       {g : I.Program} {n : I.Notice} (y : NewImage κ) (loads : K.Loads s.kernel i g y)
       (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      (noDangling : NoDanglingPromises K s y.state)
       → KernelAnswer h K s i
           (KernelReq.exec g n)
           y.regs
@@ -649,7 +741,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
           (UserMachine-afterExec s i y)
   notify :
       {what : I.Notice} → KernelAnswer h K s i (KernelReq.notify what) tt (some (notice i what)) s
-  send : {q : I.Request} {f : κ → κ}
+  send : {q : I.Request} {f : κ → κ} (noDangling : NoDanglingPromises K s (f s.kernel))
       → KernelAnswer h K s i
           (KernelReq.send q f)
           tt
@@ -657,7 +749,7 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
           (record s { kernel = f s.kernel })
   receive :
       {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool} {a : I.Reply q}
-      {x : κ} (admitted : admit a s.kernel ≡ some x)
+      {x : κ} (admitted : admit a s.kernel ≡ some x) (noDangling : NoDanglingPromises K s x)
       → KernelAnswer h K s i
           (KernelReq.receive q admit isReady)
           (some a)
