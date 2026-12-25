@@ -1,6 +1,6 @@
 # Adopt mixed-size UMPromising memory model and Armv8-MCA theorem tower
 
-Status: Proposed
+Status: Accepted
 
 `AArch64` models multicopy-atomic Armv8-MCA concurrency using an ArchSem `UMPromising`-style mixed-size operational memory system (`armMemory : Profile → MemorySystem π (Memory π)`) in constructive `Type 0`, separated into an uncertified pure memory LTS (`AArch64/Machine/Memory.antt`) and machine-level constructive **Certification** witnesses (`List CertAction`) on asynchronous **Promise** steps (`AArch64/Machine/Step.antt` and `AArch64User/Machine/Step.antt`). Every memory **Request** reaching `armMemory` is Single-Copy Atomic (SCA), while non-SCA tearing and non-temporal `LDNP` dependency breaks are decomposed in `Prog` via `Choice`/`Profile`; `Memory π` also tracks lightweight PoU (`dcCvau`) and per-agent I-cache (`icIvau`/`prefetched`) state, and `AArch64/Proofs/Proved.antt` commits to an 11-theorem zero-axiom bundle culminating in full bidirectional `ArmPromisingIsArmv8Mca` against a constructive finite **Execution Graph** reference.
 
