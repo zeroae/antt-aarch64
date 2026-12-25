@@ -36,7 +36,7 @@ from manifest import (  # noqa: E402
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FEATURE_TO_ANTT,
-    IMPLEMENTED_45_CLASSES,
+    IMPLEMENTED_CLASSES,
     REPO_ROOT,
 )
 from xml_parser import (  # noqa: E402
@@ -248,8 +248,8 @@ def _expected_tag_for_baseline_entry(
 def build_audit_probes(
     spec: SpecIndex,
     classes: Sequence[str],
-    implemented_classes: frozenset[str] = IMPLEMENTED_45_CLASSES,
-    fp_ldst_implemented: bool = False,
+    implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
+    fp_ldst_implemented: bool = True,
 ) -> list[AuditProbe]:
     """Build deterministic audit probes covering masks, fixed bits, feature gates, and `!=`."""
     probes: list[AuditProbe] = []
@@ -632,8 +632,8 @@ def _lookup_allowlist(probe: AuditProbe) -> str | None:
 def audit_classes(
     spec: SpecIndex,
     classes: Sequence[str],
-    implemented_classes: frozenset[str] = IMPLEMENTED_45_CLASSES,
-    fp_ldst_implemented: bool = False,
+    implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
+    fp_ldst_implemented: bool = True,
     evaluator: ProbeEvaluator | None = None,
     cache_dir: Path | None = None,
 ) -> AuditReport:
@@ -697,7 +697,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fp-ldst-implemented",
         action="store_true",
-        help="Treat V=1 FP/AdvSIMD load/store encodings as implemented (`ok` instead of `unmodelled`).",
+        default=True,
+        help="Treat V=1 FP/AdvSIMD load/store encodings as implemented (`ok` instead of `unmodelled`, default: true).",
     )
     parser.add_argument(
         "--xml-dir",
@@ -731,12 +732,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.all:
         target_classes = tuple(sorted(spec.baseline_classes.keys()))
     else:
-        target_classes = tuple(sorted(IMPLEMENTED_45_CLASSES))
+        target_classes = tuple(sorted(IMPLEMENTED_CLASSES))
 
     report = audit_classes(
         spec,
         classes=target_classes,
-        implemented_classes=IMPLEMENTED_45_CLASSES,
+        implemented_classes=IMPLEMENTED_CLASSES,
         fp_ldst_implemented=args.fp_ldst_implemented,
         cache_dir=args.cache_dir,
     )

@@ -1,0 +1,589 @@
+-- ARMv8.2-A EL0 FP/AdvSIMD Load/Store and AdvSIMD Structure Load/Store execution semantics
+-- (ADR-0001-007/010):
+--   * `CPACR_EL1.FPEN` trap enforcement (`checkFpEnabled`), SP 16-byte alignment (`SCTLR_EL1.SA0`),
+--     strict/Device alignment (`SCTLR_EL1.A`), big-endian (`SCTLR_EL1.E0E`) up to 128-bit `Q`,
+--     and non-temporal `LDNP` dependency drop (`Choice.nonTemporalDropsAddr`).
+--   * Full-write `RegViews.vec` replacement on scalar `B`/`H`/`S`/`D`, full `Q`, multi-element,
+--     and replicate loads vs single-lane `max`-join via `updateVecLane`.
+--   * Prog-level SCA tearing via `Choice.{tearSimd, tearPair, tearUnaligned, loadsReorder,
+--     storesReorder}`, reusing `AArch64.Insn.Mem` byte-slice tearing helpers.
+--   * `CONSTRAINED UNPREDICTABLE` overlap handling via `ChipResult.overlapSimdStruct` and
+--     `Choice.{free, constrainedUnpredictableUndefined}`.
+
+from AArch64.Arith.Lanes use dupLane, getLane, setLane
+from AArch64.Base.Address use Bytes, Loc, placeAux
+from AArch64.Base.Bits use Bits, mask64, ofNat, ofNat64, zeroBits, zext
+from AArch64.Base.Size use w64
+from AArch64.Config.Choice use
+    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, nonTemporalDropsAddr,
+    overlapSimdStruct, storesReorder, tearSimd, tearUnaligned
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Insn.Alu use extendReg, rev64W
+from AArch64.Insn.FpSimd.FloatEnv use checkFpEnabled
+from AArch64.Insn.Mem use
+    bswapBytes, checkSpAlign, loadMemorySca, loadPairSca, loadSlicesOrdered, regOffToExtend,
+    sextImm19Scaled2, sextImm7Scaled, sextImm9, splitChunksBytes, splitChunksLoc, splitToBytes,
+    splitToBytesLoc, storeMemorySca, storePairSca, storeSlicesOrdered, translateAligned
+from AArch64.Insn.Sem use
+    SVal, Sem, raise, readPc, readVec, readXSp, readXZr, reqAny, reqChoice, reqLoad, reqStore, ret,
+    sval, updateVecLane, writeVec, writeXSp, ◌>>=◌, ◌>>◌
+from AArch64.Machine.Request use MemOrder, plain
+from AArch64.State.Exception use unknown
+from AArch64.State.RegFile use VReg, VReg-eqb, VReg-ofNat, VReg-toNat, View, joinView, zeroView
+from AArch64.State.Translation use Access-load, Access-store, el0
+from AArch64.Syntax.Instr use
+    FpLdStOp, FpLoadLitOp, FpPairOp, FpSimdLdSt, PairMode, SimdStructMultOp, fpLdStImm, fpLdStPair,
+    fpLdStPos, fpLdStReg, fpLitD, fpLitQ, fpLitS, fpLoadLit, fpLsLdrB, fpLsLdrD, fpLsLdrH, fpLsLdrQ,
+    fpLsLdrS, fpLsPostIdx, fpLsPreIdx, fpLsStrB, fpLsStrD, fpLsStrH, fpLsStrQ, fpLsStrS, fpPairLdpD,
+    fpPairLdpQ, fpPairLdpS, fpPairStpD, fpPairStpQ, fpPairStpS, pairNonTemp, pairPostIdx,
+    pairPreIdx, simdStructMult, simdStructMultPost, simdStructSingle, simdStructSinglePost,
+    smLdSt1x1, smLdSt1x2, smLdSt1x3, smLdSt1x4, smLdSt2, smLdSt3, smLdSt4
+from AArch64.Syntax.Operand use RegOrSp, RegOrZr, zr
+from Prim.Native.Nat use
+    bit_and, bit_or, shift_left, shift_right, suc, zero as natZero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- =============================================================================
+-- Endianness, 128-bit SCA tearing, and ChipResult helpers
+-- =============================================================================
+
+unfoldable pub bswap128 : ℕ → ℕ
+bswap128 v =
+    let lo = rev64W (bit_and v mask64) in
+    let hi = rev64W (shift_right v 64) in bit_or hi (shift_left lo 64)
+
+unfoldable pub maybeBswapFp : Bool → ℕ → ℕ → ℕ
+maybeBswapFp false _ v = v
+maybeBswapFp true n v = cond (nat_eqb n 16) (bswap128 v) (bswapBytes n v)
+
+-- Mask a vector register's value to `nBytes` (1, 2, 4, 8, or 16 bytes).
+unfoldable pub maskVecBytes : ℕ → ℕ → ℕ
+maskVecBytes nBytes v = cond (nat_eqb nBytes 16) v (bit_and v (shift_left 1 (8 * nBytes) - 1))
+
+-- Pick a `CONSTRAINED UNPREDICTABLE` vector result of `elemBytes` bytes (zero-extended to 128 bits):
+-- arbitrary bits under `Choice.free cr`, otherwise deterministic `cpu.chipResult cr` masked to width.
+unfoldable pub pickChipResultVec : CpuModel → ChipResult → ℕ → Sem (Bits 128)
+pickChipResultVec cpu cr elemBytes = reqChoice (free cr) >>= λ isFree.
+    cond isFree (reqAny (8 * elemBytes) >>= λ raw. ret (zext 128 raw))
+      (ret (ofNat 128 (maskVecBytes elemBytes (cpu.chipResult cr).val)))
+
+-- 128-bit `Q` SCA load: aligned `Q` may tear into two 8-byte SCA loads under `Choice.tearSimd`
+-- (reordered under `Choice.loadsReorder`); unaligned `Q` may tear into single-byte SCA loads under
+-- `Choice.tearUnaligned` before falling through to `Choice.tearSimd`.
+unfoldable pub loadQSca : Loc → Bool → MemOrder → View → Sem (SVal ℕ)
+loadQSca loc isAligned ord addrView =
+    let trySimdTear : Sem (SVal ℕ) = reqChoice tearSimd >>= λ tearS.
+    cond tearS
+      (reqChoice loadsReorder >>= λ reord.
+        loadSlicesOrdered reord (splitChunksLoc 8 loc) ord addrView)
+      (reqLoad loc ord false addrView zeroView >>= λ r. ret (sval r.0.val r.1)) in
+    cond isAligned trySimdTear (
+      reqChoice tearUnaligned >>= λ tearU.
+      cond tearU
+        (reqChoice loadsReorder >>= λ reord.
+          loadSlicesOrdered reord (splitToBytesLoc loc) ord addrView)
+        trySimdTear)
+
+-- 128-bit `Q` SCA store with symmetric `tearUnaligned` / `tearSimd` / `storesReorder` tearing.
+unfoldable pub storeQSca : Bytes → Bool → MemOrder → View → View → Sem (Unit {0})
+storeQSca bs isAligned ord addrView dataView =
+    let trySimdTear : Sem (Unit {0}) = reqChoice tearSimd >>= λ tearS.
+    cond tearS
+      (reqChoice storesReorder >>= λ reord.
+        storeSlicesOrdered reord (splitChunksBytes 8 bs) ord addrView dataView)
+      (reqStore bs ord addrView dataView zeroView) in
+    cond isAligned trySimdTear (
+      reqChoice tearUnaligned >>= λ tearU.
+      cond tearU
+        (reqChoice storesReorder >>= λ reord.
+          storeSlicesOrdered reord (splitToBytes bs) ord addrView dataView)
+        trySimdTear)
+
+unfoldable pub loadFpSingleSca : Loc → ℕ → Bool → MemOrder → View → Sem (SVal ℕ)
+loadFpSingleSca loc nBytes isAligned ord addrView =
+    cond (nat_eqb nBytes 16) (loadQSca loc isAligned ord addrView)
+      (loadMemorySca loc isAligned ord addrView)
+
+unfoldable pub storeFpSingleSca : Bytes → ℕ → Bool → MemOrder → View → View → Sem (Unit {0})
+storeFpSingleSca bs nBytes isAligned ord addrView dataView =
+    cond (nat_eqb nBytes 16) (storeQSca bs isAligned ord addrView dataView)
+      (storeMemorySca bs isAligned ord addrView dataView)
+
+-- =============================================================================
+-- Operation metadata helpers
+-- =============================================================================
+
+unfoldable pub fpLdStOpScale : FpLdStOp → ℕ
+fpLdStOpScale fpLsStrB = 0
+fpLdStOpScale fpLsLdrB = 0
+fpLdStOpScale fpLsStrH = 1
+fpLdStOpScale fpLsLdrH = 1
+fpLdStOpScale fpLsStrS = 2
+fpLdStOpScale fpLsLdrS = 2
+fpLdStOpScale fpLsStrD = 3
+fpLdStOpScale fpLsLdrD = 3
+fpLdStOpScale fpLsStrQ = 4
+fpLdStOpScale fpLsLdrQ = 4
+
+unfoldable pub fpLdStOpBytes : FpLdStOp → ℕ
+fpLdStOpBytes fpLsStrB = 1
+fpLdStOpBytes fpLsLdrB = 1
+fpLdStOpBytes fpLsStrH = 2
+fpLdStOpBytes fpLsLdrH = 2
+fpLdStOpBytes fpLsStrS = 4
+fpLdStOpBytes fpLsLdrS = 4
+fpLdStOpBytes fpLsStrD = 8
+fpLdStOpBytes fpLsLdrD = 8
+fpLdStOpBytes fpLsStrQ = 16
+fpLdStOpBytes fpLsLdrQ = 16
+
+unfoldable pub fpLdStOpIsStore : FpLdStOp → Bool
+fpLdStOpIsStore fpLsStrB = true
+fpLdStOpIsStore fpLsStrH = true
+fpLdStOpIsStore fpLsStrS = true
+fpLdStOpIsStore fpLsStrD = true
+fpLdStOpIsStore fpLsStrQ = true
+fpLdStOpIsStore _ = false
+
+unfoldable pub fpLoadLitBytes : FpLoadLitOp → ℕ
+fpLoadLitBytes fpLitS = 4
+fpLoadLitBytes fpLitD = 8
+fpLoadLitBytes fpLitQ = 16
+
+unfoldable pub fpPairOpScale : FpPairOp → ℕ
+fpPairOpScale fpPairStpS = 2
+fpPairOpScale fpPairLdpS = 2
+fpPairOpScale fpPairStpD = 3
+fpPairOpScale fpPairLdpD = 3
+fpPairOpScale fpPairStpQ = 4
+fpPairOpScale fpPairLdpQ = 4
+
+unfoldable pub fpPairOpElemBytes : FpPairOp → ℕ
+fpPairOpElemBytes fpPairStpS = 4
+fpPairOpElemBytes fpPairLdpS = 4
+fpPairOpElemBytes fpPairStpD = 8
+fpPairOpElemBytes fpPairLdpD = 8
+fpPairOpElemBytes fpPairStpQ = 16
+fpPairOpElemBytes fpPairLdpQ = 16
+
+unfoldable pub fpPairOpIsStore : FpPairOp → Bool
+fpPairOpIsStore fpPairStpS = true
+fpPairOpIsStore fpPairStpD = true
+fpPairOpIsStore fpPairStpQ = true
+fpPairOpIsStore _ = false
+
+-- =============================================================================
+-- V=1 Single-register, Literal, and Pair SIMD&FP Load/Store execution
+-- =============================================================================
+
+unfoldable pub execFpSingleAccess :
+    FpLdStOp → RegOrSp → VReg → Bits 64 → View → Bool → Bits 64 → View → Sem (Unit {0})
+execFpSingleAccess op rn rt ea addrView doWb wbAddr baseView =
+    let nBytes = fpLdStOpBytes op in
+    let isStore = fpLdStOpIsStore op in
+    let acc =
+      cond isStore (Access-store el0 false false false) (Access-load el0 false false false) in
+    cond isStore
+      (readVec rt >>= λ dv. translateAligned ea nBytes nBytes acc true >>= λ tr.
+        let loc = tr.0 in
+        let aligned = tr.1 in
+        let bigEnd = tr.2 in
+        let bs = placeAux loc (maybeBswapFp bigEnd nBytes (maskVecBytes nBytes dv.0.val)) in
+        storeFpSingleSca bs nBytes aligned plain addrView dv.1
+        >> cond doWb (writeXSp rn.code (sval wbAddr baseView)) (ret tt))
+      (translateAligned ea nBytes nBytes acc false >>= λ tr.
+        let loc = tr.0 in
+        let aligned = tr.1 in
+        let bigEnd = tr.2 in
+        loadFpSingleSca loc nBytes aligned plain addrView >>= λ raw.
+        let v = maybeBswapFp bigEnd nBytes (maskVecBytes nBytes raw.0) in
+        writeVec rt (sval (ofNat 128 v) raw.1)
+        >> cond doWb (writeXSp rn.code (sval wbAddr baseView)) (ret tt))
+
+unfoldable pub execFpLoadLit : Bits 32 → FpLoadLitOp → Bits 19 → VReg → Sem (Unit {0})
+execFpLoadLit word op imm19 rt =
+    let nBytes = fpLoadLitBytes op in
+    checkFpEnabled word >> readPc >>= λ pcSv.
+    let ea = ofNat64 (pcSv.0.val + sextImm19Scaled2 imm19) in
+    translateAligned ea nBytes nBytes (Access-load el0 false false false) false >>= λ tr.
+    let loc = tr.0 in
+    let aligned = tr.1 in
+    let bigEnd = tr.2 in
+    loadFpSingleSca loc nBytes aligned plain pcSv.1 >>= λ raw.
+    let v = maybeBswapFp bigEnd nBytes (maskVecBytes nBytes raw.0) in
+    writeVec rt (sval (ofNat 128 v) raw.1)
+
+unfoldable pub execFpPair :
+    CpuModel → Bits 32 → FpPairOp → PairMode → Bits 7 → VReg → RegOrSp → VReg → Sem (Unit {0})
+execFpPair cpu word op mode imm7 rt2 rn rt =
+    let scale = fpPairOpScale op in
+    let elemBytes = fpPairOpElemBytes op in
+    let isStore = fpPairOpIsStore op in
+    let isNonTemp : Bool = elim mode [ pairNonTemp ↦ true | _ ↦ false ] in
+    let isPost : Bool = elim mode [ pairPostIdx ↦ true | _ ↦ false ] in
+    let isPre : Bool = elim mode [ pairPreIdx ↦ true | _ ↦ false ] in
+    let doWb = isPost || isPre in
+    let loadSameRt = not isStore && VReg-eqb rt rt2 in
+    let runBody : Sem (Unit {0}) = checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let simm = sextImm7Scaled scale imm7 in
+      let ea = cond isPost base.0 (ofNat64 (base.0.val + simm)) in
+      let wbAddr = ofNat64 (base.0.val + simm) in
+      let acc =
+        cond isStore (Access-store el0 false false false) (Access-load el0 false false false) in
+      cond isStore
+        (readVec rt >>= λ d1. readVec rt2 >>= λ d2.
+          translateAligned ea (2 * elemBytes) elemBytes acc true >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          let s1 = sval (maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes d1.0.val)) d1.1 in
+          let s2 = sval (maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes d2.0.val)) d2.1 in
+          storePairSca loc elemBytes aligned base.1 s1 s2
+          >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))
+        (translateAligned ea (2 * elemBytes) elemBytes acc false >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          cond isNonTemp
+            (reqChoice nonTemporalDropsAddr >>= λ dropAddr. ret (cond dropAddr zeroView base.1))
+            (ret base.1)
+          >>= λ effAddrView. loadPairSca loc elemBytes aligned effAddrView >>= λ res.
+              let v1 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.0.0) in
+              let v2 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.1.0) in
+              cond loadSameRt
+                (pickChipResultVec cpu (overlapSimdStruct word) elemBytes >>= λ ov.
+                  writeVec rt (sval ov (joinView res.0.1 res.1.1))
+                  >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))
+                (writeVec rt (sval (ofNat 128 v1) res.0.1)
+                  >> writeVec rt2 (sval (ofNat 128 v2) res.1.1)
+                  >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))) in
+    cond loadSameRt
+      (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
+        cond isUndef (raise (unknown word)) runBody)
+      runBody
+
+-- =============================================================================
+-- AdvSIMD structure multi-element SCA tearing and register packing helpers
+-- =============================================================================
+
+unfoldable pub vRegAdd : VReg → ℕ → VReg
+vRegAdd rt k = VReg-ofNat ((VReg-toNat rt + k) % 32)
+
+unfoldable pub loadElemListFwd : List Loc → View → Sem (List (SVal ℕ))
+loadElemListFwd [] _ = ret []
+loadElemListFwd (sl ∷ rest) addrView = reqLoad sl plain false addrView zeroView >>= λ lo.
+    loadElemListFwd rest addrView >>= λ tl. ret (sval lo.0.val lo.1 ∷ tl)
+
+-- Load element slices in reverse memory order (`Choice.loadsReorder`) while returning them in
+-- logical memory order `0 .. nElems - 1`.
+unfoldable pub loadElemListRev : List Loc → View → Sem (List (SVal ℕ))
+loadElemListRev [] _ = ret []
+loadElemListRev (sl ∷ rest) addrView = loadElemListRev rest addrView >>= λ tl.
+    reqLoad sl plain false addrView zeroView >>= λ lo. ret (sval lo.0.val lo.1 ∷ tl)
+
+unfoldable pub loadElemListOrdered : Bool → List Loc → View → Sem (List (SVal ℕ))
+loadElemListOrdered false sls av = loadElemListFwd sls av
+loadElemListOrdered true sls av = loadElemListRev sls av
+
+unfoldable pub sliceElemsFromWhole : ℕ → ℕ → ℕ → View → List (SVal ℕ)
+sliceElemsFromWhole natZero _ _ _ = []
+sliceElemsFromWhole (suc k) ebytes raw vw =
+    sval (maskVecBytes ebytes raw) vw
+    ∷ sliceElemsFromWhole k ebytes (shift_right raw (8 * ebytes)) vw
+
+-- Load `nElems` elements of `ebytes` bytes with `tearUnaligned` / `tearSimd` / `loadsReorder`.
+unfoldable pub loadSimdElemsSca : Loc → ℕ → ℕ → Bool → View → Sem (List (SVal ℕ))
+loadSimdElemsSca loc ebytes nElems isAligned addrView =
+    cond (nat_leb nElems 1) (loadMemorySca loc isAligned plain addrView >>= λ sv. ret [ sv ])
+      let trySimdTear : Sem (List (SVal ℕ)) = reqChoice tearSimd >>= λ tearS.
+          cond tearS
+            (reqChoice loadsReorder >>= λ reord.
+              loadElemListOrdered reord (splitChunksLoc ebytes loc) addrView)
+            (reqLoad loc plain false addrView zeroView >>= λ r.
+              ret (sliceElemsFromWhole nElems ebytes r.0.val r.1)) in
+        cond (isAligned || nat_leb ebytes 1) trySimdTear (
+          reqChoice tearUnaligned >>= λ tearU.
+          cond tearU
+            (reqChoice loadsReorder >>= λ reord.
+              loadSlicesOrdered reord (splitToBytesLoc loc) plain addrView >>= λ raw.
+              ret (sliceElemsFromWhole nElems ebytes raw.0 raw.1))
+            trySimdTear)
+
+unfoldable pub storeElemSlicesFwd : List (Bytes × View) → View → Sem (Unit {0})
+storeElemSlicesFwd [] _ = ret tt
+storeElemSlicesFwd (p ∷ rest) addrView =
+    reqStore p.0 plain addrView p.1 zeroView >> storeElemSlicesFwd rest addrView
+
+unfoldable pub storeElemSlicesRev : List (Bytes × View) → View → Sem (Unit {0})
+storeElemSlicesRev [] _ = ret tt
+storeElemSlicesRev (p ∷ rest) addrView =
+    storeElemSlicesRev rest addrView >> reqStore p.0 plain addrView p.1 zeroView
+
+unfoldable pub storeElemSlicesOrdered : Bool → List (Bytes × View) → View → Sem (Unit {0})
+storeElemSlicesOrdered false sls av = storeElemSlicesFwd sls av
+storeElemSlicesOrdered true sls av = storeElemSlicesRev sls av
+
+unfoldable pub tagBytesWithView : List Bytes → View → List (Bytes × View)
+tagBytesWithView [] _ = []
+tagBytesWithView (b ∷ bs) dv = (b, dv) ∷ tagBytesWithView bs dv
+
+unfoldable pub splitTaggedToBytes : List (Bytes × View) → List (Bytes × View)
+splitTaggedToBytes [] = []
+splitTaggedToBytes (p ∷ rest) = tagBytesWithView (splitToBytes p.0) p.1 ++ splitTaggedToBytes rest
+
+unfoldable pub concatTaggedBytes : List (Bytes × View) → Bytes × View
+concatTaggedBytes [] = ([], zeroView)
+concatTaggedBytes (p ∷ rest) = let r = concatTaggedBytes rest in (p.0 ++ r.0, joinView p.1 r.1)
+
+-- Store `nElems` element slices (each carrying its own source register `dataView`) with
+-- `tearUnaligned` / `tearSimd` / `storesReorder`.
+unfoldable pub storeSimdElemsSca : List (Bytes × View) → ℕ → ℕ → Bool → View → Sem (Unit {0})
+storeSimdElemsSca elems ebytes nElems isAligned addrView =
+    cond (nat_leb nElems 1)
+      (let whole = concatTaggedBytes elems in
+        storeMemorySca whole.0 isAligned plain addrView whole.1)
+      let trySimdTear : Sem (Unit {0}) = reqChoice tearSimd >>= λ tearS.
+          cond tearS
+            (reqChoice storesReorder >>= λ reord. storeElemSlicesOrdered reord elems addrView)
+            let whole = concatTaggedBytes elems in
+              reqStore whole.0 plain addrView whole.1 zeroView in
+        cond (isAligned || nat_leb ebytes 1) trySimdTear (
+          reqChoice tearUnaligned >>= λ tearU.
+          cond tearU
+            (reqChoice storesReorder >>= λ reord.
+              storeElemSlicesOrdered reord (splitTaggedToBytes elems) addrView)
+            trySimdTear)
+
+-- Post-index write-back shared by `asisdlsep` and `asisdlsop`:
+-- `Rm = 31` adds immediate `totalBytes` preserving `base.1`; `Rm != 31` adds `Xm` joining `max`.
+unfoldable pub execSimdPostWb : Bool → RegOrSp → RegOrZr → SVal (Bits 64) → ℕ → Sem (Unit {0})
+execSimdPostWb false _ _ _ _ = ret tt
+execSimdPostWb true rn rm base totalBytes =
+    cond (nat_eqb rm.code.val 31)
+      (writeXSp rn.code (sval (ofNat64 (base.0.val + totalBytes)) base.1))
+      (readXZr rm.code >>= λ idx.
+        writeXSp rn.code (sval (ofNat64 (base.0.val + idx.0.val)) (joinView base.1 idx.1)))
+
+-- =============================================================================
+-- AdvSIMD multi-element structure execution (`asisdlse`, `asisdlsep`)
+-- =============================================================================
+
+-- `(rpt, selem)` for `SimdStructMultOp`.
+unfoldable pub simdMultShape : SimdStructMultOp → ℕ × ℕ
+simdMultShape smLdSt4 = (1, 4)
+simdMultShape smLdSt1x4 = (4, 1)
+simdMultShape smLdSt3 = (1, 3)
+simdMultShape smLdSt1x3 = (3, 1)
+simdMultShape smLdSt1x1 = (1, 1)
+simdMultShape smLdSt2 = (1, 2)
+simdMultShape smLdSt1x2 = (2, 1)
+
+unfoldable pub packSValLanes : ℕ → Bool → List (SVal ℕ) → SVal ℕ
+packSValLanes _ _ [] = sval 0 zeroView
+packSValLanes ebytes bigEnd (sv ∷ rest) =
+    let tail = packSValLanes ebytes bigEnd rest in
+    let elem = maybeBswapFp bigEnd ebytes (maskVecBytes ebytes sv.0) in
+    sval (bit_or elem (shift_left tail.0 (8 * ebytes))) (joinView sv.1 tail.1)
+
+unfoldable pub strideTakeAux : {A : Type 0} → ℕ → ℕ → List A → List A
+strideTakeAux natZero _ _ = []
+strideTakeAux _ _ [] = []
+strideTakeAux (suc k) step (x ∷ rest) = x ∷ strideTakeAux k step (drop (step - 1) rest)
+
+unfoldable pub writeSimdMultRegs : VReg → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → List (SVal ℕ) → Sem (Unit {0})
+writeSimdMultRegs _ _ natZero _ _ _ _ _ = ret tt
+writeSimdMultRegs rt regIdx (suc rem) selem elements ebytes bigEnd elems =
+    let regElems =
+      cond (nat_eqb selem 1) (take elements (drop (regIdx * elements) elems))
+        (strideTakeAux elements selem (drop regIdx elems)) in
+    let packed = packSValLanes ebytes bigEnd regElems in
+    writeVec (vRegAdd rt regIdx) (sval (ofNat 128 packed.0) packed.1)
+    >> writeSimdMultRegs rt (suc regIdx) rem selem elements ebytes bigEnd elems
+
+unfoldable pub readVecRegsAux : VReg → ℕ → ℕ → Sem (List (SVal (Bits 128)))
+readVecRegsAux _ _ natZero = ret []
+readVecRegsAux rt k (suc rem) =
+    readVec (vRegAdd rt k) >>= λ sv. readVecRegsAux rt (suc k) rem >>= λ tl. ret (sv ∷ tl)
+
+unfoldable pub nthVecReg : ℕ → List (SVal (Bits 128)) → SVal (Bits 128)
+nthVecReg _ [] = sval (zeroBits 128) zeroView
+nthVecReg natZero (x ∷ _) = x
+nthVecReg (suc k) (_ ∷ xs) = nthVecReg k xs
+
+unfoldable pub buildMultStoreSlices :
+    ℕ → ℕ → ℕ → ℕ → Bool → List (SVal (Bits 128)) → List Loc → List (Bytes × View)
+buildMultStoreSlices _ _ _ _ _ _ [] = []
+buildMultStoreSlices k selem elements ebytes bigEnd regs (sl ∷ rest) =
+    let regOff = cond (nat_eqb selem 1) (k / elements) (k % selem) in
+    let laneIdx = cond (nat_eqb selem 1) (k % elements) (k / selem) in
+    let rv = nthVecReg regOff regs in
+    let elemVal = (getLane (8 * ebytes) rv.0 laneIdx).val in
+    let bs = placeAux sl (maybeBswapFp bigEnd ebytes elemVal) in
+    (bs, rv.1) ∷ buildMultStoreSlices (suc k) selem elements ebytes bigEnd regs rest
+
+unfoldable pub execSimdMult :
+    Bits 32
+    → Bool
+    → Bool
+    → Bool
+    → RegOrZr
+    → SimdStructMultOp
+    → Bits 2
+    → RegOrSp
+    → VReg
+    → Sem (Unit {0})
+execSimdMult word doWb q isLoad rm op sz rn rt =
+    let shape = simdMultShape op in
+    let rpt = shape.0 in
+    let selem = shape.1 in
+    let nRegs = rpt * selem in
+    let datasizeBytes = cond q 16 8 in
+    let ebytes = shift_left 1 sz.val in
+    let elements = datasizeBytes / ebytes in
+    let totalBytes = nRegs * datasizeBytes in
+    let nElems = nRegs * elements in
+    let acc =
+      cond isLoad (Access-load el0 false false false) (Access-store el0 false false false) in
+    checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> cond isLoad
+        (translateAligned base.0 totalBytes ebytes acc false >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          loadSimdElemsSca loc ebytes nElems aligned base.1 >>= λ elems.
+          writeSimdMultRegs rt 0 nRegs selem elements ebytes bigEnd elems
+          >> execSimdPostWb doWb rn rm base totalBytes)
+        (readVecRegsAux rt 0 nRegs >>= λ regs.
+          translateAligned base.0 totalBytes ebytes acc true >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          let slices =
+            buildMultStoreSlices 0 selem elements ebytes bigEnd regs (splitChunksLoc ebytes loc) in
+          storeSimdElemsSca slices ebytes nElems aligned base.1
+          >> execSimdPostWb doWb rn rm base totalBytes)
+
+-- =============================================================================
+-- AdvSIMD single-element structure & replicate execution (`asisdlso`, `asisdlsop`)
+-- =============================================================================
+
+unfoldable pub writeSimdRepRegs : VReg → ℕ → ℕ → ℕ → Bool → List (SVal ℕ) → Sem (Unit {0})
+writeSimdRepRegs _ _ _ _ _ [] = ret tt
+writeSimdRepRegs rt k datasize ebytes bigEnd (sv ∷ rest) =
+    let esize = 8 * ebytes in
+    let elem = maybeBswapFp bigEnd ebytes (maskVecBytes ebytes sv.0) in
+    let repVal = zext 128 (dupLane datasize esize (ofNat esize elem)) in
+    writeVec (vRegAdd rt k) (sval repVal sv.1)
+    >> writeSimdRepRegs rt (suc k) datasize ebytes bigEnd rest
+
+-- Partial-lane update: preserves all other lanes and joins `max` into `RegViews.vec` via
+-- `updateVecLane`.
+unfoldable pub writeSimdSingleLaneRegs : VReg → ℕ → ℕ → ℕ → Bool → List (SVal ℕ) → Sem (Unit {0})
+writeSimdSingleLaneRegs _ _ _ _ _ [] = ret tt
+writeSimdSingleLaneRegs rt k laneIdx ebytes bigEnd (sv ∷ rest) =
+    let esize = 8 * ebytes in
+    let elem = maybeBswapFp bigEnd ebytes (maskVecBytes ebytes sv.0) in
+    updateVecLane (vRegAdd rt k) (λ old. setLane esize old laneIdx (ofNat esize elem)) sv.1
+    >> writeSimdSingleLaneRegs rt (suc k) laneIdx ebytes bigEnd rest
+
+unfoldable pub buildSingleStoreSlices :
+    ℕ → ℕ → Bool → List (SVal (Bits 128)) → List Loc → List (Bytes × View)
+buildSingleStoreSlices _ _ _ [] _ = []
+buildSingleStoreSlices _ _ _ _ [] = []
+buildSingleStoreSlices laneIdx ebytes bigEnd (rv ∷ regs) (sl ∷ locs) =
+    let elemVal = (getLane (8 * ebytes) rv.0 laneIdx).val in
+    let bs = placeAux sl (maybeBswapFp bigEnd ebytes elemVal) in
+    (bs, rv.1) ∷ buildSingleStoreSlices laneIdx ebytes bigEnd regs locs
+
+unfoldable pub execSimdSingle :
+    Bits 32
+    → Bool
+    → Bool
+    → Bool
+    → Bool
+    → RegOrZr
+    → Bits 3
+    → Bool
+    → Bits 2
+    → RegOrSp
+    → VReg
+    → Sem (Unit {0})
+execSimdSingle word doWb q isLoad r rm opc s sz rn rt =
+    let scaleRaw = opc.val / 2 in
+    let selem = (opc.val % 2) * 2 + (cond r 1 0) + 1 in
+    let isRep = nat_eqb scaleRaw 3 in
+    let scale = cond (nat_eqb scaleRaw 0) 0 (
+      cond (nat_eqb scaleRaw 1) 1
+        (cond (nat_eqb scaleRaw 2) (cond (nat_eqb sz.val 0) 2 3) sz.val)) in
+    let laneIdx = cond (nat_eqb scaleRaw 0) ((cond q 8 0) + (cond s 4 0) + sz.val) (
+      cond (nat_eqb scaleRaw 1) ((cond q 4 0) + (cond s 2 0) + (sz.val / 2)) (
+        cond (nat_eqb scaleRaw 2)
+          (cond (nat_eqb sz.val 0) ((cond q 2 0) + (cond s 1 0)) (cond q 1 0)) 0)) in
+    let ebytes = shift_left 1 scale in
+    let datasize = cond q 128 64 in
+    let totalBytes = selem * ebytes in
+    let acc =
+      cond isLoad (Access-load el0 false false false) (Access-store el0 false false false) in
+    checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> cond isLoad
+        (translateAligned base.0 totalBytes ebytes acc false >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          loadSimdElemsSca loc ebytes selem aligned base.1 >>= λ elems.
+          cond isRep (writeSimdRepRegs rt 0 datasize ebytes bigEnd elems)
+            (writeSimdSingleLaneRegs rt 0 laneIdx ebytes bigEnd elems)
+          >> execSimdPostWb doWb rn rm base totalBytes)
+        (readVecRegsAux rt 0 selem >>= λ regs.
+          translateAligned base.0 totalBytes ebytes acc true >>= λ tr.
+          let loc = tr.0 in
+          let aligned = tr.1 in
+          let bigEnd = tr.2 in
+          let slices =
+            buildSingleStoreSlices laneIdx ebytes bigEnd regs (splitChunksLoc ebytes loc) in
+          storeSimdElemsSca slices ebytes selem aligned base.1
+          >> execSimdPostWb doWb rn rm base totalBytes)
+
+-- =============================================================================
+-- Top-level EL0 FP/AdvSIMD Load/Store dispatcher
+-- =============================================================================
+
+unfoldable pub execFpSimdLdSt : CpuModel → Bits 32 → FpSimdLdSt → Sem (Unit {0})
+execFpSimdLdSt _ word (fpLdStPos op imm12 rn rt) =
+    checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let ea = ofNat64 (base.0.val + shift_left imm12.val (fpLdStOpScale op)) in
+      execFpSingleAccess op rn rt ea base.1 false base.0 base.1
+execFpSimdLdSt _ word (fpLdStImm op mode imm9 rn rt) =
+    checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0
+    >> let simm = sextImm9 imm9 in
+      let isPost : Bool = elim mode [ fpLsPostIdx ↦ true | _ ↦ false ] in
+      let isPre : Bool = elim mode [ fpLsPreIdx ↦ true | _ ↦ false ] in
+      let ea = cond isPost base.0 (ofNat64 (base.0.val + simm)) in
+      let wbAddr = ofNat64 (base.0.val + simm) in
+      execFpSingleAccess op rn rt ea base.1 (isPost || isPre) wbAddr base.1
+execFpSimdLdSt _ word (fpLdStReg op rm extTy scaleBit rn rt) =
+    checkFpEnabled word >> readXSp rn.code >>= λ base.
+    checkSpAlign rn base.0 >> readXZr rm.code >>= λ idx.
+    let shiftAmt = cond scaleBit (fpLdStOpScale op) 0 in
+    let offset = extendReg w64 (regOffToExtend extTy) idx.0.val shiftAmt in
+    let ea = ofNat64 (base.0.val + offset) in
+    let addrView = joinView base.1 idx.1 in
+    execFpSingleAccess op rn rt ea addrView false base.0 base.1
+execFpSimdLdSt _ word (fpLoadLit op imm19 rt) = execFpLoadLit word op imm19 rt
+execFpSimdLdSt cpu word (fpLdStPair op mode imm7 rt2 rn rt) =
+    execFpPair cpu word op mode imm7 rt2 rn rt
+execFpSimdLdSt _ word (simdStructMult q l op sz rn rt) = execSimdMult word false q l zr op sz rn rt
+execFpSimdLdSt _ word (simdStructMultPost q l rm op sz rn rt) =
+    execSimdMult word true q l rm op sz rn rt
+execFpSimdLdSt _ word (simdStructSingle q l r opc s sz rn rt) =
+    execSimdSingle word false q l r zr opc s sz rn rt
+execFpSimdLdSt _ word (simdStructSinglePost q l r rm opc s sz rn rt) =
+    execSimdSingle word true q l r rm opc s sz rn rt

@@ -203,6 +203,12 @@ ADVSIMD_STRUCT_LDST_CLASSES: tuple[str, ...] = (
     "asisdlsop",
 )
 
+# Currently implemented Encoding Classes in AArch64.Decode (updated as #19 slices land):
+# 45 core/scalar/LSE classes + 4 AdvSIMD structure load/store classes = 49 classes.
+IMPLEMENTED_CLASSES: frozenset[str] = IMPLEMENTED_45_CLASSES | frozenset(
+    ADVSIMD_STRUCT_LDST_CLASSES
+)
+
 FP_SIMD_TABLE_CLASSES: tuple[str, ...] = (
     *SCALAR_FP_CLASSES,
     *ADVSIMD_VEC_CORE_CLASSES,
