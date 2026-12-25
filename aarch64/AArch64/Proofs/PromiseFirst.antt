@@ -1,0 +1,3808 @@
+-- Promise-first reduction (`PromiseFirstEquiv`) over `AArch64.Theory.ArmPromising` (ADR-0001-007).
+-- Zero axioms, constructive Type 0, keeping proof helpers shut (`pub`) and types `abbrev pub`.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Loc, Loc-Value, Loc-place, PAddr, byteAfter
+from AArch64.Base.Bits use ofBytes, ◌#◌
+from AArch64.Base.Lts use Always, Always-ind, Steps, Steps-trans
+from AArch64.Base.Table use Table, const, get, get_const, get_set_other, get_set_same, set
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, Agent-eqb, FwdItem, MemEvent, Msg, WriteMode, XclItem, bytesEq, cohMax,
+    evBarrier, evBranch, evCacheOp, evClearExcl, evFetch, evLoad, evRmw, evStore, evStoreExcl,
+    exclusive, exclusiveAux, fulfill, fulfillAt, immediate, isAcqRel, isAcquire, isGlobalDomain,
+    isRelease, locEq, msgAt, noPromisesUntil, optView, processor, readByteAt, readByteAtAux,
+    readBytesFrom, read_from, removeFirstNat, updateCoh, updateFwdb
+from AArch64.Machine.Request use Barrier, MemOrder, dmb, dsb, full, isb, ld, plain, st, sy
+from AArch64.Proofs.Basics use Bits_eqb_refl, by_cases, by_option, set_set_comm, set_set_same
+from AArch64.Proofs.Bytes use
+    Agent_eqb_refl, fulfill_some_msgAt, msgAt_bounds, msgAt_cons_head, msgAt_cons_of_some,
+    readByteAt_cons_le, readBytesFrom_coh_le
+from AArch64.Proofs.Unfold use all as unfoldAll
+from AArch64.State.RegFile use View, zeroView
+from AArch64.Theory.ArmPromising use
+    ArmPromising, ArmPromising-clearExcl, ArmPromising-init, ArmPromising-step, MemEvent-within,
+    PromInternal, PromServe, PromThreadView, armPromisingMemory, eventsOf, initPromThreadView,
+    promIntPromise, promServeBarrier, promServeBranch, promServeClearExcl, promServeLoad,
+    promServeRmwReadOnly, promServeRmwUpdate, promServeStore, promServeStoreExclFail,
+    promServeStoreExclOk, promStepBarrier, promStepBranch, promStepLoad, promStepPromise,
+    promStepRmwReadOnly, promStepRmwUpdate, promStepStore, promStepStoreExclFail,
+    promStepStoreExclOk
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use
+    eqb as nat_eqb, leb as nat_leb, leb-eq-true_iff, ltb as nat_ltb, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Promise-first trace definitions, event projection, and `ViewsBounded`
+-- ---------------------------------------------------------------------------
+
+-- Every agent has zero pending promises.
+abbrev pub AllPromEmpty : {π : Type 0} → ArmPromising π → Type 0
+AllPromEmpty {π} s = (i : Agent π) → (get s.local i).prom ≡ []
+
+pub AllPromEmpty_init : {π : Type 0} (c : Contents) → AllPromEmpty (ArmPromising-init {π = π} c)
+unfolding ArmPromising-init initPromThreadView
+AllPromEmpty_init _ i = rw (get_const initPromThreadView i) refl
+
+-- Exact observable sequence of `Serve` events (dropping internal `none` steps).
+pub serveEvents : {π : Type 0} → List (Agent π × Option MemEvent) → List (Agent π × MemEvent)
+serveEvents [] = []
+serveEvents ((_, none) ∷ rest) = serveEvents rest
+serveEvents ((i, some ev) ∷ rest) = (i, ev) ∷ serveEvents rest
+
+pub serveEvents_nil : {π : Type 0} → serveEvents {π = π} [] ≡ []
+unfolding serveEvents
+serveEvents_nil = refl
+
+pub serveEvents_none : {π : Type 0} (i : Agent π) (rest : List (Agent π × Option MemEvent))
+    → serveEvents ((i, none) ∷ rest) ≡ serveEvents rest
+unfolding serveEvents
+serveEvents_none _ _ = refl
+
+pub serveEvents_some :
+    {π : Type 0} (i : Agent π) (ev : MemEvent) (rest : List (Agent π × Option MemEvent))
+    → serveEvents ((i, some ev) ∷ rest) ≡ (i, ev) ∷ serveEvents rest
+unfolding serveEvents
+serveEvents_some _ _ _ = refl
+
+pub serveEvents_append : {π : Type 0} (ls₁ ls₂ : List (Agent π × Option MemEvent))
+    → serveEvents (ls₁ ++ ls₂) ≡ serveEvents ls₁ ++ serveEvents ls₂
+unfolding serveEvents
+serveEvents_append [] _ = refl
+serveEvents_append ((_, none) ∷ rest) ls₂ = serveEvents_append rest ls₂
+serveEvents_append ((i, some ev) ∷ rest) ls₂ = ap (λ xs. (i, ev) ∷ xs) (serveEvents_append rest ls₂)
+
+-- Shared-byte `eventsOf` depends only on `serveEvents`.
+filterServeEvents :
+    {π : Type 0} → (PAddr → Bool) → List (Agent π × MemEvent) → List (Agent π × MemEvent)
+filterServeEvents _ [] = []
+filterServeEvents shared ((i, ev) ∷ rest) =
+    cond (MemEvent-within shared ev) ((i, ev) ∷ filterServeEvents shared rest)
+      (filterServeEvents shared rest)
+
+eventsOf_eq_filterServeEvents :
+    {π : Type 0} (shared : PAddr → Bool) (ls : List (Agent π × Option MemEvent))
+    → eventsOf shared ls ≡ filterServeEvents shared (serveEvents ls)
+unfolding eventsOf serveEvents filterServeEvents
+eventsOf_eq_filterServeEvents _ [] = refl
+eventsOf_eq_filterServeEvents shared ((_, none) ∷ rest) = eventsOf_eq_filterServeEvents shared rest
+eventsOf_eq_filterServeEvents shared ((i, some ev) ∷ rest) =
+    ap (λ xs. cond (MemEvent-within shared ev) ((i, ev) ∷ xs) xs)
+      (eventsOf_eq_filterServeEvents shared rest)
+
+pub eventsOf_eq_of_serveEvents :
+    {π : Type 0} (shared : PAddr → Bool) (ls₁ ls₂ : List (Agent π × Option MemEvent))
+    → serveEvents ls₁ ≡ serveEvents ls₂
+    → eventsOf shared ls₁ ≡ eventsOf shared ls₂
+eventsOf_eq_of_serveEvents shared ls₁ ls₂ h =
+    eventsOf_eq_filterServeEvents shared ls₁
+    ∙ ap (filterServeEvents shared) h
+    ∙ sym (eventsOf_eq_filterServeEvents shared ls₂)
+
+-- Prefix consisting exclusively of asynchronous `promStepPromise` steps.
+pub data PromiseSteps {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → List (Agent π × Bytes) → ArmPromising π → Type 0 where
+  nil : {s : ArmPromising π} → PromiseSteps s [] s
+  cons : {s₁ s₃ : ArmPromising π} {i : Agent π} {bs : Bytes} {ps : List (Agent π × Bytes)}
+      → PromiseSteps (promStepPromise s₁ i bs) ps s₃
+      → PromiseSteps s₁ ((i, bs) ∷ ps) s₃
+
+-- `PromServe` restricted to non-appending steps (`WriteMode.fulfillAt` only, never `immediate`).
+pub data FulfillServe {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → Agent π → MemEvent → ArmPromising π → Type 0 where
+  fulfillServeLoad :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {excl : Bool}
+      {av cv : View} {val : Loc-Value loc} {pv : View} (tread : View)
+      → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+      → FulfillServe s i (evLoad loc ord excl av cv val pv) s'
+  fulfillServeStore :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+      (twrite : View)
+      → promStepStore s i bs ord av dv cv (fulfillAt twrite) ≡ some s'
+      → FulfillServe s i (evStore bs ord av dv cv) s'
+  fulfillServeStoreExclOk :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      (twrite : View)
+      → promStepStoreExclOk s i bs ord av dv cv (fulfillAt twrite) ≡ some (pv, s')
+      → FulfillServe s i (evStoreExcl bs ord av dv cv true pv) s'
+  fulfillServeStoreExclFail :
+      {s s' : ArmPromising π} {i : Agent π} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+      → promStepStoreExclFail s i av cv ≡ some (pv, s')
+      → FulfillServe s i (evStoreExcl bs ord av dv cv false pv) s'
+  fulfillServeClearExcl :
+      {s : ArmPromising π} {i : Agent π} → FulfillServe s i evClearExcl (ArmPromising-clearExcl s i)
+  fulfillServeRmwReadOnly :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal : Loc-Value loc} {pv : View} (tread : View)
+      → promStepRmwReadOnly s i loc ord av cv tread ≡ some (oldVal, pv, s')
+      → FulfillServe s i (evRmw loc ord readDataDep av dv cv oldVal none pv) s'
+  fulfillServeRmwUpdate :
+      {s s' : ArmPromising π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal newVal : Loc-Value loc} {pv : View} (tread twrite : View)
+      → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread (fulfillAt twrite)
+        ≡ some (oldVal, pv, s')
+      → FulfillServe s i (evRmw loc ord readDataDep av dv cv oldVal (some newVal) pv) s'
+  fulfillServeBarrier : {s s' : ArmPromising π} {i : Agent π} {b : Barrier}
+      → promStepBarrier s i b ≡ some s'
+      → FulfillServe s i (evBarrier b) s'
+  fulfillServeBranch : {s s' : ArmPromising π} {i : Agent π} {cv : View}
+      → promStepBranch s i cv ≡ some s'
+      → FulfillServe s i (evBranch cv) s'
+
+-- Multi-step suffix consisting exclusively of `FulfillServe` steps (never appending to `log`).
+pub data FulfillSteps {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → List (Agent π × MemEvent) → ArmPromising π → Type 0 where
+  nil : {s : ArmPromising π} → FulfillSteps s [] s
+  cons : {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ev : MemEvent} {es : List (Agent π × MemEvent)}
+      → FulfillServe s₁ i ev s₂
+      → FulfillSteps s₂ es s₃
+      → FulfillSteps s₁ ((i, ev) ∷ es) s₃
+
+-- Promise-first execution from `s₀` to `s` emitting observable serve events `es`:
+-- an initial prefix of asynchronous `PromiseSteps` building the complete 1-indexed write log,
+-- followed by a `FulfillSteps` suffix leaving all pending promises empty.
+pub record PromiseFirstSteps {π : Type 0} ⦃d : Discrete π⦄ (s₀ : ArmPromising π)
+    (es : List (Agent π × MemEvent)) (s : ArmPromising π) : Type 0 where
+  pub mid : ArmPromising π
+  pub promises : List (Agent π × Bytes)
+  pub prefix : PromiseSteps s₀ promises mid
+  pub suffix : FulfillSteps mid es s
+  pub empty : AllPromEmpty s
+
+abbrev pub PromiseFirstTrace :
+    {π : Type 0} ⦃d : Discrete π⦄ → Contents → List (Agent π × MemEvent) → ArmPromising π → Type 0
+PromiseFirstTrace c es s = PromiseFirstSteps (ArmPromising-init c) es s
+
+-- Intermediate trace with all immediate writes desugared into `promise` + `fulfillAt`.
+pub data NoImmSteps {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → List (Agent π × MemEvent) → ArmPromising π → Type 0 where
+  nil : {s : ArmPromising π} → NoImmSteps s [] s
+  serve : {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ev : MemEvent} {es : List (Agent π × MemEvent)}
+      → FulfillServe s₁ i ev s₂
+      → NoImmSteps s₂ es s₃
+      → NoImmSteps s₁ ((i, ev) ∷ es) s₃
+  promise : {s₁ s₃ : ArmPromising π} {i : Agent π} (bs : Bytes) {es : List (Agent π × MemEvent)}
+      → NoImmSteps (promStepPromise s₁ i bs) es s₃
+      → NoImmSteps s₁ es s₃
+
+-- ---------------------------------------------------------------------------
+-- 2. `ViewsBounded` and `CoreViewsBounded` predicates
+-- ---------------------------------------------------------------------------
+
+abbrev pub FwdItemBounded : FwdItem → ℕ → Type 0
+FwdItemBounded f n = (f.time ≤ n) × (f.view ≤ n) × (optView f.xclView ≤ n)
+
+abbrev pub OptFwdBounded : Option FwdItem → ℕ → Type 0
+OptFwdBounded none _ = Unit {0}
+OptFwdBounded (some f) n = FwdItemBounded f n
+
+abbrev pub OptXclBounded : Option XclItem → ℕ → Type 0
+OptXclBounded none _ = Unit {0}
+OptXclBounded (some x) n = (x.time ≤ n) × (x.view ≤ n)
+
+abbrev pub PromListBounded : List View → ℕ → Type 0
+PromListBounded prom n = all prom (λ t. nat_leb t n) ≡ true
+
+-- All 12 view/timestamp fields of `PromThreadView` stay `≤ n`.
+abbrev pub ThreadViewBounded : PromThreadView → ℕ → Type 0
+ThreadViewBounded tv n =
+    ((a : PAddr) → get tv.coh a ≤ n)
+    × (tv.vrd ≤ n)
+    × (tv.vwr ≤ n)
+    × (tv.vdmb ≤ n)
+    × (tv.vdmbst ≤ n)
+    × (tv.visb ≤ n)
+    × (tv.vacq ≤ n)
+    × (tv.vrel ≤ n)
+    × (tv.vcap ≤ n)
+    × ((a : PAddr) → OptFwdBounded (get tv.fwdb a) n)
+    × OptXclBounded tv.xclb n
+    × PromListBounded tv.prom n
+
+abbrev pub ViewsBounded : {π : Type 0} → ArmPromising π → Type 0
+ViewsBounded {π} s = (i : Agent π) → ThreadViewBounded (get s.local i) (length s.log)
+
+-- Input-view bound for a `MemEvent` served against a log of length `n`
+-- (needed for `vcap` / `visb`, since `promStepLoad`/`StoreExclFail`/`RmwReadOnly`/`Branch` accept
+-- arbitrary caller-supplied `cv` when `prom ≡ []`).
+abbrev pub EventInputsBounded : MemEvent → ℕ → Type 0
+EventInputsBounded (evLoad _ _ _ av cv _ _) n = (av ≤ n) × (cv ≤ n)
+EventInputsBounded (evStore _ _ av dv cv) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+EventInputsBounded (evStoreExcl _ _ av dv cv _ _) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+EventInputsBounded evClearExcl _ = Unit {0}
+EventInputsBounded (evRmw _ _ _ av dv cv _ _ _) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+EventInputsBounded (evBarrier _) _ = Unit {0}
+EventInputsBounded (evBranch cv) n = cv ≤ n
+EventInputsBounded (evCacheOp _ av) n = av ≤ n
+EventInputsBounded (evFetch _ _) _ = Unit {0}
+
+-- Multi-step `armPromisingMemory` trace whose served events have bounded input views.
+pub data BoundedSteps {π : Type 0} ⦃d : Discrete π⦄
+    : ArmPromising π → List (Agent π × Option MemEvent) → ArmPromising π → Type 0 where
+  nil : {s : ArmPromising π} → BoundedSteps s [] s
+  serve :
+      {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ev : MemEvent}
+      {ls : List (Agent π × Option MemEvent)}
+      → EventInputsBounded ev (length s₁.log)
+      → PromServe s₁ i ev s₂
+      → BoundedSteps s₂ ls s₃
+      → BoundedSteps s₁ ((i, some ev) ∷ ls) s₃
+  internal : {s₁ s₂ s₃ : ArmPromising π} {i : Agent π} {ls : List (Agent π × Option MemEvent)}
+      → PromInternal s₁ i s₂
+      → BoundedSteps s₂ ls s₃
+      → BoundedSteps s₁ ((i, none) ∷ ls) s₃
+
+-- Unconditional 10-field core bound (everything except caller-driven `vcap` and `visb`),
+-- holding on EVERY reachable `armPromisingMemory` state with zero event preconditions.
+abbrev pub CoreThreadViewBounded : PromThreadView → ℕ → Type 0
+CoreThreadViewBounded tv n =
+    ((a : PAddr) → get tv.coh a ≤ n)
+    × (tv.vrd ≤ n)
+    × (tv.vwr ≤ n)
+    × (tv.vdmb ≤ n)
+    × (tv.vdmbst ≤ n)
+    × (tv.vacq ≤ n)
+    × (tv.vrel ≤ n)
+    × ((a : PAddr) → OptFwdBounded (get tv.fwdb a) n)
+    × OptXclBounded tv.xclb n
+    × PromListBounded tv.prom n
+
+abbrev pub CoreViewsBounded : {π : Type 0} → ArmPromising π → Type 0
+CoreViewsBounded {π} s = (i : Agent π) → CoreThreadViewBounded (get s.local i) (length s.log)
+
+-- ---------------------------------------------------------------------------
+-- 3. Reusable log-prefix, `exclusive`, `noPromisesUntil`, and `fulfill` lemmas
+-- ---------------------------------------------------------------------------
+
+someInj : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+someInj {a = a} {b = b} h = some-injective a b h
+
+pub bytesEq_refl : (bs : Bytes) → bytesEq bs bs ≡ true
+unfolding bytesEq
+bytesEq_refl [] = refl
+bytesEq_refl ((a, b) ∷ rest) =
+    let ha : nat_eqb a a ≡ true = grind in rw (ha, Bits_eqb_refl b, bytesEq_refl rest) refl
+
+pub locEq_refl : (loc : Loc) → locEq loc loc ≡ true
+unfolding locEq
+locEq_refl [] = refl
+locEq_refl (a ∷ rest) = let ha : nat_eqb a a ≡ true = grind in rw (ha, locEq_refl rest) refl
+
+-- `exclusive` log-prefix invariance (covers both `twrite ≤ length log` and `twrite ≡ suc (length log)`).
+pub exclusiveAux_cons_ge :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View) (k : ℕ)
+    (msg : Msg π) (log : List (Msg π))
+    → twrite ≤ suc k
+    → exclusiveAux tid loc tread twrite (suc k) (msg ∷ log)
+      ≡ exclusiveAux tid loc tread twrite k log
+unfolding exclusiveAux
+exclusiveAux_cons_ge _ _ tread twrite k _ _ hle =
+    let hf : nat_ltb (suc k) twrite ≡ false = grind in rw hf grind_qf
+
+pub exclusive_cons_le :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View) (msg : Msg π)
+    (log : List (Msg π))
+    → twrite ≤ suc (length log)
+    → exclusive tid loc tread twrite (msg ∷ log) ≡ exclusive tid loc tread twrite log
+unfolding exclusive
+exclusive_cons_le tid loc tread twrite msg log hle =
+    ap (λ b. nat_ltb tread twrite && b)
+      (exclusiveAux_cons_ge tid loc tread twrite (length log) msg log hle)
+
+pub exclusive_lt :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View)
+    (log : List (Msg π))
+    → exclusive tid loc tread twrite log ≡ true
+    → tread < twrite
+unfolding exclusive
+exclusive_lt _ _ tread twrite _ h = (ltb-eq-true_iff tread twrite).0 (grind_qf h)
+
+-- `noPromisesUntil` lemmas.
+pub noPromisesUntil_nil : (v : View) → noPromisesUntil v [] ≡ true
+unfolding noPromisesUntil all
+noPromisesUntil_nil _ = refl
+
+pub noPromisesUntil_cons : (v t : View) (prom : List View)
+    → noPromisesUntil v (t ∷ prom) ≡ (nat_ltb v t && noPromisesUntil v prom)
+unfolding noPromisesUntil all
+noPromisesUntil_cons _ _ _ = refl
+
+pub noPromisesUntil_cons_of_lt : (v t : View) (prom : List View)
+    → v < t
+    → noPromisesUntil v prom ≡ true
+    → noPromisesUntil v (t ∷ prom) ≡ true
+unfolding noPromisesUntil all
+noPromisesUntil_cons_of_lt v t _ hlt h = let h1 : nat_ltb v t ≡ true = grind in rw (h1, h) refl
+
+pub noPromisesUntil_mono : (v₁ v₂ : View) (prom : List View)
+    → v₁ ≤ v₂
+    → noPromisesUntil v₂ prom ≡ true
+    → noPromisesUntil v₁ prom ≡ true
+unfolding noPromisesUntil all
+noPromisesUntil_mono _ _ [] _ _ = refl
+noPromisesUntil_mono v₁ v₂ (t ∷ rest) hle h =
+    let hp = (and-eq-true_iff (nat_ltb v₂ t) (all rest λ x. nat_ltb v₂ x)).0 h in
+    let h1 : nat_ltb v₁ t ≡ true = grind (hp.0, hle) in
+    rw (h1, noPromisesUntil_mono v₁ v₂ rest hle hp.1) refl
+
+pub noPromisesUntil_removeFirstNat : (v t : View) (prom prom' : List View)
+    → removeFirstNat t prom ≡ some prom'
+    → noPromisesUntil v prom ≡ true
+    → noPromisesUntil v prom' ≡ true
+unfolding removeFirstNat noPromisesUntil all
+noPromisesUntil_removeFirstNat _ _ [] prom' h _ = absurd (none-ne-some prom' h)
+noPromisesUntil_removeFirstNat v t (x ∷ xs) prom' h hnp =
+    let hp = (and-eq-true_iff (nat_ltb v x) (all xs λ y. nat_ltb v y)).0 hnp in
+    by_cases
+      {P = λ c.
+        cond c (some xs) (elim (removeFirstNat t xs) [ none ↦ none | some r ↦ some (x ∷ r) ])
+          ≡ some prom'
+        → all prom' (λ y. nat_ltb v y) ≡ true}
+      (nat_eqb x t) (λ _ heq. rw (sym (someInj heq)) hp.1)
+      (λ _ hr.
+        by_option
+          {P = λ o.
+            elim o [ none ↦ none | some r ↦ some (x ∷ r) ] ≡ some prom'
+            → all prom' (λ y. nat_ltb v y) ≡ true}
+          (removeFirstNat t xs) (λ _ hnone. absurd (none-ne-some prom' hnone))
+          (λ r hrem hsome.
+            rw (sym (someInj hsome))
+              (rw (hp.0, noPromisesUntil_removeFirstNat v t xs r hrem hp.1) refl))
+          hr)
+      h
+
+-- `removeFirstNat` and `fulfill` log-prefix lemmas.
+pub containsNat : ℕ → List ℕ → Bool
+containsNat _ [] = false
+containsNat t (x ∷ xs) = nat_eqb t x || containsNat t xs
+
+pub containsNat_nil : (t : ℕ) → containsNat t [] ≡ false
+unfolding containsNat
+containsNat_nil _ = refl
+
+pub containsNat_head : (t : ℕ) (xs : List ℕ) → containsNat t (t ∷ xs) ≡ true
+unfolding containsNat
+containsNat_head t _ = let heq : nat_eqb t t ≡ true = grind in rw heq refl
+
+pub containsNat_tail :
+    (t x : ℕ) (xs : List ℕ) → containsNat t xs ≡ true → containsNat t (x ∷ xs) ≡ true
+unfolding containsNat
+containsNat_tail _ _ _ h = rw h grind_qf
+
+pub removeFirstNat_head : (t : View) (prom : List View) → removeFirstNat t (t ∷ prom) ≡ some prom
+unfolding removeFirstNat
+removeFirstNat_head t _ = let heq : nat_eqb t t ≡ true = grind in rw heq refl
+
+pub removeFirstNat_cons_ne : (t tnew : View) (prom prom' : List View)
+    → t < tnew
+    → removeFirstNat t prom ≡ some prom'
+    → removeFirstNat t (tnew ∷ prom) ≡ some (tnew ∷ prom')
+unfolding removeFirstNat
+removeFirstNat_cons_ne t tnew _ _ hlt h =
+    let hne : nat_eqb tnew t ≡ false = grind in rw (hne, h) refl
+
+pub removeFirstNat_contains_false : (t twrite : ℕ) (xs xs' : List ℕ)
+    → removeFirstNat twrite xs ≡ some xs'
+    → containsNat t xs ≡ true
+    → containsNat t xs' ≡ false
+    → t ≡ twrite
+unfolding removeFirstNat containsNat
+removeFirstNat_contains_false _ _ [] xs' h _ _ = absurd (none-ne-some xs' h)
+removeFirstNat_contains_false t twrite (x ∷ rest) xs' h hin hout =
+    by_cases
+      {P = λ c.
+        cond c (some rest)
+            (elim (removeFirstNat twrite rest) [ none ↦ none | some r ↦ some (x ∷ r) ])
+          ≡ some xs'
+        → t ≡ twrite}
+      (nat_eqb x twrite)
+      (λ heq hsome.
+        let hrest : rest ≡ xs' = someInj hsome in
+        let hout' : containsNat t rest ≡ false = rw (sym hrest) at hout in
+        let htx : nat_eqb t x ≡ true = grind_qf (hin, hout') in grind (heq, htx))
+      (λ _ hr.
+        by_option {P = λ o. elim o [ none ↦ none | some r ↦ some (x ∷ r) ] ≡ some xs' → t ≡ twrite}
+          (removeFirstNat twrite rest) (λ _ hnone. absurd (none-ne-some xs' hnone))
+          (λ r hrem hsome.
+            let hxs' : x ∷ r ≡ xs' = someInj hsome in
+            let hout' : (nat_eqb t x || containsNat t r) ≡ false = rw (sym hxs') at hout in
+            let htxf : nat_eqb t x ≡ false = grind_qf hout' in
+            let hrf : containsNat t r ≡ false = grind_qf hout' in
+            let hrestIn : containsNat t rest ≡ true = grind_qf (hin, htxf) in
+            removeFirstNat_contains_false t twrite rest r hrem hrestIn hrf)
+          hr)
+      h
+
+pub fulfill_some_remove :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (bs : Bytes) (t : View) (prom prom' : List View)
+    (log : List (Msg π))
+    → fulfill tid bs t prom log ≡ some prom'
+    → removeFirstNat t prom ≡ some prom'
+unfolding fulfill
+fulfill_some_remove {π} tid bs t prom prom' log h = go (msgAt log t) h
+  where
+    go : (o : Option (Msg π))
+        → elim o [
+          | none ↦ none
+          | some msg ↦
+              cond (Agent-eqb msg.tid tid && bytesEq msg.bytes bs) (removeFirstNat t prom) none
+        ]
+          ≡ some prom'
+        → removeFirstNat t prom ≡ some prom'
+    go none heq = absurd (none-ne-some prom' heq)
+    go (some msg) heq =
+        by_cases
+          {P = λ c.
+            cond c (removeFirstNat t prom) none ≡ some prom' → removeFirstNat t prom ≡ some prom'}
+          (Agent-eqb msg.tid tid && bytesEq msg.bytes bs) (λ _ h1. h1)
+          (λ _ h0. absurd (none-ne-some prom' h0)) heq
+
+pub fulfill_cons_head :
+    {π : Type 0} ⦃d : Discrete π⦄ (i : Agent π) (bs : Bytes) (prom : List View) (log : List (Msg π))
+    → fulfill i bs
+        (suc (length log))
+        (suc (length log) ∷ prom)
+        (record { tid = i; bytes = bs } ∷ log)
+      ≡ some prom
+unfolding fulfill
+fulfill_cons_head i bs prom log =
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    rw (msgAt_cons_head msg log, Agent_eqb_refl i, bytesEq_refl bs,
+        removeFirstNat_head (suc (length log)) prom)
+      refl
+
+pub fulfill_cons_prev :
+    {π : Type 0} ⦃d : Discrete π⦄ (i : Agent π) (bs : Bytes) (t : View) (prom prom' : List View)
+    (msg : Msg π) (log : List (Msg π))
+    → fulfill i bs t prom log ≡ some prom'
+    → fulfill i bs t prom (msg ∷ log) ≡ some prom'
+unfolding fulfill
+fulfill_cons_prev i bs t prom prom' msg log h =
+    let hm = fulfill_some_msgAt i bs t prom prom' log h in
+    let hrem = fulfill_some_remove i bs t prom prom' log h in
+    rw (msgAt_cons_of_some msg hm.0 log t hm.1, hm.2, hm.3, Agent_eqb_refl i, bytesEq_refl bs, hrem)
+      refl
+
+pub fulfill_cons_prev_prom :
+    {π : Type 0} ⦃d : Discrete π⦄ (i : Agent π) (bs : Bytes) (t : View) (prom prom' : List View)
+    (msg : Msg π) (log : List (Msg π))
+    → fulfill i bs t prom log ≡ some prom'
+    → fulfill i bs t (suc (length log) ∷ prom) (msg ∷ log) ≡ some (suc (length log) ∷ prom')
+unfolding fulfill
+fulfill_cons_prev_prom i bs t prom prom' msg log h =
+    let hm = fulfill_some_msgAt i bs t prom prom' log h in
+    let hb = msgAt_bounds log t hm.0 hm.1 in
+    let hrem = fulfill_some_remove i bs t prom prom' log h in
+    let hrem' = removeFirstNat_cons_ne t (suc (length log)) prom prom' (omega hb.1) hrem in
+    rw
+      (msgAt_cons_of_some msg hm.0 log t hm.1, hm.2, hm.3, Agent_eqb_refl i, bytesEq_refl bs, hrem')
+      refl
+
+-- `readBytesFrom` and `read_from` log-prefix invariance.
+pub readBytesFrom_cons_le :
+    {π : Type 0} (init : Contents) (msg : Msg π) (log : List (Msg π))
+    (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder) (loc : Loc)
+    (tread : View)
+    → tread ≤ length log
+    → readBytesFrom init (msg ∷ log) fwdb coh ord loc tread
+      ≡ readBytesFrom init log fwdb coh ord loc tread
+unfolding readBytesFrom
+readBytesFrom_cons_le _ _ _ _ _ _ [] _ _ = refl
+readBytesFrom_cons_le init msg log fwdb coh ord (a ∷ rest) tread hle =
+    let hb = readByteAt_cons_le init msg log tread a hle in
+    let bw = readByteAt init log tread a in
+    let tw = bw.1 in
+    let vb : View = elim (get fwdb a) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw) (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ] in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) tw) in
+    let ih = readBytesFrom_cons_le init msg log fwdb coh1 ord rest tread hle in
+    rw hb (ap (λ r. (bw.0 ∷ r.0, max vb r.1, r.2)) ih)
+
+pub read_from_cons_le :
+    {π : Type 0} (init : Contents) (msg : Msg π) (log : List (Msg π))
+    (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder) (loc : Loc)
+    (tread : View)
+    → tread ≤ length log
+    → read_from init (msg ∷ log) fwdb coh ord loc tread ≡ read_from init log fwdb coh ord loc tread
+unfolding read_from
+read_from_cons_le init msg log fwdb coh ord loc tread hle =
+    ap (λ r. (ofBytes (8 * length loc) r.0, r.1, r.2))
+      (readBytesFrom_cons_le init msg log fwdb coh ord loc tread hle)
+
+-- ---------------------------------------------------------------------------
+-- 4. Inductive proofs of `CoreViewsBounded` and `ViewsBounded`
+-- ---------------------------------------------------------------------------
+
+splitBool : {R : Type 0} (b : Bool) → (b ≡ true → R) → (b ≡ false → R) → R
+splitBool true ft _ = ft refl
+splitBool false _ ff = ff refl
+
+splitOpt : {A R : Type 0} (o : Option A) → (o ≡ none → R) → ((a : A) → o ≡ some a → R) → R
+splitOpt none fn _ = fn refl
+splitOpt (some a) _ fs = fs a refl
+
+PromListBounded_mono :
+    (prom : List View) (n₁ n₂ : ℕ) → n₁ ≤ n₂ → PromListBounded prom n₁ → PromListBounded prom n₂
+unfolding all
+PromListBounded_mono [] _ _ _ _ = refl
+PromListBounded_mono (t ∷ rest) n₁ n₂ hle h =
+    let hp = (and-eq-true_iff (nat_leb t n₁) (all rest λ x. nat_leb x n₁)).0 h in
+    let h1 : nat_leb t n₂ ≡ true = grind (hp.0, hle) in
+    rw (h1, PromListBounded_mono rest n₁ n₂ hle hp.1) refl
+
+PromListBounded_removeFirstNat : (t : View) (prom prom' : List View) (n : ℕ)
+    → removeFirstNat t prom ≡ some prom'
+    → PromListBounded prom n
+    → PromListBounded prom' n
+unfolding removeFirstNat all
+PromListBounded_removeFirstNat _ [] prom' _ h _ = absurd (none-ne-some prom' h)
+PromListBounded_removeFirstNat t (x ∷ xs) prom' n h hb =
+    let hp = (and-eq-true_iff (nat_leb x n) (all xs λ y. nat_leb y n)).0 hb in
+    splitBool (nat_eqb x t) (λ heq. let h1 = rw heq at h in rw (sym (someInj h1)) hp.1)
+      λ hne.
+        let h1 = rw hne at h in
+        splitOpt (removeFirstNat t xs) (λ hnone. absurd (none-ne-some prom' (rw hnone at h1)))
+          λ r hrem.
+            let h2 = rw hrem at h1 in
+            rw (sym (someInj h2))
+              (rw (hp.0, PromListBounded_removeFirstNat t xs r n hrem hp.1) refl)
+
+OptFwdBounded_mono :
+    (o : Option FwdItem) (n₁ n₂ : ℕ) → n₁ ≤ n₂ → OptFwdBounded o n₁ → OptFwdBounded o n₂
+OptFwdBounded_mono none _ _ _ _ = tt
+OptFwdBounded_mono (some _) _ _ hle (h1, h2, h3) =
+    (omega (h1, hle), omega (h2, hle), omega (h3, hle))
+
+OptXclBounded_mono :
+    (o : Option XclItem) (n₁ n₂ : ℕ) → n₁ ≤ n₂ → OptXclBounded o n₁ → OptXclBounded o n₂
+OptXclBounded_mono none _ _ _ _ = tt
+OptXclBounded_mono (some _) _ _ hle (h1, h2) = (omega (h1, hle), omega (h2, hle))
+
+CoreThreadViewBounded_mono : (tv : PromThreadView) (n₁ n₂ : ℕ)
+    → n₁ ≤ n₂
+    → CoreThreadViewBounded tv n₁
+    → CoreThreadViewBounded tv n₂
+CoreThreadViewBounded_mono tv n₁ n₂ hle
+      (hcoh, hvrd, hvwr, hvdmb, hvdmbst, hvacq, hvrel, hfwdb, hxclb, hprom) =
+    (λ a. omega (hcoh a, hle), omega (hvrd, hle), omega (hvwr, hle), omega (hvdmb, hle),
+      omega (hvdmbst, hle), omega (hvacq, hle), omega (hvrel, hle),
+      λ a. OptFwdBounded_mono (get tv.fwdb a) n₁ n₂ hle (hfwdb a),
+      OptXclBounded_mono tv.xclb n₁ n₂ hle hxclb, PromListBounded_mono tv.prom n₁ n₂ hle hprom)
+
+readByteAtAux_time_le :
+    {π : Type 0} (init : Contents) (k : ℕ) (log : List (Msg π)) (t : View) (a : PAddr)
+    → (readByteAtAux init k log t a).1 ≤ t
+unfolding readByteAtAux zeroView
+readByteAtAux_time_le _ _ [] _ _ = omega
+readByteAtAux_time_le _ zero (_ ∷ _) _ _ = omega
+readByteAtAux_time_le init (suc k) (m ∷ ms) t a =
+    let ih = readByteAtAux_time_le init k ms t a in
+    splitBool (nat_leb (suc k) t)
+      (λ hle. rw hle (
+        splitOpt (byteAfter m.bytes a) (λ hnone. rw hnone ih)
+          λ b hsome. rw hsome ((leb-eq-true_iff (suc k) t).0 hle)))
+      λ hgt. rw hgt ih
+
+pub readByteAt_time_le : {π : Type 0} (init : Contents) (log : List (Msg π)) (t : View) (a : PAddr)
+    → (readByteAt init log t a).1 ≤ t
+unfolding readByteAt
+readByteAt_time_le init log t a = readByteAtAux_time_le init (length log) log t a
+
+readBytesFrom_view_le :
+    {π : Type 0} (init : Contents) (log : List (Msg π)) (fwdb : Table PAddr (Option FwdItem))
+    (coh : Table PAddr View) (ord : MemOrder) (loc : Loc) (tread n : View)
+    → ((a : PAddr) → OptFwdBounded (get fwdb a) n)
+    → tread ≤ n
+    → (readBytesFrom init log fwdb coh ord loc tread).1 ≤ n
+unfolding readBytesFrom zeroView
+readBytesFrom_view_le _ _ _ _ _ [] _ _ _ _ = omega
+readBytesFrom_view_le init log fwdb coh ord (a ∷ rest) tread n hfwdb ht =
+    let bw = readByteAt init log tread a in
+    let tw = bw.1 in
+    let htw : tw ≤ n = omega (readByteAt_time_le init log tread a, ht) in
+    let hvb : elim (get fwdb a) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw) (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ]
+        ≤ n =
+      go tw htw (get fwdb a) (hfwdb a) in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh a (max (get coh a) tw) in
+    let ih = readBytesFrom_view_le init log fwdb coh1 ord rest tread n hfwdb ht in omega (hvb, ih)
+  where
+    go : (tw : View)
+        → tw ≤ n
+        → (o : Option FwdItem) → OptFwdBounded o n
+        → elim o [
+          | none ↦ tw
+          | some f ↦
+              cond
+                (nat_eqb f.time tw)
+                (cond (isAcquire ord) (max f.view (optView f.xclView)) f.view)
+                tw
+        ]
+          ≤ n
+    go _ htw none _ = htw
+    go tw htw (some f) (_, hf2, hf3) =
+        splitBool (nat_eqb f.time tw)
+          (λ heq.
+            rw heq (splitBool (isAcquire ord) (λ ha. rw ha (omega (hf2, hf3))) λ ha. rw ha hf2))
+          λ hne. rw hne htw
+
+updateCoh_le : (coh : Table PAddr View) (loc : Loc) (t n : View)
+    → ((a : PAddr) → get coh a ≤ n)
+    → t ≤ n
+    → (a : PAddr) → get (updateCoh coh loc t) a ≤ n
+unfolding updateCoh
+updateCoh_le _ [] _ _ hcoh _ a = hcoh a
+updateCoh_le coh (b ∷ rest) t n hcoh ht a =
+    updateCoh_le (set ⦃d = ℕ_discrete⦄ coh b (max (get coh b) t)) rest t n
+      (λ x. elim (ℕ_discrete x b) [
+        | yes eq ↦
+            rw eq
+              (rw (get_set_same ⦃d = ℕ_discrete⦄ coh b (max (get coh b) t)) (omega (hcoh b, ht)))
+        | no ne ↦ rw (get_set_other ⦃d = ℕ_discrete⦄ coh (max (get coh b) t) ne) (hcoh x)
+      ])
+      ht a
+
+updateFwdb_bounded :
+    (fwdb : Table PAddr (Option FwdItem)) (bs : Bytes) (twrite vdep : View) (xv : Option View)
+    (n : ℕ)
+    → ((a : PAddr) → OptFwdBounded (get fwdb a) n)
+    → twrite ≤ n
+    → vdep ≤ n
+    → optView xv ≤ n
+    → (a : PAddr) → OptFwdBounded (get (updateFwdb fwdb bs twrite vdep xv) a) n
+unfolding updateFwdb
+updateFwdb_bounded _ [] _ _ _ _ hfwdb _ _ _ a = hfwdb a
+updateFwdb_bounded fwdb ((p, b) ∷ rest) twrite vdep xv n hfwdb htw hv hxv a =
+    let item : FwdItem = record { time = twrite; view = vdep; byte = b; xclView = xv } in
+    updateFwdb_bounded (set ⦃d = ℕ_discrete⦄ fwdb p (some item)) rest twrite vdep xv n
+      (λ x. elim (ℕ_discrete x p) [
+        | yes eq ↦ rw eq (rw (get_set_same ⦃d = ℕ_discrete⦄ fwdb p (some item)) (htw, hv, hxv))
+        | no ne ↦ rw (get_set_other ⦃d = ℕ_discrete⦄ fwdb (some item) ne) (hfwdb x)
+      ])
+      htw hv hxv a
+
+set_local_CoreBounded :
+    {π : Type 0} ⦃d : Discrete π⦄ (loc : Table (Agent π) PromThreadView) (i : Agent π)
+    (tv' : PromThreadView) (n₁ n₂ : ℕ)
+    → n₁ ≤ n₂
+    → ((k : Agent π) → CoreThreadViewBounded (get loc k) n₁)
+    → CoreThreadViewBounded tv' n₂
+    → (k : Agent π) → CoreThreadViewBounded (get (set ⦃d = Agent-discrete⦄ loc i tv') k) n₂
+set_local_CoreBounded loc i tv' n₁ n₂ hle hAll hNew k = elim (Agent-discrete k i) [
+  | yes eq ↦ rw eq (rw (get_set_same ⦃d = Agent-discrete⦄ loc i tv') hNew)
+  | no ne ↦
+      rw (get_set_other ⦃d = Agent-discrete⦄ loc tv' ne)
+        (CoreThreadViewBounded_mono (get loc k) n₁ n₂ hle (hAll k))
+]
+
+pub CoreViewsBounded_init :
+    {π : Type 0} (c : Contents) → CoreViewsBounded (ArmPromising-init {π = π} c)
+unfolding ArmPromising-init initPromThreadView zeroView all
+CoreViewsBounded_init _ i =
+    rw (get_const initPromThreadView i) (λ a. rw (get_const zeroView a) omega, omega, omega, omega,
+      omega, omega, omega, λ a. rw (get_const none a) tt, tt, refl)
+
+pub CoreViewsBounded_promInternal :
+    {π : Type 0} ⦃d : Discrete π⦄ {s s' : ArmPromising π} {i : Agent π}
+    → CoreViewsBounded s
+    → PromInternal s i s'
+    → CoreViewsBounded s'
+unfolding promStepPromise all
+CoreViewsBounded_promInternal {s = s} {i = i} hb (promIntPromise bs) =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = CoreThreadViewBounded_mono tv n (suc n) omega (hb i) in
+    let hle : nat_leb (suc n) (suc n) ≡ true = grind in
+    set_local_CoreBounded s.local i (record tv { prom = suc n ∷ tv.prom }) n (suc n) omega hb
+      (htv.0, htv.1, htv.2, htv.3, htv.4, htv.5, htv.6, htv.7, htv.8, rw (hle, htv.9) refl)
+
+CoreViewsBounded_load :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (excl : Bool) (av cv tread pv : View) (val : Loc-Value loc)
+    → CoreViewsBounded s
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → CoreViewsBounded s'
+unfolding promStepLoad read_from
+CoreViewsBounded_load s s' i loc ord excl av cv tread pv val hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread n
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hok.
+        let hsome = rw hok at h in
+        let hs' = ap (λ t. t.2) (someInj hsome) in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let hvpre : vpre ≤ tread = (leb-eq-true_iff vpre tread).0 (grind_qf hok) in
+        let r = readBytesFrom s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let hvfwd : r.1 ≤ n =
+          readBytesFrom_view_le s.initial s.log tv.fwdb tv.coh ord loc tread n htv.7 htread in
+        let hvpost : max vpre r.1 ≤ n = omega (hvpre, htread, hvfwd) in
+        let hcoh' : (a : PAddr) → get r.2 a ≤ n = λ a.
+          readBytesFrom_coh_le s.initial s.log tv.fwdb tv.coh ord loc tread n a (htv.0 a) htread in
+        let hvacq' : cond (isAcquire ord) (max tv.vacq (max vpre r.1)) tv.vacq ≤ n =
+          splitBool (isAcquire ord) (λ ha. rw ha (omega (htv.5, hvpost))) λ ha. rw ha htv.5 in
+        let hxcl' : OptXclBounded
+            (cond excl (some (record { time = tread; loc = loc; view = max vpre r.1 })) tv.xclb) n =
+          splitBool excl (λ hx. rw hx (htread, hvpost)) λ hx. rw hx htv.8 in
+        subst (λ x. CoreViewsBounded x) hs'
+          (set_local_CoreBounded s.local i _ n n omega hb (hcoh', omega (htv.1, hvpost), htv.2,
+            htv.3, htv.4, hvacq', htv.6, htv.7, hxcl', htv.9)))
+      λ hno. absurd (none-ne-some (val, pv, s') (rw hno at h))
+
+CoreViewsBounded_store :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv : View) (mode : WriteMode)
+    → CoreViewsBounded s
+    → promStepStore s i bs ord av dv cv mode ≡ some s'
+    → CoreViewsBounded s'
+unfolding promStepStore optView zeroView
+CoreViewsBounded_store s s' i bs ord av dv cv immediate hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre (suc n) && nat_ltb (cohMax tv.coh loc) (suc n))
+          (λ hcond.
+            let hs' = someInj (rw hcond at h1) in
+            let hvpre : vpre < suc n = (ltb-eq-true_iff vpre (suc n)).0 (grind_qf hcond) in
+            let hvdep : vdep ≤ suc n = omega hvpre in
+            let htv1 = CoreThreadViewBounded_mono tv n (suc n) omega htv in
+            let hvrel' : cond (isRelease ord) (max tv.vrel (suc n)) tv.vrel ≤ suc n =
+              splitBool (isRelease ord) (λ hr. rw hr (omega htv1.6)) λ hr. rw hr htv1.6 in
+            subst (λ x. CoreViewsBounded x) hs'
+              (set_local_CoreBounded s.local i _ n (suc n) omega hb
+                (updateCoh_le tv.coh loc (suc n) (suc n) htv1.0 omega, htv1.1, omega htv1.2, htv1.3,
+                  htv1.4, htv1.5, hvrel',
+                  updateFwdb_bounded tv.fwdb bs (suc n) vdep none (suc n) htv1.7 omega hvdep omega,
+                  htv1.8, htv1.9)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+CoreViewsBounded_store s s' i bs ord av dv cv (fulfillAt twrite) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some s' (rw hnone at h2)))
+              λ prom' hff.
+                let hs' = someInj (rw hff at h2) in
+                let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                let hvdep : vdep ≤ n = omega (hvpre, htw) in
+                let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                let hprom' = PromListBounded_removeFirstNat twrite tv.prom prom' n hrem htv.9 in
+                let hvrel' : cond (isRelease ord) (max tv.vrel twrite) tv.vrel ≤ n =
+                  splitBool (isRelease ord) (λ hr. rw hr (omega (htv.6, htw))) λ hr. rw hr htv.6 in
+                subst (λ x. CoreViewsBounded x) hs'
+                  (set_local_CoreBounded s.local i _ n n omega hb
+                    (updateCoh_le tv.coh loc twrite n htv.0 htw, htv.1, omega (htv.2, htw), htv.3,
+                      htv.4, htv.5, hvrel',
+                      updateFwdb_bounded tv.fwdb bs twrite vdep none n htv.7 htw hvdep omega, htv.8,
+                      hprom')))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+CoreViewsBounded_storeExclOk :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv pv : View) (mode : WriteMode)
+    → CoreViewsBounded s
+    → promStepStoreExclOk s i bs ord av dv cv mode ≡ some (pv, s')
+    → CoreViewsBounded s'
+unfolding promStepStoreExclOk optView zeroView
+CoreViewsBounded_storeExclOk s s' i bs ord av dv cv pv immediate hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time (suc n) s.log
+                    && nat_ltb vpre (suc n)
+                    && nat_ltb (cohMax tv.coh loc) (suc n))
+                  (λ hcond.
+                    let hs' = ap (λ t. t.1) (someInj (rw hcond at h3)) in
+                    let hvpre : vpre < suc n = (ltb-eq-true_iff vpre (suc n)).0 (grind_qf hcond) in
+                    let hvdep : vdep ≤ suc n = omega hvpre in
+                    let htv1 = CoreThreadViewBounded_mono tv n (suc n) omega htv in
+                    let hvrel' : cond (isRelease ord) (max tv.vrel (suc n)) tv.vrel ≤ suc n =
+                      splitBool (isRelease ord) (λ hr. rw hr (omega htv1.6)) λ hr. rw hr htv1.6 in
+                    subst (λ x. CoreViewsBounded x) hs'
+                      (set_local_CoreBounded s.local i _ n (suc n) omega hb
+                        (updateCoh_le tv.coh loc (suc n) (suc n) htv1.0 omega, htv1.1, omega htv1.2,
+                          htv1.3, htv1.4, htv1.5, hvrel',
+                          updateFwdb_bounded tv.fwdb bs (suc n) vdep (some (suc n)) (suc n) htv1.7
+                            omega hvdep omega,
+                          tt, htv1.9)))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+CoreViewsBounded_storeExclOk s s' i bs ord av dv cv pv (fulfillAt twrite) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time twrite s.log
+                    && nat_ltb vpre twrite
+                    && nat_ltb (cohMax tv.coh loc) twrite)
+                  (λ hcond.
+                    let h4 = rw hcond at h3 in
+                    let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+                    splitOpt (fulfill i bs twrite tv.prom s.log)
+                      (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h4)))
+                      λ prom' hff.
+                        let hs' = ap (λ t. t.1) (someInj (rw hff at h4)) in
+                        let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                        let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                        let hvdep : vdep ≤ n = omega (hvpre, htw) in
+                        let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                        let hprom' =
+                          PromListBounded_removeFirstNat twrite tv.prom prom' n hrem htv.9 in
+                        let hvrel' : cond (isRelease ord) (max tv.vrel twrite) tv.vrel ≤ n =
+                          splitBool (isRelease ord) (λ hr. rw hr (omega (htv.6, htw)))
+                            λ hr. rw hr htv.6 in
+                        subst (λ x. CoreViewsBounded x) hs'
+                          (set_local_CoreBounded s.local i _ n n omega hb
+                            (updateCoh_le tv.coh loc twrite n htv.0 htw, htv.1, omega (htv.2, htw),
+                              htv.3, htv.4, htv.5, hvrel',
+                              updateFwdb_bounded tv.fwdb bs twrite vdep (some twrite) n htv.7 htw
+                                hvdep htw,
+                              tt, hprom')))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+CoreViewsBounded_storeExclFail :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (av cv pv : View)
+    → CoreViewsBounded s
+    → promStepStoreExclFail s i av cv ≡ some (pv, s')
+    → CoreViewsBounded s'
+unfolding promStepStoreExclFail
+CoreViewsBounded_storeExclFail s s' i av cv pv hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let hs' = ap (λ t. t.1) (someInj (rw hnp at h)) in
+        subst (λ x. CoreViewsBounded x) hs'
+          (set_local_CoreBounded s.local i _ n n omega hb
+            (htv.0, htv.1, htv.2, htv.3, htv.4, htv.5, htv.6, htv.7, tt, htv.9)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+CoreViewsBounded_rmwUpdate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (readDataDep : Bool) (av dv cv tread pv : View) (oldVal newVal : Loc-Value loc)
+    (mode : WriteMode)
+    → CoreViewsBounded s
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, s')
+    → CoreViewsBounded s'
+unfolding promStepRmwUpdate read_from optView zeroView
+CoreViewsBounded_rmwUpdate s s' i loc ord readDataDep av dv cv tread pv oldVal newVal immediate hb
+      h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let hvpreRead : vpreRead ≤ tread = (leb-eq-true_iff vpreRead tread).0 (grind_qf hok) in
+        let r = readBytesFrom s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let hvfwd : r.1 ≤ n =
+          readBytesFrom_view_le s.initial s.log tv.fwdb tv.coh ord loc tread n htv.7 htread in
+        let vpostRead = max vpreRead r.1 in
+        let hvpost : vpostRead ≤ n = omega (hvpreRead, htread, hvfwd) in
+        let hcohRead : (a : PAddr) → get r.2 a ≤ n = λ a.
+          readBytesFrom_coh_le s.initial s.log tv.fwdb tv.coh ord loc tread n a (htv.0 a) htread in
+        let vrdMid = max tv.vrd vpostRead in
+        let hvrdMid : vrdMid ≤ n = omega (htv.1, hvpost) in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let hvacqMid : vacqMid ≤ n =
+          splitBool (isAcquire ord) (λ ha. rw ha (omega (htv.5, hvpost))) λ ha. rw ha htv.5 in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        splitBool
+          (exclusive i loc tread (suc n) s.log
+            && nat_ltb vpreWrite (suc n)
+            && nat_ltb (cohMax r.2 loc) (suc n))
+          (λ hcond.
+            let hs' = ap (λ t. t.2) (someInj (rw hcond at h1)) in
+            let hvpw : vpreWrite < suc n = (ltb-eq-true_iff vpreWrite (suc n)).0 (grind_qf hcond) in
+            let hvdep : vdep ≤ suc n =
+              splitBool readDataDep (λ hr. rw hr (omega hvpw)) λ hr. rw hr (omega hvpw) in
+            let htv1 = CoreThreadViewBounded_mono tv n (suc n) omega htv in
+            let hvacq' : cond (isAcqRel ord) (max vacqMid (suc n)) vacqMid ≤ suc n =
+              splitBool (isAcqRel ord) (λ ha. rw ha (omega hvacqMid))
+                λ ha. rw ha (omega hvacqMid) in
+            let hvrel' : cond (isRelease ord) (max tv.vrel (suc n)) tv.vrel ≤ suc n =
+              splitBool (isRelease ord) (λ hr. rw hr (omega htv1.6)) λ hr. rw hr htv1.6 in
+            subst (λ x. CoreViewsBounded x) hs'
+              (set_local_CoreBounded s.local i _ n (suc n) omega hb
+                (updateCoh_le r.2 loc (suc n) (suc n) (λ a. omega (hcohRead a)) omega,
+                  omega hvrdMid, omega htv1.2, htv1.3, htv1.4, hvacq', hvrel',
+                  updateFwdb_bounded tv.fwdb bs (suc n) vdep (some (suc n)) (suc n) htv1.7 omega
+                    hvdep omega,
+                  htv1.8, htv1.9)))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+CoreViewsBounded_rmwUpdate s s' i loc ord readDataDep av dv cv tread pv oldVal newVal
+      (fulfillAt twrite) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let hvpreRead : vpreRead ≤ tread = (leb-eq-true_iff vpreRead tread).0 (grind_qf hok) in
+        let r = readBytesFrom s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let hvfwd : r.1 ≤ n =
+          readBytesFrom_view_le s.initial s.log tv.fwdb tv.coh ord loc tread n htv.7 htread in
+        let vpostRead = max vpreRead r.1 in
+        let hvpost : vpostRead ≤ n = omega (hvpreRead, htread, hvfwd) in
+        let hcohRead : (a : PAddr) → get r.2 a ≤ n = λ a.
+          readBytesFrom_coh_le s.initial s.log tv.fwdb tv.coh ord loc tread n a (htv.0 a) htread in
+        let vrdMid = max tv.vrd vpostRead in
+        let hvrdMid : vrdMid ≤ n = omega (htv.1, hvpost) in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let hvacqMid : vacqMid ≤ n =
+          splitBool (isAcquire ord) (λ ha. rw ha (omega (htv.5, hvpost))) λ ha. rw ha htv.5 in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        splitBool
+          (exclusive i loc tread twrite s.log
+            && nat_ltb vpreWrite twrite
+            && nat_ltb (cohMax r.2 loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpw : vpreWrite < twrite = (ltb-eq-true_iff vpreWrite twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some (oldVal, pv, s') (rw hnone at h2)))
+              λ prom' hff.
+                let hs' = ap (λ t. t.2) (someInj (rw hff at h2)) in
+                let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                let hvdep : vdep ≤ n =
+                  splitBool readDataDep (λ hr. rw hr (omega (hvpw, htw)))
+                    λ hr. rw hr (omega (hvpw, htw)) in
+                let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                let hprom' = PromListBounded_removeFirstNat twrite tv.prom prom' n hrem htv.9 in
+                let hvacq' : cond (isAcqRel ord) (max vacqMid twrite) vacqMid ≤ n =
+                  splitBool (isAcqRel ord) (λ ha. rw ha (omega (hvacqMid, htw)))
+                    λ ha. rw ha hvacqMid in
+                let hvrel' : cond (isRelease ord) (max tv.vrel twrite) tv.vrel ≤ n =
+                  splitBool (isRelease ord) (λ hr. rw hr (omega (htv.6, htw))) λ hr. rw hr htv.6 in
+                subst (λ x. CoreViewsBounded x) hs'
+                  (set_local_CoreBounded s.local i _ n n omega hb
+                    (updateCoh_le r.2 loc twrite n hcohRead htw, hvrdMid, omega (htv.2, htw), htv.3,
+                      htv.4, hvacq', hvrel',
+                      updateFwdb_bounded tv.fwdb bs twrite vdep (some twrite) n htv.7 htw hvdep htw,
+                      htv.8, hprom')))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+
+CoreViewsBounded_barrier :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (b : Barrier)
+    → CoreViewsBounded s
+    → promStepBarrier s i b ≡ some s'
+    → CoreViewsBounded s'
+unfolding promStepBarrier zeroView
+CoreViewsBounded_barrier s s' i (dmb dom ld) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vrd tv.prom)
+          (λ hnp.
+            subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1))
+              (set_local_CoreBounded s.local i _ n n omega hb (htv.0, htv.1, htv.2,
+                omega (htv.3, htv.1), htv.4, htv.5, htv.6, htv.7, htv.8, htv.9)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1)) hb)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+CoreViewsBounded_barrier s s' i (dmb dom st) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vwr tv.prom)
+          (λ hnp.
+            subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1))
+              (set_local_CoreBounded s.local i _ n n omega hb (htv.0, htv.1, htv.2, htv.3,
+                omega (htv.4, htv.2), htv.5, htv.6, htv.7, htv.8, htv.9)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1)) hb)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+CoreViewsBounded_barrier s s' i (dmb dom full) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+          (λ hnp.
+            subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1))
+              (set_local_CoreBounded s.local i _ n n omega hb (htv.0, htv.1, htv.2,
+                omega (htv.3, htv.1, htv.2), htv.4, htv.5, htv.6, htv.7, htv.8, htv.9)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1)) hb)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+CoreViewsBounded_barrier s s' i (dsb dom kind) hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        let hv : v ≤ n =
+          elim kind as (λ k. elim k [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] ≤ n) [
+            | ld ↦ htv.1
+            | st ↦ htv.2
+            | full ↦ omega (htv.1, htv.2)
+          ] in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hnp.
+            subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1))
+              (set_local_CoreBounded s.local i _ n n omega hb
+                (htv.0, htv.1, htv.2, omega (htv.3, hv), htv.4, htv.5, htv.6, htv.7, htv.8, htv.9)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h1))
+              (set_local_CoreBounded s.local i _ n n omega hb htv))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+CoreViewsBounded_barrier s s' i isb hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hnp.
+        subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h))
+          (set_local_CoreBounded s.local i _ n n omega hb htv))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+CoreViewsBounded_branch :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (cv : View)
+    → CoreViewsBounded s
+    → promStepBranch s i cv ≡ some s'
+    → CoreViewsBounded s'
+unfolding promStepBranch
+CoreViewsBounded_branch s s' i cv hb h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hb i in
+    let vcap' = max tv.vcap cv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        subst (λ x. CoreViewsBounded x) (someInj (rw hnp at h))
+          (set_local_CoreBounded s.local i _ n n omega hb htv))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+pub CoreViewsBounded_promServe :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → CoreViewsBounded s
+    → PromServe s i ev s'
+    → CoreViewsBounded s'
+unfolding promStepRmwReadOnly ArmPromising-clearExcl
+CoreViewsBounded_promServe hb (promServeLoad tread h) =
+    CoreViewsBounded_load _ _ _ _ _ _ _ _ tread _ _ hb h
+CoreViewsBounded_promServe hb (promServeStore mode h) =
+    CoreViewsBounded_store _ _ _ _ _ _ _ _ mode hb h
+CoreViewsBounded_promServe hb (promServeStoreExclOk mode h) =
+    CoreViewsBounded_storeExclOk _ _ _ _ _ _ _ _ _ mode hb h
+CoreViewsBounded_promServe hb (promServeStoreExclFail h) =
+    CoreViewsBounded_storeExclFail _ _ _ _ _ _ hb h
+CoreViewsBounded_promServe {s = s} {i = i} hb promServeClearExcl =
+    let tv = get s.local i in
+    let htv = hb i in
+    set_local_CoreBounded s.local i (record tv { xclb = none }) (length s.log) (length s.log) omega
+      hb (htv.0, htv.1, htv.2, htv.3, htv.4, htv.5, htv.6, htv.7, tt, htv.9)
+CoreViewsBounded_promServe hb (promServeRmwReadOnly tread h) =
+    CoreViewsBounded_load _ _ _ _ _ _ _ _ tread _ _ hb h
+CoreViewsBounded_promServe hb (promServeRmwUpdate tread mode h) =
+    CoreViewsBounded_rmwUpdate _ _ _ _ _ _ _ _ _ tread _ _ _ mode hb h
+CoreViewsBounded_promServe hb (promServeBarrier h) = CoreViewsBounded_barrier _ _ _ _ hb h
+CoreViewsBounded_promServe hb (promServeBranch h) = CoreViewsBounded_branch _ _ _ _ hb h
+
+pub CoreViewsBounded_step :
+    {π : Type 0} ⦃d : Discrete π⦄ {s s' : ArmPromising π} {l : Agent π × Option MemEvent}
+    → CoreViewsBounded s
+    → ArmPromising-step s l s'
+    → CoreViewsBounded s'
+CoreViewsBounded_step {l = (_, none)} hb h = CoreViewsBounded_promInternal hb h
+CoreViewsBounded_step {l = (_, some _)} hb h = CoreViewsBounded_promServe hb h
+
+pub CoreViewsBounded_always :
+    {π : Type 0} ⦃d : Discrete π⦄ → Always (armPromisingMemory {π = π}) CoreViewsBounded
+unfolding armPromisingMemory
+CoreViewsBounded_always =
+    Always-ind {sys = armPromisingMemory} {P = CoreViewsBounded}
+      (λ _ (c, eq). subst (λ x. CoreViewsBounded x) (sym eq) (CoreViewsBounded_init c))
+      λ _ _ _ hb h. CoreViewsBounded_step hb h
+
+-- Lifting to full 12-field `ViewsBounded` (including `vcap` and `visb`).
+abbrev VcapVisbBounded : {π : Type 0} → ArmPromising π → Type 0
+VcapVisbBounded {π} s =
+    (i : Agent π) → ((get s.local i).visb ≤ length s.log) × ((get s.local i).vcap ≤ length s.log)
+
+set_local_VcapVisb :
+    {π : Type 0} ⦃d : Discrete π⦄ (loc : Table (Agent π) PromThreadView) (i : Agent π)
+    (tv' : PromThreadView) (n₁ n₂ : ℕ)
+    → n₁ ≤ n₂
+    → ((k : Agent π) → ((get loc k).visb ≤ n₁) × ((get loc k).vcap ≤ n₁))
+    → (tv'.visb ≤ n₂) × (tv'.vcap ≤ n₂)
+    → (k : Agent π)
+    → ((get (set ⦃d = Agent-discrete⦄ loc i tv') k).visb ≤ n₂)
+      × ((get (set ⦃d = Agent-discrete⦄ loc i tv') k).vcap ≤ n₂)
+set_local_VcapVisb loc i tv' n₁ n₂ hle hAll hNew k = elim (Agent-discrete k i) [
+  | yes eq ↦ rw eq (rw (get_set_same ⦃d = Agent-discrete⦄ loc i tv') hNew)
+  | no ne ↦
+      rw (get_set_other ⦃d = Agent-discrete⦄ loc tv' ne)
+        (omega ((hAll k).0, hle), omega ((hAll k).1, hle))
+]
+
+ViewsBounded_to_Core : {π : Type 0} (s : ArmPromising π) → ViewsBounded s → CoreViewsBounded s
+ViewsBounded_to_Core _ hb i = let h = hb i in (h.0, h.1, h.2, h.3, h.4, h.6, h.7, h.9, h.10, h.11)
+
+ViewsBounded_to_VcapVisb : {π : Type 0} (s : ArmPromising π) → ViewsBounded s → VcapVisbBounded s
+ViewsBounded_to_VcapVisb _ hb i = let h = hb i in (h.5, h.8)
+
+ViewsBounded_of_parts :
+    {π : Type 0} (s : ArmPromising π) → CoreViewsBounded s → VcapVisbBounded s → ViewsBounded s
+ViewsBounded_of_parts _ hc hv i =
+    let c = hc i in let v = hv i in (c.0, c.1, c.2, c.3, c.4, v.0, c.5, c.6, v.1, c.7, c.8, c.9)
+
+VcapVisb_load :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (excl : Bool) (av cv tread pv : View) (val : Loc-Value loc)
+    → VcapVisbBounded s
+    → av ≤ length s.log
+    → cv ≤ length s.log
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → VcapVisbBounded s'
+unfolding promStepLoad
+VcapVisb_load s s' i loc ord excl av cv tread pv val hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread n
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hok.
+        let hs' = ap (λ t. t.2) (someInj (rw hok at h)) in
+        subst (λ x. VcapVisbBounded x) hs'
+          (set_local_VcapVisb s.local i _ n n omega hv (htv.0, omega (htv.1, hav, hcv))))
+      λ hno. absurd (none-ne-some (val, pv, s') (rw hno at h))
+
+VcapVisb_store :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv : View) (mode : WriteMode)
+    → VcapVisbBounded s
+    → av ≤ length s.log
+    → cv ≤ length s.log
+    → promStepStore s i bs ord av dv cv mode ≡ some s'
+    → VcapVisbBounded s'
+unfolding promStepStore
+VcapVisb_store s s' i bs ord av dv cv immediate hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre (suc n) && nat_ltb (cohMax tv.coh loc) (suc n))
+          (λ hcond.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hcond at h1))
+              (set_local_VcapVisb s.local i _ n (suc n) omega hv
+                (omega htv.0, omega (htv.1, hav, hcv))))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+VcapVisb_store s s' i bs ord av dv cv (fulfillAt twrite) hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some s' (rw hnone at h2)))
+              λ _ hff.
+                subst (λ x. VcapVisbBounded x) (someInj (rw hff at h2))
+                  (set_local_VcapVisb s.local i _ n n omega hv (htv.0, omega (htv.1, hav, hcv))))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+VcapVisb_storeExclOk :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv pv : View) (mode : WriteMode)
+    → VcapVisbBounded s
+    → av ≤ length s.log
+    → cv ≤ length s.log
+    → promStepStoreExclOk s i bs ord av dv cv mode ≡ some (pv, s')
+    → VcapVisbBounded s'
+unfolding promStepStoreExclOk
+VcapVisb_storeExclOk s s' i bs ord av dv cv pv immediate hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time (suc n) s.log
+                    && nat_ltb vpre (suc n)
+                    && nat_ltb (cohMax tv.coh loc) (suc n))
+                  (λ hcond.
+                    subst (λ x. VcapVisbBounded x) (ap (λ t. t.1) (someInj (rw hcond at h3)))
+                      (set_local_VcapVisb s.local i _ n (suc n) omega hv
+                        (omega htv.0, omega (htv.1, hav, hcv))))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+VcapVisb_storeExclOk s s' i bs ord av dv cv pv (fulfillAt twrite) hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time twrite s.log
+                    && nat_ltb vpre twrite
+                    && nat_ltb (cohMax tv.coh loc) twrite)
+                  (λ hcond.
+                    let h4 = rw hcond at h3 in
+                    splitOpt (fulfill i bs twrite tv.prom s.log)
+                      (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h4)))
+                      λ _ hff.
+                        subst (λ x. VcapVisbBounded x) (ap (λ t. t.1) (someInj (rw hff at h4)))
+                          (set_local_VcapVisb s.local i _ n n omega hv
+                            (htv.0, omega (htv.1, hav, hcv))))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+VcapVisb_storeExclFail :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (av cv pv : View)
+    → VcapVisbBounded s
+    → av ≤ length s.log
+    → cv ≤ length s.log
+    → promStepStoreExclFail s i av cv ≡ some (pv, s')
+    → VcapVisbBounded s'
+unfolding promStepStoreExclFail
+VcapVisb_storeExclFail s s' i av cv pv hv hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        subst (λ x. VcapVisbBounded x) (ap (λ t. t.1) (someInj (rw hnp at h)))
+          (set_local_VcapVisb s.local i _ n n omega hv (htv.0, omega (htv.1, hav, hcv))))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+VcapVisb_rmwUpdate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (readDataDep : Bool) (av dv cv tread pv : View) (oldVal newVal : Loc-Value loc)
+    (mode : WriteMode)
+    → VcapVisbBounded s
+    → av ≤ length s.log
+    → cv ≤ length s.log
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, s')
+    → VcapVisbBounded s'
+unfolding promStepRmwUpdate
+VcapVisb_rmwUpdate s s' i loc ord readDataDep av dv cv tread pv oldVal newVal immediate hv hav hcv
+      h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        splitBool
+          (exclusive i loc tread (suc n) s.log
+            && nat_ltb vpreWrite (suc n)
+            && nat_ltb (cohMax cohRead loc) (suc n))
+          (λ hcond.
+            subst (λ x. VcapVisbBounded x) (ap (λ t. t.2) (someInj (rw hcond at h1)))
+              (set_local_VcapVisb s.local i _ n (suc n) omega hv
+                (omega htv.0, omega (htv.1, hav, hcv))))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+VcapVisb_rmwUpdate s s' i loc ord readDataDep av dv cv tread pv oldVal newVal (fulfillAt twrite) hv
+      hav hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        splitBool
+          (exclusive i loc tread twrite s.log
+            && nat_ltb vpreWrite twrite
+            && nat_ltb (cohMax cohRead loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some (oldVal, pv, s') (rw hnone at h2)))
+              λ _ hff.
+                subst (λ x. VcapVisbBounded x) (ap (λ t. t.2) (someInj (rw hff at h2)))
+                  (set_local_VcapVisb s.local i _ n n omega hv (htv.0, omega (htv.1, hav, hcv))))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+
+VcapVisb_barrier : {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (b : Barrier)
+    → VcapVisbBounded s
+    → promStepBarrier s i b ≡ some s'
+    → VcapVisbBounded s'
+unfolding promStepBarrier zeroView
+VcapVisb_barrier s s' i (dmb dom ld) hv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vrd tv.prom)
+          (λ hnp.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1))
+              (set_local_VcapVisb s.local i _ n n omega hv (hv i)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1)) hv)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+VcapVisb_barrier s s' i (dmb dom st) hv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vwr tv.prom)
+          (λ hnp.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1))
+              (set_local_VcapVisb s.local i _ n n omega hv (hv i)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1)) hv)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+VcapVisb_barrier s s' i (dmb dom full) hv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+          (λ hnp.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1))
+              (set_local_VcapVisb s.local i _ n n omega hv (hv i)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp. subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1)) hv)
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+VcapVisb_barrier s s' i (dsb dom kind) hv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hnp.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1))
+              (set_local_VcapVisb s.local i _ n n omega hv (hv i)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h1))
+              (set_local_VcapVisb s.local i _ n n omega hv (hv i)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+VcapVisb_barrier s s' i isb hv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hnp.
+        subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h))
+          (set_local_VcapVisb s.local i _ n n omega hv (omega (htv.0, htv.1), htv.1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+VcapVisb_branch : {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (cv : View)
+    → VcapVisbBounded s
+    → cv ≤ length s.log
+    → promStepBranch s i cv ≡ some s'
+    → VcapVisbBounded s'
+unfolding promStepBranch
+VcapVisb_branch s s' i cv hv hcv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let htv = hv i in
+    let vcap' = max tv.vcap cv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        subst (λ x. VcapVisbBounded x) (someInj (rw hnp at h))
+          (set_local_VcapVisb s.local i _ n n omega hv (htv.0, omega (htv.1, hcv))))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+pub ViewsBounded_init : {π : Type 0} (c : Contents) → ViewsBounded (ArmPromising-init {π = π} c)
+unfolding ArmPromising-init initPromThreadView zeroView
+ViewsBounded_init c =
+    ViewsBounded_of_parts (ArmPromising-init c) (CoreViewsBounded_init c)
+      λ i. rw (get_const initPromThreadView i) (omega, omega)
+
+pub ViewsBounded_promInternal :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {s' : ArmPromising π}
+    → ViewsBounded s
+    → PromInternal s i s'
+    → ViewsBounded s'
+unfolding promStepPromise
+ViewsBounded_promInternal {s = s} {i = i} hb (promIntPromise bs) =
+    let tv = get s.local i in
+    let n = length s.log in
+    let hv = ViewsBounded_to_VcapVisb s hb in
+    ViewsBounded_of_parts (promStepPromise s i bs)
+      (CoreViewsBounded_promInternal {s = s} {i = i} (ViewsBounded_to_Core s hb)
+        (promIntPromise bs))
+      (set_local_VcapVisb s.local i (record tv { prom = suc n ∷ tv.prom }) n (suc n) omega hv
+        (omega (hv i).0, omega (hv i).1))
+
+ViewsBounded_promServe_go :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → PromServe s i ev s'
+    → ViewsBounded s
+    → EventInputsBounded ev (length s.log)
+    → ViewsBounded s'
+unfolding promStepRmwReadOnly ArmPromising-clearExcl
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeLoad tread h) hb (hav, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_load _ _ _ _ _ _ _ _ tread _ _ (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_load _ _ _ _ _ _ _ _ tread _ _ (ViewsBounded_to_VcapVisb s hb) hav hcv h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeStore mode h) hb (hav, _, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_store _ _ _ _ _ _ _ _ mode (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_store _ _ _ _ _ _ _ _ mode (ViewsBounded_to_VcapVisb s hb) hav hcv h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeStoreExclOk mode h) hb (hav, _, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_storeExclOk _ _ _ _ _ _ _ _ _ mode (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_storeExclOk _ _ _ _ _ _ _ _ _ mode (ViewsBounded_to_VcapVisb s hb) hav hcv h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeStoreExclFail h) hb (hav, _, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_storeExclFail _ _ _ _ _ _ (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_storeExclFail _ _ _ _ _ _ (ViewsBounded_to_VcapVisb s hb) hav hcv h)
+ViewsBounded_promServe_go {s = s} {i = i} promServeClearExcl hb _ =
+    let tv = get s.local i in
+    let hv = ViewsBounded_to_VcapVisb s hb in
+    ViewsBounded_of_parts (ArmPromising-clearExcl s i)
+      (CoreViewsBounded_promServe {s = s} {i = i} (ViewsBounded_to_Core s hb) promServeClearExcl)
+      (set_local_VcapVisb s.local i (record tv { xclb = none }) (length s.log) (length s.log) omega
+        hv (hv i))
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeRmwReadOnly tread h) hb (hav, _, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_load _ _ _ _ _ _ _ _ tread _ _ (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_load _ _ _ _ _ _ _ _ tread _ _ (ViewsBounded_to_VcapVisb s hb) hav hcv h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeRmwUpdate tread mode h) hb (hav, _, hcv) =
+    ViewsBounded_of_parts s'
+      (CoreViewsBounded_rmwUpdate _ _ _ _ _ _ _ _ _ tread _ _ _ mode (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_rmwUpdate _ _ _ _ _ _ _ _ _ tread _ _ _ mode (ViewsBounded_to_VcapVisb s hb) hav hcv
+        h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeBarrier h) hb _ =
+    ViewsBounded_of_parts s' (CoreViewsBounded_barrier _ _ _ _ (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_barrier _ _ _ _ (ViewsBounded_to_VcapVisb s hb) h)
+ViewsBounded_promServe_go {s = s} {s' = s'} (promServeBranch h) hb hcv =
+    ViewsBounded_of_parts s' (CoreViewsBounded_branch _ _ _ _ (ViewsBounded_to_Core s hb) h)
+      (VcapVisb_branch _ _ _ _ (ViewsBounded_to_VcapVisb s hb) hcv h)
+
+pub ViewsBounded_promServe :
+    {π : Type 0} ⦃d : Discrete π⦄ {s s' : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    → ViewsBounded s
+    → EventInputsBounded ev (length s.log)
+    → PromServe s i ev s'
+    → ViewsBounded s'
+ViewsBounded_promServe hb hev hs = ViewsBounded_promServe_go hs hb hev
+
+pub ViewsBounded_steps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {ls : List (Agent π × Option MemEvent)}
+    → ViewsBounded s₀
+    → BoundedSteps s₀ ls s
+    → ViewsBounded s
+ViewsBounded_steps hb BoundedSteps.nil = hb
+ViewsBounded_steps hb (BoundedSteps.serve hev hs rest) =
+    ViewsBounded_steps (ViewsBounded_promServe hb hev hs) rest
+ViewsBounded_steps hb (BoundedSteps.internal hi rest) =
+    ViewsBounded_steps (ViewsBounded_promInternal hb hi) rest
+
+pub ViewsBounded_of_PromiseSteps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {ps : List (Agent π × Bytes)}
+    → ViewsBounded s₀
+    → PromiseSteps s₀ ps s
+    → ViewsBounded s
+ViewsBounded_of_PromiseSteps hb PromiseSteps.nil = hb
+ViewsBounded_of_PromiseSteps hb (PromiseSteps.cons {bs = bs} rest) =
+    ViewsBounded_of_PromiseSteps (ViewsBounded_promInternal hb (promIntPromise bs)) rest
+
+-- ---------------------------------------------------------------------------
+-- 5. Transformation 1: Immediate-write desugaring (`immediate` → `promise` + `fulfillAt`)
+-- ---------------------------------------------------------------------------
+
+pub desugar_store_immediate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv : View)
+    → promStepStore s i bs ord av dv cv immediate ≡ some s'
+    → promStepStore (promStepPromise s i bs) i bs ord av dv cv (fulfillAt (suc (length s.log)))
+      ≡ some s'
+unfolding promStepStore promStepPromise
+desugar_store_immediate s s' i bs ord av dv cv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let twrite = suc n in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+          (λ hcond.
+            let hs' : record s {
+              log = msg ∷ s.log;
+              local = set ⦃d = Agent-discrete⦄ s.local i (record tv {
+                coh = updateCoh tv.coh loc twrite;
+                vwr = max tv.vwr twrite;
+                vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                vcap = vcap';
+                fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+              });
+            }
+                ≡ s' =
+              someInj (rw hcond at h1) in
+            let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+            let hnp' : noPromisesUntil vcap' (twrite ∷ tv.prom) ≡ true =
+              noPromisesUntil_cons_of_lt vcap' twrite tv.prom (omega hvpre) hnp in
+            let hff : fulfill i bs twrite (twrite ∷ tv.prom) (msg ∷ s.log) ≡ some tv.prom =
+              fulfill_cons_head i bs tv.prom s.log in
+            let hget : get
+                  (set ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })) i
+                ≡ record tv { prom = twrite ∷ tv.prom } =
+              get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom }) in
+            let tv' : PromThreadView = record tv {
+              coh = updateCoh tv.coh loc twrite;
+              vwr = max tv.vwr twrite;
+              vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+              vcap = vcap';
+              fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+            } in
+            let hset : set ⦃d = Agent-discrete⦄
+                  (set ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })) i tv'
+                ≡ set ⦃d = Agent-discrete⦄ s.local i tv' =
+              set_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })
+                tv' in
+            rw (hget, hnp', hcond, hff, hset) (ap some hs'))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+pub desugar_storeExclOk_immediate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv pv : View)
+    → promStepStoreExclOk s i bs ord av dv cv immediate ≡ some (pv, s')
+    → promStepStoreExclOk
+        (promStepPromise s i bs)
+        i bs ord av dv cv
+        (fulfillAt (suc (length s.log)))
+      ≡ some (pv, s')
+unfolding promStepStoreExclOk promStepPromise
+desugar_storeExclOk_immediate s s' i bs ord av dv cv pv h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let twrite = suc n in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    let hget : get (set ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })) i
+        ≡ record tv { prom = twrite ∷ tv.prom } =
+      get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom }) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time twrite s.log
+                    && nat_ltb vpre twrite
+                    && nat_ltb (cohMax tv.coh loc) twrite)
+                  (λ hcond.
+                    let htup = someInj (rw hcond at h3) in
+                    let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+                    let hnp' : noPromisesUntil vcap' (twrite ∷ tv.prom) ≡ true =
+                      noPromisesUntil_cons_of_lt vcap' twrite tv.prom (omega hvpre) hnp in
+                    let hexcl : exclusive i loc xcl.time twrite (msg ∷ s.log)
+                        ≡ exclusive i loc xcl.time twrite s.log =
+                      exclusive_cons_le i loc xcl.time twrite msg s.log omega in
+                    let hff : fulfill i bs twrite (twrite ∷ tv.prom) (msg ∷ s.log) ≡ some tv.prom =
+                      fulfill_cons_head i bs tv.prom s.log in
+                    let tv' : PromThreadView = record tv {
+                      coh = updateCoh tv.coh loc twrite;
+                      vwr = max tv.vwr twrite;
+                      vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                      vcap = vcap';
+                      fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                      xclb = none;
+                    } in
+                    let hset : set ⦃d = Agent-discrete⦄
+                          (set ⦃d = Agent-discrete⦄ s.local i
+                            (record tv { xclb = some xcl; prom = twrite ∷ tv.prom }))
+                          i tv'
+                        ≡ set ⦃d = Agent-discrete⦄ s.local i tv' =
+                      set_set_same ⦃d = Agent-discrete⦄ s.local i
+                        (record tv { xclb = some xcl; prom = twrite ∷ tv.prom }) tv' in
+                    rw (hget, hnp', hxcl, hloc, hexcl, hcond, hff, hset) (ap some htup))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+pub desugar_rmwUpdate_immediate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (readDataDep : Bool) (av dv cv tread pv : View) (oldVal newVal : Loc-Value loc)
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread immediate
+      ≡ some (oldVal, pv, s')
+    → promStepRmwUpdate
+        (promStepPromise s i (Loc-place loc newVal))
+        i loc ord readDataDep av dv cv newVal tread
+        (fulfillAt (suc (length s.log)))
+      ≡ some (oldVal, pv, s')
+unfolding promStepRmwUpdate promStepPromise
+desugar_rmwUpdate_immediate s s' i loc ord readDataDep av dv cv tread pv oldVal newVal h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let twrite = suc n in
+    let bs = Loc-place loc newVal in
+    let msg : Msg _ = record { tid = i; bytes = bs } in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let hget : get (set ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })) i
+        ≡ record tv { prom = twrite ∷ tv.prom } =
+      get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom }) in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let hnp : noPromisesUntil vcap' tv.prom ≡ true = grind_qf hok in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        splitBool
+          (exclusive i loc tread twrite s.log
+            && nat_ltb vpreWrite twrite
+            && nat_ltb (cohMax cohRead loc) twrite)
+          (λ hcond.
+            let htup = someInj (rw hcond at h1) in
+            let hvpw : vpreWrite < twrite = (ltb-eq-true_iff vpreWrite twrite).0 (grind_qf hcond) in
+            let hnp' : noPromisesUntil vcap' (twrite ∷ tv.prom) ≡ true =
+              noPromisesUntil_cons_of_lt vcap' twrite tv.prom (omega hvpw) hnp in
+            let htread' : nat_leb tread twrite ≡ true = grind htread in
+            let hok' : (nat_leb tread twrite
+                  && nat_leb vpreRead tread
+                  && nat_leb (cohMax tv.coh loc) tread
+                  && noPromisesUntil vcap' (twrite ∷ tv.prom))
+                ≡ true =
+              grind_qf (htread', hok, hnp') in
+            let hrd : read_from s.initial (msg ∷ s.log) tv.fwdb tv.coh ord loc tread
+                ≡ read_from s.initial s.log tv.fwdb tv.coh ord loc tread =
+              read_from_cons_le s.initial msg s.log tv.fwdb tv.coh ord loc tread htread in
+            let hexcl : exclusive i loc tread twrite (msg ∷ s.log)
+                ≡ exclusive i loc tread twrite s.log =
+              exclusive_cons_le i loc tread twrite msg s.log omega in
+            let hff : fulfill i bs twrite (twrite ∷ tv.prom) (msg ∷ s.log) ≡ some tv.prom =
+              fulfill_cons_head i bs tv.prom s.log in
+            let tv' : PromThreadView = record tv {
+              coh = updateCoh cohRead loc twrite;
+              vrd = vrdMid;
+              vwr = max tv.vwr twrite;
+              vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+              vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+              vcap = vcap';
+              fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+            } in
+            let hset : set ⦃d = Agent-discrete⦄
+                  (set ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })) i tv'
+                ≡ set ⦃d = Agent-discrete⦄ s.local i tv' =
+              set_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = twrite ∷ tv.prom })
+                tv' in
+            rw (hget, hok', hrd, hexcl, hcond, hff, hset) (ap some htup))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+
+pub desugar_PromServe :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s₂ s₃ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → PromServe s₁ i ev s₂
+    → NoImmSteps s₂ es s₃
+    → NoImmSteps s₁ ((i, ev) ∷ es) s₃
+desugar_PromServe (promServeLoad tread h) rest = NoImmSteps.serve (fulfillServeLoad tread h) rest
+desugar_PromServe (promServeStore immediate h) rest =
+    NoImmSteps.promise _
+      (NoImmSteps.serve (fulfillServeStore _ (desugar_store_immediate _ _ _ _ _ _ _ _ h)) rest)
+desugar_PromServe (promServeStore (fulfillAt twrite) h) rest =
+    NoImmSteps.serve (fulfillServeStore twrite h) rest
+desugar_PromServe (promServeStoreExclOk immediate h) rest = NoImmSteps.promise _ (
+    NoImmSteps.serve (fulfillServeStoreExclOk _ (desugar_storeExclOk_immediate _ _ _ _ _ _ _ _ _ h))
+      rest)
+desugar_PromServe (promServeStoreExclOk (fulfillAt twrite) h) rest =
+    NoImmSteps.serve (fulfillServeStoreExclOk twrite h) rest
+desugar_PromServe (promServeStoreExclFail h) rest =
+    NoImmSteps.serve (fulfillServeStoreExclFail h) rest
+desugar_PromServe promServeClearExcl rest = NoImmSteps.serve fulfillServeClearExcl rest
+desugar_PromServe (promServeRmwReadOnly tread h) rest =
+    NoImmSteps.serve (fulfillServeRmwReadOnly tread h) rest
+desugar_PromServe (promServeRmwUpdate tread immediate h) rest = NoImmSteps.promise _ (
+    NoImmSteps.serve
+      (fulfillServeRmwUpdate tread _ (desugar_rmwUpdate_immediate _ _ _ _ _ _ _ _ _ tread _ _ _ h))
+      rest)
+desugar_PromServe (promServeRmwUpdate tread (fulfillAt twrite) h) rest =
+    NoImmSteps.serve (fulfillServeRmwUpdate tread twrite h) rest
+desugar_PromServe (promServeBarrier h) rest = NoImmSteps.serve (fulfillServeBarrier h) rest
+desugar_PromServe (promServeBranch h) rest = NoImmSteps.serve (fulfillServeBranch h) rest
+
+desugar_PromInternal :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ : ArmPromising π} {i : Agent π} {s₂ s₃ : ArmPromising π}
+    {es : List (Agent π × MemEvent)}
+    → PromInternal s₁ i s₂
+    → NoImmSteps s₂ es s₃
+    → NoImmSteps s₁ es s₃
+desugar_PromInternal (promIntPromise bs) rest = NoImmSteps.promise bs rest
+
+pub desugar_Steps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {ls : List (Agent π × Option MemEvent)}
+    → Steps armPromisingMemory s₀ ls s
+    → NoImmSteps s₀ (serveEvents ls) s
+unfolding armPromisingMemory serveEvents
+desugar_Steps Steps.nil = NoImmSteps.nil
+desugar_Steps (Steps.cons {l = (_, none)} hi rest) = desugar_PromInternal hi (desugar_Steps rest)
+desugar_Steps (Steps.cons {l = (_, some _)} hs rest) = desugar_PromServe hs (desugar_Steps rest)
+
+-- ---------------------------------------------------------------------------
+-- 6. `storeFloor`, `FulfillServe` properties, and Fulfillability Lemma
+-- ---------------------------------------------------------------------------
+
+-- Monotonic lower bound on every future store's `vpre` for a thread:
+-- every `noPromisesUntil v` guard in `PromServe` checks either `v ≤ storeFloor (post-state)`
+-- or `v = 0`, and every fulfilling store checks `storeFloor (pre-state) ≤ vpre < twrite`.
+pub storeFloor : PromThreadView → View
+storeFloor tv = max tv.vcap (max tv.vdmb (max tv.vdmbst (max tv.visb tv.vacq)))
+
+pub FulfillServe_to_PromServe :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → PromServe s i ev s'
+FulfillServe_to_PromServe (fulfillServeLoad tread h) = promServeLoad tread h
+FulfillServe_to_PromServe (fulfillServeStore twrite h) = promServeStore (fulfillAt twrite) h
+FulfillServe_to_PromServe (fulfillServeStoreExclOk twrite h) =
+    promServeStoreExclOk (fulfillAt twrite) h
+FulfillServe_to_PromServe (fulfillServeStoreExclFail h) = promServeStoreExclFail h
+FulfillServe_to_PromServe fulfillServeClearExcl = promServeClearExcl
+FulfillServe_to_PromServe (fulfillServeRmwReadOnly tread h) = promServeRmwReadOnly tread h
+FulfillServe_to_PromServe (fulfillServeRmwUpdate tread twrite h) =
+    promServeRmwUpdate tread (fulfillAt twrite) h
+FulfillServe_to_PromServe (fulfillServeBarrier h) = promServeBarrier h
+FulfillServe_to_PromServe (fulfillServeBranch h) = promServeBranch h
+
+-- Every `FulfillServe` step preserves `log` and `initial`, is monotonic in `storeFloor`,
+-- leaves all other agents' `local` untouched, and if it removes `t` from `j`'s `prom`
+-- then `storeFloor (get s.local j) < t`.
+abbrev FulfillServeProps : {π : Type 0} → ArmPromising π → ArmPromising π → Type 0
+FulfillServeProps {π} s s' =
+    (s'.log ≡ s.log)
+    × (s'.initial ≡ s.initial)
+    × ((k : Agent π) → storeFloor (get s.local k) ≤ storeFloor (get s'.local k))
+    × ((j : Agent π) (t : View)
+        → containsNat t (get s.local j).prom ≡ true
+        → containsNat t (get s'.local j).prom ≡ false
+        → storeFloor (get s.local j) < t)
+
+FulfillServeProps_local_sameProm :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i : Agent π) (tv' : PromThreadView)
+    → storeFloor (get s.local i) ≤ storeFloor tv'
+    → tv'.prom ≡ (get s.local i).prom
+    → FulfillServeProps s (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+FulfillServeProps_local_sameProm s i tv' hfl hprom = (refl, refl,
+    λ k. elim (Agent-discrete k i) [
+      | yes eq ↦ rw eq (rw (get_set_same ⦃d = Agent-discrete⦄ s.local i tv') hfl)
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete⦄ s.local tv' ne) omega
+    ],
+    λ j t hin hout. elim (Agent-discrete j i) [
+      | yes eq ↦
+          let hin' : containsNat t (get s.local i).prom ≡ true = rw eq at hin in
+          let hout1 : containsNat t (get (set ⦃d = Agent-discrete⦄ s.local i tv') i).prom ≡ false =
+            rw eq at hout in
+          let hout2 : containsNat t tv'.prom ≡ false =
+            rw (get_set_same ⦃d = Agent-discrete⦄ s.local i tv') at hout1 in
+          let hout3 : containsNat t (get s.local i).prom ≡ false = rw hprom at hout2 in
+          absurd (false≢true (sym hout3 ∙ hin'))
+      | no ne ↦
+          let hout1 : containsNat t (get s.local j).prom ≡ false =
+            rw (get_set_other ⦃d = Agent-discrete⦄ s.local tv' ne) at hout in
+          absurd (false≢true (sym hout1 ∙ hin))
+    ])
+
+FulfillServeProps_local_fulfill :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i : Agent π) (tv' : PromThreadView)
+    (twrite : View)
+    → storeFloor (get s.local i) ≤ storeFloor tv'
+    → removeFirstNat twrite (get s.local i).prom ≡ some tv'.prom
+    → storeFloor (get s.local i) < twrite
+    → FulfillServeProps s (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+FulfillServeProps_local_fulfill s i tv' twrite hfl hrem hlt = (refl, refl,
+    λ k. elim (Agent-discrete k i) [
+      | yes eq ↦ rw eq (rw (get_set_same ⦃d = Agent-discrete⦄ s.local i tv') hfl)
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete⦄ s.local tv' ne) omega
+    ],
+    λ j t hin hout. elim (Agent-discrete j i) [
+      | yes eq ↦
+          let hin' : containsNat t (get s.local i).prom ≡ true = rw eq at hin in
+          let hout1 : containsNat t (get (set ⦃d = Agent-discrete⦄ s.local i tv') i).prom ≡ false =
+            rw eq at hout in
+          let hout2 : containsNat t tv'.prom ≡ false =
+            rw (get_set_same ⦃d = Agent-discrete⦄ s.local i tv') at hout1 in
+          let ht : t ≡ twrite =
+            removeFirstNat_contains_false t twrite (get s.local i).prom tv'.prom hrem hin' hout2 in
+          rw (eq, ht) hlt
+      | no ne ↦
+          let hout1 : containsNat t (get s.local j).prom ≡ false =
+            rw (get_set_other ⦃d = Agent-discrete⦄ s.local tv' ne) at hout in
+          absurd (false≢true (sym hout1 ∙ hin))
+    ])
+
+FulfillServeProps_load :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (excl : Bool) (av cv tread pv : View) (val : Loc-Value loc)
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → FulfillServeProps s s'
+unfolding promStepLoad storeFloor
+FulfillServeProps_load s s' i loc ord excl av cv tread pv val h =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length s.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hok.
+        let hs' = ap (λ t. t.2) (someInj (rw hok at h)) in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let vpost = max vpre rd.1 in
+        let hfl : max tv.vcap (max tv.vdmb (max tv.vdmbst (max tv.visb tv.vacq)))
+            ≤ max vcap' (
+                max tv.vdmb (
+                  max tv.vdmbst (max tv.visb (cond (isAcquire ord) (max tv.vacq vpost) tv.vacq)))) =
+          splitBool (isAcquire ord) (λ ha. rw ha omega) λ ha. rw ha omega in
+        subst (λ x. FulfillServeProps s x) hs' (FulfillServeProps_local_sameProm s i _ hfl refl))
+      λ hno. absurd (none-ne-some (val, pv, s') (rw hno at h))
+
+FulfillServeProps_store :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv twrite : View)
+    → promStepStore s i bs ord av dv cv (fulfillAt twrite) ≡ some s'
+    → FulfillServeProps s s'
+unfolding promStepStore storeFloor
+FulfillServeProps_store s s' i bs ord av dv cv twrite h =
+    let tv = get s.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some s' (rw hnone at h2)))
+              λ prom' hff.
+                let hs' = someInj (rw hff at h2) in
+                let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                subst (λ x. FulfillServeProps s x) hs'
+                  (FulfillServeProps_local_fulfill s i _ twrite omega hrem (omega hvpre)))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+FulfillServeProps_storeExclOk :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv pv twrite : View)
+    → promStepStoreExclOk s i bs ord av dv cv (fulfillAt twrite) ≡ some (pv, s')
+    → FulfillServeProps s s'
+unfolding promStepStoreExclOk storeFloor
+FulfillServeProps_storeExclOk s s' i bs ord av dv cv pv twrite h =
+    let tv = get s.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time twrite s.log
+                    && nat_ltb vpre twrite
+                    && nat_ltb (cohMax tv.coh loc) twrite)
+                  (λ hcond.
+                    let h4 = rw hcond at h3 in
+                    let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+                    splitOpt (fulfill i bs twrite tv.prom s.log)
+                      (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h4)))
+                      λ prom' hff.
+                        let hs' = ap (λ t. t.1) (someInj (rw hff at h4)) in
+                        let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                        subst (λ x. FulfillServeProps s x) hs'
+                          (FulfillServeProps_local_fulfill s i _ twrite omega hrem (omega hvpre)))
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+FulfillServeProps_storeExclFail :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (av cv pv : View)
+    → promStepStoreExclFail s i av cv ≡ some (pv, s')
+    → FulfillServeProps s s'
+unfolding promStepStoreExclFail storeFloor
+FulfillServeProps_storeExclFail s s' i av cv pv h =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let hs' = ap (λ t. t.1) (someInj (rw hnp at h)) in
+        subst (λ x. FulfillServeProps s x) hs' (FulfillServeProps_local_sameProm s i _ omega refl))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+FulfillServeProps_rmwUpdate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (loc : Loc) (ord : MemOrder)
+    (readDataDep : Bool) (av dv cv tread twrite pv : View) (oldVal newVal : Loc-Value loc)
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread (fulfillAt twrite)
+      ≡ some (oldVal, pv, s')
+    → FulfillServeProps s s'
+unfolding promStepRmwUpdate storeFloor
+FulfillServeProps_rmwUpdate s s' i loc ord readDataDep av dv cv tread twrite pv oldVal newVal h =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length s.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let hvacqMid : tv.vacq ≤ vacqMid =
+          splitBool (isAcquire ord) (λ ha. rw ha omega) λ ha. rw ha omega in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        splitBool
+          (exclusive i loc tread twrite s.log
+            && nat_ltb vpreWrite twrite
+            && nat_ltb (cohMax cohRead loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpw : vpreWrite < twrite = (ltb-eq-true_iff vpreWrite twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some (oldVal, pv, s') (rw hnone at h2)))
+              λ prom' hff.
+                let hs' = ap (λ t. t.2) (someInj (rw hff at h2)) in
+                let hrem = fulfill_some_remove i bs twrite tv.prom prom' s.log hff in
+                let hvacq' : tv.vacq ≤ cond (isAcqRel ord) (max vacqMid twrite) vacqMid =
+                  splitBool (isAcqRel ord) (λ ha. rw ha (omega hvacqMid)) λ ha. rw ha hvacqMid in
+                subst (λ x. FulfillServeProps s x) hs'
+                  (FulfillServeProps_local_fulfill s i _ twrite (omega hvacq') hrem
+                    (omega (hvpw, hvacqMid))))
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+
+FulfillServeProps_barrier :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (b : Barrier)
+    → promStepBarrier s i b ≡ some s'
+    → FulfillServeProps s s'
+unfolding promStepBarrier storeFloor zeroView
+FulfillServeProps_barrier s s' i (dmb dom ld) h =
+    let tv = get s.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vrd tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (FulfillServeProps_local_sameProm s i _ omega refl))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (refl, refl, λ _. omega, λ _ _ hin hout. absurd (false≢true (sym hout ∙ hin))))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+FulfillServeProps_barrier s s' i (dmb dom st) h =
+    let tv = get s.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil tv.vwr tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (FulfillServeProps_local_sameProm s i _ omega refl))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (refl, refl, λ _. omega, λ _ _ hin hout. absurd (false≢true (sym hout ∙ hin))))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+FulfillServeProps_barrier s s' i (dmb dom full) h =
+    let tv = get s.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (FulfillServeProps_local_sameProm s i _ omega refl))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (refl, refl, λ _. omega, λ _ _ hin hout. absurd (false≢true (sym hout ∙ hin))))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+FulfillServeProps_barrier s s' i (dsb dom kind) h =
+    let tv = get s.local i in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (FulfillServeProps_local_sameProm s i _ omega refl))
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h1))
+              (FulfillServeProps_local_sameProm s i _ omega refl))
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+FulfillServeProps_barrier s s' i isb h =
+    let tv = get s.local i in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hnp.
+        subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h))
+          (FulfillServeProps_local_sameProm s i _ omega refl))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+FulfillServeProps_branch :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i : Agent π) (cv : View)
+    → promStepBranch s i cv ≡ some s'
+    → FulfillServeProps s s'
+unfolding promStepBranch storeFloor
+FulfillServeProps_branch s s' i cv h =
+    let tv = get s.local i in
+    let vcap' = max tv.vcap cv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        subst (λ x. FulfillServeProps s x) (someInj (rw hnp at h))
+          (FulfillServeProps_local_sameProm s i _ omega refl))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+FulfillServe_props :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → FulfillServeProps s s'
+unfolding promStepRmwReadOnly ArmPromising-clearExcl storeFloor
+FulfillServe_props (fulfillServeLoad tread h) = FulfillServeProps_load _ _ _ _ _ _ _ _ tread _ _ h
+FulfillServe_props (fulfillServeStore twrite h) = FulfillServeProps_store _ _ _ _ _ _ _ _ twrite h
+FulfillServe_props (fulfillServeStoreExclOk twrite h) =
+    FulfillServeProps_storeExclOk _ _ _ _ _ _ _ _ _ twrite h
+FulfillServe_props (fulfillServeStoreExclFail h) = FulfillServeProps_storeExclFail _ _ _ _ _ _ h
+FulfillServe_props {s = s} {i = i} fulfillServeClearExcl =
+    FulfillServeProps_local_sameProm s i (record (get s.local i) { xclb = none }) omega refl
+FulfillServe_props (fulfillServeRmwReadOnly tread h) =
+    FulfillServeProps_load _ _ _ _ _ _ _ _ tread _ _ h
+FulfillServe_props (fulfillServeRmwUpdate tread twrite h) =
+    FulfillServeProps_rmwUpdate _ _ _ _ _ _ _ _ _ tread twrite _ _ _ h
+FulfillServe_props (fulfillServeBarrier h) = FulfillServeProps_barrier _ _ _ _ h
+FulfillServe_props (fulfillServeBranch h) = FulfillServeProps_branch _ _ _ _ h
+
+pub FulfillServe_log :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → s'.log ≡ s.log
+FulfillServe_log h = (FulfillServe_props h).0
+
+pub FulfillServe_initial :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → s'.initial ≡ s.initial
+FulfillServe_initial h = (FulfillServe_props h).1
+
+pub FulfillServe_storeFloor_le :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → (k : Agent π) → storeFloor (get s.local k) ≤ storeFloor (get s'.local k)
+FulfillServe_storeFloor_le h = (FulfillServe_props h).2
+
+pub FulfillServe_prom_removed :
+    {π : Type 0} ⦃d : Discrete π⦄ {s : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s' : ArmPromising π}
+    → FulfillServe s i ev s'
+    → (j : Agent π) (t : View) → containsNat t (get s.local j).prom ≡ true
+    → containsNat t (get s'.local j).prom ≡ false
+    → storeFloor (get s.local j) < t
+FulfillServe_prom_removed h = (FulfillServe_props h).3
+
+pub FulfillSteps_log :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → FulfillSteps s₁ es s₂
+    → s₂.log ≡ s₁.log
+FulfillSteps_log FulfillSteps.nil = refl
+FulfillSteps_log (FulfillSteps.cons hs rest) = FulfillSteps_log rest ∙ FulfillServe_log hs
+
+pub FulfillSteps_initial :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → FulfillSteps s₁ es s₂
+    → s₂.initial ≡ s₁.initial
+FulfillSteps_initial FulfillSteps.nil = refl
+FulfillSteps_initial (FulfillSteps.cons hs rest) =
+    FulfillSteps_initial rest ∙ FulfillServe_initial hs
+
+pub FulfillSteps_storeFloor_le :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → FulfillSteps s₁ es s₂
+    → (k : Agent π) → storeFloor (get s₁.local k) ≤ storeFloor (get s₂.local k)
+FulfillSteps_storeFloor_le FulfillSteps.nil _ = omega
+FulfillSteps_storeFloor_le (FulfillSteps.cons hs rest) k =
+    omega (FulfillServe_storeFloor_le hs k, FulfillSteps_storeFloor_le rest k)
+
+pub FulfillSteps_snoc :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s₃ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → FulfillSteps s₁ es s₂
+    → FulfillServe s₂ i ev s₃
+    → FulfillSteps s₁ (es ++ [ (i, ev) ]) s₃
+FulfillSteps_snoc FulfillSteps.nil hs = FulfillSteps.cons hs FulfillSteps.nil
+FulfillSteps_snoc (FulfillSteps.cons h1 rest) hs = FulfillSteps.cons h1 (FulfillSteps_snoc rest hs)
+
+pub PromiseSteps_snoc :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {ps : List (Agent π × Bytes)}
+    → PromiseSteps s₁ ps s₂
+    → (i : Agent π) (bs : Bytes) → PromiseSteps s₁ (ps ++ [ (i, bs) ]) (promStepPromise s₂ i bs)
+PromiseSteps_snoc PromiseSteps.nil _ _ = PromiseSteps.cons PromiseSteps.nil
+PromiseSteps_snoc (PromiseSteps.cons rest) i bs = PromiseSteps.cons (PromiseSteps_snoc rest i bs)
+
+pub PromiseSteps_initial :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s₂ : ArmPromising π} {ps : List (Agent π × Bytes)}
+    → PromiseSteps s₁ ps s₂
+    → s₂.initial ≡ s₁.initial
+unfolding promStepPromise
+PromiseSteps_initial PromiseSteps.nil = refl
+PromiseSteps_initial (PromiseSteps.cons rest) = PromiseSteps_initial rest
+
+promStepPromise_storeFloor :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i : Agent π) (bs : Bytes) (k : Agent π)
+    → storeFloor (get (promStepPromise s i bs).local k) ≡ storeFloor (get s.local k)
+unfolding promStepPromise storeFloor
+promStepPromise_storeFloor s i _ k = elim (Agent-discrete k i) [
+  | yes eq ↦ rw eq (
+      rw
+        (get_set_same ⦃d = Agent-discrete⦄ s.local i
+          (record (get s.local i) { prom = suc (length s.log) ∷ (get s.local i).prom }))
+        refl)
+  | no ne ↦
+      rw
+        (get_set_other ⦃d = Agent-discrete⦄ s.local
+          (record (get s.local i) { prom = suc (length s.log) ∷ (get s.local i).prom }) ne)
+        refl
+]
+
+-- Fulfillability Lemma: every pending promise `t` of agent `j` in a `NoImmSteps` trace ending
+-- with `AllPromEmpty` strictly dominates `storeFloor (get s.local j)`.
+pub NoImmSteps_fulfillable :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ s_end : ArmPromising π} {es : List (Agent π × MemEvent)}
+    (j : Agent π) (t : View)
+    → NoImmSteps s₁ es s_end
+    → AllPromEmpty s_end
+    → containsNat t (get s₁.local j).prom ≡ true
+    → storeFloor (get s₁.local j) < t
+unfolding promStepPromise
+NoImmSteps_fulfillable j t (NoImmSteps.nil {s = s}) hEmpty hin =
+    let h1 : containsNat t [] ≡ true = rw (hEmpty j) at hin in
+    absurd (false≢true (sym (containsNat_nil t) ∙ h1))
+NoImmSteps_fulfillable j t (NoImmSteps.serve {s₁ = s₁} {s₂ = s₂} hs rest) hEmpty hin =
+    splitBool (containsNat t (get s₂.local j).prom)
+      (λ hin2.
+        let hlt = NoImmSteps_fulfillable j t rest hEmpty hin2 in
+        omega (FulfillServe_storeFloor_le hs j, hlt))
+      λ hout2. FulfillServe_prom_removed hs j t hin hout2
+NoImmSteps_fulfillable j t (NoImmSteps.promise {s₁ = s₁} {i = i} bs rest) hEmpty hin =
+    let s₂ = promStepPromise s₁ i bs in
+    let hin2 : containsNat t (get s₂.local j).prom ≡ true = elim (Agent-discrete j i) [
+      | yes eq ↦ rw eq (
+          rw
+            (get_set_same ⦃d = Agent-discrete⦄ s₁.local i
+              (record (get s₁.local i) { prom = suc (length s₁.log) ∷ (get s₁.local i).prom }))
+            (containsNat_tail t (suc (length s₁.log)) (get s₁.local i).prom (rw eq at hin)))
+      | no ne ↦
+          rw
+            (get_set_other ⦃d = Agent-discrete⦄ s₁.local
+              (record (get s₁.local i) { prom = suc (length s₁.log) ∷ (get s₁.local i).prom }) ne)
+            hin
+    ] in
+    let hlt = NoImmSteps_fulfillable j t rest hEmpty hin2 in
+    rw (promStepPromise_storeFloor s₁ i bs j) at hlt
+
+-- ---------------------------------------------------------------------------
+-- 7. Transformation 2: Left-commutation of promises past `FulfillServe` steps
+-- ---------------------------------------------------------------------------
+
+commute_record_diff :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i j : Agent π) (bs : Bytes)
+    (tv' : PromThreadView)
+    → i ≢ j
+    → record (promStepPromise s j bs) {
+      local = set ⦃d = Agent-discrete⦄ (promStepPromise s j bs).local i tv';
+    }
+      ≡ promStepPromise (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }) j bs
+unfolding promStepPromise
+commute_record_diff s i j _ tv' hne =
+    let tnew = suc (length s.log) in
+    let tvj = get s.local j in
+    let tvjp : PromThreadView = record tvj { prom = tnew ∷ tvj.prom } in
+    let hne' : j ≢ i = λ eq. hne (sym eq) in
+    let hget : get (set ⦃d = Agent-discrete⦄ s.local i tv') j ≡ tvj =
+      get_set_other ⦃d = Agent-discrete⦄ s.local tv' hne' in
+    let hcomm : set ⦃d = Agent-discrete⦄ (set ⦃d = Agent-discrete⦄ s.local j tvjp) i tv'
+        ≡ set ⦃d = Agent-discrete⦄ (set ⦃d = Agent-discrete⦄ s.local i tv') j tvjp =
+      set_set_comm ⦃d = Agent-discrete⦄ s.local tvjp tv' hne' in
+    rw (hget, hcomm) refl
+
+commute_record_same :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i : Agent π) (bs : Bytes)
+    (tv' : PromThreadView)
+    → record (promStepPromise s i bs) {
+      local =
+          set ⦃d = Agent-discrete⦄
+            (promStepPromise s i bs).local
+            i
+            (record tv' { prom = suc (length s.log) ∷ tv'.prom });
+    }
+      ≡ promStepPromise (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' }) i bs
+unfolding promStepPromise
+commute_record_same s i _ tv' =
+    let tnew = suc (length s.log) in
+    let tvi = get s.local i in
+    let tvip : PromThreadView = record tvi { prom = tnew ∷ tvi.prom } in
+    let tv'p : PromThreadView = record tv' { prom = tnew ∷ tv'.prom } in
+    let hget : get (set ⦃d = Agent-discrete⦄ s.local i tv') i ≡ tv' =
+      get_set_same ⦃d = Agent-discrete⦄ s.local i tv' in
+    let h1 = set_set_same ⦃d = Agent-discrete⦄ s.local i tvip tv'p in
+    let h2 = set_set_same ⦃d = Agent-discrete⦄ s.local i tv' tv'p in rw (hget, h1, h2) refl
+
+floor_at_set :
+    {π : Type 0} ⦃d : Discrete π⦄ {s s' : ArmPromising π} {i j : Agent π} {tv' : PromThreadView}
+    {bound : ℕ}
+    → record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' } ≡ s'
+    → i ≡ j
+    → storeFloor (get s'.local j) < bound
+    → storeFloor tv' < bound
+floor_at_set {s = s} {i = i} {tv' = tv'} {bound = bound} hs' eq hfl =
+    let h1 : storeFloor (get (set ⦃d = Agent-discrete⦄ s.local i tv') i) < bound =
+      rw (sym hs', sym eq) at hfl in
+    rw (get_set_same ⦃d = Agent-discrete⦄ s.local i tv') at h1
+
+commute_load :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bs : Bytes) (loc : Loc)
+    (ord : MemOrder) (excl : Bool) (av cv tread pv : View) (val : Loc-Value loc)
+    → promStepLoad s i loc ord excl av cv tread ≡ some (val, pv, s')
+    → storeFloor (get s'.local j) < suc (length s.log)
+    → promStepLoad (promStepPromise s j bs) i loc ord excl av cv tread
+      ≡ some (val, pv, promStepPromise s' j bs)
+unfolding promStepLoad promStepPromise storeFloor
+commute_load s s' i j bs loc ord excl av cv tread pv val h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let msgP : Msg _ = record { tid = j; bytes = bs } in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread n
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool ok
+      (λ hok.
+        let htup = someInj (rw hok at h) in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let vpost = max vpre rd.1 in
+        let tv' : PromThreadView = record tv {
+          coh = rd.2;
+          vrd = max tv.vrd vpost;
+          vacq = cond (isAcquire ord) (max tv.vacq vpost) tv.vacq;
+          vcap = vcap';
+          xclb = cond excl (some (record { time = tread; loc = loc; view = vpost })) tv.xclb;
+        } in
+        let hs' : record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' } ≡ s' =
+          ap (λ t. t.2) htup in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let htread' : nat_leb tread tnew ≡ true = grind htread in
+        elim (Agent-discrete i j) [
+          | yes eq ↦
+              let msgI : Msg _ = record { tid = i; bytes = bs } in
+              let hfl = floor_at_set hs' eq hfloor in
+              let hnp : noPromisesUntil vcap' tv.prom ≡ true = grind_qf hok in
+              let hnp' : noPromisesUntil vcap' (tnew ∷ tv.prom) ≡ true =
+                noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega hfl) hnp in
+              let hok' : (nat_leb tread tnew
+                    && nat_leb vpre tread
+                    && nat_leb (cohMax tv.coh loc) tread
+                    && noPromisesUntil vcap' (tnew ∷ tv.prom))
+                  ≡ true =
+                grind_qf (htread', hok, hnp') in
+              let hrd =
+                read_from_cons_le s.initial msgI s.log tv.fwdb tv.coh ord loc tread htread in
+              let hget =
+                get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = tnew ∷ tv.prom }) in
+              let hrec = commute_record_same s i bs tv' in
+              rw (sym eq) (
+                rw (hget, hok', hrd)
+                  (ap (λ x. some (rd.0, vpost, x)) hrec
+                    ∙ ap (λ t. some (t.0, t.1, promStepPromise t.2 i bs)) htup))
+          | no ne ↦
+              let hok' : (nat_leb tread tnew
+                    && nat_leb vpre tread
+                    && nat_leb (cohMax tv.coh loc) tread
+                    && noPromisesUntil vcap' tv.prom)
+                  ≡ true =
+                grind_qf (htread', hok) in
+              let hrd =
+                read_from_cons_le s.initial msgP s.log tv.fwdb tv.coh ord loc tread htread in
+              let hget =
+                get_set_other ⦃d = Agent-discrete⦄ s.local
+                  (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+              let hrec = commute_record_diff s i j bs tv' ne in
+              rw (hget, hok', hrd)
+                (ap (λ x. some (rd.0, vpost, x)) hrec
+                  ∙ ap (λ t. some (t.0, t.1, promStepPromise t.2 j bs)) htup)
+        ])
+      λ hno. absurd (none-ne-some (val, pv, s') (rw hno at h))
+
+commute_store :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP bs : Bytes)
+    (ord : MemOrder) (av dv cv twrite : View)
+    → promStepStore s i bs ord av dv cv (fulfillAt twrite) ≡ some s'
+    → promStepStore (promStepPromise s j bsP) i bs ord av dv cv (fulfillAt twrite)
+      ≡ some (promStepPromise s' j bsP)
+unfolding promStepStore promStepPromise
+commute_store s s' i j bsP bs ord av dv cv twrite h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let msgP : Msg _ = record { tid = j; bytes = bsP } in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitBool (nat_ltb vpre twrite && nat_ltb (cohMax tv.coh loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some s' (rw hnone at h2)))
+              λ prom' hff.
+                let hs' = someInj (rw hff at h2) in
+                let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                let tv' : PromThreadView = record tv {
+                  coh = updateCoh tv.coh loc twrite;
+                  vwr = max tv.vwr twrite;
+                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                  vcap = vcap';
+                  fwdb = updateFwdb tv.fwdb bs twrite vdep none;
+                  prom = prom';
+                } in
+                elim (Agent-discrete i j) [
+                  | yes eq ↦
+                      let hnp' : noPromisesUntil vcap' (tnew ∷ tv.prom) ≡ true =
+                        noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega (hvpre, htw)) hnp in
+                      let hff' =
+                        fulfill_cons_prev_prom i bs twrite tv.prom prom'
+                          (record { tid = i; bytes = bsP }) s.log hff in
+                      let hget =
+                        get_set_same ⦃d = Agent-discrete⦄ s.local i
+                          (record tv { prom = tnew ∷ tv.prom }) in
+                      let hrec = commute_record_same s i bsP tv' in
+                      rw (sym eq) (
+                        rw (hget, hnp', hcond, hff')
+                          (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+                  | no ne ↦
+                      let hff' = fulfill_cons_prev i bs twrite tv.prom prom' msgP s.log hff in
+                      let hget =
+                        get_set_other ⦃d = Agent-discrete⦄ s.local
+                          (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                      let hrec = commute_record_diff s i j bsP tv' ne in
+                      rw (hget, hnp, hcond, hff')
+                        (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+                ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+commute_storeExclOk :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP bs : Bytes)
+    (ord : MemOrder) (av dv cv pv twrite : View)
+    → promStepStoreExclOk s i bs ord av dv cv (fulfillAt twrite) ≡ some (pv, s')
+    → promStepStoreExclOk (promStepPromise s j bsP) i bs ord av dv cv (fulfillAt twrite)
+      ≡ some (pv, promStepPromise s' j bsP)
+unfolding promStepStoreExclOk promStepPromise
+commute_storeExclOk s s' i j bsP bs ord av dv cv pv twrite h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let msgP : Msg _ = record { tid = j; bytes = bsP } in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let vdep = max av dv in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let h1 = rw hnp at h in
+        splitOpt tv.xclb (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h1)))
+          λ xcl hxcl.
+            let h2 = rw hxcl at h1 in
+            splitBool (locEq xcl.loc loc)
+              (λ hloc.
+                let h3 = rw hloc at h2 in
+                let vpre = max dv (
+                  max vcap' (
+                    max tv.vdmb (
+                      max tv.vdmbst (
+                        max tv.visb (
+                          max tv.vacq (
+                            max xcl.view
+                              (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView))))))) in
+                splitBool
+                  (exclusive i loc xcl.time twrite s.log
+                    && nat_ltb vpre twrite
+                    && nat_ltb (cohMax tv.coh loc) twrite)
+                  (λ hcond.
+                    let h4 = rw hcond at h3 in
+                    let hvpre : vpre < twrite = (ltb-eq-true_iff vpre twrite).0 (grind_qf hcond) in
+                    splitOpt (fulfill i bs twrite tv.prom s.log)
+                      (λ hnone. absurd (none-ne-some (pv, s') (rw hnone at h4)))
+                      λ prom' hff.
+                        let htup = someInj (rw hff at h4) in
+                        let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                        let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                        let tv' : PromThreadView = record tv {
+                          coh = updateCoh tv.coh loc twrite;
+                          vwr = max tv.vwr twrite;
+                          vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                          vcap = vcap';
+                          fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                          xclb = none;
+                          prom = prom';
+                        } in
+                        elim (Agent-discrete i j) [
+                          | yes eq ↦
+                              let msgI : Msg _ = record { tid = i; bytes = bsP } in
+                              let hnp' : noPromisesUntil vcap' (tnew ∷ tv.prom) ≡ true =
+                                noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega (hvpre, htw))
+                                  hnp in
+                              let hexcl =
+                                exclusive_cons_le i loc xcl.time twrite msgI s.log (omega htw) in
+                              let hff' =
+                                fulfill_cons_prev_prom i bs twrite tv.prom prom' msgI s.log hff in
+                              let hget =
+                                get_set_same ⦃d = Agent-discrete⦄ s.local i
+                                  (record tv { prom = tnew ∷ tv.prom }) in
+                              let tv'p : PromThreadView = record tv' { prom = tnew ∷ prom' } in
+                              let hset1 =
+                                set_set_same ⦃d = Agent-discrete⦄ s.local i
+                                  (record tv { xclb = some xcl; prom = tnew ∷ tv.prom }) tv'p in
+                              let hset2 = set_set_same ⦃d = Agent-discrete⦄ s.local i tv' tv'p in
+                              let hget2 = get_set_same ⦃d = Agent-discrete⦄ s.local i tv' in
+                              let hrec : record s {
+                                log = msgI ∷ s.log;
+                                local =
+                                    set ⦃d = Agent-discrete⦄
+                                      (set ⦃d = Agent-discrete⦄ s.local i
+                                        (record tv { xclb = some xcl; prom = tnew ∷ tv.prom }))
+                                      i tv'p;
+                              }
+                                  ≡ promStepPromise
+                                      (record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' })
+                                      i bsP =
+                                rw (hget2, hset1, hset2) refl in
+                              rw (sym eq) (
+                                rw (hget, hnp', hxcl, hloc, hexcl, hcond, hff')
+                                  (ap (λ x. some (vpostStatus, x)) hrec
+                                    ∙ ap (λ t. some (t.0, promStepPromise t.1 i bsP)) htup))
+                          | no ne ↦
+                              let hexcl =
+                                exclusive_cons_le i loc xcl.time twrite msgP s.log (omega htw) in
+                              let hff' =
+                                fulfill_cons_prev i bs twrite tv.prom prom' msgP s.log hff in
+                              let hget =
+                                get_set_other ⦃d = Agent-discrete⦄ s.local
+                                  (record (get s.local j) { prom = tnew ∷ (get s.local j).prom })
+                                  ne in
+                              let hrec = commute_record_diff s i j bsP tv' ne in
+                              rw (hget, hnp, hxcl, hloc, hexcl, hcond, hff')
+                                (ap (λ x. some (vpostStatus, x)) hrec
+                                  ∙ ap (λ t. some (t.0, promStepPromise t.1 j bsP)) htup)
+                        ])
+                  λ hno. absurd (none-ne-some (pv, s') (rw hno at h3)))
+              λ hno. absurd (none-ne-some (pv, s') (rw hno at h2)))
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+commute_storeExclFail :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP : Bytes)
+    (av cv pv : View)
+    → promStepStoreExclFail s i av cv ≡ some (pv, s')
+    → storeFloor (get s'.local j) < suc (length s.log)
+    → promStepStoreExclFail (promStepPromise s j bsP) i av cv ≡ some (pv, promStepPromise s' j bsP)
+unfolding promStepStoreExclFail promStepPromise storeFloor
+commute_storeExclFail s s' i j bsP av cv pv h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpostStatus = max av cv in
+    let tv' : PromThreadView = record tv { vcap = vcap'; xclb = none } in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let htup = someInj (rw hnp at h) in
+        let hs' : record s { local = set ⦃d = Agent-discrete⦄ s.local i tv' } ≡ s' =
+          ap (λ t. t.1) htup in
+        elim (Agent-discrete i j) [
+          | yes eq ↦
+              let hfl = floor_at_set hs' eq hfloor in
+              let hnp' = noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega hfl) hnp in
+              let hget =
+                get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = tnew ∷ tv.prom }) in
+              let hrec = commute_record_same s i bsP tv' in
+              rw (sym eq) (
+                rw (hget, hnp')
+                  (ap (λ x. some (vpostStatus, x)) hrec
+                    ∙ ap (λ t. some (t.0, promStepPromise t.1 i bsP)) htup))
+          | no ne ↦
+              let hget =
+                get_set_other ⦃d = Agent-discrete⦄ s.local
+                  (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+              let hrec = commute_record_diff s i j bsP tv' ne in
+              rw (hget, hnp)
+                (ap (λ x. some (vpostStatus, x)) hrec
+                  ∙ ap (λ t. some (t.0, promStepPromise t.1 j bsP)) htup)
+        ])
+      λ hno. absurd (none-ne-some (pv, s') (rw hno at h))
+
+commute_clearExcl : {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i j : Agent π) (bsP : Bytes)
+    → ArmPromising-clearExcl (promStepPromise s j bsP) i
+      ≡ promStepPromise (ArmPromising-clearExcl s i) j bsP
+unfolding ArmPromising-clearExcl promStepPromise
+commute_clearExcl s i j bsP =
+    let tv = get s.local i in
+    let tnew = suc (length s.log) in
+    let tv' : PromThreadView = record tv { xclb = none } in
+    elim (Agent-discrete i j) [
+      | yes eq ↦
+          let hget =
+            get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = tnew ∷ tv.prom }) in
+          let hrec = commute_record_same s i bsP tv' in rw (sym eq) (rw hget hrec)
+      | no ne ↦
+          let hget =
+            get_set_other ⦃d = Agent-discrete⦄ s.local
+              (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+          let hrec = commute_record_diff s i j bsP tv' ne in rw hget hrec
+    ]
+
+commute_rmwUpdate :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP : Bytes) (loc : Loc)
+    (ord : MemOrder) (readDataDep : Bool) (av dv cv tread twrite pv : View)
+    (oldVal newVal : Loc-Value loc)
+    → promStepRmwUpdate s i loc ord readDataDep av dv cv newVal tread (fulfillAt twrite)
+      ≡ some (oldVal, pv, s')
+    → promStepRmwUpdate
+        (promStepPromise s j bsP)
+        i loc ord readDataDep av dv cv newVal tread
+        (fulfillAt twrite)
+      ≡ some (oldVal, pv, promStepPromise s' j bsP)
+unfolding promStepRmwUpdate promStepPromise
+commute_rmwUpdate s s' i j bsP loc ord readDataDep av dv cv tread twrite pv oldVal newVal h =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let msgP : Msg _ = record { tid = j; bytes = bsP } in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread n
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    splitBool readOk
+      (λ hok.
+        let h1 = rw hok at h in
+        let htread : tread ≤ n = (leb-eq-true_iff tread n).0 (grind_qf hok) in
+        let htread' : nat_leb tread tnew ≡ true = grind htread in
+        let hnp : noPromisesUntil vcap' tv.prom ≡ true = grind_qf hok in
+        let rd = read_from s.initial s.log tv.fwdb tv.coh ord loc tread in
+        let cohRead = rd.2 in
+        let vpostRead = max vpreRead rd.1 in
+        let vrdMid = max tv.vrd vpostRead in
+        let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+        let vpreWrite = max dv (
+          max vcap' (
+            max tv.vdmb (
+              max tv.vdmbst (
+                max tv.visb (
+                  max vacqMid
+                    (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+        let bs = Loc-place loc newVal in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
+        splitBool
+          (exclusive i loc tread twrite s.log
+            && nat_ltb vpreWrite twrite
+            && nat_ltb (cohMax cohRead loc) twrite)
+          (λ hcond.
+            let h2 = rw hcond at h1 in
+            let hvpw : vpreWrite < twrite = (ltb-eq-true_iff vpreWrite twrite).0 (grind_qf hcond) in
+            splitOpt (fulfill i bs twrite tv.prom s.log)
+              (λ hnone. absurd (none-ne-some (oldVal, pv, s') (rw hnone at h2)))
+              λ prom' hff.
+                let htup = someInj (rw hff at h2) in
+                let hm = fulfill_some_msgAt i bs twrite tv.prom prom' s.log hff in
+                let htw : twrite ≤ n = (msgAt_bounds s.log twrite hm.0 hm.1).1 in
+                let tv' : PromThreadView = record tv {
+                  coh = updateCoh cohRead loc twrite;
+                  vrd = vrdMid;
+                  vwr = max tv.vwr twrite;
+                  vacq = cond (isAcqRel ord) (max vacqMid twrite) vacqMid;
+                  vrel = cond (isRelease ord) (max tv.vrel twrite) tv.vrel;
+                  vcap = vcap';
+                  fwdb = updateFwdb tv.fwdb bs twrite vdep (some twrite);
+                  prom = prom';
+                } in
+                elim (Agent-discrete i j) [
+                  | yes eq ↦
+                      let msgI : Msg _ = record { tid = i; bytes = bsP } in
+                      let hnp' : noPromisesUntil vcap' (tnew ∷ tv.prom) ≡ true =
+                        noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega (hvpw, htw)) hnp in
+                      let hok' : (nat_leb tread tnew
+                            && nat_leb vpreRead tread
+                            && nat_leb (cohMax tv.coh loc) tread
+                            && noPromisesUntil vcap' (tnew ∷ tv.prom))
+                          ≡ true =
+                        grind_qf (htread', hok, hnp') in
+                      let hrd =
+                        read_from_cons_le s.initial msgI s.log tv.fwdb tv.coh ord loc tread
+                          htread in
+                      let hexcl = exclusive_cons_le i loc tread twrite msgI s.log (omega htw) in
+                      let hff' = fulfill_cons_prev_prom i bs twrite tv.prom prom' msgI s.log hff in
+                      let hget =
+                        get_set_same ⦃d = Agent-discrete⦄ s.local i
+                          (record tv { prom = tnew ∷ tv.prom }) in
+                      let hrec = commute_record_same s i bsP tv' in
+                      rw (sym eq) (
+                        rw (hget, hok', hrd, hexcl, hcond, hff')
+                          (ap (λ x. some (rd.0, vpostRead, x)) hrec
+                            ∙ ap (λ t. some (t.0, t.1, promStepPromise t.2 i bsP)) htup))
+                  | no ne ↦
+                      let hok' : (nat_leb tread tnew
+                            && nat_leb vpreRead tread
+                            && nat_leb (cohMax tv.coh loc) tread
+                            && noPromisesUntil vcap' tv.prom)
+                          ≡ true =
+                        grind_qf (htread', hok) in
+                      let hrd =
+                        read_from_cons_le s.initial msgP s.log tv.fwdb tv.coh ord loc tread
+                          htread in
+                      let hexcl = exclusive_cons_le i loc tread twrite msgP s.log (omega htw) in
+                      let hff' = fulfill_cons_prev i bs twrite tv.prom prom' msgP s.log hff in
+                      let hget =
+                        get_set_other ⦃d = Agent-discrete⦄ s.local
+                          (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                      let hrec = commute_record_diff s i j bsP tv' ne in
+                      rw (hget, hok', hrd, hexcl, hcond, hff')
+                        (ap (λ x. some (rd.0, vpostRead, x)) hrec
+                          ∙ ap (λ t. some (t.0, t.1, promStepPromise t.2 j bsP)) htup)
+                ])
+          λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h1)))
+      λ hno. absurd (none-ne-some (oldVal, pv, s') (rw hno at h))
+
+commute_barrier :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP : Bytes)
+    (b : Barrier)
+    → promStepBarrier s i b ≡ some s'
+    → storeFloor (get s'.local j) < suc (length s.log)
+    → promStepBarrier (promStepPromise s j bsP) i b ≡ some (promStepPromise s' j bsP)
+unfolding promStepBarrier promStepPromise storeFloor zeroView
+commute_barrier s s' i j bsP (dmb dom ld) h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let tv' : PromThreadView = record tv { vdmb = max tv.vdmb tv.vrd } in
+        splitBool (noPromisesUntil tv.vrd tv.prom)
+          (λ hnp.
+            let hs' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hfl = floor_at_set hs' eq hfloor in
+                  let hnp' = noPromisesUntil_cons_of_lt tv.vrd tnew tv.prom (omega hfl) hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  let hrec = commute_record_same s i bsP tv' in
+                  rw (sym eq)
+                    (rw (hg, hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  let hrec = commute_record_diff s i j bsP tv' ne in
+                  rw (hg, hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            let hs' : s ≡ s' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hnp' = noPromisesUntil_cons_of_lt zeroView tnew tv.prom omega hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  rw (sym eq) (rw (hn, hget, hnp') (ap (λ x. some (promStepPromise x i bsP)) hs'))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  rw (hn, hget, hnp) (ap (λ x. some (promStepPromise x j bsP)) hs')
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+commute_barrier s s' i j bsP (dmb dom st) h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let tv' : PromThreadView = record tv { vdmbst = max tv.vdmbst tv.vwr } in
+        splitBool (noPromisesUntil tv.vwr tv.prom)
+          (λ hnp.
+            let hs' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hfl = floor_at_set hs' eq hfloor in
+                  let hnp' = noPromisesUntil_cons_of_lt tv.vwr tnew tv.prom (omega hfl) hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  let hrec = commute_record_same s i bsP tv' in
+                  rw (sym eq)
+                    (rw (hg, hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  let hrec = commute_record_diff s i j bsP tv' ne in
+                  rw (hg, hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            let hs' : s ≡ s' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hnp' = noPromisesUntil_cons_of_lt zeroView tnew tv.prom omega hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  rw (sym eq) (rw (hn, hget, hnp') (ap (λ x. some (promStepPromise x i bsP)) hs'))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  rw (hn, hget, hnp) (ap (λ x. some (promStepPromise x j bsP)) hs')
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+commute_barrier s s' i j bsP (dmb dom full) h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let tv' : PromThreadView = record tv { vdmb = max tv.vdmb (max tv.vrd tv.vwr) } in
+        splitBool (noPromisesUntil (max tv.vrd tv.vwr) tv.prom)
+          (λ hnp.
+            let hs' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hfl = floor_at_set hs' eq hfloor in
+                  let hnp' =
+                    noPromisesUntil_cons_of_lt (max tv.vrd tv.vwr) tnew tv.prom (omega hfl) hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  let hrec = commute_record_same s i bsP tv' in
+                  rw (sym eq)
+                    (rw (hg, hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  let hrec = commute_record_diff s i j bsP tv' ne in
+                  rw (hg, hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            let hs' : s ≡ s' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hnp' = noPromisesUntil_cons_of_lt zeroView tnew tv.prom omega hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  rw (sym eq) (rw (hn, hget, hnp') (ap (λ x. some (promStepPromise x i bsP)) hs'))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  rw (hn, hget, hnp) (ap (λ x. some (promStepPromise x j bsP)) hs')
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+commute_barrier s s' i j bsP (dsb dom kind) h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    splitBool (isGlobalDomain dom)
+      (λ hg.
+        let h1 = rw hg at h in
+        let v : View = elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ] in
+        let tv' : PromThreadView = record tv { vdmb = max tv.vdmb v } in
+        splitBool (noPromisesUntil v tv.prom)
+          (λ hnp.
+            let hs' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hfl = floor_at_set hs' eq hfloor in
+                  let hnp' = noPromisesUntil_cons_of_lt v tnew tv.prom (omega hfl) hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  let hrec = commute_record_same s i bsP tv' in
+                  rw (sym eq)
+                    (rw (hg, hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  let hrec = commute_record_diff s i j bsP tv' ne in
+                  rw (hg, hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1)))
+      λ hn.
+        let h1 = rw hn at h in
+        splitBool (noPromisesUntil zeroView tv.prom)
+          (λ hnp.
+            let hs' = someInj (rw hnp at h1) in
+            elim (Agent-discrete i j) [
+              | yes eq ↦
+                  let hnp' = noPromisesUntil_cons_of_lt zeroView tnew tv.prom omega hnp in
+                  let hget =
+                    get_set_same ⦃d = Agent-discrete⦄ s.local i
+                      (record tv { prom = tnew ∷ tv.prom }) in
+                  let hrec = commute_record_same s i bsP tv in
+                  rw (sym eq)
+                    (rw (hn, hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+              | no ne ↦
+                  let hget =
+                    get_set_other ⦃d = Agent-discrete⦄ s.local
+                      (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+                  let hrec = commute_record_diff s i j bsP tv ne in
+                  rw (hn, hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+            ])
+          λ hno. absurd (none-ne-some s' (rw hno at h1))
+commute_barrier s s' i j bsP isb h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let tv' : PromThreadView = record tv { visb = max tv.visb tv.vcap } in
+    splitBool (noPromisesUntil tv.vcap tv.prom)
+      (λ hnp.
+        let hs' = someInj (rw hnp at h) in
+        elim (Agent-discrete i j) [
+          | yes eq ↦
+              let hfl = floor_at_set hs' eq hfloor in
+              let hnp' = noPromisesUntil_cons_of_lt tv.vcap tnew tv.prom (omega hfl) hnp in
+              let hget =
+                get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = tnew ∷ tv.prom }) in
+              let hrec = commute_record_same s i bsP tv' in
+              rw (sym eq) (rw (hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+          | no ne ↦
+              let hget =
+                get_set_other ⦃d = Agent-discrete⦄ s.local
+                  (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+              let hrec = commute_record_diff s i j bsP tv' ne in
+              rw (hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+        ])
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+commute_branch :
+    {π : Type 0} ⦃d : Discrete π⦄ (s s' : ArmPromising π) (i j : Agent π) (bsP : Bytes) (cv : View)
+    → promStepBranch s i cv ≡ some s'
+    → storeFloor (get s'.local j) < suc (length s.log)
+    → promStepBranch (promStepPromise s j bsP) i cv ≡ some (promStepPromise s' j bsP)
+unfolding promStepBranch promStepPromise storeFloor
+commute_branch s s' i j bsP cv h hfloor =
+    let tv = get s.local i in
+    let n = length s.log in
+    let tnew = suc n in
+    let vcap' = max tv.vcap cv in
+    let tv' : PromThreadView = record tv { vcap = vcap' } in
+    splitBool (noPromisesUntil vcap' tv.prom)
+      (λ hnp.
+        let hs' = someInj (rw hnp at h) in
+        elim (Agent-discrete i j) [
+          | yes eq ↦
+              let hfl = floor_at_set hs' eq hfloor in
+              let hnp' = noPromisesUntil_cons_of_lt vcap' tnew tv.prom (omega hfl) hnp in
+              let hget =
+                get_set_same ⦃d = Agent-discrete⦄ s.local i (record tv { prom = tnew ∷ tv.prom }) in
+              let hrec = commute_record_same s i bsP tv' in
+              rw (sym eq) (rw (hget, hnp') (ap some (hrec ∙ ap (λ x. promStepPromise x i bsP) hs')))
+          | no ne ↦
+              let hget =
+                get_set_other ⦃d = Agent-discrete⦄ s.local
+                  (record (get s.local j) { prom = tnew ∷ (get s.local j).prom }) ne in
+              let hrec = commute_record_diff s i j bsP tv' ne in
+              rw (hget, hnp) (ap some (hrec ∙ ap (λ x. promStepPromise x j bsP) hs'))
+        ])
+      λ hno. absurd (none-ne-some s' (rw hno at h))
+
+-- Single-step left-commutation of an asynchronous promise past any `FulfillServe` step.
+pub commute_promise_serve :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₁ : ArmPromising π} {i : Agent π} {ev : MemEvent}
+    {s₂ : ArmPromising π}
+    → FulfillServe s₁ i ev s₂
+    → (j : Agent π) (bs : Bytes) → storeFloor (get s₂.local j) < suc (length s₁.log)
+    → FulfillServe (promStepPromise s₁ j bs) i ev (promStepPromise s₂ j bs)
+unfolding promStepRmwReadOnly
+commute_promise_serve (fulfillServeLoad tread h) j bs hfl =
+    fulfillServeLoad tread (commute_load _ _ _ j bs _ _ _ _ _ tread _ _ h hfl)
+commute_promise_serve (fulfillServeStore twrite h) j bs _ =
+    fulfillServeStore twrite (commute_store _ _ _ j bs _ _ _ _ _ twrite h)
+commute_promise_serve (fulfillServeStoreExclOk twrite h) j bs _ =
+    fulfillServeStoreExclOk twrite (commute_storeExclOk _ _ _ j bs _ _ _ _ _ _ twrite h)
+commute_promise_serve (fulfillServeStoreExclFail h) j bs hfl =
+    fulfillServeStoreExclFail (commute_storeExclFail _ _ _ j bs _ _ _ h hfl)
+commute_promise_serve {s₁ = s₁} {i = i} fulfillServeClearExcl j bs _ =
+    subst (λ x. FulfillServe (promStepPromise s₁ j bs) i evClearExcl x)
+      (commute_clearExcl s₁ i j bs) fulfillServeClearExcl
+commute_promise_serve (fulfillServeRmwReadOnly tread h) j bs hfl =
+    fulfillServeRmwReadOnly tread (commute_load _ _ _ j bs _ _ _ _ _ tread _ _ h hfl)
+commute_promise_serve (fulfillServeRmwUpdate tread twrite h) j bs _ =
+    fulfillServeRmwUpdate tread twrite
+      (commute_rmwUpdate _ _ _ j bs _ _ _ _ _ _ tread twrite _ _ _ h)
+commute_promise_serve (fulfillServeBarrier h) j bs hfl =
+    fulfillServeBarrier (commute_barrier _ _ _ j bs _ h hfl)
+commute_promise_serve (fulfillServeBranch h) j bs hfl =
+    fulfillServeBranch (commute_branch _ _ _ j bs _ h hfl)
+
+-- Multi-step left-commutation of one promise past an entire `FulfillSteps` block.
+pub commute_promise_FulfillSteps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s₁ : ArmPromising π} {es : List (Agent π × MemEvent)}
+    (j : Agent π) (bs : Bytes)
+    → FulfillSteps s₀ es s₁
+    → storeFloor (get s₁.local j) < suc (length s₁.log)
+    → FulfillSteps (promStepPromise s₀ j bs) es (promStepPromise s₁ j bs)
+commute_promise_FulfillSteps _ _ FulfillSteps.nil _ = FulfillSteps.nil
+commute_promise_FulfillSteps j bs (FulfillSteps.cons {s₁ = s₀} {s₂ = s_mid} {s₃ = s₁} hs rest) hfl =
+    let hlog1 : s₁.log ≡ s_mid.log = FulfillSteps_log rest in
+    let hlog0 : s_mid.log ≡ s₀.log = FulfillServe_log hs in
+    let hfl_mid : storeFloor (get s_mid.local j) < suc (length s₀.log) =
+      let h1 : storeFloor (get s₁.local j) < suc (length s₀.log) = rw (hlog1 ∙ hlog0) at hfl in
+      omega (FulfillSteps_storeFloor_le rest j, h1) in
+    FulfillSteps.cons (commute_promise_serve hs j bs hfl_mid)
+      (commute_promise_FulfillSteps j bs rest hfl)
+
+-- Accumulator recursion moving every promise in `NoImmSteps` to the front in exact timestamp order.
+NoImmSteps_to_PromiseFirst_acc :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s_end s_cur : ArmPromising π}
+    {es₂ : List (Agent π × MemEvent)}
+    → NoImmSteps s_cur es₂ s_end
+    → AllPromEmpty s_end
+    → {s_p : ArmPromising π} {ps : List (Agent π × Bytes)} {es₁ : List (Agent π × MemEvent)}
+    → PromiseSteps s₀ ps s_p
+    → FulfillSteps s_p es₁ s_cur
+    → PromiseFirstSteps s₀ (es₁ ++ es₂) s_end
+unfolding promStepPromise
+NoImmSteps_to_PromiseFirst_acc {s₀ = s₀} {s_end = s_end} NoImmSteps.nil hEmpty {s_p = s_p} {ps = ps}
+      {es₁ = es₁} hp hf =
+    subst (λ es. PromiseFirstSteps s₀ es s_end) (sym (append-nil es₁))
+      (record { mid = s_p; promises = ps; prefix = hp; suffix = hf; empty = hEmpty })
+NoImmSteps_to_PromiseFirst_acc {s₀ = s₀} {s_end = s_end}
+      (NoImmSteps.serve {i = i} {ev = ev} {es = es₂'} hs rest) hEmpty {es₁ = es₁} hp hf =
+    let res = NoImmSteps_to_PromiseFirst_acc rest hEmpty hp (FulfillSteps_snoc hf hs) in
+    subst (λ es. PromiseFirstSteps s₀ es s_end) (append_assoc es₁ [ (i, ev) ] es₂') res
+NoImmSteps_to_PromiseFirst_acc {s_cur = s_cur} (NoImmSteps.promise {i = j} bs rest) hEmpty hp hf =
+    let tnew = suc (length s_cur.log) in
+    let s_next = promStepPromise s_cur j bs in
+    let hin : containsNat tnew (get s_next.local j).prom ≡ true =
+      rw
+        (get_set_same ⦃d = Agent-discrete⦄ s_cur.local j
+          (record (get s_cur.local j) { prom = tnew ∷ (get s_cur.local j).prom }))
+        (containsNat_head tnew (get s_cur.local j).prom) in
+    let hfl_next : storeFloor (get s_next.local j) < tnew =
+      NoImmSteps_fulfillable j tnew rest hEmpty hin in
+    let hfl_cur : storeFloor (get s_cur.local j) < tnew =
+      rw (promStepPromise_storeFloor s_cur j bs j) at hfl_next in
+    NoImmSteps_to_PromiseFirst_acc rest hEmpty (PromiseSteps_snoc hp j bs)
+      (commute_promise_FulfillSteps j bs hf hfl_cur)
+
+pub NoImmSteps_to_PromiseFirst :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → NoImmSteps s₀ es s
+    → AllPromEmpty s
+    → PromiseFirstSteps s₀ es s
+NoImmSteps_to_PromiseFirst hni hEmpty =
+    NoImmSteps_to_PromiseFirst_acc hni hEmpty PromiseSteps.nil FulfillSteps.nil
+
+-- ---------------------------------------------------------------------------
+-- 8. Reverse direction & Bidirectional `PromiseFirstEquiv`
+-- ---------------------------------------------------------------------------
+
+pub promiseLabels : {π : Type 0} → List (Agent π × Bytes) → List (Agent π × Option MemEvent)
+promiseLabels ps = map (λ p. (p.0, none)) ps
+
+pub serveLabels : {π : Type 0} → List (Agent π × MemEvent) → List (Agent π × Option MemEvent)
+serveLabels es = map (λ e. (e.0, some e.1)) es
+
+pub serveEvents_promiseLabels :
+    {π : Type 0} (ps : List (Agent π × Bytes)) → serveEvents (promiseLabels ps) ≡ []
+unfolding promiseLabels serveEvents
+serveEvents_promiseLabels [] = refl
+serveEvents_promiseLabels (_ ∷ rest) = serveEvents_promiseLabels rest
+
+pub serveEvents_serveLabels :
+    {π : Type 0} (es : List (Agent π × MemEvent)) → serveEvents (serveLabels es) ≡ es
+unfolding serveLabels serveEvents
+serveEvents_serveLabels [] = refl
+serveEvents_serveLabels ((i, ev) ∷ rest) = ap (λ xs. (i, ev) ∷ xs) (serveEvents_serveLabels rest)
+
+pub PromiseSteps_to_Steps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {ps : List (Agent π × Bytes)}
+    → PromiseSteps s₀ ps s
+    → Steps armPromisingMemory s₀ (promiseLabels ps) s
+unfolding armPromisingMemory promiseLabels
+PromiseSteps_to_Steps PromiseSteps.nil = Steps.nil
+PromiseSteps_to_Steps (PromiseSteps.cons {bs = bs} rest) =
+    Steps.cons (promIntPromise bs) (PromiseSteps_to_Steps rest)
+
+pub FulfillSteps_to_Steps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → FulfillSteps s₀ es s
+    → Steps armPromisingMemory s₀ (serveLabels es) s
+unfolding armPromisingMemory serveLabels
+FulfillSteps_to_Steps FulfillSteps.nil = Steps.nil
+FulfillSteps_to_Steps (FulfillSteps.cons hs rest) =
+    Steps.cons (FulfillServe_to_PromServe hs) (FulfillSteps_to_Steps rest)
+
+-- Forward direction (generalized to arbitrary start state `s₀`):
+-- Every finite `armPromisingMemory` trace ending with `AllPromEmpty` reduces to `PromiseFirstSteps`.
+pub armPromising_steps_to_promiseFirst :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    (ls : List (Agent π × Option MemEvent))
+    → Steps armPromisingMemory s₀ ls s
+    → serveEvents ls ≡ es
+    → AllPromEmpty s
+    → PromiseFirstSteps s₀ es s
+armPromising_steps_to_promiseFirst {s₀ = s₀} {s = s} ls hSteps hEv hEmpty =
+    subst (λ xs. PromiseFirstSteps s₀ xs s) hEv
+      (NoImmSteps_to_PromiseFirst (desugar_Steps hSteps) hEmpty)
+
+-- Reverse direction (generalized to arbitrary start state `s₀`):
+-- Every `PromiseFirstSteps` is an `armPromisingMemory` trace preserving `s₀`, `s`, `es`, and `AllPromEmpty s`.
+pub promiseFirst_to_armPromising_steps :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    → PromiseFirstSteps s₀ es s
+    → (ls : List (Agent π × Option MemEvent)) × Steps armPromisingMemory s₀ ls s
+      × (serveEvents ls ≡ es)
+      × AllPromEmpty s
+promiseFirst_to_armPromising_steps pf =
+    let ls = promiseLabels pf.promises ++ serveLabels _ in
+    let hSteps = Steps-trans (PromiseSteps_to_Steps pf.prefix) (FulfillSteps_to_Steps pf.suffix) in
+    let hEv : serveEvents ls ≡ _ =
+      serveEvents_append (promiseLabels pf.promises) (serveLabels _)
+      ∙ rw (serveEvents_promiseLabels pf.promises, serveEvents_serveLabels _) refl in
+    (ls, hSteps, hEv, pf.empty)
+
+-- Generalized bidirectional equivalence from any initial state `s₀`.
+pub PromiseFirstSteps_iff :
+    {π : Type 0} ⦃d : Discrete π⦄ (s₀ : ArmPromising π) (es : List (Agent π × MemEvent))
+    (s : ArmPromising π)
+    → ((ls : List (Agent π × Option MemEvent)) × Steps armPromisingMemory s₀ ls s
+        × (serveEvents ls ≡ es)
+        × AllPromEmpty s)
+      ↔ PromiseFirstSteps s₀ es s
+PromiseFirstSteps_iff _ _ _ =
+    (λ (ls, hSteps, hEv, hEmpty). armPromising_steps_to_promiseFirst ls hSteps hEv hEmpty,
+      promiseFirst_to_armPromising_steps)
+
+-- Headline bidirectional theorem `PromiseFirstEquiv` (ADR-0001-007, Ticket #63):
+-- Constructive `Type 0`, zero axioms, preserving initial state `ArmPromising-init c`,
+-- exact final state `s` (hence exact 1-indexed write log `s.log`), and exact serve events `es`.
+pub PromiseFirstEquiv :
+    {π : Type 0} ⦃d : Discrete π⦄ (c : Contents) (es : List (Agent π × MemEvent))
+    (s : ArmPromising π)
+    → ((ls : List (Agent π × Option MemEvent)) × Steps armPromisingMemory (ArmPromising-init c) ls s
+        × (serveEvents ls ≡ es)
+        × AllPromEmpty s)
+      ↔ PromiseFirstTrace c es s
+PromiseFirstEquiv c es s = PromiseFirstSteps_iff (ArmPromising-init c) es s
+
+-- Direct forward and reverse entry points for `ArmPromisingToArmv8Mca` (#66).
+pub armPromising_to_promiseFirst :
+    {π : Type 0} ⦃d : Discrete π⦄ {c : Contents} {s : ArmPromising π}
+    {ls : List (Agent π × Option MemEvent)}
+    → Steps armPromisingMemory (ArmPromising-init c) ls s
+    → AllPromEmpty s
+    → PromiseFirstTrace c (serveEvents ls) s
+armPromising_to_promiseFirst hSteps hEmpty =
+    NoImmSteps_to_PromiseFirst (desugar_Steps hSteps) hEmpty
+
+pub promiseFirst_to_armPromising :
+    {π : Type 0} ⦃d : Discrete π⦄ {c : Contents} {es : List (Agent π × MemEvent)}
+    {s : ArmPromising π}
+    → PromiseFirstTrace c es s
+    → (ls : List (Agent π × Option MemEvent)) × Steps armPromisingMemory (ArmPromising-init c) ls s
+      × (serveEvents ls ≡ es)
+      × AllPromEmpty s
+promiseFirst_to_armPromising = promiseFirst_to_armPromising_steps
+
+-- ---------------------------------------------------------------------------
+-- 9. Downstream helpers for `PFtoA` (#66) and concrete sanity checks
+-- ---------------------------------------------------------------------------
+
+-- In any `PromiseFirstSteps`, the intermediate state `mid` already holds the complete final log
+-- and initial contents.
+pub PromiseFirstSteps_mid_log :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    (pf : PromiseFirstSteps s₀ es s)
+    → pf.mid.log ≡ s.log
+PromiseFirstSteps_mid_log pf = sym (FulfillSteps_log pf.suffix)
+
+pub PromiseFirstSteps_mid_initial :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {es : List (Agent π × MemEvent)}
+    (pf : PromiseFirstSteps s₀ es s)
+    → pf.mid.initial ≡ s₀.initial
+PromiseFirstSteps_mid_initial pf = PromiseSteps_initial pf.prefix
+
+-- Every `PromiseSteps` prefix preserves all non-`prom` fields of every agent's `PromThreadView`.
+abbrev pub SameNonPromViews : PromThreadView → PromThreadView → Type 0
+SameNonPromViews tv₁ tv₂ =
+    (tv₁.coh ≡ tv₂.coh)
+    × (tv₁.vrd ≡ tv₂.vrd)
+    × (tv₁.vwr ≡ tv₂.vwr)
+    × (tv₁.vdmb ≡ tv₂.vdmb)
+    × (tv₁.vdmbst ≡ tv₂.vdmbst)
+    × (tv₁.visb ≡ tv₂.visb)
+    × (tv₁.vacq ≡ tv₂.vacq)
+    × (tv₁.vrel ≡ tv₂.vrel)
+    × (tv₁.vcap ≡ tv₂.vcap)
+    × (tv₁.fwdb ≡ tv₂.fwdb)
+    × (tv₁.xclb ≡ tv₂.xclb)
+
+SameNonPromViews_refl : (tv : PromThreadView) → SameNonPromViews tv tv
+SameNonPromViews_refl _ = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+SameNonPromViews_trans :
+    (a b c : PromThreadView) → SameNonPromViews a b → SameNonPromViews b c → SameNonPromViews a c
+SameNonPromViews_trans _ _ _ (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
+      (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) =
+    (a0 ∙ b0, a1 ∙ b1, a2 ∙ b2, a3 ∙ b3, a4 ∙ b4, a5 ∙ b5, a6 ∙ b6, a7 ∙ b7, a8 ∙ b8, a9 ∙ b9,
+      a10 ∙ b10)
+
+promStepPromise_nonProm :
+    {π : Type 0} ⦃d : Discrete π⦄ (s : ArmPromising π) (i : Agent π) (bs : Bytes) (k : Agent π)
+    → SameNonPromViews (get s.local k) (get (promStepPromise s i bs).local k)
+unfolding promStepPromise
+promStepPromise_nonProm s i _ k = elim (Agent-discrete k i) [
+  | yes eq ↦ rw eq (
+      rw
+        (get_set_same ⦃d = Agent-discrete⦄ s.local i
+          (record (get s.local i) { prom = suc (length s.log) ∷ (get s.local i).prom }))
+        (SameNonPromViews_refl (get s.local i)))
+  | no ne ↦
+      rw
+        (get_set_other ⦃d = Agent-discrete⦄ s.local
+          (record (get s.local i) { prom = suc (length s.log) ∷ (get s.local i).prom }) ne)
+        (SameNonPromViews_refl (get s.local k))
+]
+
+pub PromiseSteps_nonProm :
+    {π : Type 0} ⦃d : Discrete π⦄ {s₀ s : ArmPromising π} {ps : List (Agent π × Bytes)}
+    → PromiseSteps s₀ ps s
+    → (k : Agent π) → SameNonPromViews (get s₀.local k) (get s.local k)
+PromiseSteps_nonProm {s₀ = s₀} PromiseSteps.nil k = SameNonPromViews_refl (get s₀.local k)
+PromiseSteps_nonProm {s = s} (PromiseSteps.cons {s₁ = s₁} {i = i} {bs = bs} rest) k =
+    SameNonPromViews_trans (get s₁.local k) (get (promStepPromise s₁ i bs).local k) (get s.local k)
+      (promStepPromise_nonProm s₁ i bs k) (PromiseSteps_nonProm rest k)
+
+-- Concrete sanity check 1: mixed immediate write + async promise + load + DMB SY + fulfill
+-- reduces via `PromiseFirstEquiv` to a promise-first trace with identical final state, log,
+-- and observable serve events, and round-trips back to `armPromisingMemory`.
+pub promiseFirst_mixed_trace_check :
+    let c0 : Contents = const (0 # 8) in
+    let p0 : Agent ℕ = processor 0 in
+    let p1 : Agent ℕ = processor 1 in
+    let bx : Bytes = [ (0, 42 # 8) ] in
+    let by : Bytes = [ (1, 7 # 8) ] in
+    let s0 : ArmPromising ℕ = ArmPromising-init c0 in
+    let ev1 : MemEvent = evStore bx plain 0 0 0 in
+    let ev2 : MemEvent = evLoad [ 1 ] plain false 0 0 (7 # 8) 2 in
+    let ev3 : MemEvent = evBarrier (dmb sy full) in
+    let ev4 : MemEvent = evStore by plain 0 0 0 in
+    let es : List (Agent ℕ × MemEvent) = [ (p0, ev1), (p0, ev2), (p0, ev3), (p1, ev4) ] in
+    (s : ArmPromising ℕ) × PromiseFirstTrace ⦃d = ℕ_discrete⦄ c0 es s
+    × ((ls : List (Agent ℕ × Option MemEvent)) × Steps
+          (armPromisingMemory ⦃d = ℕ_discrete⦄)
+          (ArmPromising-init c0)
+          ls s
+        × (serveEvents ls ≡ es)
+        × AllPromEmpty s)
+    × (length s.log ≡ 2)
+    × ViewsBounded s
+unfolding unfoldAll serveEvents
+promiseFirst_mixed_trace_check =
+    let c0 : Contents = const (0 # 8) in
+    let p0 : Agent ℕ = processor 0 in
+    let p1 : Agent ℕ = processor 1 in
+    let bx : Bytes = [ (0, 42 # 8) ] in
+    let by : Bytes = [ (1, 7 # 8) ] in
+    let s0 : ArmPromising ℕ = ArmPromising-init c0 in
+    let s1 : ArmPromising ℕ = record s0 {
+      log = [ record { tid = p0; bytes = bx } ];
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s0.local p0 (record initPromThreadView {
+        coh = updateCoh initPromThreadView.coh [ 0 ] 1;
+        vwr = 1;
+        fwdb = updateFwdb initPromThreadView.fwdb bx 1 0 none;
+      });
+    } in
+    let s2 : ArmPromising ℕ = promStepPromise ⦃d = ℕ_discrete⦄ s1 p1 by in
+    let tv0_2 = get s2.local p0 in
+    let s3 : ArmPromising ℕ = record s2 {
+      local =
+          set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s2.local p0
+            (record tv0_2 { coh = set ⦃d = ℕ_discrete⦄ tv0_2.coh 1 2; vrd = 2 });
+    } in
+    let tv0_3 = get s3.local p0 in
+    let s4 : ArmPromising ℕ = record s3 {
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s3.local p0 (record tv0_3 { vdmb = 2 });
+    } in
+    let tv1_4 = get s4.local p1 in
+    let s5 : ArmPromising ℕ = record s4 {
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s4.local p1 (record tv1_4 {
+        coh = updateCoh tv1_4.coh [ 1 ] 2;
+        vwr = 2;
+        fwdb = updateFwdb tv1_4.fwdb by 2 0 none;
+        prom = [];
+      });
+    } in
+    let h1 : PromServe ⦃d = ℕ_discrete⦄ s0 p0 (evStore bx plain 0 0 0) s1 =
+      promServeStore immediate refl in
+    let h2 : PromInternal ⦃d = ℕ_discrete⦄ s1 p1 s2 = promIntPromise by in
+    let h3 : PromServe ⦃d = ℕ_discrete⦄ s2 p0 (evLoad [ 1 ] plain false 0 0 (7 # 8) 2) s3 =
+      promServeLoad 2 refl in
+    let h4 : PromServe ⦃d = ℕ_discrete⦄ s3 p0 (evBarrier (dmb sy full)) s4 =
+      promServeBarrier refl in
+    let h5 : PromServe ⦃d = ℕ_discrete⦄ s4 p1 (evStore by plain 0 0 0) s5 =
+      promServeStore (fulfillAt 2) refl in
+    let tr : Steps (armPromisingMemory ⦃d = ℕ_discrete⦄) s0
+        [
+          (p0, some (evStore bx plain 0 0 0)),
+          (p1, none),
+          (p0, some (evLoad [ 1 ] plain false 0 0 (7 # 8) 2)),
+          (p0, some (evBarrier (dmb sy full))),
+          (p1, some (evStore by plain 0 0 0)),
+        ]
+        s5 =
+      Steps.cons h1 (Steps.cons h2 (Steps.cons h3 (Steps.cons h4 (Steps.cons h5 Steps.nil)))) in
+    let btr : BoundedSteps ⦃d = ℕ_discrete⦄ s0
+        [
+          (p0, some (evStore bx plain 0 0 0)),
+          (p1, none),
+          (p0, some (evLoad [ 1 ] plain false 0 0 (7 # 8) 2)),
+          (p0, some (evBarrier (dmb sy full))),
+          (p1, some (evStore by plain 0 0 0)),
+        ]
+        s5 =
+      BoundedSteps.serve (omega, omega, omega) h1
+        (BoundedSteps.internal h2 (
+          BoundedSteps.serve (omega, omega) h3
+            (BoundedSteps.serve tt h4
+              (BoundedSteps.serve (omega, omega, omega) h5 BoundedSteps.nil)))) in
+    let hEmpty : AllPromEmpty s5 = λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k p1) [
+      | yes eq ↦ rw eq refl
+      | no ne1 ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s4.local _ ne1)
+            (elim (Agent-discrete ⦃d = ℕ_discrete⦄ k p0) [
+              | yes eq0 ↦ rw eq0 refl
+              | no ne0 ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s3.local _ ne0) (
+                  rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s2.local _ ne0) (
+                    rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s1.local _ ne1) (
+                      rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s0.local _ ne0)
+                        (AllPromEmpty_init c0 k))))
+            ])
+    ] in
+    let pf =
+      (PromiseFirstEquiv ⦃d = ℕ_discrete⦄ c0
+          [
+            (p0, evStore bx plain 0 0 0),
+            (p0, evLoad [ 1 ] plain false 0 0 (7 # 8) 2),
+            (p0, evBarrier (dmb sy full)),
+            (p1, evStore by plain 0 0 0),
+          ]
+          s5).0
+        ([
+          (p0, some (evStore bx plain 0 0 0)),
+          (p1, none),
+          (p0, some (evLoad [ 1 ] plain false 0 0 (7 # 8) 2)),
+          (p0, some (evBarrier (dmb sy full))),
+          (p1, some (evStore by plain 0 0 0)),
+        ],
+          tr, refl, hEmpty) in
+    let back =
+      (PromiseFirstEquiv ⦃d = ℕ_discrete⦄ c0
+          [
+            (p0, evStore bx plain 0 0 0),
+            (p0, evLoad [ 1 ] plain false 0 0 (7 # 8) 2),
+            (p0, evBarrier (dmb sy full)),
+            (p1, evStore by plain 0 0 0),
+          ]
+          s5).1
+        pf in
+    (s5, pf, back, refl, ViewsBounded_steps ⦃d = ℕ_discrete⦄ (ViewsBounded_init c0) btr)
+
+-- Concrete sanity check 2: 2-core Load Buffering (LB) trace (`P0: R(x)=1; W(y,1) || P1: R(y)=1; W(x,1)`)
+-- with an immediate write on P1 commutes via `PromiseFirstEquiv` to a 2-promise prefix + 4-serve suffix.
+pub promiseFirst_lb_check :
+    let c0 : Contents = const (0 # 8) in
+    let p0 : Agent ℕ = processor 0 in
+    let p1 : Agent ℕ = processor 1 in
+    let bx : Bytes = [ (0, 1 # 8) ] in
+    let by : Bytes = [ (1, 1 # 8) ] in
+    let es : List (Agent ℕ × MemEvent) = [
+      (p1, evLoad [ 1 ] plain false 0 0 (1 # 8) 1),
+      (p1, evStore bx plain 0 0 0),
+      (p0, evLoad [ 0 ] plain false 0 0 (1 # 8) 2),
+      (p0, evStore by plain 0 0 0),
+    ] in
+    (s : ArmPromising ℕ) × PromiseFirstTrace ⦃d = ℕ_discrete⦄ c0 es s
+    × (length s.log ≡ 2)
+    × CoreViewsBounded s
+unfolding unfoldAll serveEvents
+promiseFirst_lb_check =
+    let c0 : Contents = const (0 # 8) in
+    let p0 : Agent ℕ = processor 0 in
+    let p1 : Agent ℕ = processor 1 in
+    let bx : Bytes = [ (0, 1 # 8) ] in
+    let by : Bytes = [ (1, 1 # 8) ] in
+    let s0 : ArmPromising ℕ = ArmPromising-init c0 in
+    let s1 : ArmPromising ℕ = promStepPromise ⦃d = ℕ_discrete⦄ s0 p0 by in
+    let tv1_1 = get s1.local p1 in
+    let s2 : ArmPromising ℕ = record s1 {
+      local =
+          set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s1.local p1
+            (record tv1_1 { coh = set ⦃d = ℕ_discrete⦄ tv1_1.coh 1 1; vrd = 1 });
+    } in
+    let tv1_2 = get s2.local p1 in
+    let s3 : ArmPromising ℕ = record s2 {
+      log = record { tid = p1; bytes = bx } ∷ s2.log;
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s2.local p1 (record tv1_2 {
+        coh = updateCoh tv1_2.coh [ 0 ] 2;
+        vwr = 2;
+        fwdb = updateFwdb tv1_2.fwdb bx 2 0 none;
+      });
+    } in
+    let tv0_3 = get s3.local p0 in
+    let s4 : ArmPromising ℕ = record s3 {
+      local =
+          set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s3.local p0
+            (record tv0_3 { coh = set ⦃d = ℕ_discrete⦄ tv0_3.coh 0 2; vrd = 2 });
+    } in
+    let tv0_4 = get s4.local p0 in
+    let s5 : ArmPromising ℕ = record s4 {
+      local = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s4.local p0 (record tv0_4 {
+        coh = updateCoh tv0_4.coh [ 1 ] 1;
+        vwr = 1;
+        fwdb = updateFwdb tv0_4.fwdb by 1 0 none;
+        prom = [];
+      });
+    } in
+    let h1 : PromInternal ⦃d = ℕ_discrete⦄ s0 p0 s1 = promIntPromise by in
+    let h2 : PromServe ⦃d = ℕ_discrete⦄ s1 p1 (evLoad [ 1 ] plain false 0 0 (1 # 8) 1) s2 =
+      promServeLoad 1 refl in
+    let h3 : PromServe ⦃d = ℕ_discrete⦄ s2 p1 (evStore bx plain 0 0 0) s3 =
+      promServeStore immediate refl in
+    let h4 : PromServe ⦃d = ℕ_discrete⦄ s3 p0 (evLoad [ 0 ] plain false 0 0 (1 # 8) 2) s4 =
+      promServeLoad 2 refl in
+    let h5 : PromServe ⦃d = ℕ_discrete⦄ s4 p0 (evStore by plain 0 0 0) s5 =
+      promServeStore (fulfillAt 1) refl in
+    let tr : Steps (armPromisingMemory ⦃d = ℕ_discrete⦄) s0
+        [
+          (p0, none),
+          (p1, some (evLoad [ 1 ] plain false 0 0 (1 # 8) 1)),
+          (p1, some (evStore bx plain 0 0 0)),
+          (p0, some (evLoad [ 0 ] plain false 0 0 (1 # 8) 2)),
+          (p0, some (evStore by plain 0 0 0)),
+        ]
+        s5 =
+      Steps.cons h1 (Steps.cons h2 (Steps.cons h3 (Steps.cons h4 (Steps.cons h5 Steps.nil)))) in
+    let hEmpty : AllPromEmpty s5 = λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k p0) [
+      | yes eq0 ↦ rw eq0 refl
+      | no ne0 ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s4.local _ ne0) (
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s3.local _ ne0)
+            (elim (Agent-discrete ⦃d = ℕ_discrete⦄ k p1) [
+              | yes eq1 ↦ rw eq1 refl
+              | no ne1 ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s2.local _ ne1) (
+                  rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s1.local _ ne1) (
+                    rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s0.local _ ne0)
+                      (AllPromEmpty_init c0 k)))
+            ]))
+    ] in
+    let pf = armPromising_to_promiseFirst ⦃d = ℕ_discrete⦄ tr hEmpty in
+    let hCore = CoreViewsBounded_always ⦃d = ℕ_discrete⦄ s5 (s0, _, (c0, refl), tr) in
+    (s5, pf, refl, hCore)
