@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Production Tier 1 native AArch64 Differential Harness for AArch64 AnTT model.
 
-Executes deterministic vectors across all implemented EL0 A64 Encoding Classes
-(25 integer/branch/system classes via `AArch64.Proofs.Unfold.Int` and 18
-load/store, pair, exclusive, ordered, FEAT_LSE atomic, barrier, and EL0
-cache-maintenance classes via `AArch64.Proofs.Unfold.Mem`) plus multi-instruction
-snippets up to 1,000 instructions on native AArch64 Linux silicon (W^X JIT +
-zero-reserved-GPR `fmov d0, x0` trampoline + isolated guard-paged scratch arena)
-and verifies exact register and modified-memory-byte equality against
-`AArch64.Isa.instructionCycle` via sharded `antt check -j N --no-advice` (`refl`)
-with a warm `ANTT_CACHE_DIR` and minimal `antt nf --whole` failure dumps.
+Executes deterministic vectors across all 82 implemented ARMv8.2-A Encoding Classes
+(25 integer/branch/system classes via `AArch64.Proofs.Unfold.Int`, 18 load/store,
+pair, exclusive, ordered, FEAT_LSE atomic, barrier, and EL0 cache-maintenance classes
+via `AArch64.Proofs.Unfold.Mem`, and 33 FP/AdvSIMD data-processing + FP/AdvSIMD
+load/store & structure classes via `AArch64.Proofs.Unfold.FpSimd`) plus
+multi-instruction snippets up to 1,000 instructions on native AArch64 Linux silicon
+(W^X JIT + PC-relative `ldr x0, .+8` trampoline preserving `V0`–`V31`/`FPCR`/`FPSR`
+with zero clobbered GPRs or SIMD registers + isolated guard-paged scratch arena)
+and verifies exact register, `V0`–`V31`/`FPCR`/`FPSR`, and modified-memory-byte
+equality against `AArch64.Isa.instructionCycle` via sharded
+`antt check -j N --no-advice` (`refl`) with a warm `ANTT_CACHE_DIR` and minimal
+`antt nf --whole` failure dumps.
 
 Usage:
-    python3 tools/diff-harness/run.py                 # full int+mem classes + snippets + benchmark
-    python3 tools/diff-harness/run.py --ci            # CI gate (full int+mem + 1000-insn + inject-failure)
+    python3 tools/diff-harness/run.py                 # full int+mem+fpsimd classes + snippets + benchmark
+    python3 tools/diff-harness/run.py --ci            # CI gate (all 82 classes + 1000-insn + inject-failure)
     python3 tools/diff-harness/run.py --quick         # fast smoke run
     python3 tools/diff-harness/run.py --inject-failure  # verify non-zero exit + nf dump
 """
@@ -1050,162 +1053,6 @@ def dump_nf_failures(
     if len(fail_ids) > 16:
         print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
     return dumped
-
-
-def dump_fp_nf_failures(
-    antt_bin: Path,
-    lib_dir: Path,
-    cache_dir: Path,
-    cases: Sequence[TestCase],
-    expected: Sequence[RegState],
-    has_fp16: bool,
-    check_output: str,
-) -> List[str]:
-    """Minimal `antt nf --whole` failure dump for any failing FP/AdvSIMD `t<id>` declaration."""
-    fail_ids = parse_failing_ids(check_output)
-    print("\n=== DIFFERENTIAL FP/ADVSIMD MISMATCH DETECTED ===", file=sys.stderr)
-    if not fail_ids:
-        print("Could not extract failing `t<id>` from `antt check` output:", file=sys.stderr)
-        print(check_output[-2000:], file=sys.stderr)
-        return []
-
-    print(f"Failing fp case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
-    src_dir = setup_run_project(
-        lib_dir, shard_names=[], all_mod=None, include_fp_driver=True, extra_mods=["NfFpFail"]
-    )
-
-    header = (
-        "from DiffRun.Driver use DiffOutcome\n"
-        "from DiffRun.FpSimdDriver use runFpSnap\n"
-        "from std.Bool use false, true\n"
-        "from std.List use [], ◌∷◌\n\n"
-    )
-    body_lines: List[str] = []
-    for fid in fail_ids:
-        c = cases[fid]
-        body_lines.append(
-            f"pub f{fid} : DiffOutcome\n"
-            f"f{fid} = runFpSnap {fmt_bool(has_fp16)} {fmt_word_list(c.words)} ({fmt_snap(c.pre)})\n\n"
-        )
-    (src_dir / "NfFpFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
-
-    dumped: List[str] = []
-    for fid in fail_ids[:16]:
-        c = cases[fid]
-        exp = expected[fid]
-        print(
-            f"\n--- FP Failure t{fid} ({c.enc_class}: {c.name}) ---\n"
-            f"  desc    : {c.desc}\n"
-            f"  words   : {' '.join(f'0x{w:08x}' for w in c.words)}\n"
-            f"  fpcr/sr : pre=({c.pre.fpcr:#x}, {c.pre.fpsr:#x}) silicon=({exp.fpcr:#x}, {exp.fpsr:#x})\n"
-            f"  silicon : {fmt_snap(exp)}",
-            file=sys.stderr,
-        )
-        decl_name = f"f{fid}"
-        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFpFail.antt", decl_name]
-        res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
-        out_text = (res.stdout or res.stderr).strip()
-        print(f"  model (`antt nf --whole Run/NfFpFail.antt {decl_name}`, exit={res.returncode}):", file=sys.stderr)
-        print(out_text, file=sys.stderr)
-        if res.returncode == 0 and ("diffOk" in out_text or "diffExit" in out_text):
-            dumped.append(decl_name)
-    if len(fail_ids) > 16:
-        print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
-    return dumped
-
-
-def dump_fp_mem_nf_failures(
-    antt_bin: Path,
-    lib_dir: Path,
-    cache_dir: Path,
-    cases: Sequence[TestCase],
-    expected: Sequence[MemExpected],
-    has_fp16: bool,
-    check_output: str,
-) -> List[str]:
-    """Minimal `antt nf --whole` failure dump for any failing FP/AdvSIMD memory/structure `t<id>`."""
-    fail_ids = parse_failing_ids(check_output)
-    print("\n=== DIFFERENTIAL FP/ADVSIMD MEMORY MISMATCH DETECTED ===", file=sys.stderr)
-    if not fail_ids:
-        print("Could not extract failing `t<id>` from `antt check` output:", file=sys.stderr)
-        print(check_output[-2000:], file=sys.stderr)
-        return []
-
-    print(f"Failing fp-mem case IDs ({len(fail_ids)}): {', '.join(f't{i}' for i in fail_ids)}", file=sys.stderr)
-    src_dir = setup_run_project(
-        lib_dir, shard_names=[], all_mod=None, include_fp_driver=True, extra_mods=["NfFpMemFail"]
-    )
-
-    header = (
-        "from DiffRun.FpSimdDriver use runFpMemSnap\n"
-        "from DiffRun.MemDriver use MemDiffOutcome\n"
-        "from std.Bool use false, true\n"
-        "from std.List use [], ◌∷◌\n\n"
-    )
-    body_lines: List[str] = []
-    for fid in fail_ids:
-        c = cases[fid]
-        body_lines.append(
-            f"pub f{fid} : MemDiffOutcome\n"
-            f"f{fid} = {fmt_fp_mem_call(c, has_fp16)}\n\n"
-        )
-    (src_dir / "NfFpMemFail.antt").write_text(_with_vec_const_import(header, "".join(body_lines)))
-
-    dumped: List[str] = []
-    for fid in fail_ids[:16]:
-        c = cases[fid]
-        exp_regs, exp_diff = expected[fid]
-        print(
-            f"\n--- FP Mem Failure t{fid} ({c.enc_class}: {c.name}) ---\n"
-            f"  desc         : {c.desc}\n"
-            f"  words        : {' '.join(f'0x{w:08x}' for w in c.words)}\n"
-            f"  arena_base   : {c.arena_base:#x}\n"
-            f"  silicon regs : {fmt_snap(exp_regs)}\n"
-            f"  silicon mem  : {fmt_pair_list(exp_diff)}",
-            file=sys.stderr,
-        )
-        decl_name = f"f{fid}"
-        cmd = [str(antt_bin), "nf", "--whole", "Run/NfFpMemFail.antt", decl_name]
-        res = subprocess.run(cmd, cwd=RUN_PROJ_DIR, env=antt_env(cache_dir), text=True, capture_output=True)
-        out_text = (res.stdout or res.stderr).strip()
-        print(f"  model (`antt nf --whole Run/NfFpMemFail.antt {decl_name}`, exit={res.returncode}):", file=sys.stderr)
-        print(out_text, file=sys.stderr)
-        if res.returncode == 0 and ("memDiffOk" in out_text or "memDiffExit" in out_text or "memDiffOob" in out_text):
-            dumped.append(decl_name)
-    if len(fail_ids) > 16:
-        print(f"\n... ({len(fail_ids) - 16} additional failing case(s) omitted)", file=sys.stderr)
-    return dumped
-
-
-def run_inject_fp_failure_gate(
-    antt_bin: Path,
-    lib_dir: Path,
-    cache_dir: Path,
-    seed: int,
-    has_fp16: bool,
-    shards: int,
-    jobs: int,
-) -> Tuple[bool, str]:
-    """Verify a corrupted V0 upper bit and FPSR bit in an FP/AdvSIMD shard trigger
-    `antt check` failure and dump `diffOk` via `antt nf --whole`."""
-    cases = build_fpsimd_corpus(seed=seed, quick=True, has_fp16=has_fp16)[:8]
-    expected, _ = run_native_batch(cases)
-    expected[2].v[0] ^= 1 << 97
-    expected[5].fpsr ^= 0x10
-    rc, dt, out = run_sharded_fp_check(
-        antt_bin, lib_dir, cache_dir, cases, expected, has_fp16, min(shards, 4), min(jobs, 4)
-    )
-    summary = f"Injected 2 FP mismatches (V0/FPSR) at [2, 5] -> antt check exited {rc} in {dt*1000:.1f} ms"
-    if rc == 0:
-        return False, f"{summary}; ERROR: injected FP mismatch unexpectedly passed!"
-    fail_ids = parse_failing_ids(out)
-    if fail_ids != [2, 5]:
-        print(out[-2000:], file=sys.stderr)
-        return False, f"{summary}; ERROR: expected failing IDs [2, 5], got {fail_ids}"
-    dumped = dump_fp_nf_failures(antt_bin, lib_dir, cache_dir, cases, expected, has_fp16, out)
-    if dumped != ["f2", "f5"]:
-        return False, f"{summary}; ERROR: expected nf dumps ['f2', 'f5'], got {dumped}"
-    return True, summary
 
 
 def dump_mem_nf_failures(

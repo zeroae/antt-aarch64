@@ -15,8 +15,8 @@ from AArch64.Insn.Sem use
     writeFpsr, writeVec, ◌>>=◌, ◌>>◌
 from AArch64.State.Exception use fpAccessTrap, fpTrap
 from AArch64.State.FpControl use
-    FpFlags, FpFlags-any, FpFlags-toFpsrBits, Fpcr, Fpcr-unpackMasked, Fpsr-bitsApplyFlags, noFlags,
-    orFlags
+    FpFlags, FpFlags-any, FpFlags-toFpsrBits, Fpcr, Fpcr-unpackMasked, Fpsr-bitsApplyFlags, flagDzc,
+    flagIdc, flagIoc, flagIxc, flagOfc, flagUfc, noFlags, orFlags
 from AArch64.State.RegFile use VReg, View, joinView
 from AArch64.State.SystemRegs use cpacr_fpen
 from Prim.Native.Nat use bit_or, suc, ℕ
@@ -40,29 +40,25 @@ readFpcrUnpacked cpu = mapSem (lift1 (Fpcr-unpackMasked cpu)) readFpcr
 unfoldable pub withFpEnv : {A : Type 0} → CpuModel → Bits 32 → (SVal Fpcr → Sem A) → Sem A
 withFpEnv cpu word body = checkFpEnabled word >> readFpcrUnpacked cpu >>= body
 
--- Partition raised FP exception flags into trapped vs untrapped according to `fpcr.trapEnable`.
-unfoldable pub trappedFlags : Fpcr → FpFlags → FpFlags
-trappedFlags fpcr fl = record {
-  ioc = fl.ioc && get fpcr.trapEnable ioc;
-  dzc = fl.dzc && get fpcr.trapEnable dzc;
-  ofc = fl.ofc && get fpcr.trapEnable ofc;
-  ufc = fl.ufc && get fpcr.trapEnable ufc;
-  ixc = fl.ixc && get fpcr.trapEnable ixc;
-  idc = fl.idc && get fpcr.trapEnable idc;
+-- Extract trapped FP exception flags from a `FloatResult` according to `fpcr.trapEnable`.
+-- Flush-to-zero underflow (`res.ufcFlushed = true`) never generates a trapped exception.
+unfoldable pub trappedFlags : {A : Type 0} → Fpcr → FloatResult A → FpFlags
+trappedFlags fpcr res = record {
+  ioc = res.flags.ioc && get fpcr.trapEnable ioc;
+  dzc = res.flags.dzc && get fpcr.trapEnable dzc;
+  ofc = res.flags.ofc && get fpcr.trapEnable ofc;
+  ufc = res.flags.ufc && not res.ufcFlushed && get fpcr.trapEnable ufc;
+  ixc = res.flags.ixc && get fpcr.trapEnable ixc;
+  idc = res.flags.idc && get fpcr.trapEnable idc;
 }
 
-unfoldable pub untrappedFlags : Fpcr → FpFlags → FpFlags
-untrappedFlags fpcr fl = record {
-  ioc = fl.ioc && not (get fpcr.trapEnable ioc);
-  dzc = fl.dzc && not (get fpcr.trapEnable dzc);
-  ofc = fl.ofc && not (get fpcr.trapEnable ofc);
-  ufc = fl.ufc && not (get fpcr.trapEnable ufc);
-  ixc = fl.ixc && not (get fpcr.trapEnable ixc);
-  idc = fl.idc && not (get fpcr.trapEnable idc);
-}
-
-unfoldable pub hasTrappedFlag : Fpcr → FpFlags → Bool
-hasTrappedFlag fpcr fl = FpFlags-any (trappedFlags fpcr fl)
+-- Highest-priority single trapped exception in Arm pseudocode order
+-- (`IDC > IOC > DZC > OFC > UFC > IXC`) for exact single-exception `TFV = 1` `ISS`.
+unfoldable pub firstTrappedFlag : FpFlags → FpFlags
+firstTrappedFlag fl = cond fl.idc flagIdc (
+    cond fl.ioc flagIoc (
+      cond fl.dzc flagDzc
+        (cond fl.ofc flagOfc (cond fl.ufc flagUfc (cond fl.ixc flagIxc noFlags)))))
 
 -- Architectural `ESR_EL1.ISS` (`EC = 0x2C`) with `TFV = 1` (bit 23) and trapped exception bits
 -- `IOF[0]`, `DZF[1]`, `OFF[2]`, `UFF[3]`, `IXF[4]`, `IDF[7]`.
@@ -98,14 +94,14 @@ accumulateQc setQc depView = accumulateFpsr noFlags setQc depView
 unfoldable pub commitScalarFp :
     {A : Type 0} → CpuModel → Fpcr → FloatResult A → View → (A → Sem (Unit {0})) → Sem (Unit {0})
 commitScalarFp cpu fpcr res depView writeDst =
-    let trapped = trappedFlags fpcr res.flags in
+    let trapped = firstTrappedFlag (trappedFlags fpcr res) in
     cond (FpFlags-any trapped) (raiseFpTrap cpu trapped)
       (writeDst res.val >> accumulateFpsr res.flags false depView)
 
 -- Partition per-lane vector FP results into:
 --   0) `partialDst`: `oldDst` with ONLY non-trapping lanes updated (trapping lanes untouched)
 --   1) `nonTrapFl`: OR of flags from non-trapping lanes only (never includes any trapped flag)
---   2) `allTrapped`: OR of trapped flags across all trapping lanes.
+--   2) `allTrapped`: OR of per-lane highest-priority trapped flags across all trapping lanes.
 unfoldable pub partialVectorAux : (totalW elemW : ℕ)
     → Fpcr
     → ℕ
@@ -116,7 +112,7 @@ unfoldable pub partialVectorAux : (totalW elemW : ℕ)
     → Bits totalW × FpFlags × FpFlags
 partialVectorAux _ _ _ _ dst nonTrapFl allTrapped [] = (dst, nonTrapFl, allTrapped)
 partialVectorAux totalW elemW fpcr idx dst nonTrapFl allTrapped (r ∷ rest) =
-    let tr = trappedFlags fpcr r.flags in
+    let tr = firstTrappedFlag (trappedFlags fpcr r) in
     cond (FpFlags-any tr)
       (partialVectorAux totalW elemW fpcr (suc idx) dst nonTrapFl (orFlags allTrapped tr) rest)
       (partialVectorAux totalW elemW fpcr (suc idx) (setLane elemW dst idx r.val)
@@ -131,19 +127,21 @@ partialVectorResult totalW elemW fpcr oldDst lanes =
     partialVectorAux totalW elemW fpcr 0 oldDst noFlags noFlags lanes
 
 -- Commit a multi-lane vector FP result:
--- - When no lane traps (always true when `cpu.fpTraps` is all `false`), commits all lanes and
---   accumulates all `FPSR` flags with zero `Req.choice` calls.
--- - When any lane traps, queries `Choice.fpTrapCommitsOtherLanes`, never commits any trapping lane
---   or trapped `FPSR` flag, and raises `Exception.fpTrap iss`.
+-- - When no lane traps (always true when `cpu.fpTraps` is all `false`), commits all lanes with
+--   `depView` and accumulates all `FPSR` flags with zero `Req.choice` calls.
+-- - When any lane traps, queries `Choice.fpTrapCommitsOtherLanes`, joins `oldDstView` on
+--   partial-lane commit (preserving trapping lanes' dependency views), never commits any trapping
+--   lane or trapped `FPSR` flag, and raises `Exception.fpTrap iss`.
 unfoldable pub commitVectorFp : (totalW elemW : ℕ)
     → CpuModel
     → Fpcr
     → Bits totalW
+    → View
     → List (FloatResult (Bits elemW))
     → View
     → (Bits totalW → View → Sem (Unit {0}))
     → Sem (Unit {0})
-commitVectorFp totalW elemW cpu fpcr oldDst lanes depView writeDst =
+commitVectorFp totalW elemW cpu fpcr oldDst oldDstView lanes depView writeDst =
     let part = partialVectorResult totalW elemW fpcr oldDst lanes in
     let dstBits = part.0 in
     let nonTrapFl = part.1 in
@@ -151,7 +149,7 @@ commitVectorFp totalW elemW cpu fpcr oldDst lanes depView writeDst =
     cond (FpFlags-any allTrapped)
       (reqChoice fpTrapCommitsOtherLanes >>= λ commitOthers.
         cond commitOthers
-          (writeDst dstBits depView
+          (writeDst dstBits (joinView depView oldDstView)
             >> accumulateFpsr nonTrapFl false depView
             >> raiseFpTrap cpu allTrapped)
           (raiseFpTrap cpu allTrapped))

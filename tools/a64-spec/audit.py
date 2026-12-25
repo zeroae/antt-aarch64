@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mechanical 80-Encoding-Class auditor cross-checking Arm ISA_A64_xml against AArch64.Decode.
+"""Mechanical 82-Encoding-Class auditor cross-checking Arm ISA_A64_xml against AArch64.Decode.
 
 Extracts flat 32-bit bitmasks, fixed opcode bits, architectural feature tags, and
 flat `!=` negative constraints from `encodingindex.xml` and per-instruction XMLs,
@@ -8,7 +8,7 @@ synthesizes deterministic concrete 32-bit probe words, evaluates real
 and reports any unexpected discrepancies outside the small documented ASL allowlist.
 
 Usage:
-  python3 tools/a64-spec/audit.py                  # audit the 45 implemented classes
+  python3 tools/a64-spec/audit.py                  # audit all 82 implemented baseline classes
   python3 tools/a64-spec/audit.py --all            # audit all 82 ARMv8.2-A baseline classes
   python3 tools/a64-spec/audit.py --classes addsub_imm,memop
 """
@@ -36,7 +36,6 @@ from manifest import (  # noqa: E402
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FEATURE_TO_ANTT,
-    IMPLEMENTED_45_CLASSES,
     IMPLEMENTED_CLASSES,
     REPO_ROOT,
 )
@@ -265,13 +264,8 @@ def _synthesize_constraint_violation(
 def _expected_tag_for_baseline_entry(
     entry: EncodingEntry,
     implemented_classes: frozenset[str],
-    fp_ldst_implemented: bool,
 ) -> DecodeTag:
     if entry.iclass not in implemented_classes:
-        return DecodeTag.UNMODELLED
-    # Prior to Ticket #50, V=1 FEAT_FP entries inside the 10 shared ldst classes are
-    # explicitly gated as `unmodelled` by decodeFpSimdLdStOp6 / decodeFpSimdLdStOp14.
-    if entry.top_group == "ldst" and "FEAT_FP" in entry.features and not fp_ldst_implemented:
         return DecodeTag.UNMODELLED
     return DecodeTag.OK
 
@@ -280,7 +274,6 @@ def build_audit_probes(
     spec: SpecIndex,
     classes: Sequence[str],
     implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
-    fp_ldst_implemented: bool = True,
 ) -> list[AuditProbe]:
     """Build deterministic audit probes covering masks, fixed bits, feature gates, and `!=`."""
     # Pre-index all baseline entries by top_group so negative-constraint mutation checks
@@ -315,7 +308,7 @@ def build_audit_probes(
                 continue
 
             exp_valid = _expected_tag_for_baseline_entry(
-                entry, implemented_classes, fp_ldst_implemented
+                entry, implemented_classes
             )
             probes.append(
                 AuditProbe(
@@ -417,13 +410,6 @@ def build_audit_probes(
                 )
                 if w_u is None:
                     continue
-                # Skip V=1 unallocated rows inside shared ldst classes until #50 implements V=1
-                if (
-                    not fp_ldst_implemented
-                    and u.top_group == "ldst"
-                    and ((w_u >> 26) & 1) == 1
-                ):
-                    continue
                 probes.append(
                     AuditProbe(
                         iclass=ic,
@@ -447,12 +433,6 @@ def build_audit_probes(
                     should_be_value=nb.should_be_value,
                 )
                 if w_nb is None:
-                    continue
-                if (
-                    not fp_ldst_implemented
-                    and nb.top_group == "ldst"
-                    and ((w_nb >> 26) & 1) == 1
-                ):
                     continue
                 # FEAT_LOR (LDLAR/STLLR) in ldstord is mandatory ARMv8.1 and explicitly
                 # decoded as `unmodelled` in AArch64.Codec.Atomic.
@@ -679,7 +659,6 @@ def audit_classes(
     spec: SpecIndex,
     classes: Sequence[str],
     implemented_classes: frozenset[str] = IMPLEMENTED_CLASSES,
-    fp_ldst_implemented: bool = True,
     evaluator: ProbeEvaluator | None = None,
     cache_dir: Path | None = None,
 ) -> AuditReport:
@@ -689,7 +668,6 @@ def audit_classes(
         spec,
         classes=ordered,
         implemented_classes=implemented_classes,
-        fp_ldst_implemented=fp_ldst_implemented,
     )
     if evaluator is None:
         actuals = evaluate_probes_antt(probes, cache_dir=cache_dir)
@@ -732,19 +710,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Audit all 82 ARMv8.2-A baseline Encoding Classes (including FP/AdvSIMD stubs).",
+        help="Audit all 82 ARMv8.2-A baseline Encoding Classes.",
     )
     parser.add_argument(
         "--classes",
         type=str,
         default=None,
         help="Comma-separated list of Encoding Classes to audit.",
-    )
-    parser.add_argument(
-        "--fp-ldst-implemented",
-        action="store_true",
-        default=True,
-        help="Treat V=1 FP/AdvSIMD load/store encodings as implemented (`ok` instead of `unmodelled`, default: true).",
     )
     parser.add_argument(
         "--xml-dir",
@@ -784,7 +756,6 @@ def main(argv: list[str] | None = None) -> int:
         spec,
         classes=target_classes,
         implemented_classes=IMPLEMENTED_CLASSES,
-        fp_ldst_implemented=args.fp_ldst_implemented,
         cache_dir=args.cache_dir,
     )
 

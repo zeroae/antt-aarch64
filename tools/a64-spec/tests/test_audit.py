@@ -156,7 +156,6 @@ class AuditTests(unittest.TestCase):
             spec,
             classes=ldst_classes,
             implemented_classes=IMPLEMENTED_CLASSES,
-            fp_ldst_implemented=True,
         )
         self.assertEqual(
             report.unexpected_discrepancies,

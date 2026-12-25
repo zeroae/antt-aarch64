@@ -563,6 +563,21 @@ def enc_asisdsame2(u: int, size: int, rm: int, opcode: int, rn: int, rd: int) ->
     )
 
 
+def enc_asisdsamefp16(u: int, a: int, rm: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        (0b01 << 30)
+        | ((u & 1) << 29)
+        | (0b11110 << 24)
+        | ((a & 1) << 23)
+        | (0b10 << 21)
+        | ((rm & 31) << 16)
+        | ((opcode & 7) << 11)
+        | (1 << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
 def enc_asisdmisc(u: int, size: int, opcode: int, rn: int, rd: int) -> int:
     return (
         (0b01 << 30)
@@ -1124,6 +1139,33 @@ def build_fpsimd_corpus(
     add_fp("asisdsame", "FRECPS S0, S1, S2 (0*Inf -> 2.0)", [enc_asisdsame(0, 0, 2, 0x1F, 1, 0)], st_fstep)
     add_fp("asisdsame", "FRSQRTS S0, S1, S2 (0*Inf -> 1.5)", [enc_asisdsame(0, 2, 2, 0x1F, 1, 0)], st_fstep)
     add_fp("asisdsame", "FMULX S0, S1, S2 (0*Inf -> +2.0)", [enc_asisdsame(0, 0, 2, 0x1B, 1, 0)], st_fstep)
+
+    # NaN-operand FRECPS & FRSQRTS (op1 negated before FPProcessNaNs; DN=0 vs DN=1; H/S/D scalar & 4S/2D vector)
+    for dn_label, fpcr_dn in (("DN=0", 0), ("DN=1", FPCR_DN)):
+        st_nan_s = det_fp_state(rng, fpcr=fpcr_dn)
+        st_nan_s.v[1] = pack_lanes(32, [S_QNAN_1, S_SNAN_1, S_QNAN_NEG, S_ONE])
+        st_nan_s.v[2] = pack_lanes(32, [S_ONE, S_ONE, S_ONE, S_QNAN_2])
+        add_fp("asimdsame", f"FRECPS V0.4S, V1.4S, V2.4S (NaN op1/op2, {dn_label})", [enc_asimdsame(1, 0, 0, 2, 0x1F, 1, 0)], st_nan_s)
+        add_fp("asimdsame", f"FRSQRTS V0.4S, V1.4S, V2.4S (NaN op1/op2, {dn_label})", [enc_asimdsame(1, 0, 2, 2, 0x1F, 1, 0)], st_nan_s)
+        add_fp("asisdsame", f"FRECPS S0, S1, S2 (NaN op1, {dn_label})", [enc_asisdsame(0, 0, 2, 0x1F, 1, 0)], st_nan_s)
+        add_fp("asisdsame", f"FRSQRTS S0, S1, S2 (NaN op1, {dn_label})", [enc_asisdsame(0, 2, 2, 0x1F, 1, 0)], st_nan_s)
+
+        st_nan_d = det_fp_state(rng, fpcr=fpcr_dn)
+        st_nan_d.v[1] = pack_lanes(64, [D_SNAN_1, D_QNAN_NEG])
+        st_nan_d.v[2] = pack_lanes(64, [D_ONE, D_ONE])
+        add_fp("asimdsame", f"FRECPS V0.2D, V1.2D, V2.2D (NaN op1, {dn_label})", [enc_asimdsame(1, 0, 1, 2, 0x1F, 1, 0)], st_nan_d)
+        add_fp("asimdsame", f"FRSQRTS V0.2D, V1.2D, V2.2D (NaN op1, {dn_label})", [enc_asimdsame(1, 0, 3, 2, 0x1F, 1, 0)], st_nan_d)
+        add_fp("asisdsame", f"FRECPS D0, D1, D2 (sNaN op1, {dn_label})", [enc_asisdsame(0, 1, 2, 0x1F, 1, 0)], st_nan_d)
+        add_fp("asisdsame", f"FRSQRTS D0, D1, D2 (sNaN op1, {dn_label})", [enc_asisdsame(0, 3, 2, 0x1F, 1, 0)], st_nan_d)
+
+        if has_fp16:
+            st_nan_h = det_fp_state(rng, fpcr=fpcr_dn)
+            st_nan_h.v[1] = pack_lanes(16, [0x7F00, H_SNAN_1, H_QNAN_NEG, H_ONE, H_QNAN_1, H_SNAN_NEG, H_ONE, H_ONE])
+            st_nan_h.v[2] = pack_lanes(16, [H_ONE, H_ONE, H_ONE, H_QNAN_1, H_SNAN_1, H_ONE, H_SNAN_NEG, H_ONE])
+            add_fp("asisdsamefp16", f"FRECPS H0, H1, H2 (qNaN 0x7f00 op1, {dn_label})", [enc_asisdsamefp16(0, 0, 2, 7, 1, 0)], st_nan_h)
+            add_fp("asisdsamefp16", f"FRSQRTS H0, H1, H2 (qNaN 0x7f00 op1, {dn_label})", [enc_asisdsamefp16(0, 1, 2, 7, 1, 0)], st_nan_h)
+            add_fp("asimdsamefp16", f"FRECPS V0.8H, V1.8H, V2.8H (NaN op1/op2, {dn_label})", [enc_asimdsamefp16(1, 0, 0, 2, 7, 1, 0)], st_nan_h)
+            add_fp("asimdsamefp16", f"FRSQRTS V0.8H, V1.8H, V2.8H (NaN op1/op2, {dn_label})", [enc_asimdsamefp16(1, 0, 1, 2, 7, 1, 0)], st_nan_h)
 
     # =========================================================================
     # 3. FEAT_RDM (`SQRDMLAH`/`SQRDMLSH`) and sticky `FPSR.qc`

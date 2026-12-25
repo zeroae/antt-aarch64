@@ -37,6 +37,10 @@ BASE_EXTERNAL_UNFOLDS: list[tuple[str, list[str]]] = [
     ("std.List", ["all", "any"]),
 ]
 
+# Reference-only tables that runtime codecs do not call, excluded from Unfold bundles
+# so FpSimd / Differential Harness runs do not load large reference lookup tables.
+EXCLUDED_UNFOLD_MODULES: frozenset[str] = frozenset({"AArch64.Codec.FpSimdTables"})
+
 UNFOLDABLE_PUB_RE = re.compile(
     r"^(?:(?:instance|pattern)\s+)*unfoldable\s+pub\s+(?!from\b)(\S+)\s*(?:\{[^}]*\}\s*)?:"
 )
@@ -206,7 +210,7 @@ def scan_sources() -> tuple[dict[str, list[str]], list[str]]:
                             f"(use `unfoldable pub` for executable definitions)"
                         )
 
-        if found:
+        if found and mod not in EXCLUDED_UNFOLD_MODULES:
             unfoldables[mod] = sorted(found)
 
     return unfoldables, errors

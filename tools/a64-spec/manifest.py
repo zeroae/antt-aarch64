@@ -68,7 +68,9 @@ BASELINE_FEATURE_ATOMS: frozenset[str] = frozenset(
 )
 
 # Optional ARMv8.2-A cryptographic extensions explicitly excluded from our baseline
-# (remain DecodeResult.unmodelled per Spec #19 / ADR-0001-003).
+# per Spec #19 / ADR-0001-003: `FEAT_AES`, 64-bit `FEAT_PMULL`, and
+# `FEAT_SHA1`/`FEAT_SHA256`/`FEAT_SHA512`/`FEAT_SHA3` remain `DecodeResult.unmodelled`,
+# while `FEAT_SM3`/`FEAT_SM4` decode as `DecodeResult.undefined`.
 EXCLUDED_CRYPTO_FEATURES: frozenset[str] = frozenset(
     {
         "FEAT_AES",
