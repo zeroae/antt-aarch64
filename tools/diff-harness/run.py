@@ -465,7 +465,7 @@ driveMemCycle w c xcl dirty (step (storeExcl bs _ _ _ _) k) =
       (driveMemCycle w c none dirty (k (false, zeroView)))
 driveMemCycle w c _ dirty (step clearExcl k) =
     driveMemCycle w c none dirty (k tt)
-driveMemCycle w c xcl dirty (step (rmw loc _ _ _ _ upd) k) =
+driveMemCycle w c xcl dirty (step (rmw loc _ _ _ _ _ upd) k) =
     let oldVal = Contents-read c loc in
     elim (upd oldVal) [
       | none ↦ driveMemCycle w c xcl dirty (k (oldVal, zeroView))

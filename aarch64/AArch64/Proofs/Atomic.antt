@@ -337,11 +337,13 @@ pub codec_lse_and_gates_check :
     × (Encode.encode cfg badCaspRt ≡ none)
     × (Decode.decode cfg (136543268 # 32) ≡ Decode.undefined)
     × (Decode.decode cfg (136477733 # 32) ≡ Decode.undefined)
-    -- Non-canonical / ARMv8.1 FEAT_LOR (`LDLAR`/`STLLR`) / ARMv8.7+ (`RCW*`/`ST64BV*`) rejected
+    -- ARMv8.1 FEAT_LOR (`LDLAR`/`STLLR`) decodes as `unmodelled`; genuinely unallocated / ARMv8.7+ as `undefined`
     × (Decode.decode cfg (136445988 # 32) ≡ Decode.undefined)
     × (Decode.decode cfg (3366060064 # 32) ≡ Decode.undefined)
-    × (Decode.decode cfg (3370089504 # 32) ≡ Decode.undefined)
-    × (Decode.decode cfg (3365895200 # 32) ≡ Decode.undefined)
+    × (Decode.decode cfg (3370089504 # 32) ≡ Decode.unmodelled)
+    × (Decode.decode cfg (3370089474 # 32) ≡ Decode.unmodelled)
+    × (Decode.decode cfg (3365895200 # 32) ≡ Decode.unmodelled)
+    × (Decode.decode cfg (3370088480 # 32) ≡ Decode.undefined)
     × (Decode.decode cfg (941789216 # 32) ≡ Decode.undefined)
     × (Decode.decode cfg (4163018784 # 32) ≡ Decode.undefined)
     × (ExecUnit.Instr-unit iCasX ≡ ExecUnit.euAtomic)
@@ -354,7 +356,7 @@ codec_lse_and_gates_check = (refl, refl, refl, refl, refl, refl, refl, refl, ref
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- =============================================================================
 -- Concrete atomic/exclusive driver for `Isa.instructionCycle`
@@ -365,7 +367,7 @@ pub data AtomicEvent : Type 0 where
   aevLoad : Addr.Loc → Req.MemOrder → Bool → RegFile.View → AtomicEvent
   aevStore : Addr.Bytes → Req.MemOrder → RegFile.View → RegFile.View → AtomicEvent
   aevStoreExcl : Addr.Bytes → Req.MemOrder → RegFile.View → RegFile.View → Bool → AtomicEvent
-  aevRmw : Addr.Loc → Req.MemOrder → RegFile.View → RegFile.View → ℕ → Option ℕ → AtomicEvent
+  aevRmw : Addr.Loc → Req.MemOrder → Bool → RegFile.View → RegFile.View → ℕ → Option ℕ → AtomicEvent
   aevChoice : Choice.Choice → Bool → AtomicEvent
   aevAny : ℕ → AtomicEvent
 
@@ -423,7 +425,7 @@ driveAtomicCycle cfg (Prog.step (Req.storeExcl bs ord av dv _) k) =
     ] in
     let res = driveAtomicCycle cfg' (k (cfg.exclStatusOk, cfg.exclStatusView)) in
     (aevStoreExcl bs ord av dv cfg.exclStatusOk ∷ res.0, res.1, res.2)
-driveAtomicCycle cfg (Prog.step (Req.rmw loc ord av dv _ upd) k) =
+driveAtomicCycle cfg (Prog.step (Req.rmw loc ord rdd av dv _ upd) k) =
     let oldVal = Addr.Contents-read cfg.mem loc in
     let mNew = upd oldVal in
     let cfg' : AtomicDriverCfg = elim mNew [
@@ -432,7 +434,7 @@ driveAtomicCycle cfg (Prog.step (Req.rmw loc ord av dv _ upd) k) =
     ] in
     let mNewNat : Option ℕ = elim mNew [ none ↦ none | some nv ↦ some nv.val ] in
     let res = driveAtomicCycle cfg' (k (oldVal, cfg.readView)) in
-    (aevRmw loc ord av dv oldVal.val mNewNat ∷ res.0, res.1, res.2)
+    (aevRmw loc ord rdd av dv oldVal.val mNewNat ∷ res.0, res.1, res.2)
 driveAtomicCycle cfg (Prog.step (Req.choice c) k) =
     let ans = cfg.choiceAnswer c in
     let res = driveAtomicCycle cfg (k ans) in (aevChoice c ans ∷ res.0, res.1, res.2)
@@ -542,16 +544,38 @@ pub exec_excl_ordered_check :
       runAtomic cpu
         (record (mkAtomicCfg (3355606048 # 32) atomicSampleMem) { exclStatusOk = false })
         rSeed in
-    -- 6) `ldaxp x0, x2, [x1]`: 16-byte exclusive acquire load; x0 := lo, x2 := hi, both view 30
+    -- 6) `ldaxp x0, x2, [x1]`: 16-byte exclusive acquire load (untorn + torn fwd/rev under `tearPair`)
     let rLdaxpX = runAtomic cpu (mkAtomicCfg (3363801120 # 32) atomicSampleMem) rSeed in
+    let rLdaxpTornFwd =
+      runAtomic cpu
+        (record (mkAtomicCfg (3363801120 # 32) atomicSampleMem) {
+          choiceAnswer = λ c. elim c [ Choice.tearPair ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    let rLdaxpTornRev =
+      runAtomic cpu
+        (record (mkAtomicCfg (3363801120 # 32) atomicSampleMem) {
+          choiceAnswer =
+              λ c. elim c [ Choice.tearPair ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
+        })
+        rSeed in
     -- 7) `stlxp w3, x0, x2, [x1]` succeeding: dataView = max(5, 9) = 9, w3 := 0 view 40
     let rStlxpX = runAtomic cpu (mkAtomicCfg (3357771808 # 32) atomicSampleMem) rSeed in
-    -- 8) `stxr w0, w0, [x1]` overlap with `constrainedUnpredictableUndefined = true` -> Exception.unknown
+    -- 8) `stxr w0, w0, [x1]` overlap:
+    --    a) `constrainedUnpredictableUndefined = true` -> Exception.unknown
+    --    b) `free (overlapStoreVal _) = true` -> stores `anyVal` (77) into memory!
     let rOvUndef =
       runAtomic cpu
         (record (mkAtomicCfg (2281733152 # 32) atomicSampleMem) {
           choiceAnswer =
               λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    let rOvStoreVal =
+      runAtomic cpu
+        (record (mkAtomicCfg (2281733152 # 32) atomicSampleMem) {
+          choiceAnswer = λ c. elim c [ Choice.free _ ↦ true | _ ↦ false ];
+          anyVal = 77;
         })
         rSeed in
     -- 9) `stxr w1, w0, [x1]` overlap with `free (overlapExclStatus w)` -> w1 gets `anyVal` (77)
@@ -601,27 +625,41 @@ pub exec_excl_ordered_check :
     × (readU64 rStxrFail.1 8192 ≡ 578437695752307201 # 64)
     × (outcomeGpr rStxrFail.2 RegFile.x2 ≡ some (1 # 64))
     × (outcomeGprView rStxrFail.2 RegFile.x2 ≡ some 40)
-    -- Check `ldaxp x0, x2, [x1]` & `stlxp w3, x0, x2, [x1]`
+    -- Check `ldaxp x0, x2, [x1]` (untorn & torn fwd/rev) & `stlxp w3, x0, x2, [x1]`
     × (rLdaxpX.0 ≡ [ aevTrans (8192 # 64) 16 Trans.read true false true,
-        aevLoad (Addr.contiguous 8192 16) Req.acquire true 7 ])
+        aevChoice Choice.tearPair false, aevLoad (Addr.contiguous 8192 16) Req.acquire true 7 ])
     × (outcomeGpr rLdaxpX.2 RegFile.x0 ≡ some (578437695752307201 # 64))
     × (outcomeGpr rLdaxpX.2 RegFile.x2 ≡ some (1735880461161533969 # 64))
     × (outcomeGprView rLdaxpX.2 RegFile.x2 ≡ some 30)
+    × (rLdaxpTornFwd.0 ≡ [ aevTrans (8192 # 64) 16 Trans.read true false true,
+        aevChoice Choice.tearPair true, aevChoice Choice.loadsReorder false,
+        aevLoad (Addr.contiguous 8192 8) Req.acquire true 7,
+        aevLoad (Addr.contiguous 8200 8) Req.acquire true 7 ])
+    × (outcomeGpr rLdaxpTornFwd.2 RegFile.x0 ≡ some (578437695752307201 # 64))
+    × (outcomeGpr rLdaxpTornFwd.2 RegFile.x2 ≡ some (1735880461161533969 # 64))
+    × (rLdaxpTornRev.0 ≡ [ aevTrans (8192 # 64) 16 Trans.read true false true,
+        aevChoice Choice.tearPair true, aevChoice Choice.loadsReorder true,
+        aevLoad (Addr.contiguous 8200 8) Req.acquire true 7,
+        aevLoad (Addr.contiguous 8192 8) Req.acquire true 7 ])
+    × (outcomeGpr rLdaxpTornRev.2 RegFile.x0 ≡ some (578437695752307201 # 64))
+    × (outcomeGpr rLdaxpTornRev.2 RegFile.x2 ≡ some (1735880461161533969 # 64))
     × (readU64 rStlxpX.1 8192 ≡ 18446744073709551615 # 64)
     × (readU64 rStlxpX.1 8200 ≡ 305419896 # 64)
     × (outcomeGpr rStlxpX.2 RegFile.x3 ≡ some (0 # 64))
     × (outcomeGprView rStlxpX.2 RegFile.x3 ≡ some 40)
-    -- Check overlaps & big-endian
+    -- Check overlaps (`overlapStoreVal` + `overlapExclStatus` + `overlapLoadVal`) & big-endian
     × (rOvUndef.2 ≡ ProofsIsa.outExit (Req.raise (Exc.unknown (2281733152 # 32))))
+    × (readU32 rOvStoreVal.1 8192 ≡ 77 # 32)
+    × (outcomeGpr rOvStoreVal.2 RegFile.x0 ≡ some (77 # 64))
     × (outcomeGpr rOvFree.2 RegFile.x1 ≡ some (77 # 64))
     × (outcomeGprView rOvFree.2 RegFile.x1 ≡ some 40)
     × (outcomeGpr rLdxpOv.2 RegFile.x0 ≡ some (88 # 64))
     × (outcomeGpr rLdarBe.2 RegFile.x0 ≡ some (16909060 # 64))
 unfolding mem atomicSampleMem driveAtomicCycle mkAtomicCfg outcomeGpr outcomeGprView outcomePc
-    readU64 runAtomic
+    readU32 readU64 runAtomic
 exec_excl_ordered_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-    refl)
+    refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- =============================================================================
 -- Slice 3: All 9 `FEAT_LSE` `LD*`/`SWP`/`ST*` ops, `Rt = XZR` acquire suppression, endianness
@@ -691,7 +729,7 @@ pub exec_lse_memop_check :
     × (outcomeGpr rAddB.2 RegFile.x0 ≡ some (171 # 64))
     × (outcomeGprView rAddB.2 RegFile.x0 ≡ some 30)
     × (rAddB.0 ≡ [ aevTrans (8192 # 64) 1 Trans.atomic false false true,
-        aevRmw [ 8192 ] Req.plain 7 13 171 (some 186) ])
+        aevRmw [ 8192 ] Req.plain true 7 13 171 (some 186) ])
     × (readU8 rClrB.1 8192 ≡ 160 # 8)
     × (outcomeGpr rClrB.2 RegFile.x0 ≡ some (171 # 64))
     × (readU8 rEorB.1 8192 ≡ 164 # 8)
@@ -704,19 +742,19 @@ pub exec_lse_memop_check :
     × (outcomeGpr rSwpB.2 RegFile.x0 ≡ some (171 # 64))
     × (readU64 rSMax64.1 8192 ≡ 5 # 64)
     × (rSMax64.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic true true true,
-        aevRmw (Addr.contiguous 8192 8) Req.acqRel 7 13 18446744073709551614 (some 5) ])
+        aevRmw (Addr.contiguous 8192 8) Req.acqRel true 7 13 18446744073709551614 (some 5) ])
     × (readU64 rSMin64.1 8192 ≡ 18446744073709551614 # 64)
     × (readU64 rStaddl.1 8192 ≡ 3 # 64)
     × (rStaddl.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic false true true,
-        aevRmw (Addr.contiguous 8192 8) Req.release 7 13 18446744073709551614 (some 3) ])
+        aevRmw (Addr.contiguous 8192 8) Req.release true 7 13 18446744073709551614 (some 3) ])
     × (rLdaddaZr.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic false false true,
-        aevRmw (Addr.contiguous 8192 8) Req.plain 7 13 18446744073709551614 (some 3) ])
+        aevRmw (Addr.contiguous 8192 8) Req.plain true 7 13 18446744073709551614 (some 3) ])
     × (rLdaddalZr.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic false true true,
-        aevRmw (Addr.contiguous 8192 8) Req.release 7 13 18446744073709551614 (some 3) ])
+        aevRmw (Addr.contiguous 8192 8) Req.release true 7 13 18446744073709551614 (some 3) ])
     × (rSwpaZr.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic false false true,
-        aevRmw (Addr.contiguous 8192 8) Req.plain 7 13 18446744073709551614 (some 5) ])
+        aevRmw (Addr.contiguous 8192 8) Req.plain false 7 13 18446744073709551614 (some 5) ])
     × (rSwpalZr.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic false true true,
-        aevRmw (Addr.contiguous 8192 8) Req.release 7 13 18446744073709551614 (some 5) ])
+        aevRmw (Addr.contiguous 8192 8) Req.release false 7 13 18446744073709551614 (some 5) ])
 unfolding mem atomicSampleMem driveAtomicCycle mkAtomicCfg outcomeGpr outcomeGprView readU64 readU8
     runAtomic
 exec_lse_memop_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
@@ -818,21 +856,51 @@ pub exec_cas_casp_faults_check :
     let rBadSp : Regs.Regs = record rSeed { user = record rSeed.user { sp = 8200 # 64 } } in
     let rSpLdxr = runAtomic cpu (mkAtomicCfg (3361701856 # 32) atomicSampleMem) rBadSp in
     let rSpLdadd = runAtomic cpu (mkAtomicCfg (4162978784 # 32) atomicSampleMem) rBadSp in
-    -- 8) Translation fault on `cas` raises `dataAbort ... true` (write permission/WnR)
-    let rCasFault =
+    -- 8) LSE Data Abort `WnR`: permission -> `true`, translation & alignment -> `false` (ARMv8-A silicon)
+    let rCasPermFault =
       runAtomic cpu
         (record (mkAtomicCfg (3366091808 # 32) atomicSampleMem) {
           dataFault = some (Trans.permission 3);
         })
         rSeed in
+    let rCasTransFault =
+      runAtomic cpu
+        (record (mkAtomicCfg (3366091808 # 32) atomicSampleMem) {
+          dataFault = some (Trans.translation 3);
+        })
+        rSeed in
+    let rCaspPermFault =
+      runAtomic cpu
+        (record (mkAtomicCfg (1210219556 # 32) atomicSampleMem) {
+          dataFault = some (Trans.permission 3);
+        })
+        rSeed in
+    let rCaspTransFault =
+      runAtomic cpu
+        (record (mkAtomicCfg (1210219556 # 32) atomicSampleMem) {
+          dataFault = some (Trans.translation 3);
+        })
+        rSeed in
+    let rLdaddPermFault =
+      runAtomic cpu
+        (record (mkAtomicCfg (4162977824 # 32) atomicSampleMem) {
+          dataFault = some (Trans.permission 3);
+        })
+        rSeed in
+    let rLdaddTransFault =
+      runAtomic cpu
+        (record (mkAtomicCfg (4162977824 # 32) atomicSampleMem) {
+          dataFault = some (Trans.translation 3);
+        })
+        rSeed in
     -- Check CAS hit & miss
     (rCasHit.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic true true true,
-      aevRmw (Addr.contiguous 8192 8) Req.acqRel 7 11 lo64 (some 999) ])
+      aevRmw (Addr.contiguous 8192 8) Req.acqRel false 7 11 lo64 (some 999) ])
     × (readU64 rCasHit.1 8192 ≡ 999 # 64)
     × (outcomeGpr rCasHit.2 RegFile.x2 ≡ some (lo64 # 64))
     × (outcomeGprView rCasHit.2 RegFile.x2 ≡ some 30)
     × (rCasMiss.0 ≡ [ aevTrans (8192 # 64) 8 Trans.atomic true true true,
-        aevRmw (Addr.contiguous 8192 8) Req.acqRel 7 11 lo64 none ])
+        aevRmw (Addr.contiguous 8192 8) Req.acqRel false 7 11 lo64 none ])
     × (readU64 rCasMiss.1 8192 ≡ lo64 # 64)
     × (outcomeGpr rCasMiss.2 RegFile.x2 ≡ some (lo64 # 64))
     × (outcomeGprView rCasMiss.2 RegFile.x2 ≡ some 30)
@@ -847,7 +915,7 @@ pub exec_cas_casp_faults_check :
     × (rCaspMiss.0 ≡ [ aevTrans (8192 # 64) 16 Trans.atomic true true true,
         aevRmw
           (Addr.contiguous 8192 16)
-          Req.acqRel 7 18
+          Req.acqRel false 7 18
           (lo64 + 18446744073709551616 * hi64)
           none ])
     × (readU32 rCaspWHit.1 8192 ≡ 1111 # 32)
@@ -859,20 +927,31 @@ pub exec_cas_casp_faults_check :
     × (outcomeGprView rCaspMiss.2 RegFile.x3 ≡ some 30)
     × (readU64 rCasp30.1 8192 ≡ 1111 # 64)
     × (readU64 rCasp30.1 8200 ≡ 2222 # 64)
-    -- Check mandatory natural alignment, SP alignment, and translation faults
+    -- Check mandatory natural alignment, SP alignment, and LSE WnR (`permission -> true`, `alignment`/`translation -> false`)
     × (rLdarhBad.2 ≡ ProofsIsa.outExit (Req.raise
             (Exc.dataAbort (8193 # 64) Trans.alignment false)))
     × (rLdxpWBad.2 ≡ ProofsIsa.outExit (Req.raise
             (Exc.dataAbort (8196 # 64) Trans.alignment false)))
-    × (rCaspXBad.2 ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (8200 # 64) Trans.alignment true)))
+    × (rCaspXBad.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8200 # 64) Trans.alignment false)))
     × (rLdaddXBad.2 ≡ ProofsIsa.outExit (Req.raise
-            (Exc.dataAbort (8196 # 64) Trans.alignment true)))
+            (Exc.dataAbort (8196 # 64) Trans.alignment false)))
     × (rSpLdxr.2 ≡ ProofsIsa.outExit (Req.raise (Exc.spAlignment (8200 # 64))))
     × (rSpLdadd.2 ≡ ProofsIsa.outExit (Req.raise (Exc.spAlignment (8200 # 64))))
-    × (rCasFault.2 ≡ ProofsIsa.outExit (Req.raise
+    × (rCasPermFault.2 ≡ ProofsIsa.outExit (Req.raise
             (Exc.dataAbort (8192 # 64) (Trans.permission 3) true)))
+    × (rCasTransFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8192 # 64) (Trans.translation 3) false)))
+    × (rCaspPermFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8192 # 64) (Trans.permission 3) true)))
+    × (rCaspTransFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8192 # 64) (Trans.translation 3) false)))
+    × (rLdaddPermFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8192 # 64) (Trans.permission 3) true)))
+    × (rLdaddTransFault.2 ≡ ProofsIsa.outExit (Req.raise
+            (Exc.dataAbort (8192 # 64) (Trans.translation 3) false)))
 unfolding mem atomicSampleMem driveAtomicCycle mkAtomicCfg outcomeGpr outcomeGprView readU32 readU64
     runAtomic
 exec_cas_casp_faults_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-    refl, refl, refl, refl, refl)
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

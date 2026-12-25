@@ -9,8 +9,8 @@ from AArch64.Base.Table use Table, const, get, isYes, map as tableMap, ofFn, set
 from AArch64.Config.Choice use spuriousExclFail, staleCode, staleOwnCode
 from AArch64.Config.Profile use Profile, Profile-allows
 from AArch64.Machine.Request use
-    Barrier, CacheOp, MemOrder, ShareDomain, acqRel, acquire, dcCvau, dmb, dsb, full, icIvau, isb,
-    ish, ld, nsh, osh, plain, release, st, sy
+    Barrier, BarrierKind, CacheOp, MemOrder, ShareDomain, acqRel, acquire, dcCvau, dmb, dsb, full,
+    icIvau, isb, ish, ld, nsh, osh, plain, release, st, sy
 from AArch64.State.RegFile use View, zeroView
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌/◌
 from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
@@ -53,6 +53,7 @@ pub data MemEvent : Type 0 where
   evClearExcl : MemEvent
   evRmw : (loc : Loc)
       → MemOrder
+      → Bool
       → View
       → View
       → View
@@ -149,6 +150,15 @@ isGlobalDomain osh = true
 isGlobalDomain nsh = false
 isGlobalDomain ish = true
 isGlobalDomain sy = true
+
+-- Only `DSB ST` and `DSB SY/ISH/OSH` (`st` / `full`) complete cache maintenance ops (`DSB LD` does not).
+unfoldable pub isCacheSyncDsb : BarrierKind → Bool
+isCacheSyncDsb ld = false
+isCacheSyncDsb st = true
+isCacheSyncDsb full = true
+
+unfoldable pub natMin : ℕ → ℕ → ℕ
+natMin a b = cond (nat_leb a b) a b
 
 unfoldable pub optView : Option View → View
 optView none = zeroView
@@ -556,11 +566,13 @@ stepRmwReadOnly m i loc ord av cv tread = stepLoad m i loc ord false av cv tread
 
 -- Single-step FEAT_LSE RMW succeeding write-back (`some newVal`):
 -- enforces `exclusive` between read and write timestamps, fulfills a Promise or appends immediately,
--- advances `vacq := max vacq twrite` on `acqRel` (`*AL`), and records `xclView = some twrite` on `fwdb`.
+-- advances `vacq := max vacq twrite` on `acqRel` (`*AL`), records `xclView = some twrite` on `fwdb`,
+-- and includes `vpostRead` in `fwdb.view` when `readDataDep = true` (`LDADD`/`LDCLR`/etc.).
 unfoldable pub stepRmwUpdate : {π : Type 0} ⦃d : Discrete π⦄
     → Memory π
     → Agent π
     → (loc : Loc) → MemOrder
+    → Bool
     → View
     → View
     → View
@@ -568,7 +580,7 @@ unfoldable pub stepRmwUpdate : {π : Type 0} ⦃d : Discrete π⦄
     → View
     → WriteMode
     → Option (Loc-Value loc × View × Memory π)
-stepRmwUpdate m i loc ord av dv cv newVal tread mode =
+stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode =
     let tv = get m.local i in
     let vcap' = max tv.vcap (max av cv) in
     let vpreRead =
@@ -594,7 +606,7 @@ stepRmwUpdate m i loc ord av dv cv newVal tread mode =
                   max vacqMid
                     (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
         let bs = Loc-place loc newVal in
-        let vdep = max av dv in
+        let vdep = cond readDataDep (max (max av dv) vpostRead) (max av dv) in
         elim mode [
           | immediate ↦
               let twrite = suc (length m.log) in
@@ -678,16 +690,25 @@ stepBarrier m i (dsb dom kind) =
       cond global (elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ]) zeroView in
     cond (noPromisesUntil v tv.prom)
       (let tv' : ThreadView = cond global (record tv { vdmb = max tv.vdmb v }) tv in
+        let syncCache = isCacheSyncDsb kind in
         let dcPendI = get m.dcPending i in
         let icPendI = get m.icPending i in
-        let dcCvau' = mergeTableMax m.dcCvau dcPendI in
-        let icComp' = cond global (tableMap (λ t. mergeTableMax t icPendI) m.icCompleted) (
-          set ⦃d = Agent-discrete⦄ m.icCompleted i (mergeTableMax (get m.icCompleted i) icPendI)) in
+        let dcPending' =
+          cond syncCache (set ⦃d = Agent-discrete⦄ m.dcPending i (const zeroView)) m.dcPending in
+        let dcCvau' = cond syncCache (mergeTableMax m.dcCvau dcPendI) m.dcCvau in
+        let icPending' =
+          cond syncCache (set ⦃d = Agent-discrete⦄ m.icPending i (const zeroView)) m.icPending in
+        let icComp' =
+          cond syncCache
+            (cond global (tableMap (λ t. mergeTableMax t icPendI) m.icCompleted) (
+              set ⦃d = Agent-discrete⦄ m.icCompleted i
+                (mergeTableMax (get m.icCompleted i) icPendI)))
+            m.icCompleted in
         some (record m {
           local = set ⦃d = Agent-discrete⦄ m.local i tv';
-          dcPending = set ⦃d = Agent-discrete⦄ m.dcPending i (const zeroView);
+          dcPending = dcPending';
           dcCvau = dcCvau';
-          icPending = set ⦃d = Agent-discrete⦄ m.icPending i (const zeroView);
+          icPending = icPending';
           icCompleted = icComp';
         }))
       none
@@ -726,12 +747,10 @@ stepCacheOp m i op av =
       (let tv' : ThreadView = record tv { vcap = vcap' } in
         elim op [
           | dcCvau pa ↦
-              let baseView =
-                max tv.vwr (max tv.vrd (max tv.vdmb (max tv.vdmbst (max tv.vacq vcap')))) in
               let oldPend = get m.dcPending i in
-              let newPend = ofFn λ a.
-                cond (sameLine a pa) (max (get oldPend a) (max (get tv.coh a) baseView))
-                  (get oldPend a) in
+              let newPend =
+                ofFn
+                  λ a. cond (sameLine a pa) (max (get oldPend a) (get tv.coh a)) (get oldPend a) in
               some (record m {
                 local = set ⦃d = Agent-discrete⦄ m.local i tv';
                 dcPending = set ⦃d = Agent-discrete⦄ m.dcPending i newPend;
@@ -819,6 +838,22 @@ unfoldable pub locAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
 locAllowsStale p m i loc = any loc λ a. byteAllowsStale p m i a
 
+-- Synchronized PoU + I-cache visibility floor for byte `a` on agent `i`.
+unfoldable pub byteSyncFloor : {π : Type 0} → Memory π → Agent π → PAddr → View
+byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
+
+unfoldable pub bytePrefetchOk :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → View → PAddr → Bool
+bytePrefetchOk p m i tread a =
+    let tAt = (readByteAt m.initial m.log tread a).1 in
+    let tLatest = (readByteLatest m.initial m.log a).1 in
+    nat_leb (byteSyncFloor m i a) tread && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
+
+unfoldable pub bytesAllowPrefetched :
+    {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Bytes → Bool
+bytesAllowPrefetched p m i bs = all bs λ ab.
+    cond (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) true (byteAllowsStale p m i ab.0)
+
 unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
     → Profile
     → Memory π
@@ -827,25 +862,30 @@ unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
 stepFetchFresh p m i loc =
     cond (locAllowsFresh p m i loc) (some (fetchLatestVal m.initial m.log loc)) none
 
-unfoldable pub stepFetchPrefetched :
-    {π : Type 0} → Memory π → Agent π → (loc : Loc) → ℕ → Option (Loc-Value loc)
-stepFetchPrefetched m i loc idx = elim (nthOpt (get m.prefetched i) idx) [
+unfoldable pub stepFetchPrefetched : {π : Type 0} ⦃d : Discrete π⦄
+    → Profile
+    → Memory π
+    → Agent π
+    → (loc : Loc) → ℕ
+    → Option (Loc-Value loc)
+stepFetchPrefetched p m i loc idx = elim (nthOpt (get m.prefetched i) idx) [
   | none ↦ none
   | some pf ↦
-      cond (locEq pf.loc loc) (some (ofBytes (8 * length loc) (map (λ q. q.1) pf.bytes))) none
+      cond (locEq pf.loc loc && bytesAllowPrefetched p m i pf.bytes)
+        (some (ofBytes (8 * length loc) (map (λ q. q.1) pf.bytes))) none
 ]
 
 unfoldable pub stepFetchStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
-stepFetchStale p m i loc =
-    locAllowsStale p m i loc || any (get m.prefetched i) λ pf. overlap pf.loc loc
+stepFetchStale p m i loc = locAllowsStale p m i loc
 
--- Internal prefetch transition recording code bytes at timestamp `tread` under `staleCode`/`staleOwnCode`.
+-- Internal prefetch transition recording code bytes at timestamp `tread` under `staleCode`/`staleOwnCode`,
+-- respecting the synchronized PoU + I-cache floor (`byteSyncFloor`) and per-byte stale permissions.
 unfoldable pub stepPrefetch :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → View → Option (Memory π)
 stepPrefetch p m i loc tread =
     let allowed = Profile-allows p staleCode true || Profile-allows p staleOwnCode true in
-    cond (allowed && nat_leb tread (length m.log))
+    cond (allowed && nat_leb tread (length m.log) && all loc (bytePrefetchOk p m i tread))
       (let bs : Bytes = map (λ a. (a, (readByteAt m.initial m.log tread a).0)) loc in
         let pf : Prefetched = record { loc = loc; bytes = bs } in
         some (record m {
@@ -880,15 +920,16 @@ pub data Serve {π : Type 0} ⦃d : Discrete π⦄ (p : Profile)
       → Serve p m i (evStoreExcl bs ord av dv cv false pv) m'
   serveClearExcl : {m : Memory π} {i : Agent π} → Serve p m i evClearExcl (Memory-clearExcl m i)
   serveRmwReadOnly :
-      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {av dv cv : View}
-      {oldVal : Loc-Value loc} {pv : View} (tread : View)
+      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal : Loc-Value loc} {pv : View} (tread : View)
       → stepRmwReadOnly m i loc ord av cv tread ≡ some (oldVal, pv, m')
-      → Serve p m i (evRmw loc ord av dv cv oldVal none pv) m'
+      → Serve p m i (evRmw loc ord readDataDep av dv cv oldVal none pv) m'
   serveRmwUpdate :
-      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {av dv cv : View}
-      {oldVal newVal : Loc-Value loc} {pv : View} (tread : View) (mode : WriteMode)
-      → stepRmwUpdate m i loc ord av dv cv newVal tread mode ≡ some (oldVal, pv, m')
-      → Serve p m i (evRmw loc ord av dv cv oldVal (some newVal) pv) m'
+      {m m' : Memory π} {i : Agent π} {loc : Loc} {ord : MemOrder} {readDataDep : Bool}
+      {av dv cv : View} {oldVal newVal : Loc-Value loc} {pv : View} (tread : View)
+      (mode : WriteMode)
+      → stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+      → Serve p m i (evRmw loc ord readDataDep av dv cv oldVal (some newVal) pv) m'
   serveBarrier : {m m' : Memory π} {i : Agent π} {b : Barrier}
       → stepBarrier m i b ≡ some m'
       → Serve p m i (evBarrier b) m'
@@ -902,7 +943,7 @@ pub data Serve {π : Type 0} ⦃d : Discrete π⦄ (p : Profile)
       → stepFetchFresh p m i loc ≡ some val
       → Serve p m i (evFetch loc (some val)) m
   serveFetchPrefetched : {m : Memory π} {i : Agent π} {loc : Loc} {val : Loc-Value loc} (idx : ℕ)
-      → stepFetchPrefetched m i loc idx ≡ some val
+      → stepFetchPrefetched p m i loc idx ≡ some val
       → Serve p m i (evFetch loc (some val)) m
   serveFetchStale : {m : Memory π} {i : Agent π} {loc : Loc}
       → stepFetchStale p m i loc ≡ true

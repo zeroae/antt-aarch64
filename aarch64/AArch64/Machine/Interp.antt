@@ -9,9 +9,9 @@ from AArch64.Machine.Memory use
 from AArch64.Machine.Prog use done, exit, step
 from AArch64.Machine.Request use raise as Exit_raise, stop as Exit_stop, stuck as Exit_stuck
 from AArch64.Machine.Step use
-    AArch64Machine, CertAction, Config, Idx, Idx-discrete, Label, ReqAction, advanceStoppedRegs,
-    certifyCheck, evDone, evInternal, evRaise, evStart, evStop, evWake, ready, running, setProc,
-    stepAnswer, stopped
+    AArch64Machine, CertAction, Config, Idx, Idx-discrete, Label, Processor, ReqAction,
+    advanceStoppedRegs, certifyCheck, evDone, evInternal, evRaise, evStart, evStop, evWake, ready,
+    running, setProc, stepAnswer, stopped
 from AArch64.State.Exception use Irq
 from AArch64.State.RegFile use View
 from Prim.Native.Nat use ℕ
@@ -20,41 +20,70 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
 -- Explicit finite action selecting one single step of `AArch64Machine n`.
+-- Thread-`i` actions carry a `List CertAction` re-certifying `(local i).prom ≡ []` (usually `[]`).
 pub data Action (n : ℕ) : Type 0 where
-  actStart : Idx n → Action n
-  actFinish : Idx n → Action n
-  actAnswer : Idx n → ReqAction → Action n
-  actRaise : Idx n → Action n
-  actStop : Idx n → Action n
-  actWake : Idx n → Action n
-  actInterrupt : Idx n → Irq → Action n
+  actStartCert : Idx n → List CertAction → Action n
+  actFinishCert : Idx n → List CertAction → Action n
+  actAnswerCert : Idx n → ReqAction → List CertAction → Action n
+  actRaiseCert : Idx n → List CertAction → Action n
+  actStopCert : Idx n → List CertAction → Action n
+  actWakeCert : Idx n → List CertAction → Action n
+  actInterruptCert : Idx n → Irq → List CertAction → Action n
   actPromise : Idx n → Bytes → List CertAction → Action n
   actPrefetch : Idx n → Loc → View → Action n
 
--- Decidable single-step machine interpreter, deterministically checking `cert` on `actPromise`.
+-- Convenience wrappers for the common case where `(local i).prom ≡ []` (`cert = []`).
+unfoldable pub actStart : {n : ℕ} → Idx n → Action n
+actStart i = actStartCert i []
+
+unfoldable pub actFinish : {n : ℕ} → Idx n → Action n
+actFinish i = actFinishCert i []
+
+unfoldable pub actAnswer : {n : ℕ} → Idx n → ReqAction → Action n
+actAnswer i act = actAnswerCert i act []
+
+unfoldable pub actRaise : {n : ℕ} → Idx n → Action n
+actRaise i = actRaiseCert i []
+
+unfoldable pub actStop : {n : ℕ} → Idx n → Action n
+actStop i = actStopCert i []
+
+unfoldable pub actWake : {n : ℕ} → Idx n → Action n
+actWake i = actWakeCert i []
+
+unfoldable pub actInterrupt : {n : ℕ} → Idx n → Irq → Action n
+actInterrupt i ir = actInterruptCert i ir []
+
+-- Decidable single-step machine interpreter, deterministically checking `cert` on every thread-`i` step.
 unfoldable pub next :
     {n : ℕ} → Isa → Config n → AArch64Machine n → Action n → Option (Label n × AArch64Machine n)
-next isa cfg s (actStart i) =
+next isa cfg s (actStartCert i cert) =
     let p = get s.procs i in
     elim p.status [
-      | ready ↦ some ((i, evStart epInstruction),
-          setProc s i
-            (record { status = running (isa (cfg.cpu i) p.regs epInstruction); regs = p.regs }))
+      | ready ↦
+          let p' : Processor = record {
+            status = running (isa (cfg.cpu i) p.regs epInstruction);
+            regs = p.regs;
+          } in
+          cond (certifyCheck isa cfg i p' s.memory cert)
+            (some ((i, evStart epInstruction), setProc s i p')) none
       | running _ ↦ none
       | stopped _ ↦ none
     ]
-next _ _ s (actFinish i) =
+next isa cfg s (actFinishCert i cert) =
     let p = get s.procs i in
     elim p.status [
       | ready ↦ none
       | stopped _ ↦ none
       | running prog ↦ elim prog [
-        | done r' ↦ some ((i, evDone), setProc s i (record { status = ready; regs = r' }))
+        | done r' ↦
+            let p' : Processor = record { status = ready; regs = r' } in
+            cond (certifyCheck isa cfg i p' s.memory cert) (some ((i, evDone), setProc s i p')) none
         | exit _ ↦ none
         | step _ _ ↦ none
       ]
     ]
-next _ cfg s (actAnswer i act) =
+next isa cfg s (actAnswerCert i act cert) =
     let p = get s.procs i in
     elim p.status [
       | ready ↦ none
@@ -64,14 +93,14 @@ next _ cfg s (actAnswer i act) =
         | exit _ ↦ none
         | step req k ↦ elim (stepAnswer cfg i req s.memory act) [
           | none ↦ none
-          | some res ↦ some ((i, res.2),
-              record (setProc s i (record { status = running (k res.0); regs = p.regs })) {
-                memory = res.1;
-              })
+          | some res ↦
+              let p' : Processor = record { status = running (k res.0); regs = p.regs } in
+              cond (certifyCheck isa cfg i p' res.1 cert)
+                (some ((i, res.2), record (setProc s i p') { memory = res.1 })) none
         ]
       ]
     ]
-next isa cfg s (actRaise i) =
+next isa cfg s (actRaiseCert i cert) =
     let p = get s.procs i in
     elim p.status [
       | ready ↦ none
@@ -80,17 +109,20 @@ next isa cfg s (actRaise i) =
         | done _ ↦ none
         | step _ _ ↦ none
         | exit e ↦ elim e [
-          | Exit_raise exc ↦ some ((i, evRaise exc),
-              record (setProc s i (record {
+          | Exit_raise exc ↦
+              let p' : Processor = record {
                 status = running (isa (cfg.cpu i) p.regs (exception exc));
                 regs = p.regs;
-              })) { memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) })
+              } in
+              let m' = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) in
+              cond (certifyCheck isa cfg i p' m' cert)
+                (some ((i, evRaise exc), record (setProc s i p') { memory = m' })) none
           | Exit_stop _ ↦ none
           | Exit_stuck _ ↦ none
         ]
       ]
     ]
-next _ _ s (actStop i) =
+next isa cfg s (actStopCert i cert) =
     let p = get s.procs i in
     elim p.status [
       | ready ↦ none
@@ -100,34 +132,42 @@ next _ _ s (actStop i) =
         | step _ _ ↦ none
         | exit e ↦ elim e [
           | Exit_stop st ↦
-              some ((i, evStop st), setProc s i (record { status = stopped st; regs = p.regs }))
+              let p' : Processor = record { status = stopped st; regs = p.regs } in
+              cond (certifyCheck isa cfg i p' s.memory cert) (some ((i, evStop st), setProc s i p'))
+                none
           | Exit_raise _ ↦ none
           | Exit_stuck _ ↦ none
         ]
       ]
     ]
-next _ _ s (actWake i) =
+next isa cfg s (actWakeCert i cert) =
     let p = get s.procs i in
     elim p.status [
       | ready ↦ none
       | running _ ↦ none
       | stopped _ ↦
-          some
-            ((i, evWake), setProc s i (record { status = ready; regs = advanceStoppedRegs p.regs }))
+          let p' : Processor = record { status = ready; regs = advanceStoppedRegs p.regs } in
+          cond (certifyCheck isa cfg i p' s.memory cert) (some ((i, evWake), setProc s i p')) none
     ]
-next isa cfg s (actInterrupt i ir) =
+next isa cfg s (actInterruptCert i ir cert) =
     let p = get s.procs i in
     elim p.status [
-      | ready ↦ some ((i, evStart (interrupt ir)),
-          record (setProc s i
-            (record { status = running (isa (cfg.cpu i) p.regs (interrupt ir)); regs = p.regs })) {
-              memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i);
-            })
-      | stopped _ ↦ some ((i, evStart (interrupt ir)),
-          record (setProc s i
-            (record { status = running (isa (cfg.cpu i) p.regs (interrupt ir)); regs = p.regs })) {
-              memory = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i);
-            })
+      | ready ↦
+          let p' : Processor = record {
+            status = running (isa (cfg.cpu i) p.regs (interrupt ir));
+            regs = p.regs;
+          } in
+          let m' = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) in
+          cond (certifyCheck isa cfg i p' m' cert)
+            (some ((i, evStart (interrupt ir)), record (setProc s i p') { memory = m' })) none
+      | stopped _ ↦
+          let p' : Processor = record {
+            status = running (isa (cfg.cpu i) p.regs (interrupt ir));
+            regs = p.regs;
+          } in
+          let m' = Memory-clearExcl ⦃d = Idx-discrete⦄ s.memory (processor i) in
+          cond (certifyCheck isa cfg i p' m' cert)
+            (some ((i, evStart (interrupt ir)), record (setProc s i p') { memory = m' })) none
       | running _ ↦ none
     ]
 next isa cfg s (actPromise i bs cert) =

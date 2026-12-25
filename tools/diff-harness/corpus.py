@@ -1533,6 +1533,22 @@ def build_mem_corpus(seed: int = 0xA64_5E18, quick: bool = False) -> List[TestCa
                         arena_regs=[(rn, base_off)],
                     )
 
+    # Explicit silicon check: PRFM with misaligned SP must NOT raise SP alignment fault
+    for desc_p, w_p in (
+        ("PRFM(POS) misaligned SP", enc_ldst_pos(3, 2, 1, 31, 0)),
+        ("PRFM(U) misaligned SP", enc_ldst_imm(3, 2, 8, 0, 31, 0)),
+        ("PRFM(REG) misaligned SP", enc_ldst_reg(3, 2, 7, 3, 1, 31, 0)),
+    ):
+        st_p = det_state(rng)
+        st_p.x[7] = 2
+        add_mem(
+            "ldst_pos" if "POS" in desc_p else ("ldst_unscaled" if "(U)" in desc_p else "ldst_regoff"),
+            desc_p,
+            [w_p],
+            st_p,
+            arena_regs=[(31, 259)],  # 259 is NOT 16-byte aligned!
+        )
+
     # ---- 7. loadlit (LDR W, LDR X, LDRSW, PRFM literal: fwd/bwd, aligned/4B-aligned PC, XZR) ----
     lit_specs = [(0, "LDR(W) lit"), (1, "LDR(X) lit"), (2, "LDRSW lit"), (3, "PRFM lit")]
     lit_deltas = [16, -8] if quick else [16, -8, 256, -256, 4096, -4096]
