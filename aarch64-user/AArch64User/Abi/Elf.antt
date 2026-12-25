@@ -1,0 +1,474 @@
+-- Linux 6.18 AArch64 (`EM_AARCH64`) ELF64 little-endian parser, segment/layout predicates,
+-- and dynamic symbol lookup.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Byte, bit, discrete as Bits_discrete, eqb as byte_eqb, ofBytes, toNat, ◌#◌
+from AArch64.Base.List use filterBool, find?, range, rangeFrom
+from AArch64User.Abi.ElfNumbers use
+    DT_HASH, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMTAB, EM_AARCH64, ET_DYN, ET_EXEC, PATH_MAX,
+    PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD
+from AArch64User.Abi.Limits use ELF_ET_DYN_BASE, hugePage, maxShift, taskSize, vdsoRoom
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use
+    List, Option-to_list, [], all, any, flat_map, foldl, head_d, map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, bind, get_or as opt_get_or, map as opt_map, none, some
+
+-- Internal boolean-predicate Option/List helpers (unfoldable so `Unfold.all` reduces them).
+
+unfoldable pub optIsNone {ℓ} : {A : Type ℓ} → Option A → Bool
+optIsNone none = true
+optIsNone (some _) = false
+
+unfoldable pub optAll {ℓ} : {A : Type ℓ} → (A → Bool) → Option A → Bool
+optAll _ none = true
+optAll p (some x) = p x
+
+unfoldable pub optAny {ℓ} : {A : Type ℓ} → (A → Bool) → Option A → Bool
+optAny _ none = false
+optAny p (some x) = p x
+
+unfoldable pub optFilter {ℓ} : {A : Type ℓ} → (A → Bool) → Option A → Option A
+optFilter _ none = none
+optFilter p (some x) = cond (p x) (some x) none
+
+unfoldable pub takeWhile {ℓ} : {A : Type ℓ} → (A → Bool) → List A → List A
+takeWhile _ [] = []
+takeWhile p (x ∷ xs) = cond (p x) (x ∷ takeWhile p xs) []
+
+unfoldable pub findSome? {ℓ κ} : {A : Type ℓ} {B : Type κ} → (A → Option B) → List A → Option B
+findSome? _ [] = none
+findSome? f (x ∷ xs) = elim (f x) [ none ↦ findSome? f xs | some y ↦ some y ]
+
+unfoldable pub lookupNat : ℕ → List (ℕ × ℕ) → Option ℕ
+lookupNat _ [] = none
+lookupNat k ((a, v) ∷ rest) = cond (nat_eqb a k) (some v) (lookupNat k rest)
+
+unfoldable pub bytesEqb : List Byte → List Byte → Bool
+bytesEqb [] [] = true
+bytesEqb (a ∷ xs) (b ∷ ys) = byte_eqb a b && bytesEqb xs ys
+bytesEqb _ _ = false
+
+unfoldable pub lookupBytes : List Byte → List (List Byte × ℕ) → Option ℕ
+lookupBytes _ [] = none
+lookupBytes k ((a, v) ∷ rest) = cond (bytesEqb a k) (some v) (lookupBytes k rest)
+
+-- ## Files and ELF structures
+
+pub record File : Type 0 where
+  pub size : ℕ
+  pub byte : ℕ → Byte
+
+unfoldable pub File-ofList : (bytes : List Byte) → File
+File-ofList bytes = record { size = length bytes; byte = λ i. get_or bytes i (0 # 8) }
+
+-- Zero past end of file.
+unfoldable pub File-get : (f : File) (i : ℕ) → Byte
+File-get f i = cond (ltb i f.size) (f.byte i) (0 # 8)
+
+unfoldable pub File-bytes : (f : File) (offset len : ℕ) → List Byte
+File-bytes f offset len = map (File-get f) (rangeFrom offset len)
+
+-- Little-endian unsigned integer in `len` bytes (up to 8).
+unfoldable pub File-uint : (f : File) (offset len : ℕ) → ℕ
+File-uint f offset len = toNat (ofBytes 64 (File-bytes f offset len))
+
+-- `fileSize` bytes of the file from `offset`, then zeros up to `memSize`.
+pub record Segment : Type 0 where
+  pub addr : ℕ
+  pub memSize : ℕ
+  pub offset : ℕ
+  pub fileSize : ℕ
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+
+instance abbrev pub Segment-discrete : Discrete Segment
+Segment-discrete = hlevel ℕ_discrete
+
+-- Whether addresses are fixed (`ET_EXEC`) or relative to a kernel-chosen base (`ET_DYN`).
+pub data Kind : Type 0 where
+  exec dyn : Kind
+
+instance abbrev pub Kind-discrete : Discrete Kind
+Kind-discrete = hlevel
+
+unfoldable pub Kind-eqb : Kind → Kind → Bool
+Kind-eqb Kind.exec Kind.exec = true
+Kind-eqb Kind.dyn Kind.dyn = true
+Kind-eqb _ _ = false
+
+pub record Elf : Type 0 where
+  pub kind : Kind
+  pub entry : ℕ
+  -- Mapped segments in address order, sharing no page.
+  pub segments : List Segment
+  -- Zero-size segments after the first; still count for address-space sizing.
+  pub emptySegments : List Segment
+  -- Requested alignments from all `PT_LOAD` segments (including empty ones).
+  pub alignments : List ℕ
+  -- Virtual address of the program headers in the last covering segment, or 0 if none.
+  pub phdr : ℕ
+  pub phnum : ℕ
+  pub executableStack : Bool
+  -- Path of the dynamic linker (`PT_INTERP`), if present.
+  pub interpreter : Option (List Byte)
+
+instance abbrev pub Elf-discrete : Discrete Elf
+Elf-discrete = hlevel (ℕ_discrete, Bits_discrete)
+
+-- Start of the first page of a segment.
+unfoldable pub Segment-pageStart : (s : Segment) → ℕ
+Segment-pageStart s = s.addr / pageBytes * pageBytes
+
+-- End (exclusive) of the last page of a segment.
+unfoldable pub Segment-pageEnd : (s : Segment) → ℕ
+Segment-pageEnd s = (s.addr + s.memSize + pageBytes - 1) / pageBytes * pageBytes
+
+unfoldable pub Segment-contains : (s : Segment) (a : ℕ) → Bool
+Segment-contains s a = leb (Segment-pageStart s) a && ltb a (Segment-pageEnd s)
+
+-- Byte at covered address `a`. Whole pages of the file are mapped; zero-fill runs to page end.
+unfoldable pub Segment-byte : (s : Segment) (f : File) (a : ℕ) → Byte
+Segment-byte s f a =
+    let zeroed = ltb s.fileSize s.memSize && leb (s.addr + s.fileSize) a in
+    cond (nat_eqb s.fileSize 0 || zeroed) (0 # 8) (File-get f (s.offset + a - s.addr))
+
+unfoldable pub start : (e : Elf) → ℕ
+start e = head_d (map (λ g. Segment-pageStart g) e.segments) 0
+
+unfoldable pub stop : (e : Elf) → ℕ
+stop e = foldl (λ a g. max a (Segment-pageEnd g)) 0 e.segments
+
+-- Total span from lowest segment to highest, including empty segments.
+unfoldable pub totalSize : (e : Elf) → ℕ
+totalSize e =
+    foldl (λ a g. max a (Segment-pageEnd g)) (stop e) e.emptySegments
+    - foldl (λ a g. min a (Segment-pageStart g)) (start e) e.emptySegments
+
+-- Largest valid power-of-two alignment from a page upward.
+unfoldable pub maxAlignment : (e : Elf) → ℕ
+maxAlignment e =
+    foldl max pageBytes
+      (filterBool (λ a. nat_eqb (2 ^ 63 % a) 0 && nat_eqb (a % pageBytes) 0) e.alignments)
+
+-- Room below a base that a movable (`ET_DYN`) file needs.
+unfoldable pub needs : (e : Elf) → ℕ
+needs e = start e + totalSize e + maxAlignment e + hugePage
+
+-- Whether an ELF file (with interpreter span `interpreter`) fits below the lowest `mmap_base`.
+unfoldable pub fitsWith : (e : Elf) (interpreter : ℕ) → Bool
+fitsWith e interpreter =
+    let more = interpreter + vdsoRoom in
+    leb ((cond (Kind-eqb e.kind Kind.dyn) (needs e) 0) + more + maxShift) (taskSize / 6)
+    && leb (stop e + more) (taskSize / 6 * 5)
+
+-- Whether a movable interpreter `i` has room alongside program `e`.
+unfoldable pub leavesRoom : (e i : Elf) → Bool
+leavesRoom e i =
+    Kind-eqb e.kind Kind.dyn
+    || nat_eqb (start i) 0
+    || leb (needs i) (start e)
+    || leb (stop e + needs i + maxShift) (taskSize / 6 + start i)
+
+-- ## Parsing
+
+pub record ProgramHeader : Type 0 where
+  pub type : ℕ
+  pub alignment : ℕ
+  pub segment : Segment
+
+unfoldable pub phentsize : ℕ
+phentsize = 56
+
+-- Readable if `PF_R` (bit 2) or `PF_W` (bit 1) is set.
+unfoldable pub ProgramHeader-parse : (f : File) (offset : ℕ) → ProgramHeader
+ProgramHeader-parse f offset = record {
+  type = File-uint f offset 4;
+  alignment = File-uint f (offset + 48) 8;
+  segment = record {
+    addr = File-uint f (offset + 16) 8;
+    memSize = File-uint f (offset + 40) 8;
+    offset = File-uint f (offset + 8) 8;
+    fileSize = File-uint f (offset + 32) 8;
+    readable = bit (File-get f (offset + 4)) 2 || bit (File-get f (offset + 4)) 1;
+    writable = bit (File-get f (offset + 4)) 1;
+    executable = bit (File-get f (offset + 4)) 0;
+  };
+}
+
+unfoldable pub ProgramHeader-isLoad : (h : ProgramHeader) → Bool
+ProgramHeader-isLoad h = nat_eqb h.type PT_LOAD
+
+unfoldable pub ProgramHeader-isInterpreter : (h : ProgramHeader) → Bool
+ProgramHeader-isInterpreter h = nat_eqb h.type PT_INTERP
+
+unfoldable pub ProgramHeader-isStack : (h : ProgramHeader) → Bool
+ProgramHeader-isStack h = nat_eqb h.type PT_GNU_STACK
+
+unfoldable pub ProgramHeader-isAligned : (h : ProgramHeader) → Bool
+ProgramHeader-isAligned h = nat_eqb (2 ^ 63 % h.alignment) 0 && ltb pageBytes h.alignment
+
+-- ELF64 magic, little-endian, version 1, `EM_AARCH64` (183).
+unfoldable pub isElf : (f : File) → Bool
+isElf f =
+    leb 64 f.size
+    && nat_eqb (File-uint f 0 6) 0x0102464C457F
+    && nat_eqb (File-uint f 18 2) EM_AARCH64
+
+unfoldable pub Kind-parse : (f : File) → Option Kind
+Kind-parse f =
+    cond (nat_eqb (File-uint f 16 2) ET_EXEC) (some Kind.exec)
+      (cond (nat_eqb (File-uint f 16 2) ET_DYN) (some Kind.dyn) none)
+
+unfoldable pub phoff : (f : File) → ℕ
+phoff f = File-uint f 32 8
+
+-- Program headers, at most 64 KiB total.
+unfoldable pub programHeaders : (f : File) → Option (List ProgramHeader)
+programHeaders f =
+    let count = File-uint f 56 2 in
+    let size = count * phentsize in
+    cond (nat_eqb (File-uint f 54 2) phentsize && leb size (2 ^ 16) && leb (phoff f + size) f.size)
+      (some (map (λ i. ProgramHeader-parse f (phoff f + i * phentsize)) (range count))) none
+
+unfoldable pub Kind-lowest : Kind → ℕ
+Kind-lowest Kind.exec = pageBytes
+Kind-lowest Kind.dyn = 0
+
+unfoldable pub Segment-inFile : (s : Segment) (f : File) → Bool
+Segment-inFile s f = leb (s.offset + s.fileSize) f.size
+
+-- Offset and virtual address agree modulo `pageBytes`.
+unfoldable pub Segment-valid : (s : Segment) (f : File) → Bool
+Segment-valid s f =
+    let mappable = Segment-inFile s f && nat_eqb (s.offset % pageBytes) (s.addr % pageBytes) in
+    not (nat_eqb s.memSize 0) && leb s.fileSize s.memSize && (nat_eqb s.fileSize 0 || mappable)
+
+unfoldable pub Segment-isEmpty : (s : Segment) → Bool
+Segment-isEmpty s = nat_eqb s.memSize 0 && nat_eqb s.fileSize 0
+
+-- Part of `s` below page-aligned `limit`.
+unfoldable pub Segment-below : (s : Segment) (limit : ℕ) → Segment
+Segment-below s limit =
+    cond (leb (Segment-pageEnd s) limit) s
+      (record s { memSize = limit - s.addr; fileSize = min s.fileSize (limit - s.addr) })
+
+-- Part of `s` from page-aligned `limit` upward.
+unfoldable pub Segment-above : (s : Segment) (limit : ℕ) → Segment
+Segment-above s limit = cond (leb limit s.addr) s (record s {
+  addr = limit;
+  memSize = s.addr + s.memSize - limit;
+  offset = s.offset + limit - s.addr;
+  fileSize = s.addr + s.fileSize - limit;
+})
+
+-- Split read-only BSS tail into separate writable anonymous zero pages.
+unfoldable pub Segment-parts : (s : Segment) → List Segment
+Segment-parts s =
+    let file = record s { memSize = s.fileSize } in
+    let zeros = cond (nat_eqb s.fileSize 0) (Segment-pageStart s) (Segment-pageEnd file) in
+    cond (s.writable || leb s.memSize s.fileSize) [ s ] [ file,
+        record {
+          addr = zeros;
+          memSize = Segment-pageEnd s - zeros;
+          offset = 0;
+          fileSize = 0;
+          readable = true;
+          writable = true;
+          executable = s.executable;
+        } ]
+
+-- Widen a segment down to its starting page offset.
+unfoldable pub Segment-widened : (s : Segment) → Segment
+Segment-widened s =
+    let more = cond (nat_eqb s.fileSize 0) 0 (min (s.addr % pageBytes) (s.offset % pageBytes)) in
+    record s {
+      addr = s.addr - more;
+      memSize = s.memSize + more;
+      offset = s.offset - more;
+      fileSize = s.fileSize + more;
+    }
+
+-- Later segment replaces overlapping pages of earlier segments.
+unfoldable pub Segment-over : (s : Segment) (old : List Segment) → List Segment
+Segment-over s old =
+    filterBool (λ g. not (nat_eqb g.memSize 0))
+      ((map (λ g. Segment-below g (Segment-pageStart s)) old ++ Segment-parts s)
+        ++ map (λ g. Segment-above g (Segment-pageEnd s)) old)
+
+unfoldable pub mappings : (segments : List Segment) → List Segment
+mappings segments = foldl (λ old s. Segment-over s old) [] segments
+
+-- Segments lie in non-overlapping ascending page order from `low` upward.
+unfoldable pub ordered : (low : ℕ) → List Segment → Bool
+ordered _ [] = true
+ordered low (s ∷ rest) = leb low (Segment-pageStart s) && ordered (Segment-pageEnd s) rest
+
+-- First `PT_LOAD` segment places the binary and maps the file.
+unfoldable pub firstSegmentOk : (searched aligned : Bool) → List Segment → Bool
+firstSegmentOk _ _ [] = false
+firstSegmentOk searched aligned (s ∷ rest) =
+    not (nat_eqb s.fileSize 0)
+    && (not searched
+        || ((nat_eqb (s.addr % pageBytes) 0 || aligned)
+            && all rest λ g. leb (Segment-pageStart s) g.addr))
+
+unfoldable pub Segment-isPath : (s : Segment) (f : File) → Bool
+Segment-isPath s f =
+    Segment-inFile s f
+    && leb 2 s.fileSize
+    && leb s.fileSize PATH_MAX
+    && not (byte_eqb (File-get f s.offset) (0 # 8))
+    && byte_eqb (File-get f (s.offset + s.fileSize - 1)) (0 # 8)
+
+unfoldable pub Segment-path : (s : Segment) (f : File) → List Byte
+Segment-path s f = takeWhile (λ b. not (byte_eqb b (0 # 8))) (File-bytes f s.offset s.fileSize)
+
+-- Virtual address of file byte `offset` within `s`, if covered.
+unfoldable pub Segment-addrOfOffset : (s : Segment) (offset : ℕ) → Option ℕ
+Segment-addrOfOffset s offset =
+    cond (leb s.offset offset && ltb offset (s.offset + s.fileSize))
+      (some (s.addr + offset - s.offset)) none
+
+unfoldable pub ofHeaders : (f : File) (kind : Kind) (headers : List ProgramHeader) → Option Elf
+ofHeaders f kind headers =
+    let allLoads = filterBool ProgramHeader-isLoad headers in
+    let loads =
+      take 1 allLoads ++ filterBool (λ h. not (Segment-isEmpty h.segment)) (drop 1 allLoads) in
+    let segments = map (λ h. h.segment) loads in
+    let interpreter = find? ProgramHeader-isInterpreter headers in
+    let heapApart = Kind-eqb kind Kind.dyn && optIsNone interpreter in
+    let aligned = any allLoads ProgramHeader-isAligned in
+    let entry = File-uint f 24 8 in
+    let mapped = mappings segments in
+    cond
+      (all loads (λ h. Segment-valid h.segment f)
+        && ordered (Kind-lowest kind) mapped
+        && firstSegmentOk heapApart aligned segments
+        && optAll (λ h. Segment-isPath h.segment f) interpreter
+        && any mapped (λ s. ltb entry (Segment-pageEnd s))
+        && (heapApart
+            || all allLoads
+                λ h. any segments λ s. leb (Segment-pageEnd h.segment) (Segment-pageEnd s)))
+      (some (record {
+        kind = kind;
+        entry = entry;
+        segments = mapped;
+        emptySegments =
+            filterBool (λ s. Segment-isEmpty s) (map (λ h. h.segment) (drop 1 allLoads));
+        alignments = map (λ h. h.alignment) allLoads;
+        phdr = opt_get_or (findSome? (λ s. Segment-addrOfOffset s (phoff f)) (reverse segments)) 0;
+        phnum = length headers;
+        executableStack =
+            optAny (λ h. h.segment.executable) (find? ProgramHeader-isStack (reverse headers));
+        interpreter = opt_map (λ h. Segment-path h.segment f) interpreter;
+      }))
+      none
+
+-- Parse an `EM_AARCH64` ELF64 executable or PIE binary.
+unfoldable pub parse : (f : File) → Option Elf
+parse f =
+    cond (isElf f)
+      (bind (Kind-parse f)
+        λ kind. optFilter (λ e. fitsWith e 0) (bind (programHeaders f) (ofHeaders f kind)))
+      none
+
+-- Parse an `EM_AARCH64` ELF64 interpreter (`PT_INTERP`), widening segments to full pages.
+unfoldable pub parseInterpreter : (f : File) → Option Elf
+parseInterpreter f =
+    let pages : List ProgramHeader → List ProgramHeader = λ headers.
+      map (λ (h : ProgramHeader). record h { segment = Segment-widened h.segment })
+        (filterBool ProgramHeader-isLoad headers) in
+    cond (isElf f)
+      (bind (Kind-parse f) λ kind.
+        optFilter (λ e. fitsWith e 0) (bind (opt_map pages (programHeaders f)) (ofHeaders f kind)))
+      none
+
+-- Address of the first `PT_LOAD` segment.
+unfoldable pub firstAddr : (f : File) → ℕ
+firstAddr f =
+    opt_get_or
+      (opt_map (λ h. h.segment.addr)
+        (bind (programHeaders f) λ headers. find? ProgramHeader-isLoad headers))
+      0
+
+-- Distance a movable program starts below its kernel-chosen place.
+unfoldable pub skew : (e : Elf) (f : File) → ℕ
+skew e f =
+    let inside =
+      cond (any e.alignments λ a. nat_eqb (2 ^ 63 % a) 0) 0 (taskSize / 3 * 2 % pageBytes) in
+    (firstAddr f - inside + pageBytes - 1) / pageBytes * pageBytes - start e
+
+-- Whether loading a fixed interpreter `i` spares both the stack and program `e`.
+unfoldable pub sparedBy : (e : Elf) (f : File) (i : Elf) (g : File) → Bool
+sparedBy e f i g =
+    let reach = max (stop i) (firstAddr g / pageBytes * pageBytes + totalSize i) in
+    let low =
+      cond (Kind-eqb e.kind Kind.dyn) (ELF_ET_DYN_BASE - maxAlignment e - skew e f) (start e) in
+    let high =
+      cond (Kind-eqb e.kind Kind.dyn) (ELF_ET_DYN_BASE + maxShift + stop e - start e) (stop e) in
+    leb reach low || (leb high (start i) && leb reach (taskSize / 6 * 5))
+
+-- ## Dynamic symbol lookup (for vDSO and libraries with vaddr == offset)
+
+-- `(tag, val)` pairs from the `PT_DYNAMIC` section up to `DT_NULL`.
+unfoldable pub dynamic : (f : File) → List (ℕ × ℕ)
+dynamic f =
+    let found =
+      bind (programHeaders f)
+        λ headers. find? (λ (h : ProgramHeader). nat_eqb h.type PT_DYNAMIC) headers in
+    flat_map
+      (λ (s : Segment).
+        let pair : ℕ → ℕ × ℕ =
+          λ k. (File-uint f (s.offset + 16 * k) 8, File-uint f (s.offset + 16 * k + 8) 8) in
+        takeWhile (λ y. not (nat_eqb y.0 DT_NULL)) (map pair (range (s.fileSize / 16))))
+      (Option-to_list (
+        optFilter (λ s. Segment-inFile s f && nat_eqb s.addr s.offset)
+          (opt_map (λ (h : ProgramHeader). h.segment) found)))
+
+-- Exported `(name, value)` pairs from `DT_SYMTAB` / `DT_STRTAB` / `DT_HASH`.
+unfoldable pub symbols : (f : File) → List (List Byte × ℕ)
+symbols f =
+    let tag : ℕ → ℕ = λ t. opt_get_or (lookupNat t (dynamic f)) f.size in
+    let count = File-uint f (tag DT_HASH + 4) 4 in
+    let name : ℕ → List Byte = λ n.
+      takeWhile (λ b. not (byte_eqb b (0 # 8)))
+        (File-bytes f (tag DT_STRTAB + n) (tag DT_STRSZ - n)) in
+    let symbol : ℕ → List Byte × ℕ = λ a. (name (File-uint f a 4), File-uint f (a + 8) 8) in
+    cond
+      (isElf f
+        && leb (tag DT_HASH + 8) f.size
+        && leb (tag DT_SYMTAB + 24 * count) f.size
+        && ltb (tag DT_STRTAB + tag DT_STRSZ) f.size)
+      (map (λ k. symbol (tag DT_SYMTAB + 24 * k)) (range count)) []
+
+-- First dynamic symbol matching `name`.
+unfoldable pub findSymbol : (f : File) (name : List Byte) → Option ℕ
+findSymbol f name = lookupBytes name (symbols f)
+
+-- ## Loaded image
+
+pub record Image : Type 0 where
+  pub file : File
+  pub elf : Elf
+  pub base : ℕ
+
+unfoldable pub Image-start : (i : Image) → ℕ
+Image-start i = i.base + start i.elf
+
+unfoldable pub Image-stop : (i : Image) → ℕ
+Image-stop i = i.base + stop i.elf
+
+unfoldable pub Image-entry : (i : Image) → ℕ
+Image-entry i = i.base + i.elf.entry
+
+unfoldable pub Image-place : (i : Image) → ℕ
+Image-place i = Image-start i + skew i.elf i.file
+
+unfoldable pub Image-contains : (i : Image) (a : ℕ) → Bool
+Image-contains i a = leb i.base a && any i.elf.segments λ g. Segment-contains g (a - i.base)

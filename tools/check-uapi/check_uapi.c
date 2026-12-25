@@ -1,0 +1,1241 @@
+/*
+ * Native linux-arm64 UAPI header probe for AArch64User ABI modules.
+ *
+ * Parses constants and all 284 syscall numbers directly from AArch64User/Abi
+ * and verifies exact equality against real Linux arm64 UAPI headers.
+ */
+#if !defined(__aarch64__) || !defined(__linux__)
+#error "tools/check-uapi requires native linux-arm64"
+#endif
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <asm/errno.h>
+#include <asm/ioctls.h>
+#include <asm/mman.h>
+#include <asm/sembuf.h>
+#include <asm/sigcontext.h>
+#include <asm/socket.h>
+#include <asm/stat.h>
+#include <asm/termbits.h>
+#include <linux/signal.h>
+#include <asm/ucontext.h>
+#include <asm/unistd.h>
+#include <linux/audit.h>
+#include <linux/auxvec.h>
+#include <linux/close_range.h>
+#include <linux/elf-em.h>
+#include <linux/elf.h>
+#include <linux/eventpoll.h>
+#include <linux/fcntl.h>
+#include <linux/filter.h>
+#include <linux/fs.h>
+#include <linux/futex.h>
+#include <linux/ipc.h>
+#include <linux/keyctl.h>
+#include <linux/landlock.h>
+#include <linux/limits.h>
+#include <linux/membarrier.h>
+#include <linux/memfd.h>
+#include <linux/mman.h>
+#include <linux/msg.h>
+#include <linux/personality.h>
+#include <linux/prctl.h>
+#include <linux/random.h>
+#include <linux/resource.h>
+#include <linux/rseq.h>
+#include <linux/sched.h>
+#include <linux/seccomp.h>
+#include <linux/sem.h>
+#include <linux/shm.h>
+#include <linux/time.h>
+
+#ifdef MAP_32BIT
+#error "MAP_32BIT must not be defined on linux-arm64"
+#endif
+#ifdef MAP_ABOVE4G
+#error "MAP_ABOVE4G must not be defined on linux-arm64"
+#endif
+
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB 0
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB 0
+#endif
+#ifndef MAP_UNINITIALIZED
+#define MAP_UNINITIALIZED 0
+#endif
+
+#define MAX_CONSTS 2048
+#define MAX_SYSCALLS 512
+
+typedef struct {
+  char name[128];
+  uint64_t value;
+  char file[64];
+} AnttConst;
+
+typedef struct {
+  uint64_t num;
+  char name[128];
+} AnttSyscall;
+
+static AnttConst g_consts[MAX_CONSTS];
+static size_t g_nconsts = 0;
+
+static AnttSyscall g_syscalls[MAX_SYSCALLS];
+static size_t g_nsyscalls = 0;
+
+static int g_checked_consts = 0;
+static int g_checked_structs = 0;
+static int g_failures = 0;
+
+static const AnttConst *find_const(const char *name) {
+  for (size_t i = 0; i < g_nconsts; i++) {
+    if (strcmp(g_consts[i].name, name) == 0) {
+      return &g_consts[i];
+    }
+  }
+  return NULL;
+}
+
+static char *trim(char *s) {
+  while (*s && isspace((unsigned char)*s)) s++;
+  size_t len = strlen(s);
+  while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+  return s;
+}
+
+static bool parse_u64_token(const char *tok, uint64_t *out) {
+  char buf[128];
+  size_t n = strlen(tok);
+  if (n == 0 || n >= sizeof(buf)) return false;
+  memcpy(buf, tok, n + 1);
+  char *s = trim(buf);
+  if (s[0] == '\0') return false;
+  if (isdigit((unsigned char)s[0])) {
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end != s && *end == '\0') {
+      *out = (uint64_t)v;
+      return true;
+    }
+    return false;
+  }
+  const AnttConst *c = find_const(s);
+  if (c != NULL) {
+    *out = c->value;
+    return true;
+  }
+  return false;
+}
+
+/* Parse simple constant RHS expressions used in AArch64User/Abi files:
+ *   - decimal / hex literal: 183, 0x10000
+ *   - bitvector literal:     0xC00000B7 # 32
+ *   - negated 32-bit literal: neg (1 # 32)
+ *   - power of two:          2 ^ 48
+ *   - product:               0x3FFFF * 4096, 2 ^ ARCH_MMAP_RND_BITS_MAX * 4096
+ */
+static bool eval_antt_expr(const char *raw, uint64_t *out) {
+  char buf[256];
+  size_t n = strlen(raw);
+  if (n == 0 || n >= sizeof(buf)) return false;
+  memcpy(buf, raw, n + 1);
+  char *s = trim(buf);
+
+  /* Strip trailing line comment if present */
+  char *cmt = strstr(s, "--");
+  if (cmt) {
+    *cmt = '\0';
+    s = trim(s);
+  }
+  if (*s == '\0') return false;
+
+  /* neg (V # 32) */
+  if (strncmp(s, "neg (", 5) == 0) {
+    char *inner = s + 5;
+    char *rp = strrchr(inner, ')');
+    if (!rp) return false;
+    *rp = '\0';
+    uint64_t v = 0;
+    if (!eval_antt_expr(inner, &v)) return false;
+    *out = (uint64_t)(uint32_t)(-(int32_t)v);
+    return true;
+  }
+
+  /* V # W */
+  char *hash = strstr(s, " # ");
+  if (hash) {
+    *hash = '\0';
+    uint64_t v = 0, w = 0;
+    if (!parse_u64_token(s, &v) || !parse_u64_token(hash + 3, &w)) return false;
+    if (w == 32) {
+      *out = v & 0xFFFFFFFFULL;
+    } else if (w == 8) {
+      *out = v & 0xFFULL;
+    } else {
+      *out = v;
+    }
+    return true;
+  }
+
+  /* A * B (split at last '*') */
+  char *mul = strrchr(s, '*');
+  if (mul) {
+    *mul = '\0';
+    uint64_t a = 0, b = 0;
+    if (!eval_antt_expr(s, &a) || !eval_antt_expr(mul + 1, &b)) return false;
+    *out = a * b;
+    return true;
+  }
+
+  /* A ^ B */
+  char *powop = strchr(s, '^');
+  if (powop) {
+    *powop = '\0';
+    uint64_t base = 0, exp = 0;
+    if (!parse_u64_token(s, &base) || !parse_u64_token(powop + 1, &exp)) return false;
+    if (base == 2 && exp < 64) {
+      *out = 1ULL << exp;
+      return true;
+    }
+    uint64_t res = 1;
+    for (uint64_t i = 0; i < exp; i++) res *= base;
+    *out = res;
+    return true;
+  }
+
+  return parse_u64_token(s, out);
+}
+
+static bool parse_antt_constants_file(const char *abi_dir, const char *filename) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", abi_dir, filename);
+  FILE *fp = fopen(path, "r");
+  if (!fp) {
+    fprintf(stderr, "FAIL: cannot open %s\n", path);
+    g_failures++;
+    return false;
+  }
+
+  char line[512];
+  char pending_name[128] = {0};
+
+  while (fgets(line, sizeof(line), fp)) {
+    char *s = trim(line);
+    if (strncmp(s, "--", 2) == 0 || *s == '\0') {
+      continue;
+    }
+
+    if (strncmp(s, "unfoldable pub ", 15) == 0) {
+      char *rest = s + 15;
+      char *colon = strchr(rest, ':');
+      if (colon) {
+        /* Only capture 0-arity constants (no '→' in signature). */
+        if (strstr(colon + 1, "\xE2\x86\x92") == NULL) {
+          *colon = '\0';
+          char *name = trim(rest);
+          if (strchr(name, ' ') == NULL && strlen(name) < sizeof(pending_name)) {
+            strcpy(pending_name, name);
+          } else {
+            pending_name[0] = '\0';
+          }
+        } else {
+          pending_name[0] = '\0';
+        }
+      }
+      continue;
+    }
+
+    if (pending_name[0] != '\0') {
+      size_t plen = strlen(pending_name);
+      if (strncmp(s, pending_name, plen) == 0 && s[plen] == ' ' && s[plen + 1] == '=' &&
+          s[plen + 2] == ' ') {
+        uint64_t val = 0;
+        if (eval_antt_expr(s + plen + 3, &val)) {
+          if (g_nconsts < MAX_CONSTS) {
+            strcpy(g_consts[g_nconsts].name, pending_name);
+            g_consts[g_nconsts].value = val;
+            snprintf(g_consts[g_nconsts].file, sizeof(g_consts[g_nconsts].file), "%s", filename);
+            g_nconsts++;
+          }
+        }
+      }
+      pending_name[0] = '\0';
+    }
+  }
+
+  fclose(fp);
+  return true;
+}
+
+static bool parse_sysno_file(const char *abi_dir) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/Sysno.antt", abi_dir);
+  FILE *fp = fopen(path, "r");
+  if (!fp) {
+    fprintf(stderr, "FAIL: cannot open %s\n", path);
+    g_failures++;
+    return false;
+  }
+
+  char line[512];
+  bool in_numbers = false;
+  while (fgets(line, sizeof(line), fp)) {
+    char *s = trim(line);
+    if (strcmp(s, "numbers = [") == 0) {
+      in_numbers = true;
+      continue;
+    }
+    if (in_numbers) {
+      if (s[0] == ']') {
+        in_numbers = false;
+        break;
+      }
+      unsigned long long num = 0;
+      char name[128] = {0};
+      if (sscanf(s, "(%llu, Sysno.%127[^)]),", &num, name) == 2) {
+        if (g_nsyscalls < MAX_SYSCALLS) {
+          g_syscalls[g_nsyscalls].num = (uint64_t)num;
+          strcpy(g_syscalls[g_nsyscalls].name, name);
+          g_nsyscalls++;
+        }
+      }
+    }
+  }
+  fclose(fp);
+  return true;
+}
+
+static void check_const_eq(const char *name, uint64_t expected, const char *source) {
+  const AnttConst *c = find_const(name);
+  if (!c) {
+    fprintf(stderr, "FAIL: constant `%s` not found in parsed AArch64User/Abi/*.antt\n", name);
+    g_failures++;
+    return;
+  }
+  g_checked_consts++;
+  if (c->value != expected) {
+    fprintf(stderr,
+            "FAIL: %s (%s): AArch64User has 0x%" PRIx64 " (%" PRIu64 "), %s has 0x%" PRIx64
+            " (%" PRIu64 ")\n",
+            name, c->file, c->value, c->value, source, expected, expected);
+    g_failures++;
+  }
+}
+
+#define CHECK_HDR(sym) check_const_eq(#sym, (uint64_t)(sym), "linux-arm64 header")
+#define CHECK_HDR_U32(sym) check_const_eq(#sym, (uint64_t)(uint32_t)(sym), "linux-arm64 header")
+#define CHECK_STRUCT(expr, expected, desc)                                              \
+  do {                                                                                  \
+    g_checked_structs++;                                                                \
+    size_t _got = (size_t)(expr);                                                       \
+    if (_got != (size_t)(expected)) {                                                   \
+      fprintf(stderr, "FAIL: %s: got %zu, expected %zu\n", (desc), _got,                \
+              (size_t)(expected));                                                      \
+      g_failures++;                                                                     \
+    }                                                                                   \
+  } while (0)
+
+typedef struct {
+  const char *name;
+  bool in_libc_header;
+  uint64_t nr;
+} ExpectedSyscall;
+
+#define SYS_ENTRY_HOST(name, fallback)                                                  \
+  {                                                                                     \
+    #name,                                                                              \
+    true,                                                                               \
+    (uint64_t)__NR_##name                                                               \
+  }
+
+/* Macro helpers so every syscall present in <asm/unistd.h> uses the real header value,
+ * while unified Linux 6.10-6.18 syscalls (462..469) newer than Ubuntu 24.04's
+ * linux-libc-dev (6.8) are explicitly flagged and cross-checked against kernel
+ * unistd_64.h when installed. */
+static const ExpectedSyscall g_expected_syscalls[] = {
+  /* Verified directly against <asm/unistd.h> */
+  { "setxattr", true, __NR_setxattr },
+  { "lsetxattr", true, __NR_lsetxattr },
+  { "fsetxattr", true, __NR_fsetxattr },
+  { "getxattr", true, __NR_getxattr },
+  { "lgetxattr", true, __NR_lgetxattr },
+  { "fgetxattr", true, __NR_fgetxattr },
+  { "listxattr", true, __NR_listxattr },
+  { "llistxattr", true, __NR_llistxattr },
+  { "flistxattr", true, __NR_flistxattr },
+  { "removexattr", true, __NR_removexattr },
+  { "lremovexattr", true, __NR_lremovexattr },
+  { "fremovexattr", true, __NR_fremovexattr },
+  { "getcwd", true, __NR_getcwd },
+  { "eventfd2", true, __NR_eventfd2 },
+  { "epoll_create1", true, __NR_epoll_create1 },
+  { "epoll_ctl", true, __NR_epoll_ctl },
+  { "epoll_pwait", true, __NR_epoll_pwait },
+  { "dup", true, __NR_dup },
+  { "dup3", true, __NR_dup3 },
+  { "fcntl", true, __NR_fcntl },
+  { "inotify_init1", true, __NR_inotify_init1 },
+  { "inotify_add_watch", true, __NR_inotify_add_watch },
+  { "inotify_rm_watch", true, __NR_inotify_rm_watch },
+  { "ioctl", true, __NR_ioctl },
+  { "ioprio_set", true, __NR_ioprio_set },
+  { "ioprio_get", true, __NR_ioprio_get },
+  { "flock", true, __NR_flock },
+  { "mknodat", true, __NR_mknodat },
+  { "mkdirat", true, __NR_mkdirat },
+  { "unlinkat", true, __NR_unlinkat },
+  { "symlinkat", true, __NR_symlinkat },
+  { "linkat", true, __NR_linkat },
+  { "renameat", true, __NR_renameat },
+  { "umount2", true, __NR_umount2 },
+  { "mount", true, __NR_mount },
+  { "pivot_root", true, __NR_pivot_root },
+  { "statfs", true, __NR_statfs },
+  { "fstatfs", true, __NR_fstatfs },
+  { "truncate", true, __NR_truncate },
+  { "ftruncate", true, __NR_ftruncate },
+  { "fallocate", true, __NR_fallocate },
+  { "faccessat", true, __NR_faccessat },
+  { "chdir", true, __NR_chdir },
+  { "fchdir", true, __NR_fchdir },
+  { "chroot", true, __NR_chroot },
+  { "fchmod", true, __NR_fchmod },
+  { "fchmodat", true, __NR_fchmodat },
+  { "fchownat", true, __NR_fchownat },
+  { "fchown", true, __NR_fchown },
+  { "openat", true, __NR_openat },
+  { "close", true, __NR_close },
+  { "vhangup", true, __NR_vhangup },
+  { "pipe2", true, __NR_pipe2 },
+  { "quotactl", true, __NR_quotactl },
+  { "getdents64", true, __NR_getdents64 },
+  { "lseek", true, __NR_lseek },
+  { "read", true, __NR_read },
+  { "write", true, __NR_write },
+  { "readv", true, __NR_readv },
+  { "writev", true, __NR_writev },
+  { "pread64", true, __NR_pread64 },
+  { "pwrite64", true, __NR_pwrite64 },
+  { "preadv", true, __NR_preadv },
+  { "pwritev", true, __NR_pwritev },
+  { "sendfile", true, __NR_sendfile },
+  { "pselect6", true, __NR_pselect6 },
+  { "ppoll", true, __NR_ppoll },
+  { "signalfd4", true, __NR_signalfd4 },
+  { "splice", true, __NR_splice },
+  { "tee", true, __NR_tee },
+  { "readlinkat", true, __NR_readlinkat },
+  { "newfstatat", true, __NR_newfstatat },
+  { "fstat", true, __NR_fstat },
+  { "sync", true, __NR_sync },
+  { "fsync", true, __NR_fsync },
+  { "fdatasync", true, __NR_fdatasync },
+  { "sync_file_range", true, __NR_sync_file_range },
+  { "timerfd_create", true, __NR_timerfd_create },
+  { "timerfd_settime", true, __NR_timerfd_settime },
+  { "timerfd_gettime", true, __NR_timerfd_gettime },
+  { "utimensat", true, __NR_utimensat },
+  { "capget", true, __NR_capget },
+  { "capset", true, __NR_capset },
+  { "personality", true, __NR_personality },
+  { "exit", true, __NR_exit },
+  { "exit_group", true, __NR_exit_group },
+  { "waitid", true, __NR_waitid },
+  { "set_tid_address", true, __NR_set_tid_address },
+  { "unshare", true, __NR_unshare },
+  { "futex", true, __NR_futex },
+  { "set_robust_list", true, __NR_set_robust_list },
+  { "get_robust_list", true, __NR_get_robust_list },
+  { "nanosleep", true, __NR_nanosleep },
+  { "getitimer", true, __NR_getitimer },
+  { "setitimer", true, __NR_setitimer },
+  { "timer_create", true, __NR_timer_create },
+  { "timer_gettime", true, __NR_timer_gettime },
+  { "timer_getoverrun", true, __NR_timer_getoverrun },
+  { "timer_settime", true, __NR_timer_settime },
+  { "timer_delete", true, __NR_timer_delete },
+  { "clock_settime", true, __NR_clock_settime },
+  { "clock_gettime", true, __NR_clock_gettime },
+  { "clock_getres", true, __NR_clock_getres },
+  { "clock_nanosleep", true, __NR_clock_nanosleep },
+  { "syslog", true, __NR_syslog },
+  { "sched_setparam", true, __NR_sched_setparam },
+  { "sched_setscheduler", true, __NR_sched_setscheduler },
+  { "sched_getscheduler", true, __NR_sched_getscheduler },
+  { "sched_getparam", true, __NR_sched_getparam },
+  { "sched_setaffinity", true, __NR_sched_setaffinity },
+  { "sched_getaffinity", true, __NR_sched_getaffinity },
+  { "sched_yield", true, __NR_sched_yield },
+  { "sched_get_priority_max", true, __NR_sched_get_priority_max },
+  { "sched_get_priority_min", true, __NR_sched_get_priority_min },
+  { "sched_rr_get_interval", true, __NR_sched_rr_get_interval },
+  { "restart_syscall", true, __NR_restart_syscall },
+  { "kill", true, __NR_kill },
+  { "tkill", true, __NR_tkill },
+  { "tgkill", true, __NR_tgkill },
+  { "sigaltstack", true, __NR_sigaltstack },
+  { "rt_sigsuspend", true, __NR_rt_sigsuspend },
+  { "rt_sigaction", true, __NR_rt_sigaction },
+  { "rt_sigprocmask", true, __NR_rt_sigprocmask },
+  { "rt_sigpending", true, __NR_rt_sigpending },
+  { "rt_sigtimedwait", true, __NR_rt_sigtimedwait },
+  { "rt_sigqueueinfo", true, __NR_rt_sigqueueinfo },
+  { "rt_sigreturn", true, __NR_rt_sigreturn },
+  { "setpriority", true, __NR_setpriority },
+  { "getpriority", true, __NR_getpriority },
+  { "setregid", true, __NR_setregid },
+  { "setgid", true, __NR_setgid },
+  { "setreuid", true, __NR_setreuid },
+  { "setuid", true, __NR_setuid },
+  { "setresuid", true, __NR_setresuid },
+  { "getresuid", true, __NR_getresuid },
+  { "setresgid", true, __NR_setresgid },
+  { "getresgid", true, __NR_getresgid },
+  { "setfsuid", true, __NR_setfsuid },
+  { "setfsgid", true, __NR_setfsgid },
+  { "times", true, __NR_times },
+  { "setpgid", true, __NR_setpgid },
+  { "getpgid", true, __NR_getpgid },
+  { "getsid", true, __NR_getsid },
+  { "setsid", true, __NR_setsid },
+  { "getgroups", true, __NR_getgroups },
+  { "setgroups", true, __NR_setgroups },
+  { "uname", true, __NR_uname },
+  { "sethostname", true, __NR_sethostname },
+  { "setdomainname", true, __NR_setdomainname },
+  { "getrlimit", true, __NR_getrlimit },
+  { "setrlimit", true, __NR_setrlimit },
+  { "getrusage", true, __NR_getrusage },
+  { "umask", true, __NR_umask },
+  { "prctl", true, __NR_prctl },
+  { "getcpu", true, __NR_getcpu },
+  { "gettimeofday", true, __NR_gettimeofday },
+  { "settimeofday", true, __NR_settimeofday },
+  { "adjtimex", true, __NR_adjtimex },
+  { "getpid", true, __NR_getpid },
+  { "getppid", true, __NR_getppid },
+  { "getuid", true, __NR_getuid },
+  { "geteuid", true, __NR_geteuid },
+  { "getgid", true, __NR_getgid },
+  { "getegid", true, __NR_getegid },
+  { "gettid", true, __NR_gettid },
+  { "sysinfo", true, __NR_sysinfo },
+  { "mq_open", true, __NR_mq_open },
+  { "mq_unlink", true, __NR_mq_unlink },
+  { "mq_timedsend", true, __NR_mq_timedsend },
+  { "mq_timedreceive", true, __NR_mq_timedreceive },
+  { "mq_notify", true, __NR_mq_notify },
+  { "mq_getsetattr", true, __NR_mq_getsetattr },
+  { "msgget", true, __NR_msgget },
+  { "msgctl", true, __NR_msgctl },
+  { "msgrcv", true, __NR_msgrcv },
+  { "msgsnd", true, __NR_msgsnd },
+  { "semget", true, __NR_semget },
+  { "semctl", true, __NR_semctl },
+  { "semtimedop", true, __NR_semtimedop },
+  { "semop", true, __NR_semop },
+  { "shmget", true, __NR_shmget },
+  { "shmctl", true, __NR_shmctl },
+  { "shmat", true, __NR_shmat },
+  { "shmdt", true, __NR_shmdt },
+  { "socket", true, __NR_socket },
+  { "socketpair", true, __NR_socketpair },
+  { "bind", true, __NR_bind },
+  { "listen", true, __NR_listen },
+  { "accept", true, __NR_accept },
+  { "connect", true, __NR_connect },
+  { "getsockname", true, __NR_getsockname },
+  { "getpeername", true, __NR_getpeername },
+  { "sendto", true, __NR_sendto },
+  { "recvfrom", true, __NR_recvfrom },
+  { "setsockopt", true, __NR_setsockopt },
+  { "getsockopt", true, __NR_getsockopt },
+  { "shutdown", true, __NR_shutdown },
+  { "sendmsg", true, __NR_sendmsg },
+  { "recvmsg", true, __NR_recvmsg },
+  { "readahead", true, __NR_readahead },
+  { "brk", true, __NR_brk },
+  { "munmap", true, __NR_munmap },
+  { "mremap", true, __NR_mremap },
+  { "add_key", true, __NR_add_key },
+  { "request_key", true, __NR_request_key },
+  { "keyctl", true, __NR_keyctl },
+  { "clone", true, __NR_clone },
+  { "execve", true, __NR_execve },
+  { "mmap", true, __NR_mmap },
+  { "fadvise64", true, __NR_fadvise64 },
+  { "mprotect", true, __NR_mprotect },
+  { "msync", true, __NR_msync },
+  { "mlock", true, __NR_mlock },
+  { "munlock", true, __NR_munlock },
+  { "mlockall", true, __NR_mlockall },
+  { "munlockall", true, __NR_munlockall },
+  { "mincore", true, __NR_mincore },
+  { "madvise", true, __NR_madvise },
+  { "mbind", true, __NR_mbind },
+  { "get_mempolicy", true, __NR_get_mempolicy },
+  { "set_mempolicy", true, __NR_set_mempolicy },
+  { "rt_tgsigqueueinfo", true, __NR_rt_tgsigqueueinfo },
+  { "accept4", true, __NR_accept4 },
+  { "recvmmsg", true, __NR_recvmmsg },
+  { "wait4", true, __NR_wait4 },
+  { "prlimit64", true, __NR_prlimit64 },
+  { "name_to_handle_at", true, __NR_name_to_handle_at },
+  { "clock_adjtime", true, __NR_clock_adjtime },
+  { "syncfs", true, __NR_syncfs },
+  { "setns", true, __NR_setns },
+  { "sendmmsg", true, __NR_sendmmsg },
+  { "process_vm_readv", true, __NR_process_vm_readv },
+  { "process_vm_writev", true, __NR_process_vm_writev },
+  { "kcmp", true, __NR_kcmp },
+  { "sched_setattr", true, __NR_sched_setattr },
+  { "sched_getattr", true, __NR_sched_getattr },
+  { "renameat2", true, __NR_renameat2 },
+  { "seccomp", true, __NR_seccomp },
+  { "getrandom", true, __NR_getrandom },
+  { "memfd_create", true, __NR_memfd_create },
+  { "execveat", true, __NR_execveat },
+  { "membarrier", true, __NR_membarrier },
+  { "mlock2", true, __NR_mlock2 },
+  { "copy_file_range", true, __NR_copy_file_range },
+  { "preadv2", true, __NR_preadv2 },
+  { "pwritev2", true, __NR_pwritev2 },
+  { "pkey_alloc", true, __NR_pkey_alloc },
+  { "statx", true, __NR_statx },
+  { "rseq", true, __NR_rseq },
+  { "pidfd_send_signal", true, __NR_pidfd_send_signal },
+  { "open_tree", true, __NR_open_tree },
+  { "move_mount", true, __NR_move_mount },
+  { "fsopen", true, __NR_fsopen },
+  { "fsconfig", true, __NR_fsconfig },
+  { "fsmount", true, __NR_fsmount },
+  { "fspick", true, __NR_fspick },
+  { "pidfd_open", true, __NR_pidfd_open },
+  { "clone3", true, __NR_clone3 },
+  { "close_range", true, __NR_close_range },
+  { "openat2", true, __NR_openat2 },
+  { "pidfd_getfd", true, __NR_pidfd_getfd },
+  { "faccessat2", true, __NR_faccessat2 },
+  { "epoll_pwait2", true, __NR_epoll_pwait2 },
+  { "mount_setattr", true, __NR_mount_setattr },
+  { "quotactl_fd", true, __NR_quotactl_fd },
+  { "landlock_create_ruleset", true, __NR_landlock_create_ruleset },
+  { "landlock_add_rule", true, __NR_landlock_add_rule },
+  { "landlock_restrict_self", true, __NR_landlock_restrict_self },
+  { "futex_waitv", true, __NR_futex_waitv },
+  { "set_mempolicy_home_node", true, __NR_set_mempolicy_home_node },
+  { "cachestat", true, __NR_cachestat },
+  { "fchmodat2", true, __NR_fchmodat2 },
+  { "statmount", true, __NR_statmount },
+  { "listmount", true, __NR_listmount },
+  { "lsm_get_self_attr", true, __NR_lsm_get_self_attr },
+  { "lsm_list_modules", true, __NR_lsm_list_modules },
+  /* Unified Linux 6.10-6.18 syscalls (462..469): use <asm/unistd.h> when present,
+   * otherwise Linux 6.18 unified table (cross-checked against kernel unistd_64.h if present). */
+#ifdef __NR_mseal
+  { "mseal", true, __NR_mseal },
+#else
+  { "mseal", false, 462 },
+#endif
+#ifdef __NR_setxattrat
+  { "setxattrat", true, __NR_setxattrat },
+#else
+  { "setxattrat", false, 463 },
+#endif
+#ifdef __NR_getxattrat
+  { "getxattrat", true, __NR_getxattrat },
+#else
+  { "getxattrat", false, 464 },
+#endif
+#ifdef __NR_listxattrat
+  { "listxattrat", true, __NR_listxattrat },
+#else
+  { "listxattrat", false, 465 },
+#endif
+#ifdef __NR_removexattrat
+  { "removexattrat", true, __NR_removexattrat },
+#else
+  { "removexattrat", false, 466 },
+#endif
+#ifdef __NR_open_tree_attr
+  { "open_tree_attr", true, __NR_open_tree_attr },
+#else
+  { "open_tree_attr", false, 467 },
+#endif
+#ifdef __NR_file_getattr
+  { "file_getattr", true, __NR_file_getattr },
+#else
+  { "file_getattr", false, 468 },
+#endif
+#ifdef __NR_file_setattr
+  { "file_setattr", true, __NR_file_setattr },
+#else
+  { "file_setattr", false, 469 },
+#endif
+};
+
+static bool lookup_kernel_unistd64(const char *kernel_hdr_path, const char *name, uint64_t *out) {
+  if (!kernel_hdr_path || kernel_hdr_path[0] == '\0') return false;
+  FILE *fp = fopen(kernel_hdr_path, "r");
+  if (!fp) return false;
+  char line[256];
+  char target[160];
+  snprintf(target, sizeof(target), "#define __NR_%s ", name);
+  size_t tlen = strlen(target);
+  bool found = false;
+  while (fgets(line, sizeof(line), fp)) {
+    if (strncmp(line, target, tlen) == 0) {
+      unsigned long long v = 0;
+      if (sscanf(line + tlen, "%llu", &v) == 1) {
+        *out = (uint64_t)v;
+        found = true;
+        break;
+      }
+    }
+  }
+  fclose(fp);
+  return found;
+}
+
+static void verify_syscalls(const char *kernel_unistd64) {
+  const size_t expected_count = sizeof(g_expected_syscalls) / sizeof(g_expected_syscalls[0]);
+  if (expected_count != 284) {
+    fprintf(stderr, "FAIL: internal expected syscall table has %zu entries, expected 284\n",
+            expected_count);
+    g_failures++;
+  }
+  if (g_nsyscalls != 284) {
+    fprintf(stderr, "FAIL: parsed %zu syscalls from Sysno.antt, expected 284\n", g_nsyscalls);
+    g_failures++;
+  }
+
+  /* Verify uniqueness and Linux 6.18 arm64 range/gap invariants. */
+  for (size_t i = 0; i < g_nsyscalls; i++) {
+    uint64_t num = g_syscalls[i].num;
+    if (num >= 470 || num == 18 || num == 42 || (num >= 244 && num <= 259) ||
+        (num >= 295 && num <= 423)) {
+      fprintf(stderr, "FAIL: syscall %s has unassigned/ni_syscall number %" PRIu64 "\n",
+              g_syscalls[i].name, num);
+      g_failures++;
+    }
+    for (size_t j = i + 1; j < g_nsyscalls; j++) {
+      if (g_syscalls[i].num == g_syscalls[j].num) {
+        fprintf(stderr, "FAIL: duplicate syscall number %" PRIu64 " (%s vs %s)\n", num,
+                g_syscalls[i].name, g_syscalls[j].name);
+        g_failures++;
+      }
+      if (strcmp(g_syscalls[i].name, g_syscalls[j].name) == 0) {
+        fprintf(stderr, "FAIL: duplicate syscall name %s\n", g_syscalls[i].name);
+        g_failures++;
+      }
+    }
+  }
+
+  int from_libc = 0;
+  int from_unified = 0;
+  int confirmed_kernel_hdr = 0;
+
+  for (size_t i = 0; i < g_nsyscalls; i++) {
+    const ExpectedSyscall *exp = NULL;
+    for (size_t j = 0; j < expected_count; j++) {
+      if (strcmp(g_syscalls[i].name, g_expected_syscalls[j].name) == 0) {
+        exp = &g_expected_syscalls[j];
+        break;
+      }
+    }
+    if (!exp) {
+      fprintf(stderr, "FAIL: unexpected syscall `%s` (%" PRIu64 ") in Sysno.antt\n",
+              g_syscalls[i].name, g_syscalls[i].num);
+      g_failures++;
+      continue;
+    }
+    if (g_syscalls[i].num != exp->nr) {
+      fprintf(stderr, "FAIL: syscall `%s`: Sysno.antt has %" PRIu64 ", header/ABI has %" PRIu64 "\n",
+              g_syscalls[i].name, g_syscalls[i].num, exp->nr);
+      g_failures++;
+      continue;
+    }
+    if (exp->in_libc_header) {
+      from_libc++;
+    } else {
+      from_unified++;
+      uint64_t kh_nr = 0;
+      if (lookup_kernel_unistd64(kernel_unistd64, exp->name, &kh_nr)) {
+        if (kh_nr != g_syscalls[i].num) {
+          fprintf(stderr,
+                  "FAIL: syscall `%s`: Sysno.antt has %" PRIu64 ", kernel unistd_64.h has %" PRIu64
+                  "\n",
+                  exp->name, g_syscalls[i].num, kh_nr);
+          g_failures++;
+        } else {
+          confirmed_kernel_hdr++;
+        }
+      }
+    }
+  }
+
+  printf("Syscalls: %zu parsed, %d verified via <asm/unistd.h>, %d verified via Linux 6.18 "
+         "unified table (462..469)",
+         g_nsyscalls, from_libc, from_unified);
+  if (from_unified > 0 && confirmed_kernel_hdr > 0) {
+    printf(" [%d/%d also confirmed in kernel unistd_64.h]", confirmed_kernel_hdr, from_unified);
+  }
+  printf("\n");
+}
+
+int main(int argc, char **argv) {
+  const char *abi_dir = (argc >= 2) ? argv[1] : "aarch64-user/AArch64User/Abi";
+  const char *kernel_unistd64 = (argc >= 3) ? argv[2] : "";
+
+  parse_antt_constants_file(abi_dir, "Limits.antt");
+  parse_antt_constants_file(abi_dir, "Errno.antt");
+  parse_antt_constants_file(abi_dir, "Flags.antt");
+  parse_antt_constants_file(abi_dir, "Commands.antt");
+  parse_antt_constants_file(abi_dir, "ElfNumbers.antt");
+  parse_antt_constants_file(abi_dir, "Bpf.antt");
+  parse_antt_constants_file(abi_dir, "Signal.antt");
+  parse_sysno_file(abi_dir);
+
+  /* 1. All 284 Linux 6.18 AArch64 syscalls and NR_syscalls */
+  verify_syscalls(kernel_unistd64);
+  {
+    uint64_t expected_nr_syscalls = 470;
+    uint64_t kh_nr = 0;
+    if (lookup_kernel_unistd64(kernel_unistd64, "syscalls", &kh_nr)) {
+      expected_nr_syscalls = kh_nr;
+    }
+    check_const_eq("NR_syscalls", expected_nr_syscalls, "Linux 6.18 arm64 __NR_syscalls");
+  }
+
+  /* 2. Errnos (<asm/errno.h>) */
+  CHECK_HDR(EPERM);
+  CHECK_HDR(ENOENT);
+  CHECK_HDR(ESRCH);
+  CHECK_HDR(EINTR);
+  CHECK_HDR(EIO);
+  CHECK_HDR(E2BIG);
+  CHECK_HDR(EBADF);
+  CHECK_HDR(ECHILD);
+  CHECK_HDR(EAGAIN);
+  CHECK_HDR(ENOMEM);
+  CHECK_HDR(EACCES);
+  CHECK_HDR(EFAULT);
+  CHECK_HDR(EBUSY);
+  CHECK_HDR(EEXIST);
+  CHECK_HDR(EINVAL);
+  CHECK_HDR(ENFILE);
+  CHECK_HDR(EMFILE);
+  CHECK_HDR(ENOSPC);
+  CHECK_HDR(ESPIPE);
+  CHECK_HDR(EDEADLK);
+  CHECK_HDR(ENOSYS);
+  CHECK_HDR(ELOOP);
+  CHECK_HDR(ENOTSOCK);
+  CHECK_HDR(EOPNOTSUPP);
+  CHECK_HDR(ETIMEDOUT);
+  check_const_eq("MAX_ERRNO", 4095, "Linux MAX_ERRNO");
+
+  /* 3. AArch64 open & fcntl flags (<asm/fcntl.h>, <linux/fcntl.h>) */
+  CHECK_HDR(O_RDONLY);
+  CHECK_HDR(O_WRONLY);
+  CHECK_HDR(O_RDWR);
+  CHECK_HDR(O_APPEND);
+  CHECK_HDR(O_NONBLOCK);
+  CHECK_HDR(O_DIRECTORY);
+  CHECK_HDR(O_NOFOLLOW);
+  CHECK_HDR(O_DIRECT);
+  CHECK_HDR(O_LARGEFILE);
+  CHECK_HDR(O_NOATIME);
+  CHECK_HDR(O_CLOEXEC);
+  CHECK_HDR(O_PATH);
+  check_const_eq("O_DIRECT", 0x10000, "arm64 O_DIRECT literal");
+  check_const_eq("SETFL_MASK", (uint64_t)(O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME),
+                 "arm64 O_APPEND|O_NONBLOCK|O_DIRECT|O_NOATIME");
+  check_const_eq("SETFL_MASK", 0x50C00, "arm64 SETFL_MASK literal");
+  check_const_eq("WILL_CREATE", (uint64_t)(O_CREAT | __O_TMPFILE), "O_CREAT|__O_TMPFILE");
+  CHECK_HDR(FD_CLOEXEC);
+  CHECK_HDR_U32(AT_FDCWD);
+  CHECK_HDR(AT_EMPTY_PATH);
+  CHECK_HDR(F_DUPFD);
+  CHECK_HDR(F_GETFD);
+  CHECK_HDR(F_SETFD);
+  CHECK_HDR(F_GETFL);
+  CHECK_HDR(F_SETFL);
+  CHECK_HDR(F_GETLK);
+  CHECK_HDR(F_SETLK);
+  CHECK_HDR(F_SETLKW);
+  CHECK_HDR(F_SETOWN);
+  CHECK_HDR(F_GETOWN);
+  CHECK_HDR(F_SETSIG);
+  CHECK_HDR(F_GETSIG);
+  CHECK_HDR(F_SETOWN_EX);
+  CHECK_HDR(F_GETOWN_EX);
+  CHECK_HDR(F_OFD_GETLK);
+  CHECK_HDR(F_OFD_SETLK);
+  CHECK_HDR(F_OFD_SETLKW);
+  CHECK_HDR(F_SETLEASE);
+  CHECK_HDR(F_GETLEASE);
+  CHECK_HDR(F_NOTIFY);
+  CHECK_HDR(F_DUPFD_CLOEXEC);
+  CHECK_HDR(F_SETPIPE_SZ);
+  CHECK_HDR(F_GETPIPE_SZ);
+  CHECK_HDR(F_ADD_SEALS);
+  CHECK_HDR(F_GET_SEALS);
+  CHECK_HDR(F_WRLCK);
+  CHECK_HDR(F_UNLCK);
+
+  /* 4. AArch64 mmap/mprotect/madvise flags (<asm/mman.h>, <linux/mman.h>) */
+  CHECK_HDR(PROT_NONE);
+  CHECK_HDR(PROT_READ);
+  CHECK_HDR(PROT_WRITE);
+  CHECK_HDR(PROT_EXEC);
+  CHECK_HDR(PROT_SEM);
+  CHECK_HDR(PROT_BTI);
+  CHECK_HDR(PROT_MTE);
+  CHECK_HDR(PROT_GROWSDOWN);
+  CHECK_HDR(PROT_GROWSUP);
+  CHECK_HDR(MAP_SHARED);
+  CHECK_HDR(MAP_PRIVATE);
+  CHECK_HDR(MAP_SHARED_VALIDATE);
+  CHECK_HDR(MAP_TYPE);
+  CHECK_HDR(MAP_FIXED);
+  CHECK_HDR(MAP_ANONYMOUS);
+  CHECK_HDR(MAP_GROWSDOWN);
+  CHECK_HDR(MAP_LOCKED);
+  CHECK_HDR(MAP_NORESERVE);
+  CHECK_HDR(MAP_POPULATE);
+  CHECK_HDR(MAP_NONBLOCK);
+  CHECK_HDR(MAP_HUGETLB);
+  CHECK_HDR(MAP_SYNC);
+  CHECK_HDR(MAP_FIXED_NOREPLACE);
+  {
+    uint64_t legacy_mask = (uint64_t)(MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS |
+                                      MAP_DENYWRITE | MAP_EXECUTABLE | MAP_UNINITIALIZED |
+                                      MAP_GROWSDOWN | MAP_LOCKED | MAP_NORESERVE | MAP_POPULATE |
+                                      MAP_NONBLOCK | MAP_STACK | MAP_HUGETLB | MAP_HUGE_2MB |
+                                      MAP_HUGE_1GB);
+    check_const_eq("LEGACY_MAP_MASK", legacy_mask, "arm64 LEGACY_MAP_MASK (no MAP_32BIT/ABOVE4G)");
+  }
+  CHECK_HDR(MREMAP_MAYMOVE);
+  CHECK_HDR(MREMAP_FIXED);
+  CHECK_HDR(MREMAP_DONTUNMAP);
+  CHECK_HDR(MS_ASYNC);
+  CHECK_HDR(MS_INVALIDATE);
+  CHECK_HDR(MS_SYNC);
+  CHECK_HDR(MLOCK_ONFAULT);
+  CHECK_HDR(MCL_CURRENT);
+  CHECK_HDR(MCL_FUTURE);
+  CHECK_HDR(MCL_ONFAULT);
+  CHECK_HDR(MADV_NORMAL);
+  CHECK_HDR(MADV_RANDOM);
+  CHECK_HDR(MADV_SEQUENTIAL);
+  CHECK_HDR(MADV_WILLNEED);
+  CHECK_HDR(MADV_DONTNEED);
+  CHECK_HDR(MADV_FREE);
+  CHECK_HDR(MADV_REMOVE);
+  CHECK_HDR(MADV_DONTFORK);
+  CHECK_HDR(MADV_DOFORK);
+  CHECK_HDR(MADV_MERGEABLE);
+  CHECK_HDR(MADV_UNMERGEABLE);
+  CHECK_HDR(MADV_HUGEPAGE);
+  CHECK_HDR(MADV_NOHUGEPAGE);
+  CHECK_HDR(MADV_DONTDUMP);
+  CHECK_HDR(MADV_DODUMP);
+  CHECK_HDR(MADV_WIPEONFORK);
+  CHECK_HDR(MADV_KEEPONFORK);
+  CHECK_HDR(MADV_COLD);
+  CHECK_HDR(MADV_PAGEOUT);
+  CHECK_HDR(MADV_POPULATE_READ);
+  CHECK_HDR(MADV_POPULATE_WRITE);
+  CHECK_HDR(MADV_DONTNEED_LOCKED);
+  CHECK_HDR(MADV_COLLAPSE);
+  CHECK_HDR(MADV_HWPOISON);
+  CHECK_HDR(MADV_SOFT_OFFLINE);
+
+  /* 5. ELF & Auxv (<linux/elf-em.h>, <linux/elf.h>, <linux/auxvec.h>) */
+  CHECK_HDR(EM_AARCH64);
+  check_const_eq("EM_AARCH64", 183, "EM_AARCH64 literal");
+  CHECK_HDR(ET_EXEC);
+  CHECK_HDR(ET_DYN);
+  CHECK_HDR(PT_LOAD);
+  CHECK_HDR(PT_DYNAMIC);
+  CHECK_HDR(PT_INTERP);
+  CHECK_HDR(PT_GNU_STACK);
+  CHECK_HDR(DT_NULL);
+  CHECK_HDR(DT_HASH);
+  CHECK_HDR(DT_STRTAB);
+  CHECK_HDR(DT_SYMTAB);
+  CHECK_HDR(DT_STRSZ);
+  CHECK_HDR(AT_NULL);
+  CHECK_HDR(AT_EXECFD);
+  CHECK_HDR(AT_PHDR);
+  CHECK_HDR(AT_PHENT);
+  CHECK_HDR(AT_PHNUM);
+  CHECK_HDR(AT_PAGESZ);
+  CHECK_HDR(AT_BASE);
+  CHECK_HDR(AT_FLAGS);
+  CHECK_HDR(AT_ENTRY);
+  CHECK_HDR(AT_UID);
+  CHECK_HDR(AT_EUID);
+  CHECK_HDR(AT_GID);
+  CHECK_HDR(AT_EGID);
+  CHECK_HDR(AT_PLATFORM);
+  CHECK_HDR(AT_HWCAP);
+  CHECK_HDR(AT_CLKTCK);
+  CHECK_HDR(AT_SECURE);
+  CHECK_HDR(AT_RANDOM);
+  CHECK_HDR(AT_HWCAP2);
+  CHECK_HDR(AT_RSEQ_FEATURE_SIZE);
+  CHECK_HDR(AT_RSEQ_ALIGN);
+  CHECK_HDR(AT_EXECFN);
+  CHECK_HDR(AT_SYSINFO_EHDR);
+  CHECK_HDR(AT_MINSIGSTKSZ);
+  CHECK_HDR(PATH_MAX);
+
+  /* 6. Audit & Seccomp/BPF (<linux/audit.h>, <linux/filter.h>, <linux/seccomp.h>) */
+  CHECK_HDR_U32(AUDIT_ARCH_AARCH64);
+  check_const_eq("AUDIT_ARCH_AARCH64", 0xC00000B7, "AUDIT_ARCH_AARCH64 literal");
+  CHECK_HDR(BPF_LD);
+  CHECK_HDR(BPF_LDX);
+  CHECK_HDR(BPF_ST);
+  CHECK_HDR(BPF_STX);
+  CHECK_HDR(BPF_ALU);
+  CHECK_HDR(BPF_JMP);
+  CHECK_HDR(BPF_RET);
+  CHECK_HDR(BPF_IMM);
+  CHECK_HDR(BPF_ABS);
+  CHECK_HDR(BPF_MEM);
+  CHECK_HDR(BPF_LEN);
+  CHECK_HDR(BPF_ADD);
+  CHECK_HDR(BPF_SUB);
+  CHECK_HDR(BPF_MUL);
+  CHECK_HDR(BPF_DIV);
+  CHECK_HDR(BPF_OR);
+  CHECK_HDR(BPF_AND);
+  CHECK_HDR(BPF_LSH);
+  CHECK_HDR(BPF_RSH);
+  CHECK_HDR(BPF_NEG);
+  CHECK_HDR(BPF_XOR);
+  CHECK_HDR(BPF_JA);
+  CHECK_HDR(BPF_JEQ);
+  CHECK_HDR(BPF_JGT);
+  CHECK_HDR(BPF_JGE);
+  CHECK_HDR(BPF_JSET);
+  CHECK_HDR(BPF_TXA);
+  CHECK_HDR(SECCOMP_RET_KILL_PROCESS);
+  CHECK_HDR(SECCOMP_RET_KILL_THREAD);
+  CHECK_HDR(SECCOMP_RET_TRAP);
+  CHECK_HDR(SECCOMP_RET_ERRNO);
+  CHECK_HDR(SECCOMP_RET_LOG);
+  CHECK_HDR(SECCOMP_RET_ALLOW);
+  CHECK_HDR(SECCOMP_SET_MODE_STRICT);
+  CHECK_HDR(SECCOMP_SET_MODE_FILTER);
+  CHECK_HDR(SECCOMP_GET_ACTION_AVAIL);
+  CHECK_HDR(SECCOMP_GET_NOTIF_SIZES);
+  CHECK_HDR(SECCOMP_MODE_STRICT);
+  CHECK_HDR(SECCOMP_MODE_FILTER);
+  CHECK_HDR(SECCOMP_FILTER_FLAG_TSYNC);
+  CHECK_HDR(SECCOMP_FILTER_FLAG_LOG);
+  CHECK_HDR(SECCOMP_FILTER_FLAG_SPEC_ALLOW);
+  CHECK_HDR(SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+
+  /* 7. Signals & Sigcontext (<linux/signal.h>, <asm/signal.h>, <asm/sigcontext.h>) */
+  CHECK_HDR(SIGQUIT);
+  CHECK_HDR(SIGILL);
+  CHECK_HDR(SIGTRAP);
+  CHECK_HDR(SIGABRT);
+  CHECK_HDR(SIGBUS);
+  CHECK_HDR(SIGFPE);
+  CHECK_HDR(SIGKILL);
+  CHECK_HDR(SIGSEGV);
+  CHECK_HDR(SIGPIPE);
+  CHECK_HDR(SIGCHLD);
+  CHECK_HDR(SIGCONT);
+  CHECK_HDR(SIGSTOP);
+  CHECK_HDR(SIGTSTP);
+  CHECK_HDR(SIGTTIN);
+  CHECK_HDR(SIGTTOU);
+  CHECK_HDR(SIGURG);
+  CHECK_HDR(SIGXCPU);
+  CHECK_HDR(SIGXFSZ);
+  CHECK_HDR(SIGWINCH);
+  CHECK_HDR(SIGSYS);
+  CHECK_HDR_U32(SI_USER);
+  CHECK_HDR_U32(SI_QUEUE);
+  CHECK_HDR_U32(SI_TIMER);
+  CHECK_HDR_U32(SI_MESGQ);
+  CHECK_HDR_U32(SI_ASYNCIO);
+  CHECK_HDR_U32(SI_SIGIO);
+  CHECK_HDR_U32(SI_TKILL);
+  CHECK_HDR_U32(SI_DETHREAD);
+  CHECK_HDR_U32(SI_ASYNCNL);
+  CHECK_HDR_U32(SI_KERNEL);
+  CHECK_HDR(ILL_ILLOPC);
+  CHECK_HDR(ILL_ILLOPN);
+  CHECK_HDR(FPE_INTDIV);
+  CHECK_HDR(FPE_FLTDIV);
+  CHECK_HDR(FPE_FLTOVF);
+  CHECK_HDR(FPE_FLTUND);
+  CHECK_HDR(FPE_FLTRES);
+  CHECK_HDR(FPE_FLTINV);
+  CHECK_HDR(SEGV_MAPERR);
+  CHECK_HDR(SEGV_ACCERR);
+  CHECK_HDR(BUS_ADRALN);
+  CHECK_HDR(BUS_ADRERR);
+  CHECK_HDR(TRAP_BRKPT);
+  CHECK_HDR(TRAP_TRACE);
+  CHECK_HDR(SYS_SECCOMP);
+  CHECK_HDR(SIG_BLOCK);
+  CHECK_HDR(SIG_UNBLOCK);
+  CHECK_HDR(SIG_SETMASK);
+  CHECK_HDR(SA_NOCLDSTOP);
+  CHECK_HDR(SA_NOCLDWAIT);
+  CHECK_HDR(SA_SIGINFO);
+  CHECK_HDR(SA_RESTORER);
+  CHECK_HDR(SA_ONSTACK);
+  CHECK_HDR(SA_RESTART);
+  CHECK_HDR(SA_NODEFER);
+  CHECK_HDR(SA_RESETHAND);
+  CHECK_HDR(SS_ONSTACK);
+  CHECK_HDR(SS_DISABLE);
+  CHECK_HDR(SS_AUTODISARM);
+  CHECK_HDR(MINSIGSTKSZ);
+  check_const_eq("MINSIGSTKSZ", 5120, "arm64 MINSIGSTKSZ literal");
+  CHECK_HDR_U32(FPSIMD_MAGIC);
+  CHECK_HDR_U32(ESR_MAGIC);
+
+  /* 8. Clone, Futex, Membarrier, Rseq, Random, Prctl, Rlimit, IPC, Ioctls */
+  CHECK_HDR(CLONE_NEWTIME);
+  CHECK_HDR(CLONE_VM);
+  CHECK_HDR(CLONE_FS);
+  CHECK_HDR(CLONE_FILES);
+  CHECK_HDR(CLONE_SIGHAND);
+  CHECK_HDR(CLONE_PIDFD);
+  CHECK_HDR(CLONE_PTRACE);
+  CHECK_HDR(CLONE_VFORK);
+  CHECK_HDR(CLONE_PARENT);
+  CHECK_HDR(CLONE_THREAD);
+  CHECK_HDR(CLONE_NEWNS);
+  CHECK_HDR(CLONE_SYSVSEM);
+  CHECK_HDR(CLONE_SETTLS);
+  CHECK_HDR(CLONE_PARENT_SETTID);
+  CHECK_HDR(CLONE_CHILD_CLEARTID);
+  CHECK_HDR(CLONE_DETACHED);
+  CHECK_HDR(CLONE_UNTRACED);
+  CHECK_HDR(CLONE_CHILD_SETTID);
+  CHECK_HDR(CLONE_NEWCGROUP);
+  CHECK_HDR(CLONE_NEWUTS);
+  CHECK_HDR(CLONE_NEWIPC);
+  CHECK_HDR(CLONE_NEWUSER);
+  CHECK_HDR(CLONE_NEWPID);
+  CHECK_HDR(CLONE_NEWNET);
+  CHECK_HDR(CLONE_IO);
+  CHECK_HDR(CLONE_CLEAR_SIGHAND);
+  CHECK_HDR(CLONE_INTO_CGROUP);
+  CHECK_HDR(CSIGNAL);
+  CHECK_HDR(CLONE_ARGS_SIZE_VER0);
+  CHECK_HDR(CLONE_ARGS_SIZE_VER2);
+  CHECK_HDR(FUTEX_WAIT);
+  CHECK_HDR(FUTEX_WAKE);
+  CHECK_HDR(FUTEX_REQUEUE);
+  CHECK_HDR(FUTEX_CMP_REQUEUE);
+  CHECK_HDR(FUTEX_WAKE_OP);
+  CHECK_HDR(FUTEX_LOCK_PI);
+  CHECK_HDR(FUTEX_UNLOCK_PI);
+  CHECK_HDR(FUTEX_TRYLOCK_PI);
+  CHECK_HDR(FUTEX_WAIT_BITSET);
+  CHECK_HDR(FUTEX_WAKE_BITSET);
+  CHECK_HDR(FUTEX_WAIT_REQUEUE_PI);
+  CHECK_HDR(FUTEX_CMP_REQUEUE_PI);
+  CHECK_HDR(FUTEX_LOCK_PI2);
+  CHECK_HDR(FUTEX_CLOCK_REALTIME);
+  CHECK_HDR(FUTEX_PRIVATE_FLAG);
+  CHECK_HDR_U32(FUTEX_BITSET_MATCH_ANY);
+  CHECK_HDR(FUTEX_WAITV_MAX);
+  CHECK_HDR(ROBUST_LIST_LIMIT);
+  CHECK_HDR(MEMBARRIER_CMD_QUERY);
+  CHECK_HDR(MEMBARRIER_CMD_GLOBAL);
+  CHECK_HDR(MEMBARRIER_CMD_GLOBAL_EXPEDITED);
+  CHECK_HDR(MEMBARRIER_CMD_PRIVATE_EXPEDITED);
+  CHECK_HDR(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
+  CHECK_HDR(MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ);
+  CHECK_HDR(MEMBARRIER_CMD_GET_REGISTRATIONS);
+  CHECK_HDR(MEMBARRIER_CMD_FLAG_CPU);
+  CHECK_HDR(CLOCK_REALTIME);
+  CHECK_HDR(CLOCK_MONOTONIC);
+  CHECK_HDR(TIMER_ABSTIME);
+  CHECK_HDR(GRND_NONBLOCK);
+  CHECK_HDR(GRND_RANDOM);
+  CHECK_HDR(GRND_INSECURE);
+  CHECK_HDR(RSEQ_FLAG_UNREGISTER);
+  CHECK_HDR_U32(RSEQ_CPU_ID_UNINITIALIZED);
+  CHECK_HDR(PR_SET_PDEATHSIG);
+  CHECK_HDR(PR_GET_PDEATHSIG);
+  CHECK_HDR(PR_GET_DUMPABLE);
+  CHECK_HDR(PR_SET_DUMPABLE);
+  CHECK_HDR(PR_GET_SECCOMP);
+  CHECK_HDR(PR_SET_SECCOMP);
+  CHECK_HDR(PR_SET_NO_NEW_PRIVS);
+  CHECK_HDR(PR_GET_NO_NEW_PRIVS);
+  CHECK_HDR(PR_SET_MM);
+  CHECK_HDR(PR_SET_MM_BRK);
+  CHECK_HDR(PR_SET_MM_AUXV);
+  CHECK_HDR(PR_GET_AUXV);
+  CHECK_HDR(PR_SET_VMA);
+  CHECK_HDR(RLIMIT_STACK);
+  CHECK_HDR(RLIMIT_NOFILE);
+  CHECK_HDR(RLIM_NLIMITS);
+  CHECK_HDR(IPC_RMID);
+  CHECK_HDR(IPC_SET);
+  CHECK_HDR(IPC_STAT);
+  CHECK_HDR(IPC_INFO);
+  CHECK_HDR(IPC_CREAT);
+  CHECK_HDR(IPC_EXCL);
+  CHECK_HDR(IPC_NOWAIT);
+  CHECK_HDR(TCGETS);
+  CHECK_HDR(TCSETS);
+  CHECK_HDR(TIOCGWINSZ);
+  CHECK_HDR(FIONREAD);
+  CHECK_HDR(FIONBIO);
+  CHECK_HDR(FIOCLEX);
+  CHECK_HDR(FIONCLEX);
+  CHECK_HDR(TCGETS2);
+  CHECK_HDR(TCSETS2);
+  CHECK_HDR(BLKGETSIZE64);
+  CHECK_HDR(SOL_SOCKET);
+  CHECK_HDR(SO_ATTACH_FILTER);
+
+  /* 9. AArch64 Linux UAPI struct layout parity checks (ADR-0001-008) */
+  CHECK_STRUCT(sizeof(struct stat), 128, "sizeof(struct stat)");
+  CHECK_STRUCT(sizeof(struct epoll_event), 16, "sizeof(struct epoll_event)");
+  CHECK_STRUCT(offsetof(struct epoll_event, data), 8, "offsetof(struct epoll_event, data)");
+  CHECK_STRUCT(sizeof(struct semid64_ds), 88, "sizeof(struct semid64_ds)");
+  CHECK_STRUCT(sizeof(struct sigcontext), 4384, "sizeof(struct sigcontext)");
+  CHECK_STRUCT(sizeof(struct fpsimd_context), 528, "sizeof(struct fpsimd_context)");
+  CHECK_STRUCT(sizeof(struct esr_context), 16, "sizeof(struct esr_context)");
+  CHECK_STRUCT(sizeof(struct ucontext), 4560, "sizeof(struct ucontext)");
+  CHECK_STRUCT(sizeof(struct seccomp_data), 64, "sizeof(struct seccomp_data)");
+
+  printf("Constants: %zu parsed from AArch64User/Abi/*.antt, %d header checks run\n", g_nconsts,
+         g_checked_consts);
+  printf("Layouts: %d AArch64 UAPI struct size/offset checks run\n", g_checked_structs);
+
+  if (g_failures > 0) {
+    fprintf(stderr, "FAIL: %d UAPI mismatch(es) detected.\n", g_failures);
+    return 1;
+  }
+  printf("OK: all AArch64User Linux 6.18 UAPI checks passed (0 mismatches).\n");
+  return 0;
+}
