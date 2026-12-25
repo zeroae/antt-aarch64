@@ -1,0 +1,2407 @@
+-- Constructive Armv8-MCA concurrency litmus suite (ADR-0001-007):
+-- 1. 6 positive reachability litmus proofs (`SB`, `MP`, `LB`, `2+2W`, `R`, `WRC`) executing real
+--    multi-core A64 instructions via `AArch64.Machine.Interp.runActions`, verified by `refl` over
+--    `Unfold.Mem`, and lifted to `Lts.Steps` / `Lts.Reachable` via `InterpreterExact`.
+-- 2. 11 constructive impossibility litmus proofs (`... → ⊥`, zero axioms) over `armMemory`:
+--    `CoRR`, `IRIW`, `MP+dmb.sy`, `MP+dmb+addr`, `MP+rel+acq`, `SB+dmb.sy`, `LB+data`,
+--    `LB+ctrl`, `LB+addr`, `ISA2+dmb+ctrl+addr`, and LSE atomicity.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter, overlap
+from AArch64.Base.Bits use Bits, Byte, ◌#◌
+from AArch64.Base.Lts use Reachable, Steps
+from AArch64.Base.Table use const, get, get_set_same, set
+from AArch64.Config.CpuModel use CpuModel-baseline
+from AArch64.Config.Profile use Profile, Profile-permissive
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Interp use Action, actAnswer, actFinish, actPromise, actStart
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, Agent-eqb, FwdItem, MemEvent, Memory, Msg, ThreadView, WriteMode,
+    armMemory, cohMax, exclusive, exclusiveAux, fetchLatestVal, fulfill, fulfillAt, immediate,
+    isAcqRel, isAcquire, isGlobalDomain, isRelease, msgAt, msgAtAux, noPromisesUntil, processor,
+    readByteAt, readByteAtAux, read_from, serveBarrier, serveBranch, serveLoad, serveRmwUpdate,
+    serveStore, stepBarrier, stepBranch, stepLoad, stepRmwUpdate, stepStore, updateCoh, updateFwdb
+from AArch64.Machine.Request use MemOrder, dmb, full
+from AArch64.Machine.Step use
+    AArch64Machine, CertAction, Config, Idx, Idx-eqb, Label, Machine-initState,
+    Machine-initState_isInit, actFetchFresh, actLoad, actStore, actTranslate, certAnswer, certDone,
+    certStart, flatTranslate, machine
+from AArch64.Proofs.Basics use by_cases, by_option
+from AArch64.Proofs.Bytes use
+    AcquireReadStep, AcquireReleaseSync, Agent_eq_of_eqb, FwdbOwned, FwdbOwned_always,
+    Loc-place_loc, MemoryLe, MemoryLe_trans, ReadStep, ReleaseWriteStep, Serve_le_owned,
+    Steps-memory_le, cohMax_ge_of_inLoc, fetchLatestVal_eq_latestAt, fulfill_some_msgAt, inLoc,
+    latestAt, latestTimeAt, msgAt_bounds, msgAt_cons_head, overlap_false_elim, preReleaseView,
+    readBytesFrom_coh_covers_loc, readBytesFrom_view_ge_of_not_fwd
+from AArch64.Proofs.Machine use runActions_some_steps
+from AArch64.Proofs.Unfold.Mem use mem
+from AArch64.State.RegFile use GprMap-get, GprMap-set, View, x0, x1, x2, x3, x4, zeroView
+from AArch64.State.Regs use UserRegs, zeroUserRegs
+from AArch64.State.SystemRegs use el0SystemRegs
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use
+    eqb as nat_eqb, eqb-eq-true_iff, leb as nat_leb, leb-eq-false_iff, leb-eq-true_iff,
+    ltb as nat_ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Shared concrete multi-core A64 litmus machine configurations & encodings
+-- ---------------------------------------------------------------------------
+
+pub litmusCfg : (n : ℕ) → Config n
+litmusCfg _ = record {
+  cpu = λ _. CpuModel-baseline;
+  profile = Profile-permissive;
+  translate = flatTranslate;
+}
+
+pub core0_2 : Idx 2
+core0_2 = record { val = 0; isLt = tt }
+
+pub core1_2 : Idx 2
+core1_2 = record { val = 1; isLt = tt }
+
+pub core0_3 : Idx 3
+core0_3 = record { val = 0; isLt = tt }
+
+pub core1_3 : Idx 3
+core1_3 = record { val = 1; isLt = tt }
+
+pub core2_3 : Idx 3
+core2_3 = record { val = 2; isLt = tt }
+
+pub litmusLocX : Loc
+litmusLocX = [ 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199 ]
+
+pub litmusLocY : Loc
+litmusLocY = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ]
+
+-- Canonical 64-bit unsigned-offset A64 instruction words (verified against `AArch64.Encode`):
+--   `LDR X1, [X0]` = 0xF9400001 = 4181721089
+--   `LDR X1, [X2]` = 0xF9400041 = 4181721153
+--   `LDR X4, [X0]` = 0xF9400004 = 4181721092
+--   `STR X3, [X0]` = 0xF9000003 = 4177526787
+--   `STR X3, [X2]` = 0xF9000043 = 4177526851
+--   `STR X4, [X0]` = 0xF9000004 = 4177526788
+--   `STR X4, [X2]` = 0xF9000044 = 4177526852
+insn_ldr_x1_x0 : Bits 32
+insn_ldr_x1_x0 = 4181721089 # 32
+
+insn_ldr_x1_x2 : Bits 32
+insn_ldr_x1_x2 = 4181721153 # 32
+
+insn_ldr_x4_x0 : Bits 32
+insn_ldr_x4_x0 = 4181721092 # 32
+
+insn_str_x3_x0 : Bits 32
+insn_str_x3_x0 = 4177526787 # 32
+
+insn_str_x3_x2 : Bits 32
+insn_str_x3_x2 = 4177526851 # 32
+
+insn_str_x4_x0 : Bits 32
+insn_str_x4_x0 = 4177526788 # 32
+
+insn_str_x4_x2 : Bits 32
+insn_str_x4_x2 = 4177526852 # 32
+
+-- Base user register state for litmus cores: X0 = &x (8192), X2 = &y (8200), X3 = 1, X4 = 2.
+pub litmusBaseRegs : UserRegs
+litmusBaseRegs = record zeroUserRegs {
+  gpr =
+      GprMap-set
+        (GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64)) x3
+          (1 # 64))
+        x4 (2 # 64);
+}
+
+pub litmus2Users : Idx 2 → UserRegs
+litmus2Users i =
+    cond (Idx-eqb i core0_2) (record litmusBaseRegs { pc = 4096 # 64 })
+      (record litmusBaseRegs { pc = 4112 # 64 })
+
+pub litmus3Users : Idx 3 → UserRegs
+litmus3Users i =
+    cond (Idx-eqb i core0_3) (record litmusBaseRegs { pc = 4096 # 64 })
+      (cond (Idx-eqb i core1_3) (record litmusBaseRegs { pc = 4112 # 64 })
+        (record litmusBaseRegs { pc = 4128 # 64 }))
+
+writeInsn4 : Contents → ℕ → Bits 32 → Contents
+writeInsn4 c addr w = Contents-write c (Loc-place [ addr, addr + 1, addr + 2, addr + 3 ] w)
+
+pub litmus2Code : Bits 32 → Bits 32 → Bits 32 → Bits 32 → Contents
+litmus2Code c0i0 c0i1 c1i0 c1i1 =
+    writeInsn4 (writeInsn4 (writeInsn4 (writeInsn4 (const (0 # 8)) 4096 c0i0) 4100 c0i1) 4112 c1i0)
+      4116 c1i1
+
+pub litmus3Code : Bits 32 → Bits 32 → Bits 32 → Bits 32 → Bits 32 → Contents
+litmus3Code c0i0 c1i0 c1i1 c2i0 c2i1 =
+    writeInsn4
+      (writeInsn4
+        (writeInsn4 (writeInsn4 (writeInsn4 (const (0 # 8)) 4096 c0i0) 4112 c1i0) 4116 c1i1) 4128
+        c2i0)
+      4132 c2i1
+
+-- ---------------------------------------------------------------------------
+-- 2. Six Positive Reachability Litmus Proofs (refl + InterpreterExact)
+-- ---------------------------------------------------------------------------
+
+-- 2.1 `SB` (Store Buffering, 2 cores):
+--   Core 0: `STR X3, [X0]` (x=1); `LDR X1, [X2]` (r0=y)
+--   Core 1: `STR X3, [X2]` (y=1); `LDR X1, [X0]` (r1=x)
+--   Allowed weak outcome: `c0.X1 = 0 ∧ c1.X1 = 0 ∧ prom = []`.
+pub litmus_SB_init : AArch64Machine 2
+litmus_SB_init =
+    Machine-initState (litmus2Code insn_str_x3_x0 insn_ldr_x1_x2 insn_str_x3_x2 insn_ldr_x1_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_SB_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_SB_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 0 # 64)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusBaseRegs litmus2Users writeInsn4 litmus2Code
+    insn_str_x3_x0 insn_ldr_x1_x2 insn_str_x3_x2 insn_ldr_x1_x0 litmus_SB_init
+litmus_SB_reachable =
+    let trace : List (Action 2) = [
+      -- Core 0: STR X3, [X0] (x = 1 at t = 1)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 1: STR X3, [X2] (y = 1 at t = 2)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 0: LDR X1, [X2] at t = 0 (reads stale y = 0)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actLoad 0),
+      actFinish core0_2,
+      -- Core 1: LDR X1, [X0] at t = 0 (reads stale x = 0)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 0),
+      actFinish core1_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_SB_init trace
+        (λ t.
+          (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 0 # 64)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code insn_str_x3_x0 insn_ldr_x1_x2 insn_str_x3_x2 insn_ldr_x1_x0) litmus2Users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_SB_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- 2.2 `MP` (Message Passing, 2 cores):
+--   Core 0: `STR X3, [X0]` (x=1); `STR X3, [X2]` (y=1)
+--   Core 1: `LDR X1, [X2]` (r0=y); `LDR X4, [X0]` (r1=x)
+--   Allowed weak outcome: `c1.X1 = 1 ∧ c1.X4 = 0 ∧ prom = []`.
+pub litmus_MP_init : AArch64Machine 2
+litmus_MP_init =
+    Machine-initState (litmus2Code insn_str_x3_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_MP_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_MP_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x4 ≡ 0 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusBaseRegs litmus2Users writeInsn4 litmus2Code
+    insn_str_x3_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0 litmus_MP_init
+litmus_MP_reachable =
+    let trace : List (Action 2) = [
+      -- Core 0: STR X3, [X0] (x = 1 at t = 1)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 0: STR X3, [X2] (y = 1 at t = 2)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 1: LDR X1, [X2] at t = 2 (reads y = 1)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 2),
+      actFinish core1_2,
+      -- Core 1: LDR X4, [X0] at t = 0 (reads stale x = 0)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 0),
+      actFinish core1_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_MP_init trace
+        (λ t.
+          (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x4 ≡ 0 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code insn_str_x3_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0) litmus2Users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_MP_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- 2.3 `LB` (Load Buffering, 2 cores, using certified Promise):
+--   Core 0: `LDR X1, [X0]` (r0=x); `STR X3, [X2]` (y=1)
+--   Core 1: `LDR X1, [X2]` (r1=y); `STR X3, [X0]` (x=1)
+--   Allowed weak outcome: `c0.X1 = 1 ∧ c1.X1 = 1 ∧ prom = []`.
+pub litmus_LB_init : AArch64Machine 2
+litmus_LB_init =
+    Machine-initState (litmus2Code insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_str_x3_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_LB_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_LB_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 1 # 64)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusLocY litmusBaseRegs litmus2Users writeInsn4
+    litmus2Code insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_str_x3_x0 litmus_LB_init
+litmus_LB_reachable =
+    let promY = Loc-place litmusLocY (1 # 64) in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let trace : List (Action 2) = [
+      -- Core 0 certifies and promises `y = 1` at t = 1
+      actPromise core0_2 promY cert0,
+      -- Core 1: LDR X1, [X2] at t = 1 (reads promised y = 1)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 1),
+      actFinish core1_2,
+      -- Core 1: STR X3, [X0] immediately at t = 2 (x = 1)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 0: LDR X1, [X0] at t = 2 (reads x = 1)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actLoad 2),
+      actFinish core0_2,
+      -- Core 0: STR X3, [X2] fulfills promise at t = 1
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore (fulfillAt 1)),
+      actFinish core0_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_LB_init trace
+        (λ t.
+          (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 1 # 64)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_str_x3_x0) litmus2Users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_LB_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- 2.4 `2+2W` (2+2 Writes, 2 cores, using certified Promise):
+--   Core 0: `STR X3, [X0]` (x=1); `STR X4, [X2]` (y=2)
+--   Core 1: `STR X3, [X2]` (y=1); `STR X4, [X0]` (x=2)
+--   Allowed weak outcome: final memory `[x] = 1 ∧ [y] = 1 ∧ prom = []`.
+pub litmus_2p2W_init : AArch64Machine 2
+litmus_2p2W_init =
+    Machine-initState (litmus2Code insn_str_x3_x0 insn_str_x4_x2 insn_str_x3_x2 insn_str_x4_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_2p2W_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_2p2W_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (latestAt t.memory (length t.memory.log) [ 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199 ]
+        ≡ 1 # 64)
+    × (latestAt t.memory (length t.memory.log) [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ]
+        ≡ 1 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusLocX litmusLocY litmusBaseRegs litmus2Users writeInsn4
+    litmus2Code insn_str_x3_x0 insn_str_x4_x2 insn_str_x3_x2 insn_str_x4_x0 litmus_2p2W_init
+litmus_2p2W_reachable =
+    let promY2 = Loc-place litmusLocY (2 # 64) in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actStore immediate), certDone, certStart,
+      certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+      certAnswer (actStore (fulfillAt 1)) ] in
+    let trace : List (Action 2) = [
+      -- Core 0 certifies and promises `y = 2` at t = 1
+      actPromise core0_2 promY2 cert0,
+      -- Core 1: STR X3, [X2] (y = 1 at t = 2, coherence-after y = 2)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 1: STR X4, [X0] (x = 2 at t = 3)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 0: STR X3, [X0] (x = 1 at t = 4, coherence-after x = 2)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 0: STR X4, [X2] fulfills promise `y = 2` at t = 1
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore (fulfillAt 1)),
+      actFinish core0_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_2p2W_init trace
+        (λ t.
+          (fetchLatestVal t.memory.initial t.memory.log litmusLocX ≡ 1 # 64)
+          × (fetchLatestVal t.memory.initial t.memory.log litmusLocY ≡ 1 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code insn_str_x3_x0 insn_str_x4_x2 insn_str_x3_x2 insn_str_x4_x0) litmus2Users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_2p2W_init, r.0, hInit, r.2),
+      sym (fetchLatestVal_eq_latestAt r.1.memory litmusLocX) ∙ r.3.0,
+      sym (fetchLatestVal_eq_latestAt r.1.memory litmusLocY) ∙ r.3.1, r.3.2, r.3.3)
+
+-- 2.5 `R` (Store-Store / Store-Load, 2 cores):
+--   Core 0: `STR X3, [X0]` (x=1); `STR X3, [X2]` (y=1)
+--   Core 1: `STR X4, [X2]` (y=2); `LDR X1, [X0]` (r0=x)
+--   Allowed weak outcome: final memory `[y] = 2 ∧ c1.X1 = 0 ∧ prom = []`.
+pub litmus_R_init : AArch64Machine 2
+litmus_R_init =
+    Machine-initState (litmus2Code insn_str_x3_x0 insn_str_x3_x2 insn_str_x4_x2 insn_ldr_x1_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_R_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_R_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (latestAt t.memory (length t.memory.log) [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ]
+        ≡ 2 # 64)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusLocY litmusBaseRegs litmus2Users writeInsn4
+    litmus2Code insn_str_x3_x0 insn_str_x3_x2 insn_str_x4_x2 insn_ldr_x1_x0 litmus_R_init
+litmus_R_reachable =
+    let trace : List (Action 2) = [
+      -- Core 0: STR X3, [X0] (x = 1 at t = 1)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 0: STR X3, [X2] (y = 1 at t = 2)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 1: STR X4, [X2] (y = 2 at t = 3, coherence-after y = 1)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 1: LDR X1, [X0] at t = 0 (reads stale x = 0)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 0),
+      actFinish core1_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_R_init trace
+        (λ t.
+          (fetchLatestVal t.memory.initial t.memory.log litmusLocY ≡ 2 # 64)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code insn_str_x3_x0 insn_str_x3_x2 insn_str_x4_x2 insn_ldr_x1_x0) litmus2Users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_R_init, r.0, hInit, r.2),
+      sym (fetchLatestVal_eq_latestAt r.1.memory litmusLocY) ∙ r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- 2.6 `WRC` (Write-to-Read Causality, 3 cores):
+--   Core 0: `STR X3, [X0]` (x=1)
+--   Core 1: `LDR X1, [X0]` (r0=x); `STR X3, [X2]` (y=1)
+--   Core 2: `LDR X1, [X2]` (r1=y); `LDR X4, [X0]` (r2=x)
+--   Allowed weak outcome: `c1.X1 = 1 ∧ c2.X1 = 1 ∧ c2.X4 = 0 ∧ prom = []`.
+pub litmus_WRC_init : AArch64Machine 3
+litmus_WRC_init =
+    Machine-initState
+      (litmus3Code insn_str_x3_x0 insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0)
+      litmus3Users λ _. el0SystemRegs
+
+pub litmus_WRC_reachable :
+    (ls : List (Label 3)) × (t : AArch64Machine 3) × Steps
+      (machine aarch64Isa (litmusCfg 3))
+      litmus_WRC_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 3)) t
+    × (GprMap-get (get t.procs core1_3).regs.user.gpr x1 ≡ 1 # 64)
+    × (GprMap-get (get t.procs core2_3).regs.user.gpr x1 ≡ 1 # 64)
+    × (GprMap-get (get t.procs core2_3).regs.user.gpr x4 ≡ 0 # 64)
+    × ((get t.memory.local (processor core0_3)).prom ≡ [])
+    × ((get t.memory.local (processor core1_3)).prom ≡ [])
+    × ((get t.memory.local (processor core2_3)).prom ≡ [])
+unfolding mem litmusCfg core0_3 core1_3 core2_3 litmusBaseRegs litmus3Users writeInsn4 litmus3Code
+    insn_str_x3_x0 insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0 litmus_WRC_init
+litmus_WRC_reachable =
+    let trace : List (Action 3) = [
+      -- Core 0: STR X3, [X0] (x = 1 at t = 1)
+      actStart core0_3,
+      actAnswer core0_3 actTranslate,
+      actAnswer core0_3 actFetchFresh,
+      actAnswer core0_3 actTranslate,
+      actAnswer core0_3 (actStore immediate),
+      actFinish core0_3,
+      -- Core 1: LDR X1, [X0] at t = 1 (reads x = 1)
+      actStart core1_3,
+      actAnswer core1_3 actTranslate,
+      actAnswer core1_3 actFetchFresh,
+      actAnswer core1_3 actTranslate,
+      actAnswer core1_3 (actLoad 1),
+      actFinish core1_3,
+      -- Core 1: STR X3, [X2] (y = 1 at t = 2)
+      actStart core1_3,
+      actAnswer core1_3 actTranslate,
+      actAnswer core1_3 actFetchFresh,
+      actAnswer core1_3 actTranslate,
+      actAnswer core1_3 (actStore immediate),
+      actFinish core1_3,
+      -- Core 2: LDR X1, [X2] at t = 2 (reads y = 1)
+      actStart core2_3,
+      actAnswer core2_3 actTranslate,
+      actAnswer core2_3 actFetchFresh,
+      actAnswer core2_3 actTranslate,
+      actAnswer core2_3 (actLoad 2),
+      actFinish core2_3,
+      -- Core 2: LDR X4, [X0] at t = 0 (reads stale x = 0)
+      actStart core2_3,
+      actAnswer core2_3 actTranslate,
+      actAnswer core2_3 actFetchFresh,
+      actAnswer core2_3 actTranslate,
+      actAnswer core2_3 (actLoad 0),
+      actFinish core2_3,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 3) litmus_WRC_init trace
+        (λ t.
+          (GprMap-get (get t.procs core1_3).regs.user.gpr x1 ≡ 1 # 64)
+          × (GprMap-get (get t.procs core2_3).regs.user.gpr x1 ≡ 1 # 64)
+          × (GprMap-get (get t.procs core2_3).regs.user.gpr x4 ≡ 0 # 64)
+          × ((get t.memory.local (processor core0_3)).prom ≡ [])
+          × ((get t.memory.local (processor core1_3)).prom ≡ [])
+          × ((get t.memory.local (processor core2_3)).prom ≡ []))
+        (refl, refl, refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus3Code insn_str_x3_x0 insn_ldr_x1_x0 insn_str_x3_x2 insn_ldr_x1_x2 insn_ldr_x4_x0)
+        litmus3Users λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_WRC_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3, r.3.4, r.3.5)
+
+-- ---------------------------------------------------------------------------
+-- 3. Operational Helpers for Constructive Impossibility Litmus Proofs
+-- ---------------------------------------------------------------------------
+
+-- Every timestamp `1 ≤ t ≤ length log` addresses a valid message in `log`.
+msgAtAux_some_of_bounds : {π : Type 0} (log : List (Msg π)) (t : View)
+    → 1 ≤ t
+    → t ≤ length log
+    → (msg : Msg π) × (msgAtAux (length log) log t ≡ some msg)
+unfolding msgAtAux
+msgAtAux_some_of_bounds [] t h1 hle = absurd omega
+msgAtAux_some_of_bounds (m ∷ ms) t h1 hle =
+    by_cases {P = λ r. (msg : Msg _) × (cond r (some m) (msgAtAux (length ms) ms t) ≡ some msg)}
+      (nat_eqb (suc (length ms)) t) (λ _. (m, refl))
+      λ hf.
+        let hne : suc (length ms) ≢ t = λ eq. absurd (grind_qf (eq, hf)) in
+        msgAtAux_some_of_bounds ms t h1 omega
+
+msgAt_some_of_bounds : {π : Type 0} (log : List (Msg π)) (t : View)
+    → 1 ≤ t
+    → t ≤ length log
+    → (msg : Msg π) × (msgAt log t ≡ some msg)
+unfolding msgAt
+msgAt_some_of_bounds = msgAtAux_some_of_bounds
+
+-- Append-only reverse lookup: if `msg` is at timestamp `t` in a later state `m₂` and
+-- `t ≤ length m₁.log`, then `msg` was already present at timestamp `t` in `m₁.log`.
+msgAt_of_MemoryLe_rev : {π : Type 0} (m₁ m₂ : Memory π) (t : View) (msg : Msg π)
+    → MemoryLe m₁ m₂
+    → msgAt m₂.log t ≡ some msg
+    → t ≤ length m₁.log
+    → msgAt m₁.log t ≡ some msg
+msgAt_of_MemoryLe_rev m₁ m₂ t msg hle hmsg₂ htlen =
+    let hb = msgAt_bounds m₂.log t msg hmsg₂ in
+    let ex = msgAt_some_of_bounds m₁.log t hb.0 htlen in
+    let h₂ : msgAt m₂.log t ≡ some ex.0 = hle.2 t ex.0 ex.1 in
+    let heq : ex.0 ≡ msg = some-injective ex.0 msg (sym h₂ ∙ hmsg₂) in ex.1 ∙ ap some heq
+
+-- Direct `readByteAt` lower bound from `msgAt` (mirrors `latestTimeAt_ge_of_msgAt`).
+readByteAtAux_ge_of_msgAtAux :
+    {π : Type 0} (init : Contents) (k : ℕ) (log : List (Msg π)) (t₀ t : View) (msg : Msg π)
+    (a : PAddr) (b : Byte)
+    → msgAtAux k log t₀ ≡ some msg
+    → t₀ ≤ t
+    → byteAfter msg.bytes a ≡ some b
+    → t₀ ≤ (readByteAtAux init k log t a).1
+unfolding msgAtAux readByteAtAux
+readByteAtAux_ge_of_msgAtAux _ _ [] _ _ msg _ _ h _ _ = absurd (none-ne-some msg h)
+readByteAtAux_ge_of_msgAtAux _ zero (_ ∷ _) _ _ msg _ _ h _ _ = absurd (none-ne-some msg h)
+readByteAtAux_ge_of_msgAtAux {π} init (suc k) (m ∷ ms) t₀ t msg a b hmsg hle hba =
+    by_cases
+      {P = λ r.
+        cond r (some m) (msgAtAux k ms t₀) ≡ some msg
+        → t₀ ≤ (cond (nat_leb (suc k) t)
+            (elim (byteAfter m.bytes a) as (λ _. Byte × View) [
+              | some b' ↦ (b', suc k)
+              | none ↦ readByteAtAux init k ms t a
+            ])
+            (readByteAtAux init k ms t a)).1}
+      (nat_eqb (suc k) t₀)
+      (λ ht hsome.
+        let heqt : suc k ≡ t₀ = (eqb-eq-true_iff (suc k) t₀).0 ht in
+        let heqm : m ≡ msg = some-injective m msg hsome in
+        let hleb : nat_leb (suc k) t ≡ true = grind in
+        let hba' : byteAfter m.bytes a ≡ some b = ap (λ x. byteAfter x.bytes a) heqm ∙ hba in
+        rw (hleb, hba') omega)
+      (λ _ hrest.
+        let ih = readByteAtAux_ge_of_msgAtAux init k ms t₀ t msg a b hrest hle hba in
+        let hb = msgAtAux_bounds_local k ms t₀ msg hrest in
+        by_cases
+          {P = λ r.
+            t₀ ≤ (cond r
+              (elim (byteAfter m.bytes a) as (λ _. Byte × View) [
+                | some b' ↦ (b', suc k)
+                | none ↦ readByteAtAux init k ms t a
+              ])
+              (readByteAtAux init k ms t a)).1}
+          (nat_leb (suc k) t)
+          (λ _.
+            by_option
+              {P = λ o.
+                t₀ ≤ (elim o as (λ _. Byte × View) [
+                  | some b' ↦ (b', suc k)
+                  | none ↦ readByteAtAux init k ms t a
+                ]).1}
+              (byteAfter m.bytes a) (λ _. ih) λ _ _. omega hb)
+          λ _. ih)
+      hmsg
+  where
+    msgAtAux_bounds_local : (k' : ℕ) (l' : List (Msg π)) (t' : View) (m' : Msg π)
+        → msgAtAux k' l' t' ≡ some m'
+        → t' ≤ k'
+    msgAtAux_bounds_local _ [] _ m' h = absurd (none-ne-some m' h)
+    msgAtAux_bounds_local zero (_ ∷ _) _ m' h = absurd (none-ne-some m' h)
+    msgAtAux_bounds_local (suc j) (x ∷ xs) t' m' h =
+        by_cases {P = λ r. cond r (some x) (msgAtAux j xs t') ≡ some m' → t' ≤ suc j}
+          (nat_eqb (suc j) t')
+          (λ ht _. let heq : suc j ≡ t' = (eqb-eq-true_iff (suc j) t').0 ht in omega)
+          (λ _ hr. omega (msgAtAux_bounds_local j xs t' m' hr)) h
+
+readByteAt_ge_of_msgAt :
+    {π : Type 0} (init : Contents) (log : List (Msg π)) (t₀ t : View) (msg : Msg π) (a : PAddr)
+    (b : Byte)
+    → msgAt log t₀ ≡ some msg
+    → t₀ ≤ t
+    → byteAfter msg.bytes a ≡ some b
+    → t₀ ≤ (readByteAt init log t a).1
+unfolding msgAt readByteAt
+readByteAt_ge_of_msgAt init log t₀ t msg a b hmsg hle hba =
+    readByteAtAux_ge_of_msgAtAux init (length log) log t₀ t msg a b hmsg hle hba
+
+-- Positive write timestamp returned by `readByteAt` witnesses a log message writing byte `a`.
+readByteAtAux_pos_msgAt :
+    {π : Type 0} (init : Contents) (k : ℕ) (log : List (Msg π)) (t : View) (a : PAddr)
+    → 1 ≤ (readByteAtAux init k log t a).1
+    → (msg : Msg π) × (b : Byte) × (msgAtAux k log (readByteAtAux init k log t a).1 ≡ some msg)
+      × (byteAfter msg.bytes a ≡ some b)
+unfolding readByteAtAux msgAtAux zeroView
+readByteAtAux_pos_msgAt _ _ [] _ _ h = absurd omega
+readByteAtAux_pos_msgAt _ zero (_ ∷ _) _ _ h = absurd omega
+readByteAtAux_pos_msgAt {π} init (suc k) (m ∷ ms) t a h =
+    by_cases
+      {P = λ r.
+        let res =
+          cond r
+            (elim (byteAfter m.bytes a) as (λ _. Byte × View) [
+              | some b ↦ (b, suc k)
+              | none ↦ readByteAtAux init k ms t a
+            ])
+            (readByteAtAux init k ms t a) in
+        1 ≤ res.1
+        → (msg : Msg _) × (b : Byte) × (cond (nat_eqb (suc k) res.1) (some m) (msgAtAux k ms res.1)
+            ≡ some msg)
+          × (byteAfter msg.bytes a ≡ some b)}
+      (nat_leb (suc k) t)
+      (λ _ hpos.
+        by_option
+          {P = λ o.
+            let res = elim o as (λ _. Byte × View) [
+              | some b ↦ (b, suc k)
+              | none ↦ readByteAtAux init k ms t a
+            ] in
+            1 ≤ res.1
+            → (msg : Msg _) × (b : Byte) × (cond (nat_eqb (suc k) res.1) (some m)
+                  (msgAtAux k ms res.1)
+                ≡ some msg)
+              × (byteAfter msg.bytes a ≡ some b)}
+          (byteAfter m.bytes a)
+          (λ _ h1.
+            let ih = readByteAtAux_pos_msgAt init k ms t a h1 in
+            let hle = readByteAtAux_time_le_k k ms t a in
+            let hne : nat_eqb (suc k) (readByteAtAux init k ms t a).1 ≡ false = grind in rw hne ih)
+          (λ b hba _. let heq : nat_eqb (suc k) (suc k) ≡ true = grind in rw heq (m, b, refl, hba))
+          hpos)
+      (λ _ hpos.
+        let ih = readByteAtAux_pos_msgAt init k ms t a hpos in
+        let hle = readByteAtAux_time_le_k k ms t a in
+        let hne : nat_eqb (suc k) (readByteAtAux init k ms t a).1 ≡ false = grind in rw hne ih)
+      h
+  where
+    readByteAtAux_time_le_k : (k' : ℕ) (l' : List (Msg π)) (t' : View) (a' : PAddr)
+        → (readByteAtAux init k' l' t' a').1 ≤ k'
+    readByteAtAux_time_le_k _ [] _ _ = omega
+    readByteAtAux_time_le_k zero (_ ∷ _) _ _ = omega
+    readByteAtAux_time_le_k (suc j) (x ∷ xs) t' a' =
+        let ih' = readByteAtAux_time_le_k j xs t' a' in
+        by_cases
+          {P = λ r.
+            (cond r
+              (elim (byteAfter x.bytes a') as (λ _. Byte × View) [
+                | some b ↦ (b, suc j)
+                | none ↦ readByteAtAux init j xs t' a'
+              ])
+              (readByteAtAux init j xs t' a')).1
+            ≤ suc j}
+          (nat_leb (suc j) t')
+          (λ _.
+            by_option
+              {P = λ o.
+                (elim o as (λ _. Byte × View) [
+                  | some b ↦ (b, suc j)
+                  | none ↦ readByteAtAux init j xs t' a'
+                ]).1
+                ≤ suc j}
+              (byteAfter x.bytes a') (λ _. omega ih') λ _ _. omega)
+          λ _. omega ih'
+
+readByteAt_pos_msgAt : {π : Type 0} (init : Contents) (log : List (Msg π)) (t : View) (a : PAddr)
+    → 1 ≤ (readByteAt init log t a).1
+    → (msg : Msg π) × (b : Byte) × (msgAt log (readByteAt init log t a).1 ≡ some msg)
+      × (byteAfter msg.bytes a ≡ some b)
+unfolding readByteAt msgAt
+readByteAt_pos_msgAt init log t a h = readByteAtAux_pos_msgAt init (length log) log t a h
+
+-- `readByteAt` timestamp never exceeds `length log`.
+readByteAt_time_le_len : {π : Type 0} (init : Contents) (log : List (Msg π)) (t : View) (a : PAddr)
+    → (readByteAt init log t a).1 ≤ length log
+unfolding readByteAt readByteAtAux zeroView
+readByteAt_time_le_len {π} init log t a = go (length log) log
+  where
+    go : (k : ℕ) (l : List (Msg π)) → (readByteAtAux init k l t a).1 ≤ k
+    go _ [] = omega
+    go zero (_ ∷ _) = omega
+    go (suc j) (x ∷ xs) =
+        let ih = go j xs in
+        by_cases
+          {P = λ r.
+            (cond r
+              (elim (byteAfter x.bytes a) as (λ _. Byte × View) [
+                | some b ↦ (b, suc j)
+                | none ↦ readByteAtAux init j xs t a
+              ])
+              (readByteAtAux init j xs t a)).1
+            ≤ suc j}
+          (nat_leb (suc j) t)
+          (λ _.
+            by_option
+              {P = λ o.
+                (elim o as (λ _. Byte × View) [
+                  | some b ↦ (b, suc j)
+                  | none ↦ readByteAtAux init j xs t a
+                ]).1
+                ≤ suc j}
+              (byteAfter x.bytes a) (λ _. omega ih) λ _ _. omega)
+          λ _. omega ih
+
+-- Full postconditions of `stepLoad`: view/coherence/timestamp bounds + `MemoryLe`.
+stepLoad_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (j : Agent π) (loc : Loc)
+    (ord : MemOrder) (excl : Bool) (av cv tread pv : View) (val : Loc-Value loc)
+    → stepLoad m j loc ord excl av cv tread ≡ some (val, pv, m')
+    → (tread ≤ length m.log)
+      × (av ≤ tread)
+      × ((get m.local j).vdmb ≤ tread)
+      × ((get m.local j).visb ≤ tread)
+      × ((get m.local j).vacq ≤ tread)
+      × (cohMax (get m.local j).coh loc ≤ tread)
+      × (pv ≤ (get m'.local j).vrd)
+      × (isAcquire ord ≡ true → pv ≤ (get m'.local j).vacq)
+      × ((a : PAddr)
+          → inLoc a loc ≡ true
+          → (readByteAt m.initial m.log tread a).1 ≤ get (get m'.local j).coh a)
+      × ((a : PAddr)
+          → inLoc a loc ≡ true
+          → ((f : FwdItem)
+              → get (get m.local j).fwdb a ≡ some f
+              → f.time ≢ (readByteAt m.initial m.log tread a).1)
+          → (readByteAt m.initial m.log tread a).1 ≤ pv)
+      × MemoryLe m m'
+unfolding stepLoad read_from
+stepLoad_post {π} ⦃d⦄ p m m' j loc ord excl av cv tread pv val hstep =
+    let tv = get m.local j in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let ok =
+      nat_leb tread (length m.log)
+      && nat_leb vpre tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let tv' : ThreadView = record tv {
+      coh = rd.2;
+      vrd = max tv.vrd (max vpre rd.1);
+      vacq = cond (isAcquire ord) (max tv.vacq (max vpre rd.1)) tv.vacq;
+      vcap = vcap';
+      xclb = cond excl (some (record { time = tread; loc = loc; view = max vpre rd.1 })) tv.xclb;
+    } in
+    let mExp : Memory π = record m { local = set ⦃d = Agent-discrete⦄ m.local j tv' } in
+    let res : Option (Loc-Value loc × View × Memory π) = some (rd.0, max vpre rd.1, mExp) in
+    let hle : MemoryLe m m' = (Serve_le_owned p m j _ m' (serveLoad tread hstep)).0 in
+    by_cases
+      {P = λ r.
+        cond r res none ≡ some (val, pv, m')
+        → (tread ≤ length m.log)
+          × (av ≤ tread)
+          × (tv.vdmb ≤ tread)
+          × (tv.visb ≤ tread)
+          × (tv.vacq ≤ tread)
+          × (cohMax tv.coh loc ≤ tread)
+          × (pv ≤ (get m'.local j).vrd)
+          × (isAcquire ord ≡ true → pv ≤ (get m'.local j).vacq)
+          × ((a : PAddr)
+              → inLoc a loc ≡ true
+              → (readByteAt m.initial m.log tread a).1 ≤ get (get m'.local j).coh a)
+          × ((a : PAddr)
+              → inLoc a loc ≡ true
+              → ((f : FwdItem)
+                  → get tv.fwdb a ≡ some f
+                  → f.time ≢ (readByteAt m.initial m.log tread a).1)
+              → (readByteAt m.initial m.log tread a).1 ≤ pv)
+          × MemoryLe m m'}
+      ok
+      (λ hok hsome.
+        let heq = some-injective (rd.0, max vpre rd.1, mExp) (val, pv, m') hsome in
+        let hpv : max vpre rd.1 ≡ pv = ap (λ t. t.1) heq in
+        let hm' : mExp ≡ m' = ap (λ t. t.2) heq in
+        let htle : tread ≤ length m.log = (leb-eq-true_iff tread (length m.log)).0 (grind_qf hok) in
+        let hvpre : vpre ≤ tread = (leb-eq-true_iff vpre tread).0 (grind_qf hok) in
+        let hcoh : cohMax tv.coh loc ≤ tread =
+          (leb-eq-true_iff (cohMax tv.coh loc) tread).0 (grind_qf hok) in
+        let htv' : get m'.local j ≡ tv' =
+          ap (λ s. get s.local j) (sym hm') ∙ get_set_same ⦃d = Agent-discrete⦄ m.local j tv' in
+        let hvrd : pv ≤ (get m'.local j).vrd = rw (htv', sym hpv) omega in
+        let hvacq : isAcquire ord ≡ true → pv ≤ (get m'.local j).vacq =
+          λ hacq. rw (sym hpv, htv', hacq) omega in
+        let hcov : (a : PAddr)
+            → inLoc a loc ≡ true
+            → (readByteAt m.initial m.log tread a).1 ≤ get (get m'.local j).coh a =
+          λ a hin.
+            rw htv'
+              (readBytesFrom_coh_covers_loc m.initial m.log tv.fwdb tv.coh ord loc tread a hin) in
+        let hview : (a : PAddr)
+            → inLoc a loc ≡ true
+            → ((f : FwdItem)
+                → get tv.fwdb a ≡ some f
+                → f.time ≢ (readByteAt m.initial m.log tread a).1)
+            → (readByteAt m.initial m.log tread a).1 ≤ pv =
+          λ a hin hnf.
+            let hv =
+              readBytesFrom_view_ge_of_not_fwd m.initial m.log tv.fwdb tv.coh ord loc tread a hin
+                hnf in
+            rw (sym hpv) (omega hv) in
+        (htle, omega hvpre, omega hvpre, omega hvpre, omega hvpre, hcoh, hvrd, hvacq, hcov, hview,
+          hle))
+      (λ _ hf. absurd (none-ne-some (val, pv, m') hf)) hstep
+
+-- Reading a write produced by a *foreign* agent (`msg.tid ≢ j`) cannot use `fwdb` forwarding
+-- (by `FwdbOwned_always`), so the load's post-view `pv` and `vrd` are at least `tw`.
+foreign_load_view_ge :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' mEnd : Memory π) (j : Agent π) (loc : Loc)
+    (ord : MemOrder) (excl : Bool) (av cv tread pv tw : View) (val : Loc-Value loc) (msg : Msg π)
+    (a : PAddr)
+    → Reachable (armMemory p) m
+    → MemoryLe m mEnd
+    → msgAt mEnd.log tw ≡ some msg
+    → msg.tid ≢ j
+    → stepLoad m j loc ord excl av cv tread ≡ some (val, pv, m')
+    → inLoc a loc ≡ true
+    → (readByteAt m.initial m.log tread a).1 ≡ tw
+    → (tw ≤ pv) × (tw ≤ (get m'.local j).vrd) × MemoryLe m m'
+foreign_load_view_ge p m m' mEnd j loc ord excl av cv tread pv tw val msg a hreach hleEnd hmsgEnd
+      hneTid hload hin hrf =
+    let hown : FwdbOwned m = FwdbOwned_always p m hreach in
+    let lp = stepLoad_post p m m' j loc ord excl av cv tread pv val hload in
+    let htwLen : tw ≤ length m.log =
+      rw (sym hrf) (readByteAt_time_le_len m.initial m.log tread a) in
+    let hmsgM : msgAt m.log tw ≡ some msg =
+      msgAt_of_MemoryLe_rev m mEnd tw msg hleEnd hmsgEnd htwLen in
+    let hnf : (f : FwdItem)
+        → get (get m.local j).fwdb a ≡ some f
+        → f.time ≢ (readByteAt m.initial m.log tread a).1 =
+      λ f hf hfeq.
+        let ow = hown j a f hf in
+        let hmtw : msgAt m.log tw ≡ some ow.0 = rw (sym (hfeq ∙ hrf)) ow.1 in
+        let hmeq : msg ≡ ow.0 = some-injective msg ow.0 (sym hmsgM ∙ hmtw) in
+        hneTid (ap (λ x. x.tid) hmeq ∙ ow.2) in
+    let hlePv : tw ≤ pv = rw (sym hrf) (lp.9 a hin hnf) in (hlePv, omega (hlePv, lp.6), lp.10)
+
+-- Timestamp assigned to a store/RMW under `WriteMode`.
+pub storeTime : {π : Type 0} → List (Msg π) → WriteMode → View
+storeTime log immediate = suc (length log)
+storeTime _ (fulfillAt t) = t
+
+-- Full postconditions of `stepStore` (covers BOTH `immediate` and `fulfillAt tw` promises!).
+stepStore_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (bs : Bytes)
+    (ord : MemOrder) (av dv cv : View) (mode : WriteMode)
+    → stepStore m i bs ord av dv cv mode ≡ some m'
+    → let tw = storeTime m.log mode in
+      (av < tw)
+      × (dv < tw)
+      × (cv < tw)
+      × ((get m.local i).vcap < tw)
+      × ((get m.local i).vdmb < tw)
+      × ((get m.local i).vdmbst < tw)
+      × ((get m.local i).vacq < tw)
+      × (isRelease ord ≡ true → (get m.local i).vwr < tw)
+      × (tw ≤ (get m'.local i).vwr)
+      × (msgAt m'.log tw ≡ some (record { tid = i; bytes = bs }))
+      × MemoryLe m m'
+unfolding stepStore storeTime
+stepStore_post {π} ⦃d⦄ p m m' i bs ord av dv cv immediate hstep =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let tw = suc (length m.log) in
+    let msg : Msg π = record { tid = i; bytes = bs } in
+    let tv' : ThreadView = record tv {
+      coh = updateCoh tv.coh loc tw;
+      vwr = max tv.vwr tw;
+      vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+      vcap = vcap';
+      fwdb = updateFwdb tv.fwdb bs tw (max av dv) none;
+    } in
+    let mExp : Memory π = record m {
+      log = msg ∷ m.log;
+      local = set ⦃d = Agent-discrete⦄ m.local i tv';
+    } in
+    let hle : MemoryLe m m' = (Serve_le_owned p m i _ m' (serveStore immediate hstep)).0 in
+    by_cases
+      {P = λ r1.
+        cond r1 (cond (nat_ltb vpre tw && nat_ltb (cohMax tv.coh loc) tw) (some mExp) none) none
+          ≡ some m'
+        → (av < tw)
+          × (dv < tw)
+          × (cv < tw)
+          × (tv.vcap < tw)
+          × (tv.vdmb < tw)
+          × (tv.vdmbst < tw)
+          × (tv.vacq < tw)
+          × (isRelease ord ≡ true → tv.vwr < tw)
+          × (tw ≤ (get m'.local i).vwr)
+          × (msgAt m'.log tw ≡ some msg)
+          × MemoryLe m m'}
+      (noPromisesUntil vcap' tv.prom)
+      (λ _ h1.
+        by_cases
+          {P = λ r2.
+            cond r2 (some mExp) none ≡ some m'
+            → (av < tw)
+              × (dv < tw)
+              × (cv < tw)
+              × (tv.vcap < tw)
+              × (tv.vdmb < tw)
+              × (tv.vdmbst < tw)
+              × (tv.vacq < tw)
+              × (isRelease ord ≡ true → tv.vwr < tw)
+              × (tw ≤ (get m'.local i).vwr)
+              × (msgAt m'.log tw ≡ some msg)
+              × MemoryLe m m'}
+          (nat_ltb vpre tw && nat_ltb (cohMax tv.coh loc) tw)
+          (λ hok hsome.
+            let hm' : mExp ≡ m' = some-injective mExp m' hsome in
+            let hvpre : vpre < tw = (ltb-eq-true_iff vpre tw).0 (grind_qf hok) in
+            let htv' : get m'.local i ≡ tv' =
+              ap (λ s. get s.local i) (sym hm') ∙ get_set_same ⦃d = Agent-discrete⦄ m.local i tv' in
+            let hlog : m'.log ≡ msg ∷ m.log = ap (λ s. s.log) (sym hm') in
+            let hrel : isRelease ord ≡ true → tv.vwr < tw =
+              λ hr. let hvpre' = rw hr at hvpre in omega hvpre' in
+            (omega hvpre, omega hvpre, omega hvpre, omega hvpre, omega hvpre, omega hvpre,
+              omega hvpre, hrel, rw htv' omega, rw hlog (msgAt_cons_head msg m.log), hle))
+          (λ _ hf. absurd (none-ne-some m' hf)) h1)
+      (λ _ hf. absurd (none-ne-some m' hf)) hstep
+stepStore_post {π} ⦃d⦄ p m m' i bs ord av dv cv (fulfillAt tw) hstep =
+    let tv = get m.local i in
+    let loc = Bytes-loc bs in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpre = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst
+            (max tv.visb (max tv.vacq (cond (isRelease ord) (max tv.vrd tv.vwr) zeroView)))))) in
+    let msg : Msg π = record { tid = i; bytes = bs } in
+    let hle : MemoryLe m m' = (Serve_le_owned p m i _ m' (serveStore (fulfillAt tw) hstep)).0 in
+    by_cases
+      {P = λ r1.
+        cond r1
+            (cond (nat_ltb vpre tw && nat_ltb (cohMax tv.coh loc) tw)
+              (elim (fulfill i bs tw tv.prom m.log) as (λ _. Option (Memory π)) [
+                | none ↦ none
+                | some prom' ↦
+                    let tv' : ThreadView = record tv {
+                      coh = updateCoh tv.coh loc tw;
+                      vwr = max tv.vwr tw;
+                      vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                      vcap = vcap';
+                      fwdb = updateFwdb tv.fwdb bs tw (max av dv) none;
+                      prom = prom';
+                    } in
+                    some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+              ])
+              none)
+            none
+          ≡ some m'
+        → (av < tw)
+          × (dv < tw)
+          × (cv < tw)
+          × (tv.vcap < tw)
+          × (tv.vdmb < tw)
+          × (tv.vdmbst < tw)
+          × (tv.vacq < tw)
+          × (isRelease ord ≡ true → tv.vwr < tw)
+          × (tw ≤ (get m'.local i).vwr)
+          × (msgAt m'.log tw ≡ some msg)
+          × MemoryLe m m'}
+      (noPromisesUntil vcap' tv.prom)
+      (λ _ h1.
+        by_cases
+          {P = λ r2.
+            cond r2
+                (elim (fulfill i bs tw tv.prom m.log) as (λ _. Option (Memory π)) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : ThreadView = record tv {
+                        coh = updateCoh tv.coh loc tw;
+                        vwr = max tv.vwr tw;
+                        vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs tw (max av dv) none;
+                        prom = prom';
+                      } in
+                      some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                ])
+                none
+              ≡ some m'
+            → (av < tw)
+              × (dv < tw)
+              × (cv < tw)
+              × (tv.vcap < tw)
+              × (tv.vdmb < tw)
+              × (tv.vdmbst < tw)
+              × (tv.vacq < tw)
+              × (isRelease ord ≡ true → tv.vwr < tw)
+              × (tw ≤ (get m'.local i).vwr)
+              × (msgAt m'.log tw ≡ some msg)
+              × MemoryLe m m'}
+          (nat_ltb vpre tw && nat_ltb (cohMax tv.coh loc) tw)
+          (λ hok h2.
+            let hvpre : vpre < tw = (ltb-eq-true_iff vpre tw).0 (grind_qf hok) in
+            by_option
+              {P = λ o.
+                elim o as (λ _. Option (Memory π)) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : ThreadView = record tv {
+                        coh = updateCoh tv.coh loc tw;
+                        vwr = max tv.vwr tw;
+                        vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs tw (max av dv) none;
+                        prom = prom';
+                      } in
+                      some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                ]
+                  ≡ some m'
+                → (av < tw)
+                  × (dv < tw)
+                  × (cv < tw)
+                  × (tv.vcap < tw)
+                  × (tv.vdmb < tw)
+                  × (tv.vdmbst < tw)
+                  × (tv.vacq < tw)
+                  × (isRelease ord ≡ true → tv.vwr < tw)
+                  × (tw ≤ (get m'.local i).vwr)
+                  × (msgAt m'.log tw ≡ some msg)
+                  × MemoryLe m m'}
+              (fulfill i bs tw tv.prom m.log) (λ _ hf. absurd (none-ne-some m' hf))
+              (λ prom' hful hsome.
+                let tv' : ThreadView = record tv {
+                  coh = updateCoh tv.coh loc tw;
+                  vwr = max tv.vwr tw;
+                  vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                  vcap = vcap';
+                  fwdb = updateFwdb tv.fwdb bs tw (max av dv) none;
+                  prom = prom';
+                } in
+                let hm' : record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } ≡ m' =
+                  some-injective _ m' hsome in
+                let htv' : get m'.local i ≡ tv' =
+                  ap (λ s. get s.local i) (sym hm')
+                  ∙ get_set_same ⦃d = Agent-discrete⦄ m.local i tv' in
+                let hlog : m'.log ≡ m.log = ap (λ s. s.log) (sym hm') in
+                let hfmsg = fulfill_some_msgAt i bs tw tv.prom prom' m.log hful in
+                let hmeq : hfmsg.0 ≡ msg = λ k. record { tid = hfmsg.2 k; bytes = hfmsg.3 k } in
+                let hrel : isRelease ord ≡ true → tv.vwr < tw =
+                  λ hr. let hvpre' = rw hr at hvpre in omega hvpre' in
+                (omega hvpre, omega hvpre, omega hvpre, omega hvpre, omega hvpre, omega hvpre,
+                  omega hvpre, hrel, rw htv' omega, rw hlog (hfmsg.1 ∙ ap some hmeq), hle))
+              h2)
+          (λ _ hf. absurd (none-ne-some m' hf)) h1)
+      (λ _ hf. absurd (none-ne-some m' hf)) hstep
+
+-- Postconditions of a global full `DMB` barrier (`DMB SY` / `DMB ISH` / `DMB OSH`).
+stepBarrier_dmb_full_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π)
+    (dom : AArch64.Machine.Request.ShareDomain)
+    → isGlobalDomain dom ≡ true
+    → stepBarrier m i (dmb dom full) ≡ some m'
+    → ((get m.local i).vrd ≤ (get m'.local i).vdmb)
+      × ((get m.local i).vwr ≤ (get m'.local i).vdmb)
+      × MemoryLe m m'
+unfolding stepBarrier
+stepBarrier_dmb_full_post {π} ⦃d⦄ p m m' i dom hglob hstep =
+    let tv = get m.local i in
+    let v = max tv.vrd tv.vwr in
+    let tv' : ThreadView = record tv { vdmb = max tv.vdmb v } in
+    let mExp : Memory π = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+    let hle : MemoryLe m m' =
+      (Serve_le_owned p m i _ m' (serveBarrier {b = dmb dom full} hstep)).0 in
+    let h1 : cond (noPromisesUntil v tv.prom) (some mExp) none ≡ some m' = rw hglob at hstep in
+    by_cases
+      {P = λ r.
+        cond r (some mExp) none ≡ some m'
+        → (tv.vrd ≤ (get m'.local i).vdmb) × (tv.vwr ≤ (get m'.local i).vdmb) × MemoryLe m m'}
+      (noPromisesUntil v tv.prom)
+      (λ _ hsome.
+        let hm' : mExp ≡ m' = some-injective mExp m' hsome in
+        let htv' : get m'.local i ≡ tv' =
+          ap (λ s. get s.local i) (sym hm') ∙ get_set_same ⦃d = Agent-discrete⦄ m.local i tv' in
+        (rw htv' omega, rw htv' omega, hle))
+      (λ _ hf. absurd (none-ne-some m' hf)) h1
+
+-- Postconditions of a control-dependency branch (`Req.branch`).
+stepBranch_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (cv : View)
+    → stepBranch m i cv ≡ some m'
+    → (cv ≤ (get m'.local i).vcap) × MemoryLe m m'
+unfolding stepBranch
+stepBranch_post {π} ⦃d⦄ p m m' i cv hstep =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap cv in
+    let tv' : ThreadView = record tv { vcap = vcap' } in
+    let mExp : Memory π = record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' } in
+    let hle : MemoryLe m m' = (Serve_le_owned p m i _ m' (serveBranch hstep)).0 in
+    by_cases
+      {P = λ r. cond r (some mExp) none ≡ some m' → (cv ≤ (get m'.local i).vcap) × MemoryLe m m'}
+      (noPromisesUntil vcap' tv.prom)
+      (λ _ hsome.
+        let hm' : mExp ≡ m' = some-injective mExp m' hsome in
+        let htv' : get m'.local i ≡ tv' =
+          ap (λ s. get s.local i) (sym hm') ∙ get_set_same ⦃d = Agent-discrete⦄ m.local i tv' in
+        (rw htv' omega, hle))
+      (λ _ hf. absurd (none-ne-some m' hf)) hstep
+
+-- ---------------------------------------------------------------------------
+-- 4. Constructive Impossibility Litmus Proofs (`... → ⊥`, zero axioms)
+-- ---------------------------------------------------------------------------
+
+-- 4.1 `CoRR` (Coherence of Read-Read):
+-- An agent cannot observe a write to byte `aX` on a first read and then observe a strictly
+-- older write to `aX` on a subsequent program-order read across arbitrary intervening steps.
+pub litmus_CoRR_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m₁ m₂ m₃ m₄ : Memory π) (j : Agent π) (locX : Loc)
+    (aX : PAddr) (ord₁ ord₂ : MemOrder) (excl₁ excl₂ : Bool)
+    (av₁ cv₁ tread₁ pv₁ av₂ cv₂ tread₂ pv₂ : View) (v₁ v₂ : Loc-Value locX)
+    (ls₂₃ : List (Agent π × Option MemEvent))
+    → inLoc aX locX ≡ true
+    → stepLoad m₁ j locX ord₁ excl₁ av₁ cv₁ tread₁ ≡ some (v₁, pv₁, m₂)
+    → Steps (armMemory p) m₂ ls₂₃ m₃
+    → stepLoad m₃ j locX ord₂ excl₂ av₂ cv₂ tread₂ ≡ some (v₂, pv₂, m₄)
+    → (readByteAt m₃.initial m₃.log tread₂ aX).1 < (readByteAt m₁.initial m₁.log tread₁ aX).1
+    → ⊥
+litmus_CoRR_impossible p m₁ m₂ m₃ m₄ j locX aX ord₁ ord₂ excl₁ excl₂ av₁ cv₁ tread₁ pv₁ av₂ cv₂
+      tread₂ pv₂ v₁ v₂ ls₂₃ hin hload₁ hsteps₂₃ hload₂ hlt =
+    let lp₁ = stepLoad_post p m₁ m₂ j locX ord₁ excl₁ av₁ cv₁ tread₁ pv₁ v₁ hload₁ in
+    let le₂₃ = Steps-memory_le p m₂ m₃ ls₂₃ hsteps₂₃ in
+    let le₁₃ = MemoryLe_trans m₁ m₂ m₃ lp₁.10 le₂₃ in
+    let lp₂ = stepLoad_post p m₃ m₄ j locX ord₂ excl₂ av₂ cv₂ tread₂ pv₂ v₂ hload₂ in
+    let t₁ = (readByteAt m₁.initial m₁.log tread₁ aX).1 in
+    let hcoh₂ : t₁ ≤ get (get m₂.local j).coh aX = lp₁.8 aX hin in
+    let hcoh₃ : get (get m₂.local j).coh aX ≤ get (get m₃.local j).coh aX = (le₂₃.3 j).0 aX in
+    let hcohMax : get (get m₃.local j).coh aX ≤ cohMax (get m₃.local j).coh locX =
+      cohMax_ge_of_inLoc (get m₃.local j).coh locX aX hin in
+    let ht₁LeTread₂ : t₁ ≤ tread₂ = omega (hcoh₂, hcoh₃, hcohMax, lp₂.5) in
+    let pos = readByteAt_pos_msgAt m₁.initial m₁.log tread₁ aX omega in
+    let hmsg₃ : msgAt m₃.log t₁ ≡ some pos.0 = le₁₃.2 t₁ pos.0 pos.2 in
+    let hge : t₁ ≤ (readByteAt m₃.initial m₃.log tread₂ aX).1 =
+      readByteAt_ge_of_msgAt m₃.initial m₃.log t₁ tread₂ pos.0 aX pos.1 hmsg₃ ht₁LeTread₂ pos.3 in
+    absurd (omega (hge, hlt))
+
+-- 4.2 `IRIW+dmb.sy+dmb.sy` (Multi-Copy Atomicity):
+-- Two writers (`p0` writing `aX` at `tx`, `p1` writing `aY` at `ty`) and two readers (`p2`, `p3`)
+-- separated by global full `DMB` barriers cannot disagree on the global order of `tx` and `ty`.
+pub litmus_IRIW_dmb_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (p0 p1 p2 p3 : Agent π)
+    (locX locY : Loc) (aX aY : PAddr) (bX bY : Byte) (tx ty : View) (msgX msgY : Msg π)
+    -- Reader `p2`: `LDR x` (sees `tx`); `DMB`; `LDR y` (misses `ty`)
+    (m2a m2b m2c m2d m2e m2f : Memory π) (ord2x ord2y : MemOrder) (ex2x ex2y : Bool)
+    (av2x cv2x tr2x pv2x av2y cv2y tr2y pv2y : View) (v2x : Loc-Value locX) (v2y : Loc-Value locY)
+    (dom2 : AArch64.Machine.Request.ShareDomain)
+    (ls2bc ls2de ls2fEnd : List (Agent π × Option MemEvent))
+    -- Reader `p3`: `LDR y` (sees `ty`); `DMB`; `LDR x` (misses `tx`)
+    (m3a m3b m3c m3d m3e m3f : Memory π) (ord3y ord3x : MemOrder) (ex3y ex3x : Bool)
+    (av3y cv3y tr3y pv3y av3x cv3x tr3x pv3x : View) (v3y : Loc-Value locY) (v3x : Loc-Value locX)
+    (dom3 : AArch64.Machine.Request.ShareDomain)
+    (ls3bc ls3de ls3fEnd : List (Agent π × Option MemEvent))
+    → inLoc aX locX ≡ true
+    → inLoc aY locY ≡ true
+    → msgAt mEnd.log tx ≡ some msgX
+    → msgX.tid ≡ p0
+    → byteAfter msgX.bytes aX ≡ some bX
+    → msgAt mEnd.log ty ≡ some msgY
+    → msgY.tid ≡ p1
+    → byteAfter msgY.bytes aY ≡ some bY
+    → p0 ≢ p2
+    → p1 ≢ p3
+    -- Reader `p2` execution
+    → Reachable (armMemory p) m2a
+    → stepLoad m2a p2 locX ord2x ex2x av2x cv2x tr2x ≡ some (v2x, pv2x, m2b)
+    → (readByteAt m2a.initial m2a.log tr2x aX).1 ≡ tx
+    → Steps (armMemory p) m2b ls2bc m2c
+    → isGlobalDomain dom2 ≡ true
+    → stepBarrier m2c p2 (dmb dom2 full) ≡ some m2d
+    → Steps (armMemory p) m2d ls2de m2e
+    → stepLoad m2e p2 locY ord2y ex2y av2y cv2y tr2y ≡ some (v2y, pv2y, m2f)
+    → Steps (armMemory p) m2f ls2fEnd mEnd
+    → (readByteAt m2e.initial m2e.log tr2y aY).1 < ty
+    -- Reader `p3` execution
+    → Reachable (armMemory p) m3a
+    → stepLoad m3a p3 locY ord3y ex3y av3y cv3y tr3y ≡ some (v3y, pv3y, m3b)
+    → (readByteAt m3a.initial m3a.log tr3y aY).1 ≡ ty
+    → Steps (armMemory p) m3b ls3bc m3c
+    → isGlobalDomain dom3 ≡ true
+    → stepBarrier m3c p3 (dmb dom3 full) ≡ some m3d
+    → Steps (armMemory p) m3d ls3de m3e
+    → stepLoad m3e p3 locX ord3x ex3x av3x cv3x tr3x ≡ some (v3x, pv3x, m3f)
+    → Steps (armMemory p) m3f ls3fEnd mEnd
+    → (readByteAt m3e.initial m3e.log tr3x aX).1 < tx
+    → ⊥
+litmus_IRIW_dmb_impossible p mEnd p0 p1 p2 p3 locX locY aX aY bX bY tx ty msgX msgY m2a m2b m2c m2d
+      m2e m2f ord2x ord2y ex2x ex2y av2x cv2x tr2x pv2x av2y cv2y tr2y pv2y v2x v2y dom2 ls2bc ls2de
+      ls2fEnd m3a m3b m3c m3d m3e m3f ord3y ord3x ex3y ex3x av3y cv3y tr3y pv3y av3x cv3x tr3x pv3x
+      v3y v3x dom3 ls3bc ls3de ls3fEnd hinX hinY hmsgX htidX hbaX hmsgY htidY hbaY hne02 hne13 hr2a
+      hld2x hrf2x hs2bc hdom2 hbar2 hs2de hld2y hs2fEnd hmiss2y hr3a hld3y hrf3y hs3bc hdom3 hbar3
+      hs3de hld3x hs3fEnd hmiss3x =
+    -- Reader `p2`: `tx ≤ tr2y ≤ length m2e.log`
+    let le2bc = Steps-memory_le p m2b m2c ls2bc hs2bc in
+    let bar2 = stepBarrier_dmb_full_post p m2c m2d p2 dom2 hdom2 hbar2 in
+    let le2de = Steps-memory_le p m2d m2e ls2de hs2de in
+    let ld2y = stepLoad_post p m2e m2f p2 locY ord2y ex2y av2y cv2y tr2y pv2y v2y hld2y in
+    let le2fEnd = Steps-memory_le p m2f mEnd ls2fEnd hs2fEnd in
+    let le2eEnd = MemoryLe_trans m2e m2f mEnd ld2y.10 le2fEnd in
+    let le2bEnd =
+      MemoryLe_trans m2b m2e mEnd
+        (MemoryLe_trans m2b m2d m2e (MemoryLe_trans m2b m2c m2d le2bc bar2.2) le2de) le2eEnd in
+    let le2aEnd =
+      MemoryLe_trans m2a m2b mEnd
+        (stepLoad_post p m2a m2b p2 locX ord2x ex2x av2x cv2x tr2x pv2x v2x hld2x).10 le2bEnd in
+    let f2 =
+      foreign_load_view_ge p m2a m2b mEnd p2 locX ord2x ex2x av2x cv2x tr2x pv2x tx v2x msgX aX hr2a
+        le2aEnd hmsgX (rw htidX hne02) hld2x hinX hrf2x in
+    let htxLeTr2y : tx ≤ tr2y = omega (f2.1, (le2bc.3 p2).1, bar2.0, (le2de.3 p2).3, ld2y.2) in
+    -- Reader `p3`: `ty ≤ tr3x ≤ length m3e.log`
+    let le3bc = Steps-memory_le p m3b m3c ls3bc hs3bc in
+    let bar3 = stepBarrier_dmb_full_post p m3c m3d p3 dom3 hdom3 hbar3 in
+    let le3de = Steps-memory_le p m3d m3e ls3de hs3de in
+    let ld3x = stepLoad_post p m3e m3f p3 locX ord3x ex3x av3x cv3x tr3x pv3x v3x hld3x in
+    let le3fEnd = Steps-memory_le p m3f mEnd ls3fEnd hs3fEnd in
+    let le3eEnd = MemoryLe_trans m3e m3f mEnd ld3x.10 le3fEnd in
+    let le3bEnd =
+      MemoryLe_trans m3b m3e mEnd
+        (MemoryLe_trans m3b m3d m3e (MemoryLe_trans m3b m3c m3d le3bc bar3.2) le3de) le3eEnd in
+    let le3aEnd =
+      MemoryLe_trans m3a m3b mEnd
+        (stepLoad_post p m3a m3b p3 locY ord3y ex3y av3y cv3y tr3y pv3y v3y hld3y).10 le3bEnd in
+    let f3 =
+      foreign_load_view_ge p m3a m3b mEnd p3 locY ord3y ex3y av3y cv3y tr3y pv3y ty v3y msgY aY hr3a
+        le3aEnd hmsgY (rw htidY hne13) hld3y hinY hrf3y in
+    let htyLeTr3x : ty ≤ tr3x = omega (f3.1, (le3bc.3 p3).1, bar3.0, (le3de.3 p3).3, ld3x.2) in
+    -- Total order on timestamps `tx` vs `ty`:
+    by_cases {P = λ _. ⊥} (nat_leb ty tx)
+      (λ hle.
+        let htyTx : ty ≤ tx = (leb-eq-true_iff ty tx).0 hle in
+        let hmsg2e : msgAt m2e.log ty ≡ some msgY =
+          msgAt_of_MemoryLe_rev m2e mEnd ty msgY le2eEnd hmsgY (omega (htyTx, htxLeTr2y, ld2y.0)) in
+        let hobs : ty ≤ (readByteAt m2e.initial m2e.log tr2y aY).1 =
+          readByteAt_ge_of_msgAt m2e.initial m2e.log ty tr2y msgY aY bY hmsg2e
+            (omega (htyTx, htxLeTr2y)) hbaY in
+        absurd (omega (hobs, hmiss2y)))
+      λ hgt.
+        let htxLt : tx < ty = (leb-eq-false_iff ty tx).0 hgt in
+        let htxTy : tx ≤ ty = omega htxLt in
+        let hmsg3e : msgAt m3e.log tx ≡ some msgX =
+          msgAt_of_MemoryLe_rev m3e mEnd tx msgX le3eEnd hmsgX (omega (htxTy, htyLeTr3x, ld3x.0)) in
+        let hobs : tx ≤ (readByteAt m3e.initial m3e.log tr3x aX).1 =
+          readByteAt_ge_of_msgAt m3e.initial m3e.log tx tr3x msgX aX bX hmsg3e
+            (omega (htxTy, htyLeTr3x)) hbaX in
+        absurd (omega (hobs, hmiss3x))
+
+-- 4.3 `MP+dmb.sy` (Message Passing with global full `DMB` on both writer and reader):
+-- Works for arbitrary `WriteMode`s (`immediate` OR `fulfillAt` promises) and arbitrary interleavings.
+pub litmus_MP_dmb_sy_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
+    (locY locX : Loc) (aX aY : PAddr) (bX : Byte)
+    -- Writer `i`: `STR x`; `DMB`; `STR y`
+    (m1 m2 m3 m4 m5 m6 : Memory π) (ordSx ordSy : MemOrder) (avx dvx cvx avy dvy cvy : View)
+    (modeX modeY : WriteMode) (domW : AArch64.Machine.Request.ShareDomain)
+    (ls23 ls45 ls6End : List (Agent π × Option MemEvent))
+    -- Reader `j`: `LDR y` (sees `ty`); `DMB`; `LDR x` (misses `tx`)
+    (m7 m8 m9 m10 m11 m12 : Memory π) (ordLy ordLx : MemOrder) (exLy exLx : Bool)
+    (avLy cvLy trLy pvLy avLx cvLx trLx pvLx : View) (vLy : Loc-Value locY) (vLx : Loc-Value locX)
+    (domR : AArch64.Machine.Request.ShareDomain)
+    (ls89 ls1011 ls12End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → byteAfter bsX aX ≡ some bX
+    → inLoc aY locY ≡ true
+    → stepStore m1 i bsX ordSx avx dvx cvx modeX ≡ some m2
+    → Steps (armMemory p) m2 ls23 m3
+    → isGlobalDomain domW ≡ true
+    → stepBarrier m3 i (dmb domW full) ≡ some m4
+    → Steps (armMemory p) m4 ls45 m5
+    → stepStore m5 i bsY ordSy avy dvy cvy modeY ≡ some m6
+    → Steps (armMemory p) m6 ls6End mEnd
+    → Reachable (armMemory p) m7
+    → stepLoad m7 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m8)
+    → (readByteAt m7.initial m7.log trLy aY).1 ≡ storeTime m5.log modeY
+    → Steps (armMemory p) m8 ls89 m9
+    → isGlobalDomain domR ≡ true
+    → stepBarrier m9 j (dmb domR full) ≡ some m10
+    → Steps (armMemory p) m10 ls1011 m11
+    → stepLoad m11 j locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m12)
+    → Steps (armMemory p) m12 ls12End mEnd
+    → (readByteAt m11.initial m11.log trLx aX).1 < storeTime m1.log modeX
+    → ⊥
+litmus_MP_dmb_sy_impossible p mEnd i j bsX bsY locY locX aX aY bX m1 m2 m3 m4 m5 m6 ordSx ordSy avx
+      dvx cvx avy dvy cvy modeX modeY domW ls23 ls45 ls6End m7 m8 m9 m10 m11 m12 ordLy ordLx exLy
+      exLx avLy cvLy trLy pvLy avLx cvLx trLx pvLx vLy vLx domR ls89 ls1011 ls12End hne hbaX hinY
+      hstX hs23 hdomW hbarW hs45 hstY hs6End hr7 hldY hrfY hs89 hdomR hbarR hs1011 hldX hs12End
+      hmissX =
+    let tx = storeTime m1.log modeX in
+    let ty = storeTime m5.log modeY in
+    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let barW = stepBarrier_dmb_full_post p m3 m4 i domW hdomW hbarW in
+    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
+    let stY = stepStore_post p m5 m6 i bsY ordSy avy dvy cvy modeY hstY in
+    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
+    let le2End =
+      MemoryLe_trans m2 m6 mEnd
+        (MemoryLe_trans m2 m5 m6
+          (MemoryLe_trans m2 m4 m5 (MemoryLe_trans m2 m3 m4 le23 barW.2) le45) stY.10)
+        le6End in
+    let htxLtTy : tx < ty = omega (stX.8, (le23.3 i).2, barW.1, (le45.3 i).3, stY.4) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      le2End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le6End.2 ty _ stY.9 in
+    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
+    let barR = stepBarrier_dmb_full_post p m9 m10 j domR hdomR hbarR in
+    let le1011 = Steps-memory_le p m10 m11 ls1011 hs1011 in
+    let ldX = stepLoad_post p m11 m12 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le12End = Steps-memory_le p m12 mEnd ls12End hs12End in
+    let le11End = MemoryLe_trans m11 m12 mEnd ldX.10 le12End in
+    let le8End =
+      MemoryLe_trans m8 m11 mEnd
+        (MemoryLe_trans m8 m10 m11 (MemoryLe_trans m8 m9 m10 le89 barR.2) le1011) le11End in
+    let le7End =
+      MemoryLe_trans m7 m8 mEnd
+        (stepLoad_post p m7 m8 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY).10 le8End in
+    let fY =
+      foreign_load_view_ge p m7 m8 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr7 le7End hmsgYEnd hne hldY hinY hrfY in
+    let htyLeTrX : ty ≤ trLx = omega (fY.1, (le89.3 j).1, barR.0, (le1011.3 j).3, ldX.2) in
+    let hmsgX11 : msgAt m11.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      msgAt_of_MemoryLe_rev m11 mEnd tx _ le11End hmsgXEnd (omega (htxLtTy, htyLeTrX, ldX.0)) in
+    let hobs : tx ≤ (readByteAt m11.initial m11.log trLx aX).1 =
+      readByteAt_ge_of_msgAt m11.initial m11.log tx trLx _ aX bX hmsgX11 (omega (htxLtTy, htyLeTrX))
+        hbaX in
+    absurd (omega (hobs, hmissX))
+
+-- 4.4 `MP+dmb+addr` (Message Passing with writer `DMB` and reader address dependency):
+pub litmus_MP_dmb_addr_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
+    (locY locX : Loc) (aX aY : PAddr) (bX : Byte)
+    -- Writer `i`: `STR x`; `DMB`; `STR y`
+    (m1 m2 m3 m4 m5 m6 : Memory π) (ordSx ordSy : MemOrder) (avx dvx cvx avy dvy cvy : View)
+    (modeX modeY : WriteMode) (domW : AArch64.Machine.Request.ShareDomain)
+    (ls23 ls45 ls6End : List (Agent π × Option MemEvent))
+    -- Reader `j`: `LDR y` (sees `ty`); `LDR x` with `addrView ≥ pvLy` (misses `tx`)
+    (m7 m8 m9 m10 : Memory π) (ordLy ordLx : MemOrder) (exLy exLx : Bool)
+    (avLy cvLy trLy pvLy avLx cvLx trLx pvLx : View) (vLy : Loc-Value locY) (vLx : Loc-Value locX)
+    (ls89 ls10End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → byteAfter bsX aX ≡ some bX
+    → inLoc aY locY ≡ true
+    → stepStore m1 i bsX ordSx avx dvx cvx modeX ≡ some m2
+    → Steps (armMemory p) m2 ls23 m3
+    → isGlobalDomain domW ≡ true
+    → stepBarrier m3 i (dmb domW full) ≡ some m4
+    → Steps (armMemory p) m4 ls45 m5
+    → stepStore m5 i bsY ordSy avy dvy cvy modeY ≡ some m6
+    → Steps (armMemory p) m6 ls6End mEnd
+    → Reachable (armMemory p) m7
+    → stepLoad m7 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m8)
+    → (readByteAt m7.initial m7.log trLy aY).1 ≡ storeTime m5.log modeY
+    → Steps (armMemory p) m8 ls89 m9
+    → pvLy ≤ avLx
+    → stepLoad m9 j locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m10)
+    → Steps (armMemory p) m10 ls10End mEnd
+    → (readByteAt m9.initial m9.log trLx aX).1 < storeTime m1.log modeX
+    → ⊥
+litmus_MP_dmb_addr_impossible p mEnd i j bsX bsY locY locX aX aY bX m1 m2 m3 m4 m5 m6 ordSx ordSy
+      avx dvx cvx avy dvy cvy modeX modeY domW ls23 ls45 ls6End m7 m8 m9 m10 ordLy ordLx exLy exLx
+      avLy cvLy trLy pvLy avLx cvLx trLx pvLx vLy vLx ls89 ls10End hne hbaX hinY hstX hs23 hdomW
+      hbarW hs45 hstY hs6End hr7 hldY hrfY hs89 haddr hldX hs10End hmissX =
+    let tx = storeTime m1.log modeX in
+    let ty = storeTime m5.log modeY in
+    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let barW = stepBarrier_dmb_full_post p m3 m4 i domW hdomW hbarW in
+    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
+    let stY = stepStore_post p m5 m6 i bsY ordSy avy dvy cvy modeY hstY in
+    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
+    let le2End =
+      MemoryLe_trans m2 m6 mEnd
+        (MemoryLe_trans m2 m5 m6
+          (MemoryLe_trans m2 m4 m5 (MemoryLe_trans m2 m3 m4 le23 barW.2) le45) stY.10)
+        le6End in
+    let htxLtTy : tx < ty = omega (stX.8, (le23.3 i).2, barW.1, (le45.3 i).3, stY.4) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      le2End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le6End.2 ty _ stY.9 in
+    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
+    let ldX = stepLoad_post p m9 m10 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le10End = Steps-memory_le p m10 mEnd ls10End hs10End in
+    let le9End = MemoryLe_trans m9 m10 mEnd ldX.10 le10End in
+    let le7End =
+      MemoryLe_trans m7 m8 mEnd
+        (stepLoad_post p m7 m8 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY).10
+        (MemoryLe_trans m8 m9 mEnd le89 le9End) in
+    let fY =
+      foreign_load_view_ge p m7 m8 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr7 le7End hmsgYEnd hne hldY hinY hrfY in
+    let htyLeTrX : ty ≤ trLx = omega (fY.0, haddr, ldX.1) in
+    let hmsgX9 : msgAt m9.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      msgAt_of_MemoryLe_rev m9 mEnd tx _ le9End hmsgXEnd (omega (htxLtTy, htyLeTrX, ldX.0)) in
+    let hobs : tx ≤ (readByteAt m9.initial m9.log trLx aX).1 =
+      readByteAt_ge_of_msgAt m9.initial m9.log tx trLx _ aX bX hmsgX9 (omega (htxLtTy, htyLeTrX))
+        hbaX in
+    absurd (omega (hobs, hmissX))
+
+-- 4.5 `MP+rel+acq` (Message Passing with Release store and Acquire load):
+-- Works for arbitrary `WriteMode`s (`immediate` OR `fulfillAt` promises) and arbitrary interleavings.
+pub litmus_MP_rel_acq_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
+    (locY locX : Loc) (aX aY : PAddr) (bX : Byte)
+    -- Writer `i`: `STR x`; `STLR y` (Release store)
+    (m1 m2 m3 m4 : Memory π) (ordSx ordSy : MemOrder) (avx dvx cvx avy dvy cvy : View)
+    (modeX modeY : WriteMode) (ls23 ls4End : List (Agent π × Option MemEvent))
+    -- Reader `j`: `LDAR y` (Acquire load seeing `ty`); `LDR x` (misses `tx`)
+    (m5 m6 m7 m8 : Memory π) (ordLy ordLx : MemOrder) (exLy exLx : Bool)
+    (avLy cvLy trLy pvLy avLx cvLx trLx pvLx : View) (vLy : Loc-Value locY) (vLx : Loc-Value locX)
+    (ls67 ls8End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → byteAfter bsX aX ≡ some bX
+    → inLoc aY locY ≡ true
+    → stepStore m1 i bsX ordSx avx dvx cvx modeX ≡ some m2
+    → Steps (armMemory p) m2 ls23 m3
+    → isRelease ordSy ≡ true
+    → stepStore m3 i bsY ordSy avy dvy cvy modeY ≡ some m4
+    → Steps (armMemory p) m4 ls4End mEnd
+    → Reachable (armMemory p) m5
+    → isAcquire ordLy ≡ true
+    → stepLoad m5 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m6)
+    → (readByteAt m5.initial m5.log trLy aY).1 ≡ storeTime m3.log modeY
+    → Steps (armMemory p) m6 ls67 m7
+    → stepLoad m7 j locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m8)
+    → Steps (armMemory p) m8 ls8End mEnd
+    → (readByteAt m7.initial m7.log trLx aX).1 < storeTime m1.log modeX
+    → ⊥
+litmus_MP_rel_acq_impossible p mEnd i j bsX bsY locY locX aX aY bX m1 m2 m3 m4 ordSx ordSy avx dvx
+      cvx avy dvy cvy modeX modeY ls23 ls4End m5 m6 m7 m8 ordLy ordLx exLy exLx avLy cvLy trLy pvLy
+      avLx cvLx trLx pvLx vLy vLx ls67 ls8End hne hbaX hinY hstX hs23 hrelY hstY hs4End hr5 hacqY
+      hldY hrfY hs67 hldX hs8End hmissX =
+    let tx = storeTime m1.log modeX in
+    let ty = storeTime m3.log modeY in
+    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let stY = stepStore_post p m3 m4 i bsY ordSy avy dvy cvy modeY hstY in
+    let le4End = Steps-memory_le p m4 mEnd ls4End hs4End in
+    let le2End = MemoryLe_trans m2 m4 mEnd (MemoryLe_trans m2 m3 m4 le23 stY.10) le4End in
+    let htxLtTy : tx < ty = omega (stX.8, (le23.3 i).2, stY.7 hrelY) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      le2End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le4End.2 ty _ stY.9 in
+    let ldY = stepLoad_post p m5 m6 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le67 = Steps-memory_le p m6 m7 ls67 hs67 in
+    let ldX = stepLoad_post p m7 m8 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le8End = Steps-memory_le p m8 mEnd ls8End hs8End in
+    let le7End = MemoryLe_trans m7 m8 mEnd ldX.10 le8End in
+    let le5End = MemoryLe_trans m5 m6 mEnd ldY.10 (MemoryLe_trans m6 m7 mEnd le67 le7End) in
+    let fY =
+      foreign_load_view_ge p m5 m6 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr5 le5End hmsgYEnd hne hldY hinY hrfY in
+    let htyLeTrX : ty ≤ trLx = omega (fY.0, ldY.7 hacqY, (le67.3 j).6, ldX.4) in
+    let hmsgX7 : msgAt m7.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      msgAt_of_MemoryLe_rev m7 mEnd tx _ le7End hmsgXEnd (omega (htxLtTy, htyLeTrX, ldX.0)) in
+    let hobs : tx ≤ (readByteAt m7.initial m7.log trLx aX).1 =
+      readByteAt_ge_of_msgAt m7.initial m7.log tx trLx _ aX bX hmsgX7 (omega (htxLtTy, htyLeTrX))
+        hbaX in
+    absurd (omega (hobs, hmissX))
+
+-- Direct `AcquireReleaseSync` instantiation from `AArch64.Proofs.Bytes` (works for Release
+-- store/STLR/STLXR/LSE-RMW + Acquire load/LDAR/LSE-RMW uniformly).
+pub litmus_MP_rel_acq_sync_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m1 m2 m3 m4 m5 m6 : Memory π) (i j : Agent π)
+    (bsY : Bytes) (twriteY tx : View) (msgX : Msg π) (locY locX : Loc) (aY aX : PAddr) (bX : Byte)
+    (trY pvY trX pvX : View) (vY : Loc-Value locY) (vX : Loc-Value locX)
+    (ls23 ls45 : List (Agent π × Option MemEvent))
+    → inLoc aY locY ≡ true
+    → tx ≤ preReleaseView (get m1.local i)
+    → msgAt m1.log tx ≡ some msgX
+    → byteAfter msgX.bytes aX ≡ some bX
+    → ReleaseWriteStep p m1 m2 i bsY twriteY
+    → Steps (armMemory p) m2 ls23 m3
+    → Reachable (armMemory p) m3
+    → AcquireReadStep m3 m4 j locY trY vY pvY
+    → latestTimeAt m3 trY aY ≡ twriteY
+    → Steps (armMemory p) m4 ls45 m5
+    → ReadStep m5 m6 j locX trX vX pvX
+    → latestTimeAt m5 trX aX < tx
+    → ⊥
+litmus_MP_rel_acq_sync_impossible p m1 m2 m3 m4 m5 m6 i j bsY twriteY tx msgX locY locX aY aX bX trY
+      pvY trX pvX vY vX ls23 ls45 hinY htxPre hmsgX hbaX hrelY hs23 hr3 hacqY hrfY hs45 hrdX
+      hmissX =
+    let sync =
+      AcquireReleaseSync p m1 m2 m3 m4 m5 i j bsY twriteY ls23 ls45 locY trY vY pvY aY hr3 hrelY
+        hs23 hacqY hinY hrfY hs45 in
+    let rd = sync.4 m6 locX trX pvX vX hrdX in
+    let hobs : tx ≤ latestTimeAt m5 trX aX = rd.1 tx msgX aX bX htxPre hmsgX hbaX in
+    absurd (omega (hobs, hmissX))
+
+-- 4.6 `SB+dmb.sy` (Store Buffering with global full `DMB` on both threads):
+-- Works for arbitrary `WriteMode`s (`immediate` OR `fulfillAt` promises) and arbitrary interleavings.
+pub litmus_SB_dmb_sy_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
+    (locY locX : Loc) (aX aY : PAddr) (bX bY : Byte)
+    -- Thread 0 (`i`): `STR x`; `DMB`; `LDR y` (misses `ty`)
+    (m1 m2 m3 m4 m5 m6 : Memory π) (ordSx ordLy : MemOrder) (avx dvx cvx avLy cvLy trLy pvLy : View)
+    (exLy : Bool) (modeX : WriteMode) (vLy : Loc-Value locY)
+    (dom0 : AArch64.Machine.Request.ShareDomain)
+    (ls23 ls45 ls6End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): `STR y`; `DMB`; `LDR x` (misses `tx`)
+    (m7 m8 m9 m10 m11 m12 : Memory π) (ordSy ordLx : MemOrder)
+    (avy dvy cvy avLx cvLx trLx pvLx : View) (exLx : Bool) (modeY : WriteMode)
+    (vLx : Loc-Value locX) (dom1 : AArch64.Machine.Request.ShareDomain)
+    (ls89 ls1011 ls12End : List (Agent π × Option MemEvent))
+    → byteAfter bsX aX ≡ some bX
+    → byteAfter bsY aY ≡ some bY
+    -- Thread 0 execution
+    → stepStore m1 i bsX ordSx avx dvx cvx modeX ≡ some m2
+    → Steps (armMemory p) m2 ls23 m3
+    → isGlobalDomain dom0 ≡ true
+    → stepBarrier m3 i (dmb dom0 full) ≡ some m4
+    → Steps (armMemory p) m4 ls45 m5
+    → stepLoad m5 i locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m6)
+    → Steps (armMemory p) m6 ls6End mEnd
+    → (readByteAt m5.initial m5.log trLy aY).1 < storeTime m7.log modeY
+    -- Thread 1 execution
+    → stepStore m7 j bsY ordSy avy dvy cvy modeY ≡ some m8
+    → Steps (armMemory p) m8 ls89 m9
+    → isGlobalDomain dom1 ≡ true
+    → stepBarrier m9 j (dmb dom1 full) ≡ some m10
+    → Steps (armMemory p) m10 ls1011 m11
+    → stepLoad m11 j locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m12)
+    → Steps (armMemory p) m12 ls12End mEnd
+    → (readByteAt m11.initial m11.log trLx aX).1 < storeTime m1.log modeX
+    → ⊥
+litmus_SB_dmb_sy_impossible p mEnd i j bsX bsY locY locX aX aY bX bY m1 m2 m3 m4 m5 m6 ordSx ordLy
+      avx dvx cvx avLy cvLy trLy pvLy exLy modeX vLy dom0 ls23 ls45 ls6End m7 m8 m9 m10 m11 m12
+      ordSy ordLx avy dvy cvy avLx cvLx trLx pvLx exLx modeY vLx dom1 ls89 ls1011 ls12End hbaX hbaY
+      hstX hs23 hdom0 hbar0 hs45 hldY hs6End hmissY hstY hs89 hdom1 hbar1 hs1011 hldX hs12End
+      hmissX =
+    let tx = storeTime m1.log modeX in
+    let ty = storeTime m7.log modeY in
+    -- Thread 0: `tx ≤ trLy ≤ length m5.log`
+    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let bar0 = stepBarrier_dmb_full_post p m3 m4 i dom0 hdom0 hbar0 in
+    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
+    let ldY = stepLoad_post p m5 m6 i locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
+    let le5End = MemoryLe_trans m5 m6 mEnd ldY.10 le6End in
+    let le2End =
+      MemoryLe_trans m2 m5 mEnd (MemoryLe_trans m2 m4 m5 (MemoryLe_trans m2 m3 m4 le23 bar0.2) le45)
+        le5End in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      le2End.2 tx _ stX.9 in
+    let htxLeTrY : tx ≤ trLy = omega (stX.8, (le23.3 i).2, bar0.1, (le45.3 i).3, ldY.2) in
+    -- Thread 1: `ty ≤ trLx ≤ length m11.log`
+    let stY = stepStore_post p m7 m8 j bsY ordSy avy dvy cvy modeY hstY in
+    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
+    let bar1 = stepBarrier_dmb_full_post p m9 m10 j dom1 hdom1 hbar1 in
+    let le1011 = Steps-memory_le p m10 m11 ls1011 hs1011 in
+    let ldX = stepLoad_post p m11 m12 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le12End = Steps-memory_le p m12 mEnd ls12End hs12End in
+    let le11End = MemoryLe_trans m11 m12 mEnd ldX.10 le12End in
+    let le8End =
+      MemoryLe_trans m8 m11 mEnd
+        (MemoryLe_trans m8 m10 m11 (MemoryLe_trans m8 m9 m10 le89 bar1.2) le1011) le11End in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = j; bytes = bsY }) =
+      le8End.2 ty _ stY.9 in
+    let htyLeTrX : ty ≤ trLx = omega (stY.8, (le89.3 j).2, bar1.1, (le1011.3 j).3, ldX.2) in
+    -- Total order on `tx` vs `ty`:
+    by_cases {P = λ _. ⊥} (nat_leb ty tx)
+      (λ hle.
+        let htyTx : ty ≤ tx = (leb-eq-true_iff ty tx).0 hle in
+        let hmsgY5 : msgAt m5.log ty ≡ some (record { tid = j; bytes = bsY }) =
+          msgAt_of_MemoryLe_rev m5 mEnd ty _ le5End hmsgYEnd (omega (htyTx, htxLeTrY, ldY.0)) in
+        let hobs : ty ≤ (readByteAt m5.initial m5.log trLy aY).1 =
+          readByteAt_ge_of_msgAt m5.initial m5.log ty trLy _ aY bY hmsgY5 (omega (htyTx, htxLeTrY))
+            hbaY in
+        absurd (omega (hobs, hmissY)))
+      λ hgt.
+        let htxLt : tx < ty = (leb-eq-false_iff ty tx).0 hgt in
+        let htxTy : tx ≤ ty = omega htxLt in
+        let hmsgX11 : msgAt m11.log tx ≡ some (record { tid = i; bytes = bsX }) =
+          msgAt_of_MemoryLe_rev m11 mEnd tx _ le11End hmsgXEnd (omega (htxTy, htyLeTrX, ldX.0)) in
+        let hobs : tx ≤ (readByteAt m11.initial m11.log trLx aX).1 =
+          readByteAt_ge_of_msgAt m11.initial m11.log tx trLx _ aX bX hmsgX11
+            (omega (htxTy, htyLeTrX)) hbaX in
+        absurd (omega (hobs, hmissX))
+
+-- 4.7 `LB+data` (Load Buffering with data dependencies on both threads):
+-- Even if both stores are promised early and fulfilled later, `stepStore` enforces `dv < tw`,
+-- yielding the impossible cycle `tx < ty < tx`.
+pub litmus_LB_data_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (locX locY : Loc)
+    (bsY bsX : Bytes) (aX aY : PAddr)
+    -- Thread 0 (`i`): `LDR x` (sees `tx`); `STR y` with `dvY ≥ pvX`
+    (m1 m2 m3 m4 : Memory π) (ordLx ordSy : MemOrder) (exLx : Bool)
+    (avLx cvLx trLx pvLx avSy dvSy cvSy : View) (vLx : Loc-Value locX) (modeY : WriteMode)
+    (ls23 ls4End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): `LDR y` (sees `ty`); `STR x` with `dvX ≥ pvY`
+    (m5 m6 m7 m8 : Memory π) (ordLy ordSx : MemOrder) (exLy : Bool)
+    (avLy cvLy trLy pvLy avSx dvSx cvSx : View) (vLy : Loc-Value locY) (modeX : WriteMode)
+    (ls67 ls8End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → inLoc aX locX ≡ true
+    → inLoc aY locY ≡ true
+    -- Thread 0 execution
+    → Reachable (armMemory p) m1
+    → stepLoad m1 i locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m2)
+    → (readByteAt m1.initial m1.log trLx aX).1 ≡ storeTime m7.log modeX
+    → Steps (armMemory p) m2 ls23 m3
+    → pvLx ≤ dvSy
+    → stepStore m3 i bsY ordSy avSy dvSy cvSy modeY ≡ some m4
+    → Steps (armMemory p) m4 ls4End mEnd
+    -- Thread 1 execution
+    → Reachable (armMemory p) m5
+    → stepLoad m5 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m6)
+    → (readByteAt m5.initial m5.log trLy aY).1 ≡ storeTime m3.log modeY
+    → Steps (armMemory p) m6 ls67 m7
+    → pvLy ≤ dvSx
+    → stepStore m7 j bsX ordSx avSx dvSx cvSx modeX ≡ some m8
+    → Steps (armMemory p) m8 ls8End mEnd
+    → ⊥
+litmus_LB_data_impossible p mEnd i j locX locY bsY bsX aX aY m1 m2 m3 m4 ordLx ordSy exLx avLx cvLx
+      trLx pvLx avSy dvSy cvSy vLx modeY ls23 ls4End m5 m6 m7 m8 ordLy ordSx exLy avLy cvLy trLy
+      pvLy avSx dvSx cvSx vLy modeX ls67 ls8End hne hinX hinY hr1 hldX hrfX hs23 hdataY hstY hs4End
+      hr5 hldY hrfY hs67 hdataX hstX hs8End =
+    let tx = storeTime m7.log modeX in
+    let ty = storeTime m3.log modeY in
+    let ldX = stepLoad_post p m1 m2 i locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let stY = stepStore_post p m3 m4 i bsY ordSy avSy dvSy cvSy modeY hstY in
+    let le4End = Steps-memory_le p m4 mEnd ls4End hs4End in
+    let le1End =
+      MemoryLe_trans m1 m2 mEnd ldX.10
+        (MemoryLe_trans m2 m3 mEnd le23 (MemoryLe_trans m3 m4 mEnd stY.10 le4End)) in
+    let ldY = stepLoad_post p m5 m6 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le67 = Steps-memory_le p m6 m7 ls67 hs67 in
+    let stX = stepStore_post p m7 m8 j bsX ordSx avSx dvSx cvSx modeX hstX in
+    let le8End = Steps-memory_le p m8 mEnd ls8End hs8End in
+    let le5End =
+      MemoryLe_trans m5 m6 mEnd ldY.10
+        (MemoryLe_trans m6 m7 mEnd le67 (MemoryLe_trans m7 m8 mEnd stX.10 le8End)) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = j; bytes = bsX }) =
+      le8End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le4End.2 ty _ stY.9 in
+    let fX =
+      foreign_load_view_ge p m1 m2 mEnd i locX ordLx exLx avLx cvLx trLx pvLx tx vLx
+        (record { tid = j; bytes = bsX }) aX hr1 le1End hmsgXEnd (λ eq. hne (sym eq)) hldX hinX
+        hrfX in
+    let fY =
+      foreign_load_view_ge p m5 m6 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr5 le5End hmsgYEnd hne hldY hinY hrfY in
+    let htxLtTy : tx < ty = omega (fX.0, hdataY, stY.1) in
+    let htyLtTx : ty < tx = omega (fY.0, hdataX, stX.1) in absurd (omega (htxLtTy, htyLtTx))
+
+-- 4.8 `LB+ctrl` (Load Buffering with control dependencies via `stepBranch` on both threads):
+-- `stepBranch` raises `vcap`, and `stepStore` enforces `vcap < tw`, yielding `tx < ty < tx`.
+pub litmus_LB_ctrl_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (locX locY : Loc)
+    (bsY bsX : Bytes) (aX aY : PAddr)
+    -- Thread 0 (`i`): `LDR x` (sees `tx`); `BRANCH` (`cv0 ≥ pvX`); `STR y`
+    (m1 m2 m3 m4 m5 m6 : Memory π) (ordLx ordSy : MemOrder) (exLx : Bool)
+    (avLx cvLx trLx pvLx cvBr0 avSy dvSy cvSy : View) (vLx : Loc-Value locX) (modeY : WriteMode)
+    (ls23 ls45 ls6End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): `LDR y` (sees `ty`); `BRANCH` (`cv1 ≥ pvY`); `STR x`
+    (m7 m8 m9 m10 m11 m12 : Memory π) (ordLy ordSx : MemOrder) (exLy : Bool)
+    (avLy cvLy trLy pvLy cvBr1 avSx dvSx cvSx : View) (vLy : Loc-Value locY) (modeX : WriteMode)
+    (ls89 ls1011 ls12End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → inLoc aX locX ≡ true
+    → inLoc aY locY ≡ true
+    -- Thread 0 execution
+    → Reachable (armMemory p) m1
+    → stepLoad m1 i locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m2)
+    → (readByteAt m1.initial m1.log trLx aX).1 ≡ storeTime m11.log modeX
+    → Steps (armMemory p) m2 ls23 m3
+    → pvLx ≤ cvBr0
+    → stepBranch m3 i cvBr0 ≡ some m4
+    → Steps (armMemory p) m4 ls45 m5
+    → stepStore m5 i bsY ordSy avSy dvSy cvSy modeY ≡ some m6
+    → Steps (armMemory p) m6 ls6End mEnd
+    -- Thread 1 execution
+    → Reachable (armMemory p) m7
+    → stepLoad m7 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m8)
+    → (readByteAt m7.initial m7.log trLy aY).1 ≡ storeTime m5.log modeY
+    → Steps (armMemory p) m8 ls89 m9
+    → pvLy ≤ cvBr1
+    → stepBranch m9 j cvBr1 ≡ some m10
+    → Steps (armMemory p) m10 ls1011 m11
+    → stepStore m11 j bsX ordSx avSx dvSx cvSx modeX ≡ some m12
+    → Steps (armMemory p) m12 ls12End mEnd
+    → ⊥
+litmus_LB_ctrl_impossible p mEnd i j locX locY bsY bsX aX aY m1 m2 m3 m4 m5 m6 ordLx ordSy exLx avLx
+      cvLx trLx pvLx cvBr0 avSy dvSy cvSy vLx modeY ls23 ls45 ls6End m7 m8 m9 m10 m11 m12 ordLy
+      ordSx exLy avLy cvLy trLy pvLy cvBr1 avSx dvSx cvSx vLy modeX ls89 ls1011 ls12End hne hinX
+      hinY hr1 hldX hrfX hs23 hctrl0 hbr0 hs45 hstY hs6End hr7 hldY hrfY hs89 hctrl1 hbr1 hs1011
+      hstX hs12End =
+    let tx = storeTime m11.log modeX in
+    let ty = storeTime m5.log modeY in
+    let ldX = stepLoad_post p m1 m2 i locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let br0 = stepBranch_post p m3 m4 i cvBr0 hbr0 in
+    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
+    let stY = stepStore_post p m5 m6 i bsY ordSy avSy dvSy cvSy modeY hstY in
+    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
+    let le1End = MemoryLe_trans m1 m2 mEnd ldX.10 (
+      MemoryLe_trans m2 m4 mEnd (MemoryLe_trans m2 m3 m4 le23 br0.1)
+        (MemoryLe_trans m4 m5 mEnd le45 (MemoryLe_trans m5 m6 mEnd stY.10 le6End))) in
+    let ldY = stepLoad_post p m7 m8 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
+    let br1 = stepBranch_post p m9 m10 j cvBr1 hbr1 in
+    let le1011 = Steps-memory_le p m10 m11 ls1011 hs1011 in
+    let stX = stepStore_post p m11 m12 j bsX ordSx avSx dvSx cvSx modeX hstX in
+    let le12End = Steps-memory_le p m12 mEnd ls12End hs12End in
+    let le7End = MemoryLe_trans m7 m8 mEnd ldY.10 (
+      MemoryLe_trans m8 m10 mEnd (MemoryLe_trans m8 m9 m10 le89 br1.1)
+        (MemoryLe_trans m10 m11 mEnd le1011 (MemoryLe_trans m11 m12 mEnd stX.10 le12End))) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = j; bytes = bsX }) =
+      le12End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le6End.2 ty _ stY.9 in
+    let fX =
+      foreign_load_view_ge p m1 m2 mEnd i locX ordLx exLx avLx cvLx trLx pvLx tx vLx
+        (record { tid = j; bytes = bsX }) aX hr1 le1End hmsgXEnd (λ eq. hne (sym eq)) hldX hinX
+        hrfX in
+    let fY =
+      foreign_load_view_ge p m7 m8 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr7 le7End hmsgYEnd hne hldY hinY hrfY in
+    let htxLtTy : tx < ty = omega (fX.0, hctrl0, br0.0, (le45.3 i).8, stY.3) in
+    let htyLtTx : ty < tx = omega (fY.0, hctrl1, br1.0, (le1011.3 j).8, stX.3) in
+    absurd (omega (htxLtTy, htyLtTx))
+
+-- 4.9 `LB+addr` (Load Buffering with address dependencies on both threads):
+-- `stepStore` enforces `av < tw` via `vcap'`, yielding `tx < ty < tx`.
+pub litmus_LB_addr_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (locX locY : Loc)
+    (bsY bsX : Bytes) (aX aY : PAddr)
+    -- Thread 0 (`i`): `LDR x` (sees `tx`); `STR y` with `avY ≥ pvX`
+    (m1 m2 m3 m4 : Memory π) (ordLx ordSy : MemOrder) (exLx : Bool)
+    (avLx cvLx trLx pvLx avSy dvSy cvSy : View) (vLx : Loc-Value locX) (modeY : WriteMode)
+    (ls23 ls4End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): `LDR y` (sees `ty`); `STR x` with `avX ≥ pvY`
+    (m5 m6 m7 m8 : Memory π) (ordLy ordSx : MemOrder) (exLy : Bool)
+    (avLy cvLy trLy pvLy avSx dvSx cvSx : View) (vLy : Loc-Value locY) (modeX : WriteMode)
+    (ls67 ls8End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → inLoc aX locX ≡ true
+    → inLoc aY locY ≡ true
+    -- Thread 0 execution
+    → Reachable (armMemory p) m1
+    → stepLoad m1 i locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m2)
+    → (readByteAt m1.initial m1.log trLx aX).1 ≡ storeTime m7.log modeX
+    → Steps (armMemory p) m2 ls23 m3
+    → pvLx ≤ avSy
+    → stepStore m3 i bsY ordSy avSy dvSy cvSy modeY ≡ some m4
+    → Steps (armMemory p) m4 ls4End mEnd
+    -- Thread 1 execution
+    → Reachable (armMemory p) m5
+    → stepLoad m5 j locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m6)
+    → (readByteAt m5.initial m5.log trLy aY).1 ≡ storeTime m3.log modeY
+    → Steps (armMemory p) m6 ls67 m7
+    → pvLy ≤ avSx
+    → stepStore m7 j bsX ordSx avSx dvSx cvSx modeX ≡ some m8
+    → Steps (armMemory p) m8 ls8End mEnd
+    → ⊥
+litmus_LB_addr_impossible p mEnd i j locX locY bsY bsX aX aY m1 m2 m3 m4 ordLx ordSy exLx avLx cvLx
+      trLx pvLx avSy dvSy cvSy vLx modeY ls23 ls4End m5 m6 m7 m8 ordLy ordSx exLy avLy cvLy trLy
+      pvLy avSx dvSx cvSx vLy modeX ls67 ls8End hne hinX hinY hr1 hldX hrfX hs23 haddrY hstY hs4End
+      hr5 hldY hrfY hs67 haddrX hstX hs8End =
+    let tx = storeTime m7.log modeX in
+    let ty = storeTime m3.log modeY in
+    let ldX = stepLoad_post p m1 m2 i locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let stY = stepStore_post p m3 m4 i bsY ordSy avSy dvSy cvSy modeY hstY in
+    let le4End = Steps-memory_le p m4 mEnd ls4End hs4End in
+    let le1End =
+      MemoryLe_trans m1 m2 mEnd ldX.10
+        (MemoryLe_trans m2 m3 mEnd le23 (MemoryLe_trans m3 m4 mEnd stY.10 le4End)) in
+    let ldY = stepLoad_post p m5 m6 j locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le67 = Steps-memory_le p m6 m7 ls67 hs67 in
+    let stX = stepStore_post p m7 m8 j bsX ordSx avSx dvSx cvSx modeX hstX in
+    let le8End = Steps-memory_le p m8 mEnd ls8End hs8End in
+    let le5End =
+      MemoryLe_trans m5 m6 mEnd ldY.10
+        (MemoryLe_trans m6 m7 mEnd le67 (MemoryLe_trans m7 m8 mEnd stX.10 le8End)) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = j; bytes = bsX }) =
+      le8End.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = i; bytes = bsY }) =
+      le4End.2 ty _ stY.9 in
+    let fX =
+      foreign_load_view_ge p m1 m2 mEnd i locX ordLx exLx avLx cvLx trLx pvLx tx vLx
+        (record { tid = j; bytes = bsX }) aX hr1 le1End hmsgXEnd (λ eq. hne (sym eq)) hldX hinX
+        hrfX in
+    let fY =
+      foreign_load_view_ge p m5 m6 mEnd j locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = i; bytes = bsY }) aY hr5 le5End hmsgYEnd hne hldY hinY hrfY in
+    let htxLtTy : tx < ty = omega (fX.0, haddrY, stY.0) in
+    let htyLtTx : ty < tx = omega (fY.0, haddrX, stX.0) in absurd (omega (htxLtTy, htyLtTx))
+
+-- 4.10 `ISA2+dmb+ctrl+addr` (3-thread causality chain: `DMB` → `ctrl` → `addr`):
+--   Thread 0 (`p0`): `STR x`; `DMB`; `STR y`               (`tx < ty`)
+--   Thread 1 (`p1`): `LDR y` (sees `ty`); `BRANCH`; `STR z` (`ty < tz`)
+--   Thread 2 (`p2`): `LDR z` (sees `tz`); `LDR x` (addr dep) (`tz ≤ trX`, so `tx ≤ obs(x)`)
+pub litmus_ISA2_dmb_ctrl_addr_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (p0 p1 p2 : Agent π)
+    (bsX bsY bsZ : Bytes) (locY locZ locX : Loc) (aX aY aZ : PAddr) (bX : Byte)
+    -- Thread 0 (`p0`): `STR x`; `DMB`; `STR y`
+    (m0a m0b m0c m0d m0e m0f : Memory π) (ordSx ordSy : MemOrder) (avx dvx cvx avy dvy cvy : View)
+    (modeX modeY : WriteMode) (dom0 : AArch64.Machine.Request.ShareDomain)
+    (ls0bc ls0de ls0fEnd : List (Agent π × Option MemEvent))
+    -- Thread 1 (`p1`): `LDR y` (sees `ty`); `BRANCH` (`cv1 ≥ pvY`); `STR z`
+    (m1a m1b m1c m1d m1e m1f : Memory π) (ordLy ordSz : MemOrder) (exLy : Bool)
+    (avLy cvLy trLy pvLy cvBr1 avSz dvSz cvSz : View) (vLy : Loc-Value locY) (modeZ : WriteMode)
+    (ls1bc ls1de ls1fEnd : List (Agent π × Option MemEvent))
+    -- Thread 2 (`p2`): `LDR z` (sees `tz`); `LDR x` (`avLx ≥ pvZ`, misses `tx`)
+    (m2a m2b m2c m2d : Memory π) (ordLz ordLx : MemOrder) (exLz exLx : Bool)
+    (avLz cvLz trLz pvLz avLx cvLx trLx pvLx : View) (vLz : Loc-Value locZ) (vLx : Loc-Value locX)
+    (ls2bc ls2dEnd : List (Agent π × Option MemEvent))
+    → p0 ≢ p1
+    → p1 ≢ p2
+    → byteAfter bsX aX ≡ some bX
+    → inLoc aY locY ≡ true
+    → inLoc aZ locZ ≡ true
+    -- Thread 0 execution
+    → stepStore m0a p0 bsX ordSx avx dvx cvx modeX ≡ some m0b
+    → Steps (armMemory p) m0b ls0bc m0c
+    → isGlobalDomain dom0 ≡ true
+    → stepBarrier m0c p0 (dmb dom0 full) ≡ some m0d
+    → Steps (armMemory p) m0d ls0de m0e
+    → stepStore m0e p0 bsY ordSy avy dvy cvy modeY ≡ some m0f
+    → Steps (armMemory p) m0f ls0fEnd mEnd
+    -- Thread 1 execution
+    → Reachable (armMemory p) m1a
+    → stepLoad m1a p1 locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m1b)
+    → (readByteAt m1a.initial m1a.log trLy aY).1 ≡ storeTime m0e.log modeY
+    → Steps (armMemory p) m1b ls1bc m1c
+    → pvLy ≤ cvBr1
+    → stepBranch m1c p1 cvBr1 ≡ some m1d
+    → Steps (armMemory p) m1d ls1de m1e
+    → stepStore m1e p1 bsZ ordSz avSz dvSz cvSz modeZ ≡ some m1f
+    → Steps (armMemory p) m1f ls1fEnd mEnd
+    -- Thread 2 execution
+    → Reachable (armMemory p) m2a
+    → stepLoad m2a p2 locZ ordLz exLz avLz cvLz trLz ≡ some (vLz, pvLz, m2b)
+    → (readByteAt m2a.initial m2a.log trLz aZ).1 ≡ storeTime m1e.log modeZ
+    → Steps (armMemory p) m2b ls2bc m2c
+    → pvLz ≤ avLx
+    → stepLoad m2c p2 locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m2d)
+    → Steps (armMemory p) m2d ls2dEnd mEnd
+    → (readByteAt m2c.initial m2c.log trLx aX).1 < storeTime m0a.log modeX
+    → ⊥
+litmus_ISA2_dmb_ctrl_addr_impossible p mEnd p0 p1 p2 bsX bsY bsZ locY locZ locX aX aY aZ bX m0a m0b
+      m0c m0d m0e m0f ordSx ordSy avx dvx cvx avy dvy cvy modeX modeY dom0 ls0bc ls0de ls0fEnd m1a
+      m1b m1c m1d m1e m1f ordLy ordSz exLy avLy cvLy trLy pvLy cvBr1 avSz dvSz cvSz vLy modeZ ls1bc
+      ls1de ls1fEnd m2a m2b m2c m2d ordLz ordLx exLz exLx avLz cvLz trLz pvLz avLx cvLx trLx pvLx
+      vLz vLx ls2bc ls2dEnd hne01 hne12 hbaX hinY hinZ hstX hs0bc hdom0 hbar0 hs0de hstY hs0fEnd
+      hr1a hldY hrfY hs1bc hctrl1 hbr1 hs1de hstZ hs1fEnd hr2a hldZ hrfZ hs2bc haddr2 hldX hs2dEnd
+      hmissX =
+    let tx = storeTime m0a.log modeX in
+    let ty = storeTime m0e.log modeY in
+    let tz = storeTime m1e.log modeZ in
+    -- Thread 0: `tx < ty`
+    let stX = stepStore_post p m0a m0b p0 bsX ordSx avx dvx cvx modeX hstX in
+    let le0bc = Steps-memory_le p m0b m0c ls0bc hs0bc in
+    let bar0 = stepBarrier_dmb_full_post p m0c m0d p0 dom0 hdom0 hbar0 in
+    let le0de = Steps-memory_le p m0d m0e ls0de hs0de in
+    let stY = stepStore_post p m0e m0f p0 bsY ordSy avy dvy cvy modeY hstY in
+    let le0fEnd = Steps-memory_le p m0f mEnd ls0fEnd hs0fEnd in
+    let le0bEnd =
+      MemoryLe_trans m0b m0f mEnd
+        (MemoryLe_trans m0b m0e m0f
+          (MemoryLe_trans m0b m0d m0e (MemoryLe_trans m0b m0c m0d le0bc bar0.2) le0de) stY.10)
+        le0fEnd in
+    let htxLtTy : tx < ty = omega (stX.8, (le0bc.3 p0).2, bar0.1, (le0de.3 p0).3, stY.4) in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = p0; bytes = bsX }) =
+      le0bEnd.2 tx _ stX.9 in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = p0; bytes = bsY }) =
+      le0fEnd.2 ty _ stY.9 in
+    -- Thread 1: `ty < tz`
+    let ldY = stepLoad_post p m1a m1b p1 locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le1bc = Steps-memory_le p m1b m1c ls1bc hs1bc in
+    let br1 = stepBranch_post p m1c m1d p1 cvBr1 hbr1 in
+    let le1de = Steps-memory_le p m1d m1e ls1de hs1de in
+    let stZ = stepStore_post p m1e m1f p1 bsZ ordSz avSz dvSz cvSz modeZ hstZ in
+    let le1fEnd = Steps-memory_le p m1f mEnd ls1fEnd hs1fEnd in
+    let le1aEnd = MemoryLe_trans m1a m1b mEnd ldY.10 (
+      MemoryLe_trans m1b m1d mEnd (MemoryLe_trans m1b m1c m1d le1bc br1.1)
+        (MemoryLe_trans m1d m1e mEnd le1de (MemoryLe_trans m1e m1f mEnd stZ.10 le1fEnd))) in
+    let hmsgZEnd : msgAt mEnd.log tz ≡ some (record { tid = p1; bytes = bsZ }) =
+      le1fEnd.2 tz _ stZ.9 in
+    let fY =
+      foreign_load_view_ge p m1a m1b mEnd p1 locY ordLy exLy avLy cvLy trLy pvLy ty vLy
+        (record { tid = p0; bytes = bsY }) aY hr1a le1aEnd hmsgYEnd hne01 hldY hinY hrfY in
+    let htyLtTz : ty < tz = omega (fY.0, hctrl1, br1.0, (le1de.3 p1).8, stZ.3) in
+    -- Thread 2: `tz ≤ trLx ≤ length m2c.log`
+    let ldZ = stepLoad_post p m2a m2b p2 locZ ordLz exLz avLz cvLz trLz pvLz vLz hldZ in
+    let le2bc = Steps-memory_le p m2b m2c ls2bc hs2bc in
+    let ldX = stepLoad_post p m2c m2d p2 locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le2dEnd = Steps-memory_le p m2d mEnd ls2dEnd hs2dEnd in
+    let le2cEnd = MemoryLe_trans m2c m2d mEnd ldX.10 le2dEnd in
+    let le2aEnd = MemoryLe_trans m2a m2b mEnd ldZ.10 (MemoryLe_trans m2b m2c mEnd le2bc le2cEnd) in
+    let fZ =
+      foreign_load_view_ge p m2a m2b mEnd p2 locZ ordLz exLz avLz cvLz trLz pvLz tz vLz
+        (record { tid = p1; bytes = bsZ }) aZ hr2a le2aEnd hmsgZEnd hne12 hldZ hinZ hrfZ in
+    let htzLeTrX : tz ≤ trLx = omega (fZ.0, haddr2, ldX.1) in
+    let hmsgX2c : msgAt m2c.log tx ≡ some (record { tid = p0; bytes = bsX }) =
+      msgAt_of_MemoryLe_rev m2c mEnd tx _ le2cEnd hmsgXEnd
+        (omega (htxLtTy, htyLtTz, htzLeTrX, ldX.0)) in
+    let hobs : tx ≤ (readByteAt m2c.initial m2c.log trLx aX).1 =
+      readByteAt_ge_of_msgAt m2c.initial m2c.log tx trLx _ aX bX hmsgX2c
+        (omega (htxLtTy, htyLtTz, htzLeTrX)) hbaX in
+    absurd (omega (hobs, hmissX))
+
+-- ---------------------------------------------------------------------------
+-- 5. LSE Atomicity Helpers & Impossibility Proofs (`CAS` / `LDADD` / `SWP`)
+-- ---------------------------------------------------------------------------
+
+-- Non-empty location always overlaps itself.
+overlap_refl_of_inLoc : (loc : Loc) (a : PAddr) → inLoc a loc ≡ true → overlap loc loc ≡ true
+overlap_refl_of_inLoc loc a hin =
+    by_cases {P = λ r. r ≡ true} (overlap loc loc) (λ _. refl)
+      λ hf. absurd (true≢false (sym hin ∙ overlap_false_elim loc loc hf a hin))
+
+-- `exclusiveAux` forbids any foreign overlapping message strictly inside `(tread, twrite)`.
+exclusiveAux_no_foreign_msg :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View) (k : ℕ)
+    (log : List (Msg π)) (tmid : View) (msg : Msg π)
+    → exclusiveAux tid loc tread twrite k log ≡ true
+    → tread < tmid
+    → tmid < twrite
+    → msgAtAux k log tmid ≡ some msg
+    → msg.tid ≢ tid
+    → overlap (Bytes-loc msg.bytes) loc ≡ true
+    → ⊥
+unfolding exclusiveAux msgAtAux
+exclusiveAux_no_foreign_msg _ _ _ _ _ [] _ msg _ _ _ hmsg _ _ = absurd (none-ne-some msg hmsg)
+exclusiveAux_no_foreign_msg _ _ _ _ zero (_ ∷ _) _ msg _ _ _ hmsg _ _ =
+    absurd (none-ne-some msg hmsg)
+exclusiveAux_no_foreign_msg ⦃d⦄ tid loc tread twrite (suc k) (m ∷ ms) tmid msg hexcl hlt1 hlt2 hmsg
+      hneTid hov =
+    let cur = suc k in
+    let conflict =
+      nat_ltb tread cur
+      && nat_ltb cur twrite
+      && not (Agent-eqb m.tid tid)
+      && overlap (Bytes-loc m.bytes) loc in
+    by_cases {P = λ r. cond r (some m) (msgAtAux k ms tmid) ≡ some msg → ⊥} (nat_eqb cur tmid)
+      (λ heq hsome.
+        let hcur : cur ≡ tmid = (eqb-eq-true_iff cur tmid).0 heq in
+        let hm : m ≡ msg = some-injective m msg hsome in
+        let hlt1' : nat_ltb tread cur ≡ true = grind in
+        let hlt2' : nat_ltb cur twrite ≡ true = grind in
+        let hnotEq : Agent-eqb m.tid tid ≡ false =
+          by_cases {P = λ r. r ≡ false} (Agent-eqb m.tid tid)
+            (λ ht.
+              let htid : m.tid ≡ tid = Agent_eq_of_eqb ht in
+              absurd (hneTid (ap (λ x. x.tid) (sym hm) ∙ htid)))
+            λ _. refl in
+        let hov' : overlap (Bytes-loc m.bytes) loc ≡ true =
+          ap (λ x. overlap (Bytes-loc x.bytes) loc) hm ∙ hov in
+        let hconf : conflict ≡ true = rw (hlt1', hlt2', hnotEq, hov') refl in
+        let hf : false ≡ true = rw hconf at hexcl in absurd (false≢true hf))
+      (λ _ hrest.
+        by_cases {P = λ r. cond r false (exclusiveAux tid loc tread twrite k ms) ≡ true → ⊥}
+          conflict (λ _ hf. absurd (false≢true hf))
+          (λ _ hexclRest.
+            exclusiveAux_no_foreign_msg tid loc tread twrite k ms tmid msg hexclRest hlt1 hlt2 hrest
+              hneTid hov)
+          hexcl)
+      hmsg
+
+exclusive_no_foreign_msg :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View)
+    (log : List (Msg π)) (tmid : View) (msg : Msg π)
+    → exclusive tid loc tread twrite log ≡ true
+    → tread < tmid
+    → tmid < twrite
+    → msgAt log tmid ≡ some msg
+    → msg.tid ≢ tid
+    → overlap (Bytes-loc msg.bytes) loc ≡ true
+    → ⊥
+unfolding exclusive msgAt
+exclusive_no_foreign_msg tid loc tread twrite log tmid msg hexcl hlt1 hlt2 hmsg hneTid hov =
+    exclusiveAux_no_foreign_msg tid loc tread twrite (length log) log tmid msg (grind_qf hexcl) hlt1
+      hlt2 hmsg hneTid hov
+
+exclusive_lt :
+    {π : Type 0} ⦃d : Discrete π⦄ (tid : Agent π) (loc : Loc) (tread twrite : View)
+    (log : List (Msg π))
+    → exclusive tid loc tread twrite log ≡ true
+    → tread < twrite
+unfolding exclusive
+exclusive_lt _ _ tread twrite _ h = (ltb-eq-true_iff tread twrite).0 (grind_qf h)
+
+-- Postconditions of a succeeding LSE RMW (`stepRmwUpdate`): strict `tread < tw`, `exclusive`,
+-- `msgAt m'.log tw`, `tmid < tw → tmid ≤ length m.log`, and `MemoryLe m m'`.
+stepRmwUpdate_excl_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (loc : Loc)
+    (ord : MemOrder) (av dv cv tread pv : View) (oldVal newVal : Loc-Value loc) (mode : WriteMode)
+    → stepRmwUpdate m i loc ord av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+    → let tw = storeTime m.log mode in
+      (tread < tw)
+      × (exclusive i loc tread tw m.log ≡ true)
+      × (msgAt m'.log tw ≡ some (record { tid = i; bytes = Loc-place loc newVal }))
+      × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+      × MemoryLe m m'
+unfolding stepRmwUpdate storeTime
+stepRmwUpdate_excl_post {π} ⦃d⦄ p m m' i loc ord av dv cv tread pv oldVal newVal immediate hstep =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let vpostRead = max vpreRead rd.1 in
+    let vrdMid = max tv.vrd vpostRead in
+    let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+    let vpreWrite = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst (
+            max tv.visb (
+              max vacqMid
+                (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+    let bs = Loc-place loc newVal in
+    let tw = suc (length m.log) in
+    let msg : Msg π = record { tid = i; bytes = bs } in
+    let tv' : ThreadView = record tv {
+      coh = updateCoh rd.2 loc tw;
+      vrd = vrdMid;
+      vwr = max tv.vwr tw;
+      vacq = cond (isAcqRel ord) (max vacqMid tw) vacqMid;
+      vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+      vcap = vcap';
+      fwdb = updateFwdb tv.fwdb bs tw (max av dv) (some tw);
+    } in
+    let mExp : Memory π = record m {
+      log = msg ∷ m.log;
+      local = set ⦃d = Agent-discrete⦄ m.local i tv';
+    } in
+    let res : Option (Loc-Value loc × View × Memory π) = some (rd.0, vpostRead, mExp) in
+    let hle : MemoryLe m m' =
+      (Serve_le_owned p m i _ m' (serveRmwUpdate tread immediate hstep)).0 in
+    by_cases
+      {P = λ r1.
+        cond r1
+            (cond
+              (exclusive i loc tread tw m.log
+                && nat_ltb vpreWrite tw
+                && nat_ltb (cohMax rd.2 loc) tw)
+              res none)
+            none
+          ≡ some (oldVal, pv, m')
+        → (tread < tw)
+          × (exclusive i loc tread tw m.log ≡ true)
+          × (msgAt m'.log tw ≡ some msg)
+          × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+          × MemoryLe m m'}
+      readOk
+      (λ _ h1.
+        by_cases
+          {P = λ r2.
+            cond r2 res none ≡ some (oldVal, pv, m')
+            → (tread < tw)
+              × (exclusive i loc tread tw m.log ≡ true)
+              × (msgAt m'.log tw ≡ some msg)
+              × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+              × MemoryLe m m'}
+          (exclusive i loc tread tw m.log && nat_ltb vpreWrite tw && nat_ltb (cohMax rd.2 loc) tw)
+          (λ hok hsome.
+            let hexcl : exclusive i loc tread tw m.log ≡ true = grind_qf hok in
+            let htlt : tread < tw = exclusive_lt i loc tread tw m.log hexcl in
+            let hm' : mExp ≡ m' =
+              ap (λ t. t.2) (some-injective (rd.0, vpostRead, mExp) (oldVal, pv, m') hsome) in
+            let hlog : m'.log ≡ msg ∷ m.log = ap (λ s. s.log) (sym hm') in
+            (htlt, hexcl, rw hlog (msgAt_cons_head msg m.log), λ _ h. omega h, hle))
+          (λ _ hf. absurd (none-ne-some (oldVal, pv, m') hf)) h1)
+      (λ _ hf. absurd (none-ne-some (oldVal, pv, m') hf)) hstep
+stepRmwUpdate_excl_post {π} ⦃d⦄ p m m' i loc ord av dv cv tread pv oldVal newVal (fulfillAt tw)
+      hstep =
+    let tv = get m.local i in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let vpostRead = max vpreRead rd.1 in
+    let vrdMid = max tv.vrd vpostRead in
+    let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+    let vpreWrite = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst (
+            max tv.visb (
+              max vacqMid
+                (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+    let bs = Loc-place loc newVal in
+    let msg : Msg π = record { tid = i; bytes = bs } in
+    let hle : MemoryLe m m' =
+      (Serve_le_owned p m i _ m' (serveRmwUpdate tread (fulfillAt tw) hstep)).0 in
+    by_cases
+      {P = λ r1.
+        cond r1
+            (cond
+              (exclusive i loc tread tw m.log
+                && nat_ltb vpreWrite tw
+                && nat_ltb (cohMax rd.2 loc) tw)
+              (elim (fulfill i bs tw tv.prom m.log)
+                as (λ _. Option (Loc-Value loc × View × Memory π)) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : ThreadView = record tv {
+                        coh = updateCoh rd.2 loc tw;
+                        vrd = vrdMid;
+                        vwr = max tv.vwr tw;
+                        vacq = cond (isAcqRel ord) (max vacqMid tw) vacqMid;
+                        vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs tw (max av dv) (some tw);
+                        prom = prom';
+                      } in
+                      some (rd.0, vpostRead,
+                        record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                ])
+              none)
+            none
+          ≡ some (oldVal, pv, m')
+        → (tread < tw)
+          × (exclusive i loc tread tw m.log ≡ true)
+          × (msgAt m'.log tw ≡ some msg)
+          × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+          × MemoryLe m m'}
+      readOk
+      (λ _ h1.
+        by_cases
+          {P = λ r2.
+            cond r2
+                (elim (fulfill i bs tw tv.prom m.log)
+                  as (λ _. Option (Loc-Value loc × View × Memory π)) [
+                    | none ↦ none
+                    | some prom' ↦
+                        let tv' : ThreadView = record tv {
+                          coh = updateCoh rd.2 loc tw;
+                          vrd = vrdMid;
+                          vwr = max tv.vwr tw;
+                          vacq = cond (isAcqRel ord) (max vacqMid tw) vacqMid;
+                          vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                          vcap = vcap';
+                          fwdb = updateFwdb tv.fwdb bs tw (max av dv) (some tw);
+                          prom = prom';
+                        } in
+                        some (rd.0, vpostRead,
+                          record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                  ])
+                none
+              ≡ some (oldVal, pv, m')
+            → (tread < tw)
+              × (exclusive i loc tread tw m.log ≡ true)
+              × (msgAt m'.log tw ≡ some msg)
+              × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+              × MemoryLe m m'}
+          (exclusive i loc tread tw m.log && nat_ltb vpreWrite tw && nat_ltb (cohMax rd.2 loc) tw)
+          (λ hok h2.
+            let hexcl : exclusive i loc tread tw m.log ≡ true = grind_qf hok in
+            let htlt : tread < tw = exclusive_lt i loc tread tw m.log hexcl in
+            by_option
+              {P = λ o.
+                elim o as (λ _. Option (Loc-Value loc × View × Memory π)) [
+                  | none ↦ none
+                  | some prom' ↦
+                      let tv' : ThreadView = record tv {
+                        coh = updateCoh rd.2 loc tw;
+                        vrd = vrdMid;
+                        vwr = max tv.vwr tw;
+                        vacq = cond (isAcqRel ord) (max vacqMid tw) vacqMid;
+                        vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                        vcap = vcap';
+                        fwdb = updateFwdb tv.fwdb bs tw (max av dv) (some tw);
+                        prom = prom';
+                      } in
+                      some (rd.0, vpostRead,
+                        record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' })
+                ]
+                  ≡ some (oldVal, pv, m')
+                → (tread < tw)
+                  × (exclusive i loc tread tw m.log ≡ true)
+                  × (msgAt m'.log tw ≡ some msg)
+                  × ((tmid : View) → tmid < tw → tmid ≤ length m.log)
+                  × MemoryLe m m'}
+              (fulfill i bs tw tv.prom m.log) (λ _ hf. absurd (none-ne-some (oldVal, pv, m') hf))
+              (λ prom' hful hsome.
+                let hm' : record m {
+                  local = set ⦃d = Agent-discrete⦄ m.local i (record tv {
+                    coh = updateCoh rd.2 loc tw;
+                    vrd = vrdMid;
+                    vwr = max tv.vwr tw;
+                    vacq = cond (isAcqRel ord) (max vacqMid tw) vacqMid;
+                    vrel = cond (isRelease ord) (max tv.vrel tw) tv.vrel;
+                    vcap = vcap';
+                    fwdb = updateFwdb tv.fwdb bs tw (max av dv) (some tw);
+                    prom = prom';
+                  });
+                }
+                    ≡ m' =
+                  ap (λ t. t.2) (some-injective _ (oldVal, pv, m') hsome) in
+                let hlog : m'.log ≡ m.log = ap (λ s. s.log) (sym hm') in
+                let hfmsg = fulfill_some_msgAt i bs tw tv.prom prom' m.log hful in
+                let hmeq : hfmsg.0 ≡ msg = λ k. record { tid = hfmsg.2 k; bytes = hfmsg.3 k } in
+                let htwLen : tw ≤ length m.log = (msgAt_bounds m.log tw hfmsg.0 hfmsg.1).1 in
+                (htlt, hexcl, rw hlog (hfmsg.1 ∙ ap some hmeq), λ _ h. omega (h, htwLen), hle))
+              h2)
+          (λ _ hf. absurd (none-ne-some (oldVal, pv, m') hf)) h1)
+      (λ _ hf. absurd (none-ne-some (oldVal, pv, m') hf)) hstep
+
+-- 4.11a LSE Atomicity (no intervening foreign overlapping write across a succeeding LSE RMW):
+-- No foreign write overlapping `loc` may sit strictly between `(tread, twrite)` of any
+-- succeeding LSE `CAS`/`LDADD`/`SWP` (`stepRmwUpdate`), even in a later state `mEnd`.
+pub litmus_LSE_no_intervening_foreign_write :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' mEnd : Memory π) (i : Agent π) (loc : Loc)
+    (ord : MemOrder) (av dv cv tread pv tmid : View) (oldVal newVal : Loc-Value loc)
+    (mode : WriteMode) (msg : Msg π) (lsEnd : List (Agent π × Option MemEvent))
+    → stepRmwUpdate m i loc ord av dv cv newVal tread mode ≡ some (oldVal, pv, m')
+    → Steps (armMemory p) m' lsEnd mEnd
+    → tread < tmid
+    → tmid < storeTime m.log mode
+    → msgAt mEnd.log tmid ≡ some msg
+    → msg.tid ≢ i
+    → overlap (Bytes-loc msg.bytes) loc ≡ true
+    → ⊥
+litmus_LSE_no_intervening_foreign_write p m m' mEnd i loc ord av dv cv tread pv tmid oldVal newVal
+      mode msg lsEnd hrmw hsEnd hlt1 hlt2 hmsgEnd hneTid hov =
+    let rp = stepRmwUpdate_excl_post p m m' i loc ord av dv cv tread pv oldVal newVal mode hrmw in
+    let leEnd = Steps-memory_le p m' mEnd lsEnd hsEnd in
+    let leMEnd = MemoryLe_trans m m' mEnd rp.4 leEnd in
+    let hmsgM : msgAt m.log tmid ≡ some msg =
+      msgAt_of_MemoryLe_rev m mEnd tmid msg leMEnd hmsgEnd (rp.3 tmid hlt2) in
+    exclusive_no_foreign_msg i loc tread (storeTime m.log mode) m.log tmid msg rp.1 hlt1 hlt2 hmsgM
+      hneTid hov
+
+-- 4.11b LSE Atomicity (no lost update across two concurrent LSE `CAS` / `LDADD` threads):
+-- Two distinct threads executing succeeding LSE RMWs on the same location `loc` cannot BOTH
+-- read before the other's write timestamp (`tread0 < tw1 ∧ tread1 < tw0 → ⊥`): one atomic
+-- update MUST linearize after the other's write, forbidding lost updates.
+pub litmus_LSE_atomicity_no_lost_update :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (loc : Loc)
+    (a : PAddr)
+    -- Thread 0 (`i`): succeeding LSE `CAS`/`LDADD` (`tread0 → tw0`)
+    (m0 m0' : Memory π) (ord0 : MemOrder) (av0 dv0 cv0 tread0 pv0 : View)
+    (old0 new0 : Loc-Value loc) (mode0 : WriteMode) (ls0End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): succeeding LSE `CAS`/`LDADD` (`tread1 → tw1`)
+    (m1 m1' : Memory π) (ord1 : MemOrder) (av1 dv1 cv1 tread1 pv1 : View)
+    (old1 new1 : Loc-Value loc) (mode1 : WriteMode) (ls1End : List (Agent π × Option MemEvent))
+    → i ≢ j
+    → inLoc a loc ≡ true
+    → stepRmwUpdate m0 i loc ord0 av0 dv0 cv0 new0 tread0 mode0 ≡ some (old0, pv0, m0')
+    → Steps (armMemory p) m0' ls0End mEnd
+    → stepRmwUpdate m1 j loc ord1 av1 dv1 cv1 new1 tread1 mode1 ≡ some (old1, pv1, m1')
+    → Steps (armMemory p) m1' ls1End mEnd
+    → tread0 < storeTime m1.log mode1
+    → tread1 < storeTime m0.log mode0
+    → ⊥
+litmus_LSE_atomicity_no_lost_update p mEnd i j loc a m0 m0' ord0 av0 dv0 cv0 tread0 pv0 old0 new0
+      mode0 ls0End m1 m1' ord1 av1 dv1 cv1 tread1 pv1 old1 new1 mode1 ls1End hne hin hrmw0 hs0End
+      hrmw1 hs1End hlt01 hlt10 =
+    let tw0 = storeTime m0.log mode0 in
+    let tw1 = storeTime m1.log mode1 in
+    let rp0 =
+      stepRmwUpdate_excl_post p m0 m0' i loc ord0 av0 dv0 cv0 tread0 pv0 old0 new0 mode0 hrmw0 in
+    let rp1 =
+      stepRmwUpdate_excl_post p m1 m1' j loc ord1 av1 dv1 cv1 tread1 pv1 old1 new1 mode1 hrmw1 in
+    let le0End = Steps-memory_le p m0' mEnd ls0End hs0End in
+    let le1End = Steps-memory_le p m1' mEnd ls1End hs1End in
+    let msg0 : Msg _ = record { tid = i; bytes = Loc-place loc new0 } in
+    let msg1 : Msg _ = record { tid = j; bytes = Loc-place loc new1 } in
+    let hmsg0End : msgAt mEnd.log tw0 ≡ some msg0 = le0End.2 tw0 msg0 rp0.2 in
+    let hmsg1End : msgAt mEnd.log tw1 ≡ some msg1 = le1End.2 tw1 msg1 rp1.2 in
+    let hneTw : tw0 ≢ tw1 = λ eq.
+      let hsame : msg0 ≡ msg1 =
+        some-injective msg0 msg1 (sym hmsg0End ∙ ap (msgAt mEnd.log) eq ∙ hmsg1End) in
+      hne (ap (λ x. x.tid) hsame) in
+    let hovSelf : overlap loc loc ≡ true = overlap_refl_of_inLoc loc a hin in
+    let hov0 : overlap (Bytes-loc msg0.bytes) loc ≡ true =
+      ap (λ l. overlap l loc) (Loc-place_loc loc new0) ∙ hovSelf in
+    let hov1 : overlap (Bytes-loc msg1.bytes) loc ≡ true =
+      ap (λ l. overlap l loc) (Loc-place_loc loc new1) ∙ hovSelf in
+    by_cases {P = λ _. ⊥} (nat_ltb tw0 tw1)
+      (λ hlt.
+        let h01 : tw0 < tw1 = (ltb-eq-true_iff tw0 tw1).0 hlt in
+        litmus_LSE_no_intervening_foreign_write p m1 m1' mEnd j loc ord1 av1 dv1 cv1 tread1 pv1 tw0
+          old1 new1 mode1 msg0 ls1End hrmw1 hs1End hlt10 h01 hmsg0End hne hov0)
+      λ hge.
+        let hle : tw1 ≤ tw0 = (ltb-eq-false_iff tw0 tw1).0 hge in
+        let h10 : tw1 < tw0 =
+          by_cases {P = λ _. tw1 < tw0} (nat_eqb tw0 tw1)
+            (λ heq. absurd (hneTw ((eqb-eq-true_iff tw0 tw1).0 heq)))
+            λ hne'.
+              let hneNat : tw0 ≢ tw1 = λ eq. absurd (grind_qf (eq, hne')) in
+              let hgt : tw1 < tw0 = grind in hgt in
+        litmus_LSE_no_intervening_foreign_write p m0 m0' mEnd i loc ord0 av0 dv0 cv0 tread0 pv0 tw1
+          old0 new0 mode0 msg1 ls0End hrmw0 hs0End hlt01 h10 hmsg1End (λ eq. hne (sym eq)) hov1
