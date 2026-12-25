@@ -3,15 +3,18 @@
 // Input line format (one test case per line):
 //   <N> <w0> ... <w_{N-1}> <branch_delta_dec> <patch_reg_dec> <pc_align_dec>
 //   <flags_hex> <sp_hex> <tpidr_hex> <fpcr_hex> <fpsr_hex> <x0_hex> ... <x30_hex>
-//   [M <lit_delta_dec> <lit_val_hex> <n_arena_regs> (<reg_dec> <off_dec>)*
+//   [V <v0_hex> ... <v31_hex>]
+//   [M <lit_delta_dec> <lit_val_hex_128> <n_arena_regs> (<reg_dec> <off_dec>)*
 //      <n_mem_init> (<off_dec> <byte_hex>)*]
 //
 // Output line format (flags/pc/sp-first):
 //   <pc_in_hex> <flags_out_hex> <pc_out_hex> <sp_out_hex> <tpidr_out_hex>
 //   <fpcr_out_hex> <fpsr_out_hex> <x0_out_hex> ... <x30_out_hex>
+//   [V <v0_out_hex> ... <v31_out_hex>]
 //   [M <arena_base_hex> <dczid_hex> <n_diff> (<off_dec> <byte_hex>)*]
 
 #define _GNU_SOURCE
+#include <asm/sigcontext.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -22,9 +25,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 
-typedef struct {
+typedef struct __attribute__((aligned(16))) {
     uint64_t x[31];
     uint64_t sp;
     uint64_t pc;
@@ -32,6 +36,8 @@ typedef struct {
     uint64_t tpidr_el0;
     uint64_t fpcr;
     uint64_t fpsr;
+    uint64_t _pad;
+    __uint128_t v[32];
 } TestState;
 
 _Static_assert(offsetof(TestState, x) == 0, "TestState.x offset mismatch");
@@ -41,15 +47,35 @@ _Static_assert(offsetof(TestState, nzcv) == 264, "TestState.nzcv offset mismatch
 _Static_assert(offsetof(TestState, tpidr_el0) == 272, "TestState.tpidr_el0 offset mismatch");
 _Static_assert(offsetof(TestState, fpcr) == 280, "TestState.fpcr offset mismatch");
 _Static_assert(offsetof(TestState, fpsr) == 288, "TestState.fpsr offset mismatch");
+_Static_assert(offsetof(TestState, v) == 304, "TestState.v offset mismatch");
+
+typedef struct __attribute__((aligned(16))) {
+    uint64_t x[12];
+    uint64_t sp;
+    uint64_t tpidr_el0;
+    TestState *post_ptr;
+    uint64_t fpcr;
+    uint64_t fpsr;
+    uint64_t _pad;
+    __uint128_t v[32];
+} HostSave;
+
+_Static_assert(offsetof(HostSave, x) == 0, "HostSave.x offset mismatch");
+_Static_assert(offsetof(HostSave, sp) == 96, "HostSave.sp offset mismatch");
+_Static_assert(offsetof(HostSave, tpidr_el0) == 104, "HostSave.tpidr_el0 offset mismatch");
+_Static_assert(offsetof(HostSave, post_ptr) == 112, "HostSave.post_ptr offset mismatch");
+_Static_assert(offsetof(HostSave, fpcr) == 120, "HostSave.fpcr offset mismatch");
+_Static_assert(offsetof(HostSave, fpsr) == 128, "HostSave.fpsr offset mismatch");
+_Static_assert(offsetof(HostSave, v) == 144, "HostSave.v offset mismatch");
+
+HostSave g_host_save;
 
 extern void run_jit_trampoline(void *jit_entry, const TestState *pre, TestState *post);
 extern void jit_epilogue(void);
 
 #define MAX_INSNS          4096
 #define JIT_REGION_SIZE    262144u   // 256 KiB
-#define STUB_RESERVE       256u      // Prologue + fallthrough pad + taken pad live in [0, 256)
-#define PAD_FALL_OFF       64u       // 8-byte aligned, 40 bytes
-#define PAD_TAKEN_OFF      128u      // 8-byte aligned, 40 bytes
+#define STUB_RESERVE       256u      // Prologue stub lives in [0, 256)
 #define CODE_BASE_OFF      131072u   // 128 KiB (4 KiB aligned; allows +-120 KiB branch/literal deltas)
 #define JIT_MMAP_HINT      ((void *)(uintptr_t)0x0000200000000000ULL)
 
@@ -57,12 +83,18 @@ extern void jit_epilogue(void);
 #define SCRATCH_MMAP_HINT  ((void *)(uintptr_t)0x0000210000000000ULL)
 #define MAX_ARENA_REGS     32
 
+#define INSN_BRK_FALL      0xD42A8020u  // brk #0x5401
+#define INSN_BRK_TAKEN     0xD42A8040u  // brk #0x5402
+
 static volatile sig_atomic_t g_current_case = -1;
+static volatile uint64_t g_expected_fall_pc = 0;
+static volatile uint64_t g_expected_taken_pc = 0;
+static volatile int g_has_expected_taken = 0;
 static uint8_t g_alt_stack[65536] __attribute__((aligned(16)));
 
-// Raw TLS-free syscalls for fatal_signal_handler: during JIT execution, `tpidr_el0`
+// Raw TLS-free syscalls for signal handlers: during JIT execution, `tpidr_el0`
 // holds the test case's `pre->tpidr_el0` (potentially 0 or unmapped), so glibc wrappers
-// that touch `errno` via TLS must never be called from the signal handler.
+// that touch `errno` via TLS must never be called before restoring host `tpidr_el0`.
 static inline void raw_write_stderr(const char *buf, size_t len) {
 #if defined(__aarch64__)
     register long x0 __asm__("x0") = STDERR_FILENO;
@@ -128,6 +160,74 @@ static void fatal_signal_handler(int sig) {
     raw_exit_group(128 + sig);
 }
 
+__attribute__((no_stack_protector))
+static void sigtrap_handler(int sig, siginfo_t *info, void *uctx_raw) {
+    (void)info;
+#if defined(__aarch64__)
+    // Capture live post-test TPIDR_EL0 and immediately restore host TPIDR_EL0 before anything else.
+    uint64_t post_tpidr = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(post_tpidr));
+    uint64_t host_tpidr = g_host_save.tpidr_el0;
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(host_tpidr));
+
+    ucontext_t *uc = (ucontext_t *)uctx_raw;
+    uint64_t trap_pc = (uint64_t)uc->uc_mcontext.pc;
+    if (g_current_case < 0 ||
+        (trap_pc != g_expected_fall_pc &&
+         !(g_has_expected_taken && trap_pc == g_expected_taken_pc))) {
+        fatal_signal_handler(sig);
+    }
+
+    TestState *post = g_host_save.post_ptr;
+    for (int i = 0; i < 31; i++) {
+        post->x[i] = (uint64_t)uc->uc_mcontext.regs[i];
+    }
+    post->sp = (uint64_t)uc->uc_mcontext.sp;
+    post->pc = trap_pc;
+    post->nzcv = ((uint64_t)uc->uc_mcontext.pstate) & 0xF0000000ULL;
+    post->tpidr_el0 = post_tpidr;
+    post->fpcr = 0;
+    post->fpsr = 0;
+
+    // Walk `uc_mcontext.__reserved` records to extract exact FPSIMD_MAGIC state (V0..V31, FPCR, FPSR).
+    const uint8_t *ptr = (const uint8_t *)uc->uc_mcontext.__reserved;
+    const uint8_t *end = ptr + sizeof(uc->uc_mcontext.__reserved);
+    int found_fpsimd = 0;
+    while (ptr + sizeof(struct _aarch64_ctx) <= end) {
+        const struct _aarch64_ctx *hdr = (const struct _aarch64_ctx *)ptr;
+        if (hdr->magic == 0 || hdr->size == 0) {
+            break;
+        }
+        if (ptr + hdr->size > end) {
+            break;
+        }
+        if (hdr->magic == FPSIMD_MAGIC && hdr->size >= sizeof(struct fpsimd_context)) {
+            const struct fpsimd_context *fp = (const struct fpsimd_context *)ptr;
+            post->fpcr = (uint64_t)fp->fpcr;
+            post->fpsr = (uint64_t)fp->fpsr;
+            for (int i = 0; i < 32; i++) {
+                post->v[i] = fp->vregs[i];
+            }
+            found_fpsimd = 1;
+            break;
+        }
+        ptr += hdr->size;
+    }
+    if (!found_fpsimd) {
+        WRITE_LIT_SAFE("native_exec: missing FPSIMD_MAGIC in ucontext on case ");
+        write_int_safe((int)g_current_case);
+        WRITE_LIT_SAFE("\n");
+        raw_exit_group(127);
+    }
+
+    // Redirect `rt_sigreturn` to `jit_epilogue` to restore full host state and return to `main`.
+    uc->uc_mcontext.pc = (uint64_t)(uintptr_t)&jit_epilogue;
+#else
+    (void)uctx_raw;
+    fatal_signal_handler(sig);
+#endif
+}
+
 static void install_signal_handlers(void) {
     stack_t ss;
     memset(&ss, 0, sizeof(ss));
@@ -139,14 +239,24 @@ static void install_signal_handlers(void) {
         exit(1);
     }
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = fatal_signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
-    sigaction(SIGILL, &sa, NULL);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
+    struct sigaction sa_fatal;
+    memset(&sa_fatal, 0, sizeof(sa_fatal));
+    sa_fatal.sa_handler = fatal_signal_handler;
+    sigemptyset(&sa_fatal.sa_mask);
+    sa_fatal.sa_flags = SA_ONSTACK | SA_RESETHAND;
+    sigaction(SIGILL, &sa_fatal, NULL);
+    sigaction(SIGSEGV, &sa_fatal, NULL);
+    sigaction(SIGBUS, &sa_fatal, NULL);
+
+    struct sigaction sa_trap;
+    memset(&sa_trap, 0, sizeof(sa_trap));
+    sa_trap.sa_sigaction = sigtrap_handler;
+    sigemptyset(&sa_trap.sa_mask);
+    sa_trap.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    if (sigaction(SIGTRAP, &sa_trap, NULL) != 0) {
+        perror("sigaction SIGTRAP");
+        exit(1);
+    }
 }
 
 static uint64_t read_dczid_el0(void) {
@@ -167,18 +277,6 @@ static uint32_t encode_b(const uint8_t *from, const uint8_t *to) {
     intptr_t diff = to - from;
     uint32_t imm26 = ((uint32_t)(diff / 4)) & 0x03ffffffu;
     return 0x14000000u | imm26;
-}
-
-static void emit_landing_pad(uint8_t *pad, uint64_t pc_val, uint64_t epilogue_addr) {
-    uint32_t *w = (uint32_t *)pad;
-    w[0] = 0x9e670000u; // fmov d0, x0
-    w[1] = 0x580000a0u; // ldr  x0, .+20 (offset +24)
-    w[2] = 0x9e670001u; // fmov d1, x0
-    w[3] = 0x580000a0u; // ldr  x0, .+20 (offset +32)
-    w[4] = 0xd61f0000u; // br   x0
-    w[5] = 0xd503201fu; // nop  (8-byte alignment for literal pool)
-    memcpy(pad + 24, &pc_val, sizeof(pc_val));
-    memcpy(pad + 32, &epilogue_addr, sizeof(epilogue_addr));
 }
 
 static char *next_tok(char **cursor) {
@@ -231,6 +329,50 @@ static int parse_u64_hex(char **cursor, uint64_t *out) {
     return 1;
 }
 
+static int parse_u128_hex(char **cursor, __uint128_t *out) {
+    char *tok = next_tok(cursor);
+    if (!tok || *tok == '\0') {
+        return 0;
+    }
+    if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+        tok += 2;
+        if (*tok == '\0') {
+            return 0;
+        }
+    }
+    size_t len = strlen(tok);
+    if (len > 32) {
+        return 0;
+    }
+    __uint128_t acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = tok[i];
+        unsigned int d;
+        if (c >= '0' && c <= '9') {
+            d = (unsigned int)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = (unsigned int)(10 + (c - 'a'));
+        } else if (c >= 'A' && c <= 'F') {
+            d = (unsigned int)(10 + (c - 'A'));
+        } else {
+            return 0;
+        }
+        acc = (acc << 4) | (__uint128_t)d;
+    }
+    *out = acc;
+    return 1;
+}
+
+static void print_u128_hex(__uint128_t val) {
+    uint64_t hi = (uint64_t)(val >> 64);
+    uint64_t lo = (uint64_t)val;
+    if (hi == 0) {
+        printf("%" PRIx64, lo);
+    } else {
+        printf("%" PRIx64 "%016" PRIx64, hi, lo);
+    }
+}
+
 int main(void) {
     install_signal_handlers();
 
@@ -262,10 +404,6 @@ int main(void) {
     uint64_t host_dczid = read_dczid_el0();
     uint8_t scratch_pre[SCRATCH_SIZE];
 
-    uint8_t *pad_fall = buf + PAD_FALL_OFF;
-    uint8_t *pad_taken = buf + PAD_TAKEN_OFF;
-    uint64_t ep_addr = (uint64_t)(uintptr_t)&jit_epilogue;
-
     uint32_t insns[MAX_INSNS];
     TestState pre, post;
     char *line = NULL;
@@ -278,7 +416,6 @@ int main(void) {
         char *cur = line;
         int64_t n64 = 0;
         if (!parse_i64(&cur, &n64)) {
-            // Skip blank/whitespace-only lines
             if (*cur == '\0') {
                 continue;
             }
@@ -305,6 +442,7 @@ int main(void) {
             break;
         }
 
+        memset(&pre, 0, sizeof(pre));
         int64_t branch_delta = 0;
         int64_t patch_reg64 = -1;
         int64_t pc_align64 = 0;
@@ -328,14 +466,30 @@ int main(void) {
             break;
         }
 
+        int vec_enabled = 0;
         int mem_enabled = 0;
         int64_t lit_delta = 0;
-        uint64_t lit_val = 0;
+        __uint128_t lit_val = 0;
         int n_arena_regs = 0;
         int arena_reg_idx[MAX_ARENA_REGS];
         uint64_t arena_reg_off[MAX_ARENA_REGS];
 
         char *opt_tok = next_tok(&cur);
+        if (opt_tok != NULL && strcmp(opt_tok, "V") == 0) {
+            vec_enabled = 1;
+            for (int i = 0; i < 32; i++) {
+                if (!parse_u128_hex(&cur, &pre.v[i])) {
+                    fprintf(stderr, "short/invalid read on v%d\n", i);
+                    rc = 2;
+                    break;
+                }
+            }
+            if (rc != 0) {
+                break;
+            }
+            opt_tok = next_tok(&cur);
+        }
+
         if (opt_tok != NULL) {
             if (strcmp(opt_tok, "M") != 0) {
                 fprintf(stderr, "unexpected trailing token: %s\n", opt_tok);
@@ -344,7 +498,7 @@ int main(void) {
             }
             mem_enabled = 1;
             int64_t nar = 0;
-            if (!parse_i64(&cur, &lit_delta) || !parse_u64_hex(&cur, &lit_val) ||
+            if (!parse_i64(&cur, &lit_delta) || !parse_u128_hex(&cur, &lit_val) ||
                 !parse_i64(&cur, &nar)) {
                 fprintf(stderr, "short read on M header\n");
                 rc = 2;
@@ -469,6 +623,7 @@ int main(void) {
         }
 
         uint8_t *lit_slot = NULL;
+        size_t lit_size = vec_enabled ? 16u : 8u;
         if (mem_enabled && lit_delta != 0) {
             if ((lit_delta & 3) != 0) {
                 fprintf(stderr, "unaligned lit_delta: %" PRId64 "\n", lit_delta);
@@ -476,7 +631,7 @@ int main(void) {
                 break;
             }
             int64_t min_lit = -(int64_t)(CODE_BASE_OFF + (size_t)pc_align - STUB_RESERVE);
-            int64_t max_lit = (int64_t)(JIT_REGION_SIZE - 8u - CODE_BASE_OFF - (size_t)pc_align);
+            int64_t max_lit = (int64_t)(JIT_REGION_SIZE - lit_size - CODE_BASE_OFF - (size_t)pc_align);
             if (lit_delta < min_lit || lit_delta > max_lit) {
                 fprintf(stderr, "lit_delta %" PRId64 " out of JIT region bounds\n", lit_delta);
                 rc = 2;
@@ -484,12 +639,12 @@ int main(void) {
             }
             intptr_t lit_off = (intptr_t)(CODE_BASE_OFF + (size_t)pc_align) + (intptr_t)lit_delta;
             lit_slot = buf + lit_off;
-            if (!(lit_slot + 8 <= code_start || lit_slot >= fall_slot + 4)) {
+            if (!(lit_slot + lit_size <= code_start || lit_slot >= fall_slot + 4)) {
                 fprintf(stderr, "literal pool slot overlaps instruction sequence\n");
                 rc = 2;
                 break;
             }
-            if (has_separate_taken && !(lit_slot + 8 <= taken_slot || lit_slot >= taken_slot + 4)) {
+            if (has_separate_taken && !(lit_slot + lit_size <= taken_slot || lit_slot >= taken_slot + 4)) {
                 fprintf(stderr, "literal pool slot overlaps branch target\n");
                 rc = 2;
                 break;
@@ -516,32 +671,37 @@ int main(void) {
             }
         }
 
-        // Switch page RW, emit prologue, landing pads, test instructions, literal word, and branch slots.
+        // Switch page RW, emit zero-clobber prologue, test instructions, literal slot, and BRK traps.
         if (mprotect(buf, JIT_REGION_SIZE, PROT_READ | PROT_WRITE) != 0) {
             perror("mprotect RW");
             rc = 1;
             break;
         }
 
+        // Prologue at buf[0..15]:
+        //   0: ldr x0, .+8   (0x58000040) -> loads pre.x[0] without touching any Vreg/GPR/flag
+        //   4: b code_start  -> direct PC-relative branch
+        //   8: .quad pre.x[0]
         uint32_t *prologue = (uint32_t *)buf;
-        prologue[0] = 0x9e660000u; // fmov x0, d0
+        prologue[0] = 0x58000040u;
         prologue[1] = encode_b(buf + 4, code_start);
-
-        emit_landing_pad(pad_fall, fall_pc, ep_addr);
-        if (has_separate_taken) {
-            emit_landing_pad(pad_taken, taken_pc, ep_addr);
-        }
+        memcpy(buf + 8, &pre.x[0], sizeof(pre.x[0]));
 
         memcpy(code_start, insns, code_bytes);
-        uint32_t b_fall = encode_b(fall_slot, pad_fall);
-        memcpy(fall_slot, &b_fall, sizeof(b_fall));
+        uint32_t brk_fall = INSN_BRK_FALL;
+        memcpy(fall_slot, &brk_fall, sizeof(brk_fall));
 
         if (has_separate_taken) {
-            uint32_t b_taken = encode_b(taken_slot, pad_taken);
-            memcpy(taken_slot, &b_taken, sizeof(b_taken));
+            uint32_t brk_taken = INSN_BRK_TAKEN;
+            memcpy(taken_slot, &brk_taken, sizeof(brk_taken));
         }
         if (lit_slot != NULL) {
-            memcpy(lit_slot, &lit_val, sizeof(lit_val));
+            uint64_t lit_lo = (uint64_t)lit_val;
+            memcpy(lit_slot, &lit_lo, sizeof(lit_lo));
+            if (lit_size == 16u) {
+                uint64_t lit_hi = (uint64_t)(lit_val >> 64);
+                memcpy(lit_slot + 8, &lit_hi, sizeof(lit_hi));
+            }
         }
 
         // Switch RX and flush I-cache for every modified range.
@@ -550,21 +710,24 @@ int main(void) {
             rc = 1;
             break;
         }
-        __builtin___clear_cache((char *)buf, (char *)(buf + STUB_RESERVE));
+        __builtin___clear_cache((char *)buf, (char *)(buf + 16));
         __builtin___clear_cache((char *)code_start, (char *)(fall_slot + 4));
         if (has_separate_taken) {
             __builtin___clear_cache((char *)taken_slot, (char *)(taken_slot + 4));
         }
         if (lit_slot != NULL) {
-            __builtin___clear_cache((char *)lit_slot, (char *)(lit_slot + 8));
+            __builtin___clear_cache((char *)lit_slot, (char *)(lit_slot + lit_size));
         }
 
         memset(&post, 0, sizeof(post));
+        g_expected_fall_pc = fall_pc;
+        g_expected_taken_pc = taken_pc;
+        g_has_expected_taken = has_separate_taken;
         g_current_case = (sig_atomic_t)case_idx;
         run_jit_trampoline(buf, &pre, &post);
         g_current_case = -1;
 
-        // Scrub executed words, literal slot, and landing slot back to UDF #0 and flush I-cache.
+        // Scrub executed words, literal slot, and trap slots back to UDF #0 and flush I-cache.
         if (mprotect(buf, JIT_REGION_SIZE, PROT_READ | PROT_WRITE) != 0) {
             perror("mprotect RW scrub");
             rc = 1;
@@ -578,8 +741,8 @@ int main(void) {
             __builtin___clear_cache((char *)taken_slot, (char *)(taken_slot + 4));
         }
         if (lit_slot != NULL) {
-            memset(lit_slot, 0, 8);
-            __builtin___clear_cache((char *)lit_slot, (char *)(lit_slot + 8));
+            memset(lit_slot, 0, lit_size);
+            __builtin___clear_cache((char *)lit_slot, (char *)(lit_slot + lit_size));
         }
 
         unsigned int out_nib = (unsigned int)((post.nzcv >> 28) & 0xFu);
@@ -587,6 +750,13 @@ int main(void) {
                pc_in, out_nib, post.pc, post.sp, post.tpidr_el0, post.fpcr, post.fpsr);
         for (int i = 0; i < 31; i++) {
             printf(" %" PRIx64, post.x[i]);
+        }
+        if (vec_enabled) {
+            printf(" V");
+            for (int i = 0; i < 32; i++) {
+                putchar(' ');
+                print_u128_hex(post.v[i]);
+            }
         }
         if (mem_enabled) {
             size_t n_diff = 0;
