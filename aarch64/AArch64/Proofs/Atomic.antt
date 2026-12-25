@@ -14,10 +14,12 @@ use AArch64.Config.Choice as Choice
 use AArch64.Config.CpuModel as CpuModel
 use AArch64.Config.DecodeConfig as DecodeConfig
 use AArch64.Config.Feature as Feature
+use AArch64.Config.Profile as Profile
 use AArch64.Decode as Decode
 use AArch64.Encode as Encode
 use AArch64.Insn.ExecUnit as ExecUnit
 use AArch64.Isa as Isa
+use AArch64.Machine.Memory as Mem
 use AArch64.Machine.Prog as Prog
 use AArch64.Machine.Request as Req
 use AArch64.Proofs.Isa as ProofsIsa
@@ -31,8 +33,10 @@ use AArch64.Syntax.Alias as Alias
 use AArch64.Syntax.Instr as Instr
 use AArch64.Syntax.Operand as Operand
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
 from native.List use length
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -367,6 +371,7 @@ pub data AtomicEvent : Type 0 where
   aevLoad : Addr.Loc → Req.MemOrder → Bool → RegFile.View → AtomicEvent
   aevStore : Addr.Bytes → Req.MemOrder → RegFile.View → RegFile.View → AtomicEvent
   aevStoreExcl : Addr.Bytes → Req.MemOrder → RegFile.View → RegFile.View → Bool → AtomicEvent
+  aevClearExcl : AtomicEvent
   aevRmw : Addr.Loc → Req.MemOrder → Bool → RegFile.View → RegFile.View → ℕ → Option ℕ → AtomicEvent
   aevChoice : Choice.Choice → Bool → AtomicEvent
   aevAny : ℕ → AtomicEvent
@@ -375,6 +380,7 @@ pub record AtomicDriverCfg : Type 0 where
   pub insnWord : Bits 32
   pub mem : Addr.Contents
   pub readView : RegFile.View
+  pub readViewFn : Option (Addr.Loc → RegFile.View)
   pub exclStatusOk : Bool
   pub exclStatusView : RegFile.View
   pub dataFault : Option Trans.AbortCause
@@ -386,6 +392,7 @@ mkAtomicCfg w m = record {
   insnWord = w;
   mem = m;
   readView = 30;
+  readViewFn = none;
   exclStatusOk = true;
   exclStatusView = 40;
   dataFault = none;
@@ -413,8 +420,8 @@ driveAtomicCycle cfg (Prog.step (Req.fetch loc) k) =
     driveAtomicCycle cfg (k (some (ofNat (8 * length loc) cfg.insnWord.val)))
 driveAtomicCycle cfg (Prog.step (Req.load loc ord excl av _) k) =
     let v = Addr.Contents-read cfg.mem loc in
-    let res = driveAtomicCycle cfg (k (v, cfg.readView)) in
-    (aevLoad loc ord excl av ∷ res.0, res.1, res.2)
+    let rv : RegFile.View = elim cfg.readViewFn [ none ↦ cfg.readView | some f ↦ f loc ] in
+    let res = driveAtomicCycle cfg (k (v, rv)) in (aevLoad loc ord excl av ∷ res.0, res.1, res.2)
 driveAtomicCycle cfg (Prog.step (Req.store bs ord av dv _) k) =
     let cfg' = record cfg { mem = Addr.Contents-write cfg.mem bs } in
     let res = driveAtomicCycle cfg' (k tt) in (aevStore bs ord av dv ∷ res.0, res.1, res.2)
@@ -425,6 +432,8 @@ driveAtomicCycle cfg (Prog.step (Req.storeExcl bs ord av dv _) k) =
     ] in
     let res = driveAtomicCycle cfg' (k (cfg.exclStatusOk, cfg.exclStatusView)) in
     (aevStoreExcl bs ord av dv cfg.exclStatusOk ∷ res.0, res.1, res.2)
+driveAtomicCycle cfg (Prog.step Req.clearExcl k) =
+    let res = driveAtomicCycle cfg (k tt) in (aevClearExcl ∷ res.0, res.1, res.2)
 driveAtomicCycle cfg (Prog.step (Req.rmw loc ord rdd av dv _ upd) k) =
     let oldVal = Addr.Contents-read cfg.mem loc in
     let mNew = upd oldVal in
@@ -545,16 +554,21 @@ pub exec_excl_ordered_check :
         (record (mkAtomicCfg (3355606048 # 32) atomicSampleMem) { exclStatusOk = false })
         rSeed in
     -- 6) `ldaxp x0, x2, [x1]`: 16-byte exclusive acquire load (untorn + torn fwd/rev under `tearPair`)
+    --    When torn, emits two 8-byte `excl = false` loads + `clearExcl` and preserves distinct element views!
+    let splitViewFn : Addr.Loc → RegFile.View =
+      λ loc. elim loc [ [] ↦ 30 | a ∷ _ ↦ cond (nat_eqb a 8192) 31 37 ] in
     let rLdaxpX = runAtomic cpu (mkAtomicCfg (3363801120 # 32) atomicSampleMem) rSeed in
     let rLdaxpTornFwd =
       runAtomic cpu
         (record (mkAtomicCfg (3363801120 # 32) atomicSampleMem) {
+          readViewFn = some splitViewFn;
           choiceAnswer = λ c. elim c [ Choice.tearPair ↦ true | _ ↦ false ];
         })
         rSeed in
     let rLdaxpTornRev =
       runAtomic cpu
         (record (mkAtomicCfg (3363801120 # 32) atomicSampleMem) {
+          readViewFn = some splitViewFn;
           choiceAnswer =
               λ c. elim c [ Choice.tearPair ↦ true | Choice.loadsReorder ↦ true | _ ↦ false ];
         })
@@ -586,11 +600,51 @@ pub exec_excl_ordered_check :
           anyVal = 77;
         })
         rSeed in
-    -- 10) `ldxp x0, x0, [x1]` overlap with `free (overlapLoadVal w)` -> x0 gets `anyVal` (88)
+    -- 9b) `rs = 31` (`WZR`) overlap per Arm ARM (`s == t` / `s == t2` overlap; `s == n && n != 31` does NOT):
+    --     `stxr wzr, wzr, [x1]` (2283764799) & `stxp wzr, x0, xzr, [x1]` (3359603744) trigger CONSTRAINED UNPREDICTABLE;
+    --     `stxr wzr, x0, [sp]` (3357507552) & `stxp wzr, x0, x2, [sp]` (3359575008) do NOT!
+    let rStxrWzrWzr =
+      runAtomic cpu
+        (record (mkAtomicCfg (2283764799 # 32) atomicSampleMem) {
+          choiceAnswer =
+              λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    let rStxrWzrSp =
+      runAtomic cpu
+        (record (mkAtomicCfg (3357507552 # 32) atomicSampleMem) {
+          choiceAnswer =
+              λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    let rStxpWzrXzr =
+      runAtomic cpu
+        (record (mkAtomicCfg (3359603744 # 32) atomicSampleMem) {
+          choiceAnswer =
+              λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    let rStxpWzrSp =
+      runAtomic cpu
+        (record (mkAtomicCfg (3359575008 # 32) atomicSampleMem) {
+          choiceAnswer =
+              λ c. elim c [ Choice.constrainedUnpredictableUndefined ↦ true | _ ↦ false ];
+        })
+        rSeed in
+    -- 10) `ldxp x0, x0, [x1]` overlap with `free (overlapLoadVal w)` -> x0 gets `anyVal` (88);
+    --     when torn, joins the two element views (max 31 37 = 37).
     let rLdxpOv =
       runAtomic cpu
         (record (mkAtomicCfg (3363766304 # 32) atomicSampleMem) {
           choiceAnswer = λ c. elim c [ Choice.free _ ↦ true | _ ↦ false ];
+          anyVal = 88;
+        })
+        rSeed in
+    let rLdxpOvTorn =
+      runAtomic cpu
+        (record (mkAtomicCfg (3363766304 # 32) atomicSampleMem) {
+          readViewFn = some splitViewFn;
+          choiceAnswer = λ c. elim c [ Choice.tearPair ↦ true | Choice.free _ ↦ true | _ ↦ false ];
           anyVal = 88;
         })
         rSeed in
@@ -633,33 +687,47 @@ pub exec_excl_ordered_check :
     × (outcomeGprView rLdaxpX.2 RegFile.x2 ≡ some 30)
     × (rLdaxpTornFwd.0 ≡ [ aevTrans (8192 # 64) 16 Trans.read true false true,
         aevChoice Choice.tearPair true, aevChoice Choice.loadsReorder false,
-        aevLoad (Addr.contiguous 8192 8) Req.acquire true 7,
-        aevLoad (Addr.contiguous 8200 8) Req.acquire true 7 ])
+        aevLoad (Addr.contiguous 8192 8) Req.acquire false 7,
+        aevLoad (Addr.contiguous 8200 8) Req.acquire false 7, aevClearExcl ])
     × (outcomeGpr rLdaxpTornFwd.2 RegFile.x0 ≡ some (578437695752307201 # 64))
     × (outcomeGpr rLdaxpTornFwd.2 RegFile.x2 ≡ some (1735880461161533969 # 64))
+    × (outcomeGprView rLdaxpTornFwd.2 RegFile.x0 ≡ some 31)
+    × (outcomeGprView rLdaxpTornFwd.2 RegFile.x2 ≡ some 37)
     × (rLdaxpTornRev.0 ≡ [ aevTrans (8192 # 64) 16 Trans.read true false true,
         aevChoice Choice.tearPair true, aevChoice Choice.loadsReorder true,
-        aevLoad (Addr.contiguous 8200 8) Req.acquire true 7,
-        aevLoad (Addr.contiguous 8192 8) Req.acquire true 7 ])
+        aevLoad (Addr.contiguous 8200 8) Req.acquire false 7,
+        aevLoad (Addr.contiguous 8192 8) Req.acquire false 7, aevClearExcl ])
     × (outcomeGpr rLdaxpTornRev.2 RegFile.x0 ≡ some (578437695752307201 # 64))
     × (outcomeGpr rLdaxpTornRev.2 RegFile.x2 ≡ some (1735880461161533969 # 64))
+    × (outcomeGprView rLdaxpTornRev.2 RegFile.x0 ≡ some 31)
+    × (outcomeGprView rLdaxpTornRev.2 RegFile.x2 ≡ some 37)
     × (readU64 rStlxpX.1 8192 ≡ 18446744073709551615 # 64)
     × (readU64 rStlxpX.1 8200 ≡ 305419896 # 64)
     × (outcomeGpr rStlxpX.2 RegFile.x3 ≡ some (0 # 64))
     × (outcomeGprView rStlxpX.2 RegFile.x3 ≡ some 40)
-    -- Check overlaps (`overlapStoreVal` + `overlapExclStatus` + `overlapLoadVal`) & big-endian
+    -- Check overlaps (`overlapStoreVal` + `overlapExclStatus` + `overlapLoadVal` + `rs = 31`) & big-endian
     × (rOvUndef.2 ≡ ProofsIsa.outExit (Req.raise (Exc.unknown (2281733152 # 32))))
     × (readU32 rOvStoreVal.1 8192 ≡ 77 # 32)
     × (outcomeGpr rOvStoreVal.2 RegFile.x0 ≡ some (77 # 64))
     × (outcomeGpr rOvFree.2 RegFile.x1 ≡ some (77 # 64))
     × (outcomeGprView rOvFree.2 RegFile.x1 ≡ some 40)
+    × (rStxrWzrWzr.2 ≡ ProofsIsa.outExit (Req.raise (Exc.unknown (2283764799 # 32))))
+    × (outcomePc rStxrWzrSp.2 ≡ some (4100 # 64))
+    × (readU64 rStxrWzrSp.1 8192 ≡ 18446744073709551615 # 64)
+    × (rStxpWzrXzr.2 ≡ ProofsIsa.outExit (Req.raise (Exc.unknown (3359603744 # 32))))
+    × (outcomePc rStxpWzrSp.2 ≡ some (4100 # 64))
+    × (readU64 rStxpWzrSp.1 8192 ≡ 18446744073709551615 # 64)
+    × (readU64 rStxpWzrSp.1 8200 ≡ 305419896 # 64)
     × (outcomeGpr rLdxpOv.2 RegFile.x0 ≡ some (88 # 64))
+    × (outcomeGpr rLdxpOvTorn.2 RegFile.x0 ≡ some (88 # 64))
+    × (outcomeGprView rLdxpOvTorn.2 RegFile.x0 ≡ some 37)
     × (outcomeGpr rLdarBe.2 RegFile.x0 ≡ some (16909060 # 64))
 unfolding mem atomicSampleMem driveAtomicCycle mkAtomicCfg outcomeGpr outcomeGprView outcomePc
     readU32 readU64 runAtomic
 exec_excl_ordered_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
-    refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl)
 
 -- =============================================================================
 -- Slice 3: All 9 `FEAT_LSE` `LD*`/`SWP`/`ST*` ops, `Rt = XZR` acquire suppression, endianness
@@ -955,3 +1023,66 @@ unfolding mem atomicSampleMem driveAtomicCycle mkAtomicCfg outcomeGpr outcomeGpr
 exec_cas_casp_faults_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- =============================================================================
+-- Slice 5: Untorn vs torn 64-bit `LDXP` exclusive reservation in `armMemory`
+-- =============================================================================
+-- Per Arm ARM B2.2.1, a 64-bit `LDXP` is single-copy atomic iff a paired 16-byte `STXP` succeeds:
+-- 1) Untorn 64-bit `LDXP` (16-byte `excl = true`) sets 16-byte `xclb`: 16-byte `STXP` succeeds,
+--    8-byte `STXR` fails.
+-- 2) Torn 64-bit `LDXP` (two 8-byte `excl = false` loads + `clearExcl`) clears `xclb` to `none`
+--    (even if a prior reservation existed): BOTH 8-byte `STXR` and 16-byte `STXP` fail.
+pub ldxp_torn_excl_memory_check :
+    let m0 : Mem.Memory ℕ = Mem.Memory-init atomicSampleMem in
+    let p0 : Mem.Agent ℕ = Mem.processor 0 in
+    let pStrict = Profile.Profile-strict in
+    let loc16 = Addr.contiguous 8192 16 in
+    let locLo = Addr.contiguous 8192 8 in
+    let locHi = Addr.contiguous 8200 8 in
+    let bs16 = Addr.placeAux loc16 42 in
+    let bsLo = Addr.placeAux locLo 42 in
+    let bsHi = Addr.placeAux locHi 42 in
+    -- 1) Untorn 64-bit LDXP sets 16-byte xclb:
+    let mUntorn : Mem.Memory ℕ =
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ m0 p0 loc16 Req.plain true 0 0 0) [
+        | none ↦ m0
+        | some r ↦ r.2
+      ] in
+    let stxpUntornOk =
+      Mem.stepStoreExclOk ⦃d = ℕ_discrete⦄ pStrict mUntorn p0 bs16 Req.plain 0 0 0 Mem.immediate in
+    let stxrUntornOk =
+      Mem.stepStoreExclOk ⦃d = ℕ_discrete⦄ pStrict mUntorn p0 bsLo Req.plain 0 0 0 Mem.immediate in
+    let stxrUntornFail = Mem.stepStoreExclFail ⦃d = ℕ_discrete⦄ pStrict mUntorn p0 bsLo 0 0 in
+    -- 2) Torn 64-bit LDXP (starting from a pre-existing 16-byte reservation `mUntorn`!):
+    --    two 8-byte `excl = false` loads + `clearExcl` leaves `xclb = none`:
+    let mTorn1 : Mem.Memory ℕ =
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ mUntorn p0 locLo Req.plain false 0 0 0) [
+        | none ↦ mUntorn
+        | some r ↦ r.2
+      ] in
+    let mTorn2 : Mem.Memory ℕ =
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ mTorn1 p0 locHi Req.plain false 0 0 0) [
+        | none ↦ mTorn1
+        | some r ↦ r.2
+      ] in
+    let mTorn = Mem.Memory-clearExcl ⦃d = ℕ_discrete⦄ mTorn2 p0 in
+    let stxrLoTornOk =
+      Mem.stepStoreExclOk ⦃d = ℕ_discrete⦄ pStrict mTorn p0 bsLo Req.plain 0 0 0 Mem.immediate in
+    let stxrHiTornOk =
+      Mem.stepStoreExclOk ⦃d = ℕ_discrete⦄ pStrict mTorn p0 bsHi Req.plain 0 0 0 Mem.immediate in
+    let stxpTornOk =
+      Mem.stepStoreExclOk ⦃d = ℕ_discrete⦄ pStrict mTorn p0 bs16 Req.plain 0 0 0 Mem.immediate in
+    let stxrTornFail = Mem.stepStoreExclFail ⦃d = ℕ_discrete⦄ pStrict mTorn p0 bsHi 0 0 in
+    let stxpTornFail = Mem.stepStoreExclFail ⦃d = ℕ_discrete⦄ pStrict mTorn p0 bs16 0 0 in
+    ((Table.get mUntorn.local p0).xclb ≡ some (record { time = 0; loc = loc16; view = 0 }))
+    × (elim stxpUntornOk [ none ↦ ⊥ | some res ↦ (Table.get res.1.local p0).xclb ≡ none ])
+    × (stxrUntornOk ≡ none)
+    × (elim stxrUntornFail [ none ↦ ⊥ | some res ↦ (Table.get res.1.local p0).xclb ≡ none ])
+    × ((Table.get mTorn.local p0).xclb ≡ none)
+    × (stxrLoTornOk ≡ none)
+    × (stxrHiTornOk ≡ none)
+    × (stxpTornOk ≡ none)
+    × (elim stxrTornFail [ none ↦ ⊥ | some res ↦ (Table.get res.1.local p0).xclb ≡ none ])
+    × (elim stxpTornFail [ none ↦ ⊥ | some res ↦ (Table.get res.1.local p0).xclb ≡ none ])
+unfolding mem atomicSampleMem
+ldxp_torn_excl_memory_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

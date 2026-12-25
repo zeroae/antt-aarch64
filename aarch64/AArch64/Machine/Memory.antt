@@ -100,6 +100,7 @@ pub record ThreadView : Type 0 where
   pub vwr : View
   pub vdmb : View
   pub vdmbst : View
+  pub vdmbRd : View
   pub visb : View
   pub vacq : View
   pub vrel : View
@@ -151,11 +152,11 @@ isGlobalDomain nsh = false
 isGlobalDomain ish = true
 isGlobalDomain sy = true
 
--- Only `DSB ST` and `DSB SY/ISH/OSH` (`st` / `full`) complete cache maintenance ops (`DSB LD` does not).
+-- Only a full `DSB` (both loads and stores, e.g. `DSB ISH`/`DSB SY`/`DSB NSH`) completes cache
+-- maintenance ops (`DC CVAU`, `IC IVAU`) per Arm ARM DDI0487 D7.5.9.15 (`DSB LD`/`DSB ST` do not).
 unfoldable pub isCacheSyncDsb : BarrierKind → Bool
-isCacheSyncDsb ld = false
-isCacheSyncDsb st = true
 isCacheSyncDsb full = true
+isCacheSyncDsb _ = false
 
 unfoldable pub natMin : ℕ → ℕ → ℕ
 natMin a b = cond (nat_leb a b) a b
@@ -193,6 +194,7 @@ initThreadView = record {
   vwr = zeroView;
   vdmb = zeroView;
   vdmbst = zeroView;
+  vdmbRd = zeroView;
   visb = zeroView;
   vacq = zeroView;
   vrel = zeroView;
@@ -654,9 +656,10 @@ stepRmwUpdate m i loc ord readDataDep av dv cv newVal tread mode =
 
 -- Barrier transition (`DMB`, `DSB`, `ISB`) with `ShareDomain` and `noPromisesUntil`:
 -- `ISH`/`OSH`/`SY` act globally in EL0; `NSH` is thread-local.
--- `DMB ST` updates `vdmbst` (orders writes only); `DSB ST` updates `vdmb` (orders reads & writes)
--- and syncs PoU (`dcCvau`) / I-cache (`icCompleted`); `ISB` updates `visb := max visb vcap`,
--- commits `icCompleted` into `icIvau`, and clears `prefetched`.
+-- `DMB ST` updates `vdmbst` (orders writes only); `DSB ST` updates `vdmb` (orders reads & writes),
+-- while only full `DSB` (`BarrierKind.full`) completes PoU (`dcCvau`) / I-cache (`icCompleted`) ops;
+-- read-ordering global barriers (`DMB`/`DSB` `ld`/`full`) also raise `vdmbRd := max vdmbRd vrd`;
+-- `ISB` updates `visb := max visb vcap`, commits `icCompleted` into `icIvau`, and clears `prefetched`.
 unfoldable pub stepBarrier :
     {π : Type 0} ⦃d : Discrete π⦄ → Memory π → Agent π → Barrier → Option (Memory π)
 stepBarrier m i (dmb dom kind) =
@@ -666,7 +669,10 @@ stepBarrier m i (dmb dom kind) =
         | ld ↦
             let v = tv.vrd in
             cond (noPromisesUntil v tv.prom)
-              (let tv' : ThreadView = record tv { vdmb = max tv.vdmb v } in
+              (let tv' : ThreadView = record tv {
+                vdmb = max tv.vdmb v;
+                vdmbRd = max tv.vdmbRd tv.vrd;
+              } in
                 some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
               none
         | st ↦
@@ -678,7 +684,10 @@ stepBarrier m i (dmb dom kind) =
         | full ↦
             let v = max tv.vrd tv.vwr in
             cond (noPromisesUntil v tv.prom)
-              (let tv' : ThreadView = record tv { vdmb = max tv.vdmb v } in
+              (let tv' : ThreadView = record tv {
+                vdmb = max tv.vdmb v;
+                vdmbRd = max tv.vdmbRd tv.vrd;
+              } in
                 some (record m { local = set ⦃d = Agent-discrete⦄ m.local i tv' }))
               none
       ])
@@ -688,8 +697,10 @@ stepBarrier m i (dsb dom kind) =
     let global = isGlobalDomain dom in
     let v : View =
       cond global (elim kind [ ld ↦ tv.vrd | st ↦ tv.vwr | full ↦ max tv.vrd tv.vwr ]) zeroView in
+    let vRd : View = elim kind [ ld ↦ tv.vrd | st ↦ zeroView | full ↦ tv.vrd ] in
     cond (noPromisesUntil v tv.prom)
-      (let tv' : ThreadView = cond global (record tv { vdmb = max tv.vdmb v }) tv in
+      (let tv' : ThreadView =
+          cond global (record tv { vdmb = max tv.vdmb v; vdmbRd = max tv.vdmbRd vRd }) tv in
         let syncCache = isCacheSyncDsb kind in
         let dcPendI = get m.dcPending i in
         let icPendI = get m.icPending i in
@@ -748,9 +759,9 @@ stepCacheOp m i op av =
         elim op [
           | dcCvau pa ↦
               let oldPend = get m.dcPending i in
-              let newPend =
-                ofFn
-                  λ a. cond (sameLine a pa) (max (get oldPend a) (get tv.coh a)) (get oldPend a) in
+              let newPend = ofFn λ a.
+                let dcView = max (get tv.coh a) (max tv.vdmbRd (max tv.visb (max tv.vacq vcap'))) in
+                cond (sameLine a pa) (max (get oldPend a) dcView) (get oldPend a) in
               some (record m {
                 local = set ⦃d = Agent-discrete⦄ m.local i tv';
                 dcPending = set ⦃d = Agent-discrete⦄ m.dcPending i newPend;

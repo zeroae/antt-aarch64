@@ -13,8 +13,9 @@ from AArch64.Config.Choice use
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Mem use checkSpAlign, maybeBswap, pickChipResult
 from AArch64.Insn.Sem use
-    SVal, Sem, getSys, raise, readRegZr, readWZr, readXSp, readXZr, reqChoice, reqLoad, reqRmw,
-    reqStore, reqStoreExcl, reqTranslate, ret, sval, writeRegZr, writeWZr, writeXZr, ◌>>=◌, ◌>>◌
+    SVal, Sem, getSys, raise, readRegZr, readWZr, readXSp, readXZr, reqChoice, reqClearExcl,
+    reqLoad, reqRmw, reqStore, reqStoreExcl, reqTranslate, ret, sval, writeRegZr, writeWZr,
+    writeXZr, ◌>>=◌, ◌>>◌
 from AArch64.Machine.Request use MemOrder, acqRel, acquire, plain, release
 from AArch64.State.Exception use dataAbort, unknown
 from AArch64.State.RegFile use View, joinView, zeroView
@@ -131,10 +132,9 @@ execLdxr sz acq rn rt = readXSp rn.code >>= λ base.
 unfoldable pub execStxr :
     CpuModel → Bits 32 → AtomicSize → Bool → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
 execStxr cpu word sz rel rs rn rt =
-    let rsEqRt = not (nat_eqb rs.code.val 31) && nat_eqb rs.code.val rt.code.val in
-    let overlap =
-      not (nat_eqb rs.code.val 31)
-      && (nat_eqb rs.code.val rt.code.val || nat_eqb rs.code.val rn.code.val) in
+    let rsEqRt = nat_eqb rs.code.val rt.code.val in
+    let rsEqRn = not (nat_eqb rs.code.val 31) && nat_eqb rs.code.val rn.code.val in
+    let overlap = rsEqRt || rsEqRn in
     let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
     checkSpAlign rn base.0
     >> cond rsEqRt
@@ -164,12 +164,12 @@ execLdxp cpu word w acq rt2 rn rt =
     let elemBits : ℕ = elim w [ w32 ↦ 32 | w64 ↦ 64 ] in
     let elemMask : ℕ = elim w [ w32 ↦ 4294967295 | w64 ↦ 18446744073709551615 ] in
     let ord = cond acq acquire plain in
-    let loadWhole : Loc → Bool → View → Sem (ℕ × ℕ × View) = λ loc bigEnd av.
+    let loadWhole : Loc → Bool → View → Sem (SVal ℕ × SVal ℕ) = λ loc bigEnd av.
       reqLoad loc ord true av zeroView >>= λ res.
       let loVal = maybeBswap bigEnd elemBytes (bit_and res.0.val elemMask) in
       let hiVal = maybeBswap bigEnd elemBytes (bit_and (shift_right res.0.val elemBits) elemMask) in
-      ret (loVal, hiVal, res.1) in
-    let loadPairExcl : Loc → Bool → View → Sem (ℕ × ℕ × View) = λ loc bigEnd av. elim w [
+      ret (sval loVal res.1, sval hiVal res.1) in
+    let loadPairExcl : Loc → Bool → View → Sem (SVal ℕ × SVal ℕ) = λ loc bigEnd av. elim w [
       | w32 ↦ loadWhole loc bigEnd av
       | w64 ↦ reqChoice tearPair >>= λ tearP.
           cond tearP
@@ -177,14 +177,16 @@ execLdxp cpu word w acq rt2 rn rt =
               let loc2 = drop 8 loc in
               reqChoice loadsReorder >>= λ reord.
               cond reord
-                (reqLoad loc2 ord true av zeroView >>= λ r2.
-                  reqLoad loc1 ord true av zeroView >>= λ r1.
-                  ret (maybeBswap bigEnd 8 r1.0.val, maybeBswap bigEnd 8 r2.0.val,
-                    joinView r1.1 r2.1))
-                (reqLoad loc1 ord true av zeroView >>= λ r1.
-                  reqLoad loc2 ord true av zeroView >>= λ r2.
-                  ret (maybeBswap bigEnd 8 r1.0.val, maybeBswap bigEnd 8 r2.0.val,
-                    joinView r1.1 r2.1)))
+                (reqLoad loc2 ord false av zeroView >>= λ r2.
+                  reqLoad loc1 ord false av zeroView >>= λ r1.
+                  reqClearExcl
+                  >> ret (sval (maybeBswap bigEnd 8 r1.0.val) r1.1,
+                      sval (maybeBswap bigEnd 8 r2.0.val) r2.1))
+                (reqLoad loc1 ord false av zeroView >>= λ r1.
+                  reqLoad loc2 ord false av zeroView >>= λ r2.
+                  reqClearExcl
+                  >> ret (sval (maybeBswap bigEnd 8 r1.0.val) r1.1,
+                      sval (maybeBswap bigEnd 8 r2.0.val) r2.1)))
             (loadWhole loc bigEnd av)
     ] in
     let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
@@ -192,9 +194,10 @@ execLdxp cpu word w acq rt2 rn rt =
     >> translateStrictAligned base.0 (2 * elemBytes) (Access-load el0 acq true true) false
     >>= λ tr. loadPairExcl tr.0 tr.1 base.1 >>= λ res.
         cond overlap
-          (pickChipResult cpu (overlapLoadVal word) >>= λ cv. writeRegZr w rt.code (sval cv res.2))
-          (writeRegZr w rt.code (sval (ofNat64 res.0) res.2)
-            >> writeRegZr w rt2.code (sval (ofNat64 res.1) res.2)) in
+          (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+            writeRegZr w rt.code (sval cv (joinView res.0.1 res.1.1)))
+          (writeRegZr w rt.code (sval (ofNat64 res.0.0) res.0.1)
+            >> writeRegZr w rt2.code (sval (ofNat64 res.1.0) res.1.1)) in
     cond overlap
       (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
         cond isUndef (raise (unknown word)) runBody)
@@ -203,13 +206,10 @@ execLdxp cpu word w acq rt2 rn rt =
 unfoldable pub execStxp :
     CpuModel → Bits 32 → Width → Bool → RegOrZr → RegOrZr → RegOrSp → RegOrZr → Sem (Unit {0})
 execStxp cpu word w rel rs rt2 rn rt =
-    let rsEqRt = not (nat_eqb rs.code.val 31) && nat_eqb rs.code.val rt.code.val in
-    let rsEqRt2 = not (nat_eqb rs.code.val 31) && nat_eqb rs.code.val rt2.code.val in
-    let overlap =
-      not (nat_eqb rs.code.val 31)
-      && (nat_eqb rs.code.val rt.code.val
-          || nat_eqb rs.code.val rt2.code.val
-          || nat_eqb rs.code.val rn.code.val) in
+    let rsEqRt = nat_eqb rs.code.val rt.code.val in
+    let rsEqRt2 = nat_eqb rs.code.val rt2.code.val in
+    let rsEqRn = not (nat_eqb rs.code.val 31) && nat_eqb rs.code.val rn.code.val in
+    let overlap = rsEqRt || rsEqRt2 || rsEqRn in
     let elemBytes : ℕ = elim w [ w32 ↦ 4 | w64 ↦ 8 ] in
     let ord = cond rel release plain in
     let runBody : Sem (Unit {0}) = readXSp rn.code >>= λ base.
