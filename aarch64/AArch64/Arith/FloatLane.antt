@@ -1,0 +1,162 @@
+-- ARMv8.2-A FP rounding-to-integral (`FRINT{N,P,M,Z,A,X,I}`), round-to-odd narrowing (`FCVTXN`),
+-- `FCVT` half<->single/double with `FPCR.AHP = 1` alternate half-precision semantics,
+-- and `VFPExpandImm` / `AdvSIMDExpandImm` constant expansion.
+
+from AArch64.Arith.Ieee use
+    FloatBits, FloatFormat, FloatResult, convert, double, dyadicUnits, eminInt, expBits, fpFinite,
+    fpInf, fpQNaN, fpSNaN, fpZero, fpZeroBits, fracBits, half, mkResult, pack, remIsZero,
+    roundDyadic, roundToIntegral, shouldRoundUp, single, unpack
+from AArch64.Base.Bits use Bits, bit, ofNat, ofNat64, slice
+from AArch64.State.FpControl use
+    Fpcr, RoundMode, flagIoc, flagIxc, negInf, noFlags, odd, orFlags, posInf, tiesAway, tiesEven,
+    towardZero
+from Prim.Native.Nat use bit_and, bit_or, log2, shift_left, shift_right, suc, ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from native.Int use diff, ltb as int_ltb, neg_of_nat, of_nat, up, ◌+◌ as ◌+ᵢ◌, ◌-◌ as ◌-ᵢ◌
+from std.Bool use Bool, cond, false, not, true
+
+-- Generic and named rounding-to-integral (`FRINT{N,P,M,Z,A,X,I}`).
+unfoldable pub frint :
+    (fmt : FloatFormat) → Fpcr → RoundMode → Bool → FloatBits fmt → FloatResult (FloatBits fmt)
+frint fmt fpcr rm exact x = roundToIntegral fmt fpcr rm exact x
+
+unfoldable pub frintn : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frintn fmt fpcr x = roundToIntegral fmt fpcr tiesEven false x
+
+unfoldable pub frintp : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frintp fmt fpcr x = roundToIntegral fmt fpcr posInf false x
+
+unfoldable pub frintm : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frintm fmt fpcr x = roundToIntegral fmt fpcr negInf false x
+
+unfoldable pub frintz : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frintz fmt fpcr x = roundToIntegral fmt fpcr towardZero false x
+
+unfoldable pub frinta : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frinta fmt fpcr x = roundToIntegral fmt fpcr tiesAway false x
+
+unfoldable pub frinti : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frinti fmt fpcr x = roundToIntegral fmt fpcr fpcr.rmode false x
+
+unfoldable pub frintx : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+frintx fmt fpcr x = roundToIntegral fmt fpcr fpcr.rmode true x
+
+-- ARMv8.2-A `FCVTXN` (round-to-odd narrowing from double to single).
+unfoldable pub fcvtxn : Fpcr → Bits 64 → FloatResult (Bits 32)
+fcvtxn fpcr x = convert double single fpcr odd x
+
+-- ARMv8.2-A `FPCR.AHP = 1` alternate half-precision conversion from half to single/double:
+-- exponent `31` represents finite normal values `[2^16, 131008]` (no Inf/NaN), and `FZ16` is ignored.
+unfoldable pub fcvtAhpFromHalf : (dst : FloatFormat) → Fpcr → Bits 16 → FloatResult (FloatBits dst)
+fcvtAhpFromHalf dst fpcr x =
+    let bits = x.val in
+    let sign = nat_eqb (bit_and (shift_right bits 15) 1) 1 in
+    let rawExp = bit_and (shift_right bits 10) 31 in
+    let rawFrac = bit_and bits 1023 in
+    cond (nat_eqb rawExp 0)
+      (cond (nat_eqb rawFrac 0) (mkResult (fpZeroBits dst sign) noFlags)
+        (roundDyadic dst fpcr fpcr.rmode false sign rawFrac (neg_of_nat 24)))
+      (roundDyadic dst fpcr fpcr.rmode false sign (1024 + rawFrac) (diff rawExp 25))
+
+-- ARMv8.2-A `FPCR.AHP = 1` alternate half-precision conversion from single/double to half:
+-- NaN -> signed zero (`±0.0`) raising `IOC`; ±Inf and magnitude > 131008 (after rounding) ->
+-- `±0x7FFF` raising `IOC` only (never `OFC`/`IXC`); `FZ16` is ignored.
+unfoldable pub fcvtAhpToHalf : (src : FloatFormat) → Fpcr → FloatBits src → FloatResult (Bits 16)
+fcvtAhpToHalf src fpcr x =
+    let ux = unpack src fpcr false x in
+    let ahpEmax = of_nat 16 in
+    elim ux.val [
+      | fpSNaN s _ ↦ mkResult (fpZeroBits half s) (orFlags ux.flags flagIoc)
+      | fpQNaN s _ ↦ mkResult (fpZeroBits half s) (orFlags ux.flags flagIoc)
+      | fpInf s ↦ mkResult (pack half s 31 1023) (orFlags ux.flags flagIoc)
+      | fpZero s ↦ mkResult (fpZeroBits half s) ux.flags
+      | fpFinite s sig exp ↦
+          let k = of_nat (log2 sig) +ᵢ exp in
+          cond (int_ltb ahpEmax k) (mkResult (pack half s 31 1023) (orFlags ux.flags flagIoc)) (
+            cond (int_ltb k (eminInt half))
+              (let r = roundDyadic half fpcr fpcr.rmode false s sig exp in
+                mkResult r.val (orFlags ux.flags r.flags))
+              let ulpExp = k -ᵢ of_nat 10 in
+                let u = dyadicUnits sig (exp -ᵢ ulpExp) in
+                let inexact = not (remIsZero u.1) in
+                let q' = cond (shouldRoundUp s fpcr.rmode u.0 u.1) (suc u.0) u.0 in
+                let carried = nat_eqb q' 2048 in
+                let finalExp = cond carried (k +ᵢ of_nat 1) k in
+                cond (int_ltb ahpEmax finalExp)
+                  (mkResult (pack half s 31 1023) (orFlags ux.flags flagIoc))
+                  let biasedExp = up (finalExp +ᵢ of_nat 15) in
+                    let frac = cond carried 0 (q' - 1024) in
+                    let fl = cond inexact flagIxc noFlags in
+                    mkResult (pack half s biasedExp frac) (orFlags ux.flags fl))
+    ]
+
+-- ARMv8.2-A `FCVT` between formats, honoring `FPCR.AHP = 1` for half<->single/double and
+-- ignoring `FPCR.FZ16` for all `FCVT` conversions.
+unfoldable pub fcvt : (src dst : FloatFormat) → Fpcr → FloatBits src → FloatResult (FloatBits dst)
+fcvt half single fpcr x =
+    cond fpcr.ahp (fcvtAhpFromHalf single fpcr x) (convert half single fpcr fpcr.rmode x)
+fcvt half double fpcr x =
+    cond fpcr.ahp (fcvtAhpFromHalf double fpcr x) (convert half double fpcr fpcr.rmode x)
+fcvt single half fpcr x =
+    cond fpcr.ahp (fcvtAhpToHalf single fpcr x) (convert single half fpcr fpcr.rmode x)
+fcvt double half fpcr x =
+    cond fpcr.ahp (fcvtAhpToHalf double fpcr x) (convert double half fpcr fpcr.rmode x)
+fcvt src dst fpcr x = convert src dst fpcr fpcr.rmode x
+
+-- ARMv8.2-A `VFPExpandImm(imm8, N)` for `half` (16), `single` (32), and `double` (64).
+-- `imm8 = a:b:c:d:e:f:g:h`: sign = `a`, exp = `NOT(b):rep(E-3, b):c:d`, frac = `e:f:g:h:0^(F-4)`.
+unfoldable pub vfpExpandImm : (fmt : FloatFormat) → Bits 8 → FloatBits fmt
+vfpExpandImm fmt imm8 =
+    let sign = bit imm8 7 in
+    let b = bit imm8 6 in
+    let cd = (slice 4 2 imm8).val in
+    let efgh = (slice 0 4 imm8).val in
+    let eb = expBits fmt in
+    let fb = fracBits fmt in
+    let repLen = eb - 3 in
+    let repBits = cond b (shift_left 1 repLen - 1) 0 in
+    let topBit = cond (not b) (shift_left 1 (eb - 1)) 0 in
+    let exp = bit_or topBit (bit_or (shift_left repBits 2) cd) in
+    let frac = shift_left efgh (fb - 4) in pack fmt sign exp frac
+
+-- Replicate an 8/16/32-bit pattern across 64 bits.
+unfoldable pub rep32x2 : ℕ → Bits 64
+rep32x2 w = ofNat64 (bit_or w (shift_left w 32))
+
+unfoldable pub rep16x4 : ℕ → Bits 64
+rep16x4 h = let w = bit_or h (shift_left h 16) in rep32x2 w
+
+unfoldable pub rep8x8 : ℕ → Bits 64
+rep8x8 b = let h = bit_or b (shift_left b 8) in rep16x4 h
+
+-- Expand each bit `i` of `imm8` into a full byte (`0x00` or `0xFF`) in byte `i` of a 64-bit word.
+unfoldable pub expandByteMask64 : Bits 8 → Bits 64
+expandByteMask64 imm8 =
+    let b0 = cond (bit imm8 0) 255 0 in
+    let b1 = cond (bit imm8 1) 65280 0 in
+    let b2 = cond (bit imm8 2) 16711680 0 in
+    let b3 = cond (bit imm8 3) 4278190080 0 in
+    let b4 = cond (bit imm8 4) 1095216660480 0 in
+    let b5 = cond (bit imm8 5) 280375465082880 0 in
+    let b6 = cond (bit imm8 6) 71776119061217280 0 in
+    let b7 = cond (bit imm8 7) 18374686479671623680 0 in
+    ofNat64 (b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7)
+
+-- ARMv8.2-A `AdvSIMDExpandImm(op, cmode, imm8)` returning the 64-bit immediate pattern.
+unfoldable pub advSimdExpandImm : Bool → Bits 4 → Bits 8 → Bits 64
+advSimdExpandImm op cmode imm8 =
+    let hi = shift_right cmode.val 1 in
+    let v = imm8.val in
+    cond (nat_ltb hi 4) (rep32x2 (shift_left v (shift_left hi 3))) (
+      cond (nat_eqb hi 4) (rep16x4 v) (
+        cond (nat_eqb hi 5) (rep16x4 (shift_left v 8)) (
+          cond (nat_eqb hi 6)
+            (cond (nat_eqb (bit_and cmode.val 1) 0) (rep32x2 (bit_or (shift_left v 8) 255))
+              (rep32x2 (bit_or (shift_left v 16) 65535)))
+            (cond (nat_eqb (bit_and cmode.val 1) 0) (cond op (expandByteMask64 imm8) (rep8x8 v))
+              (cond op (vfpExpandImm double imm8) (rep32x2 (vfpExpandImm single imm8).val))))))
+
+-- 128-bit replicated form of `AdvSIMDExpandImm` (for `Q = 1` vector immediate instructions).
+unfoldable pub advSimdExpandImm128 : Bool → Bits 4 → Bits 8 → Bits 128
+advSimdExpandImm128 op cmode imm8 =
+    let lo = (advSimdExpandImm op cmode imm8).val in ofNat 128 (bit_or lo (shift_left lo 64))

@@ -119,6 +119,8 @@ def module_name_for(path: Path) -> str:
 def classify_subsystem(mod: str) -> str:
     if mod.startswith("AArch64.Base."):
         return "Base"
+    if mod == "AArch64.Arith.Crc":
+        return "Int"
     if (
         mod.startswith("AArch64.Arith.")
         or mod.startswith("AArch64.Codec.FpSimd")

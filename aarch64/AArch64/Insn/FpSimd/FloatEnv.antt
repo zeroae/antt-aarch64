@@ -1,0 +1,170 @@
+-- ARMv8.2-A FP/AdvSIMD execution environment (`FloatEnv`):
+-- `CPACR_EL1.FPEN` access-trap enforcement, `CpuModel`-masked `FPCR` unpacking,
+-- enabled FP exception trapping via `Choice.fpTrapSetsTfv` / `ChipResult.fpTrapSyndrome` /
+-- `Choice.fpTrapCommitsOtherLanes` (inert when `cpu.fpTraps` is all `false` / RAZ-WI),
+-- and untrapped `FPSR` exception-flag + sticky `FPSR.qc` accumulation.
+
+from AArch64.Arith.Ieee use FloatResult
+from AArch64.Arith.Lanes use setLane
+from AArch64.Base.Bits use Bits, ofNat, zext
+from AArch64.Base.Table use get
+from AArch64.Config.Choice use fpTrapCommitsOtherLanes, fpTrapSetsTfv, fpTrapSyndrome, free
+from AArch64.Config.CpuModel use CpuModel, dzc, idc, ioc, ixc, ofc, ufc
+from AArch64.Insn.Sem use
+    SVal, Sem, getSys, lift1, mapSem, raise, readFpcr, readFpsr, reqAny, reqChoice, ret, sval,
+    writeFpsr, writeVec, ◌>>=◌, ◌>>◌
+from AArch64.State.Exception use fpAccessTrap, fpTrap
+from AArch64.State.FpControl use
+    FpFlags, FpFlags-any, FpFlags-toFpsrBits, Fpcr, Fpcr-unpackMasked, Fpsr-bitsApplyFlags, noFlags,
+    orFlags
+from AArch64.State.RegFile use VReg, View, joinView
+from AArch64.State.SystemRegs use cpacr_fpen
+from Prim.Native.Nat use bit_or, suc, ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- Enforce `CPACR_EL1.FPEN == 0b11` at EL0; otherwise raise `Exception.fpAccessTrap word` (`EC 0x07`).
+unfoldable pub checkFpEnabled : Bits 32 → Sem (Unit {0})
+checkFpEnabled word =
+    getSys >>= λ s. cond (nat_eqb (cpacr_fpen s).val 3) (ret tt) (raise (fpAccessTrap word))
+
+unfoldable pub withFpEnabled : {A : Type 0} → Bits 32 → Sem A → Sem A
+withFpEnabled word body = checkFpEnabled word >> body
+
+-- Read architectural `FPCR` and unpack with `CpuModel` masking (`fz16` and `cpu.fpTraps`).
+unfoldable pub readFpcrUnpacked : CpuModel → Sem (SVal Fpcr)
+readFpcrUnpacked cpu = mapSem (lift1 (Fpcr-unpackMasked cpu)) readFpcr
+
+-- Guard FP/AdvSIMD instruction execution with `CPACR_EL1.FPEN` check and masked `FPCR` unpack.
+unfoldable pub withFpEnv : {A : Type 0} → CpuModel → Bits 32 → (SVal Fpcr → Sem A) → Sem A
+withFpEnv cpu word body = checkFpEnabled word >> readFpcrUnpacked cpu >>= body
+
+-- Partition raised FP exception flags into trapped vs untrapped according to `fpcr.trapEnable`.
+unfoldable pub trappedFlags : Fpcr → FpFlags → FpFlags
+trappedFlags fpcr fl = record {
+  ioc = fl.ioc && get fpcr.trapEnable ioc;
+  dzc = fl.dzc && get fpcr.trapEnable dzc;
+  ofc = fl.ofc && get fpcr.trapEnable ofc;
+  ufc = fl.ufc && get fpcr.trapEnable ufc;
+  ixc = fl.ixc && get fpcr.trapEnable ixc;
+  idc = fl.idc && get fpcr.trapEnable idc;
+}
+
+unfoldable pub untrappedFlags : Fpcr → FpFlags → FpFlags
+untrappedFlags fpcr fl = record {
+  ioc = fl.ioc && not (get fpcr.trapEnable ioc);
+  dzc = fl.dzc && not (get fpcr.trapEnable dzc);
+  ofc = fl.ofc && not (get fpcr.trapEnable ofc);
+  ufc = fl.ufc && not (get fpcr.trapEnable ufc);
+  ixc = fl.ixc && not (get fpcr.trapEnable ixc);
+  idc = fl.idc && not (get fpcr.trapEnable idc);
+}
+
+unfoldable pub hasTrappedFlag : Fpcr → FpFlags → Bool
+hasTrappedFlag fpcr fl = FpFlags-any (trappedFlags fpcr fl)
+
+-- Architectural `ESR_EL1.ISS` (`EC = 0x2C`) with `TFV = 1` (bit 23) and trapped exception bits
+-- `IOF[0]`, `DZF[1]`, `OFF[2]`, `UFF[3]`, `IXF[4]`, `IDF[7]`.
+unfoldable pub fpTrapArchIss : FpFlags → Bits 25
+fpTrapArchIss trapped = ofNat 25 (bit_or 8388608 (FpFlags-toFpsrBits trapped))
+
+-- Raise `Exception.fpTrap iss`: when `Choice.fpTrapSetsTfv` is true, emit exact `TFV=1`
+-- architectural syndrome; otherwise query `ChipResult.fpTrapSyndrome` (freed to arbitrary 25 bits
+-- under `Choice.free`).
+unfoldable pub raiseFpTrap : {A : Type 0} → CpuModel → FpFlags → Sem A
+raiseFpTrap cpu trapped =
+    let archIss = fpTrapArchIss trapped in
+    reqChoice fpTrapSetsTfv >>= λ setsTfv. cond setsTfv (raise (fpTrap archIss)) (
+      reqChoice (free (fpTrapSyndrome archIss)) >>= λ isFree.
+      cond isFree (reqAny 25 >>= λ iss. raise (fpTrap iss))
+        (raise (fpTrap (ofNat 25 (cpu.chipResult (fpTrapSyndrome archIss)).val))))
+
+-- Accumulate untrapped IEEE-754 exception flags and sticky `FPSR.qc`, preserving `FPSR` and its
+-- Dependency View untouched when neither is raised.
+unfoldable pub accumulateFpsr : FpFlags → Bool → View → Sem (Unit {0})
+accumulateFpsr fl setQc depView =
+    cond (FpFlags-any fl || setQc)
+      (readFpsr >>= λ cur.
+        writeFpsr (sval (Fpsr-bitsApplyFlags cur.0 fl setQc) (joinView cur.1 depView)))
+      (ret tt)
+
+unfoldable pub accumulateQc : Bool → View → Sem (Unit {0})
+accumulateQc setQc depView = accumulateFpsr noFlags setQc depView
+
+-- Commit a scalar FP result: if any raised flag has its trap enabled in `fpcr` (impossible when
+-- `cpu.fpTraps` is all `false` / RAZ-WI), raise `Exception.fpTrap` WITHOUT invoking `writeDst` or
+-- updating `FPSR`; otherwise commit `writeDst res.val` and accumulate `res.flags` into `FPSR`.
+unfoldable pub commitScalarFp :
+    {A : Type 0} → CpuModel → Fpcr → FloatResult A → View → (A → Sem (Unit {0})) → Sem (Unit {0})
+commitScalarFp cpu fpcr res depView writeDst =
+    let trapped = trappedFlags fpcr res.flags in
+    cond (FpFlags-any trapped) (raiseFpTrap cpu trapped)
+      (writeDst res.val >> accumulateFpsr res.flags false depView)
+
+-- Partition per-lane vector FP results into:
+--   0) `partialDst`: `oldDst` with ONLY non-trapping lanes updated (trapping lanes untouched)
+--   1) `nonTrapFl`: OR of flags from non-trapping lanes only (never includes any trapped flag)
+--   2) `allTrapped`: OR of trapped flags across all trapping lanes.
+unfoldable pub partialVectorAux : (totalW elemW : ℕ)
+    → Fpcr
+    → ℕ
+    → Bits totalW
+    → FpFlags
+    → FpFlags
+    → List (FloatResult (Bits elemW))
+    → Bits totalW × FpFlags × FpFlags
+partialVectorAux _ _ _ _ dst nonTrapFl allTrapped [] = (dst, nonTrapFl, allTrapped)
+partialVectorAux totalW elemW fpcr idx dst nonTrapFl allTrapped (r ∷ rest) =
+    let tr = trappedFlags fpcr r.flags in
+    cond (FpFlags-any tr)
+      (partialVectorAux totalW elemW fpcr (suc idx) dst nonTrapFl (orFlags allTrapped tr) rest)
+      (partialVectorAux totalW elemW fpcr (suc idx) (setLane elemW dst idx r.val)
+        (orFlags nonTrapFl r.flags) allTrapped rest)
+
+unfoldable pub partialVectorResult : (totalW elemW : ℕ)
+    → Fpcr
+    → Bits totalW
+    → List (FloatResult (Bits elemW))
+    → Bits totalW × FpFlags × FpFlags
+partialVectorResult totalW elemW fpcr oldDst lanes =
+    partialVectorAux totalW elemW fpcr 0 oldDst noFlags noFlags lanes
+
+-- Commit a multi-lane vector FP result:
+-- - When no lane traps (always true when `cpu.fpTraps` is all `false`), commits all lanes and
+--   accumulates all `FPSR` flags with zero `Req.choice` calls.
+-- - When any lane traps, queries `Choice.fpTrapCommitsOtherLanes`, never commits any trapping lane
+--   or trapped `FPSR` flag, and raises `Exception.fpTrap iss`.
+unfoldable pub commitVectorFp : (totalW elemW : ℕ)
+    → CpuModel
+    → Fpcr
+    → Bits totalW
+    → List (FloatResult (Bits elemW))
+    → View
+    → (Bits totalW → View → Sem (Unit {0}))
+    → Sem (Unit {0})
+commitVectorFp totalW elemW cpu fpcr oldDst lanes depView writeDst =
+    let part = partialVectorResult totalW elemW fpcr oldDst lanes in
+    let dstBits = part.0 in
+    let nonTrapFl = part.1 in
+    let allTrapped = part.2 in
+    cond (FpFlags-any allTrapped)
+      (reqChoice fpTrapCommitsOtherLanes >>= λ commitOthers.
+        cond commitOthers
+          (writeDst dstBits depView
+            >> accumulateFpsr nonTrapFl false depView
+            >> raiseFpTrap cpu allTrapped)
+          (raiseFpTrap cpu allTrapped))
+      (writeDst dstBits depView >> accumulateFpsr nonTrapFl false depView)
+
+-- Commit a saturating AdvSIMD integer operation `(val, sat)`, OR-ing `sat` into sticky `FPSR.qc`.
+unfoldable pub commitSatQc :
+    {A : Type 0} → (A × Bool) → View → (A → Sem (Unit {0})) → Sem (Unit {0})
+commitSatQc res depView writeDst = writeDst res.0 >> accumulateQc res.1 depView
+
+unfoldable pub writeVecWithQc : VReg → Bits 128 × Bool → View → Sem (Unit {0})
+writeVecWithQc vd res depView = writeVec vd (sval res.0 depView) >> accumulateQc res.1 depView
+
+unfoldable pub writeVec64WithQc : VReg → Bits 64 × Bool → View → Sem (Unit {0})
+writeVec64WithQc vd res depView =
+    writeVec vd (sval (zext 128 res.0) depView) >> accumulateQc res.1 depView

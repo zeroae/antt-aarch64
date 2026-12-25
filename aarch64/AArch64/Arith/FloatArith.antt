@@ -1,0 +1,181 @@
+-- ARMv8.2-A scalar and per-lane IEEE-754 floating-point arithmetic:
+-- add/sub/mul/div/sqrt, fused multiply-add/sub (`FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`/`FNMUL`/`FABD`),
+-- `FMIN`/`FMAX` vs `FMINNM`/`FMAXNM`, and pure bit-level `FMOV`/`FNEG`/`FABS`/`FCSEL`.
+
+from AArch64.Arith.Ieee use
+    FloatBits, FloatFormat, FloatResult, Unpacked, add, cmpEq, cmpGt, cmpLt, cmpUnordered,
+    compareNonNaN, defaultNan, div, expBits, fpInf, fpInfBits, fpZero, fpZeroBits, fracBits,
+    isUnpackedQNaN, isUnpackedSNaN, mkResult, mul, mulAdd, packNat, processNaNs, sqrt, sub, unpack,
+    unpackNat, withFlags
+from AArch64.State.FpControl use Fpcr, orFlags
+from Prim.Native.Nat use bit_and, bit_xor, shift_left, ℕ, ◌+◌, ◌-◌
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.Option use none, some
+
+-- Sign bit mask `2^(expBits + fracBits)` for `fmt`.
+unfoldable pub signBitMask : FloatFormat → ℕ
+signBitMask fmt = shift_left 1 (expBits fmt + fracBits fmt)
+
+-- Pure bit-level operations: never quiet NaNs, never honor FZ/FZ16/DN, never raise FPSR flags.
+unfoldable pub fmov : (fmt : FloatFormat) → FloatBits fmt → FloatBits fmt
+fmov _ x = x
+
+unfoldable pub fneg : (fmt : FloatFormat) → FloatBits fmt → FloatBits fmt
+fneg fmt x = packNat fmt (bit_xor (unpackNat fmt x) (signBitMask fmt))
+
+unfoldable pub fabs : (fmt : FloatFormat) → FloatBits fmt → FloatBits fmt
+fabs fmt x = packNat fmt (bit_and (unpackNat fmt x) (signBitMask fmt - 1))
+
+unfoldable pub fcsel : (fmt : FloatFormat) → Bool → FloatBits fmt → FloatBits fmt → FloatBits fmt
+fcsel _ c x y = cond c x y
+
+-- Core IEEE-754 arithmetic using dynamic `fpcr.rmode`.
+unfoldable pub fadd :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fadd fmt fpcr x y = add fmt fpcr fpcr.rmode x y
+
+unfoldable pub fsub :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fsub fmt fpcr x y = sub fmt fpcr fpcr.rmode x y
+
+unfoldable pub fmul :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fmul fmt fpcr x y = mul fmt fpcr fpcr.rmode x y
+
+unfoldable pub fdiv :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fdiv fmt fpcr x y = div fmt fpcr fpcr.rmode x y
+
+unfoldable pub fsqrt : (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatResult (FloatBits fmt)
+fsqrt fmt fpcr x = sqrt fmt fpcr fpcr.rmode x
+
+-- ARMv8.2-A `FMADD(a, n, m) = a + n * m`.
+unfoldable pub fmadd : (fmt : FloatFormat)
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+fmadd fmt fpcr addend op1 op2 = mulAdd fmt fpcr fpcr.rmode addend op1 op2
+
+-- ARMv8.2-A `FMSUB(a, n, m) = FPMulAdd(a, FPNeg(n), m)` (flips sign bit of `op1` before `mulAdd`).
+unfoldable pub fmsub : (fmt : FloatFormat)
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+fmsub fmt fpcr addend op1 op2 = mulAdd fmt fpcr fpcr.rmode addend (fneg fmt op1) op2
+
+-- ARMv8.2-A `FNMADD(a, n, m) = FPMulAdd(FPNeg(a), FPNeg(n), m)`.
+unfoldable pub fnmadd : (fmt : FloatFormat)
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+fnmadd fmt fpcr addend op1 op2 = mulAdd fmt fpcr fpcr.rmode (fneg fmt addend) (fneg fmt op1) op2
+
+-- ARMv8.2-A `FNMSUB(a, n, m) = FPMulAdd(FPNeg(a), n, m)`.
+unfoldable pub fnmsub : (fmt : FloatFormat)
+    → Fpcr
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatBits fmt
+    → FloatResult (FloatBits fmt)
+fnmsub fmt fpcr addend op1 op2 = mulAdd fmt fpcr fpcr.rmode (fneg fmt addend) op1 op2
+
+-- ARMv8.2-A `FNMUL(n, m) = FPNeg(FPMul(n, m))` (negates after rounding, including NaN sign bit).
+unfoldable pub fnmul :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fnmul fmt fpcr x y = let r = mul fmt fpcr fpcr.rmode x y in mkResult (fneg fmt r.val) r.flags
+
+-- ARMv8.2-A AdvSIMD `FABD(n, m) = FPAbs(FPSub(n, m))`.
+unfoldable pub fabd :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fabd fmt fpcr x y = let r = sub fmt fpcr fpcr.rmode x y in mkResult (fabs fmt r.val) r.flags
+
+-- Preserve flushed-to-zero bits when returning a non-NaN operand from `FMIN`/`FMAX`/`FMINNM`/`FMAXNM`.
+unfoldable pub packNonNaN : (fmt : FloatFormat) → Unpacked → FloatBits fmt → FloatBits fmt
+packNonNaN fmt (fpZero s) _ = fpZeroBits fmt s
+packNonNaN fmt (fpInf s) _ = fpInfBits fmt s
+packNonNaN _ _ orig = orig
+
+unfoldable pub fmaxNonNaN :
+    (fmt : FloatFormat) → Unpacked → FloatBits fmt → Unpacked → FloatBits fmt → FloatBits fmt
+fmaxNonNaN fmt (fpZero s1) _ (fpZero s2) _ = fpZeroBits fmt (s1 && s2)
+fmaxNonNaN fmt ux x uy y = elim (compareNonNaN ux uy) [
+  | cmpLt ↦ packNonNaN fmt uy y
+  | cmpEq ↦ packNonNaN fmt ux x
+  | cmpGt ↦ packNonNaN fmt ux x
+  | cmpUnordered ↦ defaultNan fmt
+]
+
+unfoldable pub fminNonNaN :
+    (fmt : FloatFormat) → Unpacked → FloatBits fmt → Unpacked → FloatBits fmt → FloatBits fmt
+fminNonNaN fmt (fpZero s1) _ (fpZero s2) _ = fpZeroBits fmt (s1 || s2)
+fminNonNaN fmt ux x uy y = elim (compareNonNaN ux uy) [
+  | cmpGt ↦ packNonNaN fmt uy y
+  | cmpEq ↦ packNonNaN fmt ux x
+  | cmpLt ↦ packNonNaN fmt ux x
+  | cmpUnordered ↦ defaultNan fmt
+]
+
+-- ARMv8.2-A `FPMax`: `-0.0 < +0.0`, NaN-propagating (`sNaN` > `qNaN`, `op1` > `op2`, `DN`).
+unfoldable pub fmax :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fmax fmt fpcr x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ mkResult (fmaxNonNaN fmt ux.val x uy.val y) inFl
+    ]
+
+-- ARMv8.2-A `FPMin`: `-0.0 < +0.0`, NaN-propagating (`sNaN` > `qNaN`, `op1` > `op2`, `DN`).
+unfoldable pub fmin :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fmin fmt fpcr x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    elim (processNaNs fmt fpcr ux.val uy.val) [
+      | some r ↦ withFlags inFl r
+      | none ↦ mkResult (fminNonNaN fmt ux.val x uy.val y) inFl
+    ]
+
+unfoldable pub isUnpackedNaN : Unpacked → Bool
+isUnpackedNaN u = isUnpackedSNaN u || isUnpackedQNaN u
+
+-- ARMv8.2-A `FPMaxNum`: finite/Inf number beats `qNaN`; `sNaN` wins and raises `IOC`.
+unfoldable pub fmaxnm :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fmaxnm fmt fpcr x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    cond (isUnpackedQNaN ux.val && not (isUnpackedNaN uy.val))
+      (mkResult (packNonNaN fmt uy.val y) inFl)
+      (cond (isUnpackedQNaN uy.val && not (isUnpackedNaN ux.val))
+        (mkResult (packNonNaN fmt ux.val x) inFl)
+        (elim (processNaNs fmt fpcr ux.val uy.val) [
+          | some r ↦ withFlags inFl r
+          | none ↦ mkResult (fmaxNonNaN fmt ux.val x uy.val y) inFl
+        ]))
+
+-- ARMv8.2-A `FPMinNum`: finite/Inf number beats `qNaN`; `sNaN` wins and raises `IOC`.
+unfoldable pub fminnm :
+    (fmt : FloatFormat) → Fpcr → FloatBits fmt → FloatBits fmt → FloatResult (FloatBits fmt)
+fminnm fmt fpcr x y =
+    let ux = unpack fmt fpcr true x in
+    let uy = unpack fmt fpcr true y in
+    let inFl = orFlags ux.flags uy.flags in
+    cond (isUnpackedQNaN ux.val && not (isUnpackedNaN uy.val))
+      (mkResult (packNonNaN fmt uy.val y) inFl)
+      (cond (isUnpackedQNaN uy.val && not (isUnpackedNaN ux.val))
+        (mkResult (packNonNaN fmt ux.val x) inFl)
+        (elim (processNaNs fmt fpcr ux.val uy.val) [
+          | some r ↦ withFlags inFl r
+          | none ↦ mkResult (fminNonNaN fmt ux.val x uy.val y) inFl
+        ]))
