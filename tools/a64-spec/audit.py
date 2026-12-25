@@ -116,17 +116,25 @@ _FILL_CANDIDATES: tuple[int, ...] = (
 )
 
 # Per-class and per-entry fill overrides for ASL-only bit constraints that conflict with the
-# default fill (e.g., `float2fix` requires `scale[5] = 1` when `sf = 0`; `SQDMULH`/`SQRDMULH`
-# and `asimdsame2` `SQRDMLAH`/`SQRDMLSH` require `size ∈ {01, 10}`, whereas `PMUL` requires
-# `size = 00`).
+# default fill (e.g., `float2fix` requires `scale[5] = 1` when `sf = 0`; `SQDMULH`/`SQRDMULH`,
+# `asimdsame2`, `SQDMLAL`/`SQDMLSL`/`SQDMULL`, and `asimdelem` integer ops require `size ∈ {01, 10}`;
+# `asimdshf` fixed-point ops require `immh ∈ {01xx}` for non-FP16 and `immh[3] = 0` for narrow/widen;
+# `asimdins` requires `imm5[3:0] != 0000`; `asimdext` requires `!(Q=0 && imm4[3]=1)`).
 _CLASS_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
     "float2fix": (0x0000_C842, *_FILL_CANDIDATES),
     "asimdsame2": (0x0040_4842, *_FILL_CANDIDATES),
+    "asimdelem": (0x4040_4842, *_FILL_CANDIDATES),
+    "asimdext": (0x4000_4842, *_FILL_CANDIDATES),
+    "asimdins": (0x0002_4842, *_FILL_CANDIDATES),
+    "asimdshf": (0x0020_4842, *_FILL_CANDIDATES),
 }
 
 _ENTRY_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
     "SQDMULH_asimdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
     "SQRDMULH_asimdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQDMLAL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQDMLSL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQDMULL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
 }
 
 
@@ -268,6 +276,14 @@ def build_audit_probes(
     fp_ldst_implemented: bool = True,
 ) -> list[AuditProbe]:
     """Build deterministic audit probes covering masks, fixed bits, feature gates, and `!=`."""
+    # Pre-index all baseline entries by top_group so negative-constraint mutation checks
+    # recognize when violating a class-dispatch `!=` (e.g. `asimdshf` `immh != 0000`) lands
+    # on a valid sibling class (`asimdimm` `immh == 0000`).
+    group_baseline: dict[str, list[EncodingEntry]] = {}
+    for _ec in spec.classes.values():
+        if _ec.baseline_entries:
+            group_baseline.setdefault(_ec.top_group, []).extend(_ec.baseline_entries)
+
     probes: list[AuditProbe] = []
     for ic in classes:
         ec = spec.classes[ic]
@@ -359,7 +375,11 @@ def build_audit_probes(
                     )
 
             # Flat `!=` negative-constraint probes
-            other_base = [o for o in baseline_entries if o.encname != entry.encname]
+            other_base = [
+                o
+                for o in group_baseline.get(ec.top_group, baseline_entries)
+                if o.encname != entry.encname
+            ]
             for cons in entry.constraints:
                 w_viol = _synthesize_constraint_violation(w, entry, cons, other_base)
                 if w_viol is None:

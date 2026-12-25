@@ -1,0 +1,1454 @@
+-- Single-source 32-bit Codec for the remaining 8 ARMv8.2-A AdvSIMD vector Encoding Classes:
+-- `asimddiff`, `asimdelem`, `asimdshf`, `asimdimm`, `asimdins`, `asimdperm`, `asimdext`, `asimdtbl`
+-- (`b31 = 0, b28 = 0`, ADR-0001-005). Optional ARMv8.2-A crypto encodings (`FEAT_AES`, 64-bit
+-- `FEAT_PMULL` with `size = 11`, `FEAT_SHA*`) are excluded here and routed to `DecodeResult.unmodelled`
+-- in `AArch64.Decode`.
+
+from AArch64.Base.Bits use Bits, eqb, ofNat, toNat, toNat_lt, ◌#◌
+from AArch64.Codec.Combinators use
+    Bijective, BitCodec, bitsAt, bitsCodec, bitsCodec_bijective, boolCodec, boolCodec_bijective,
+    constCodec, constCodec_bijective, guard, guard_bijective, guard_dec_inner, ignoreL,
+    ignoreL_bijective, iso, pair, pair_bijective, pair_dec_some, pair_ignoreL_const_tag, partialIso,
+    partialIso_bijective, partialIso_dec_raw, splitHi, splitLo
+from AArch64.Codec.FpSimdScalarFp use vregCodec, vregCodec_bijective
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-Extends, DecodeConfig-has
+from AArch64.Config.Feature use advsimd as featAdvSimd, fp16 as featFp16, rdm as featRdm
+from AArch64.Proofs.Basics use by_cases, by_option, eq_of_Bits_eqb
+from AArch64.State.RegFile use VReg
+from AArch64.Syntax.Instr use
+    VecLane, vecDiff, vecElem, vecExt, vecImm, vecIns, vecPerm, vecShf, vecTbl
+from Prim.Native.Nat use bit_and, shift_right, shift_right-div, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- =============================================================================
+-- Feature gates and ARMv8.2-A opcode / shape validity predicates
+-- =============================================================================
+
+-- Feature gates:
+-- - `asimdelem`: FP16 (`size = 00`) requires `advsimd && fp16`; `SQRDMLAH`/`SQRDMLSH`
+--   (`U = 1, opc ∈ {13, 15}`) requires `advsimd && rdm`; others require `advsimd`.
+-- - `asimdshf`: fixed-point FP16 (`opc ∈ {28, 31}, immh ∈ {2, 3}`) requires `advsimd && fp16`;
+--   others require `advsimd`.
+-- - `asimdimm`: `o2 = true` (`FMOV` FP16) requires `advsimd && fp16`; others require `advsimd`.
+-- - `asimddiff`, `asimdins`, `asimdperm`, `asimdext`, `asimdtbl`: require `advsimd`.
+unfoldable pub vecLaneEnabled : DecodeConfig → VecLane → Bool
+vecLaneEnabled cfg (vecDiff _ _ _ _ _ _ _) = cfg.advsimd
+vecLaneEnabled cfg (vecElem _ u size _ _ _ opc _ _ _) =
+    cond (nat_eqb size.val 0) (cfg.advsimd && cfg.fp16)
+      (cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (cfg.advsimd && cfg.rdm) cfg.advsimd)
+vecLaneEnabled cfg (vecShf _ _ immh _ opc _ _) =
+    cond ((nat_eqb opc.val 28 || nat_eqb opc.val 31) && (nat_eqb immh.val 2 || nat_eqb immh.val 3))
+      (cfg.advsimd && cfg.fp16) cfg.advsimd
+vecLaneEnabled cfg (vecImm _ _ _ _ o2 _ _) = cond o2 (cfg.advsimd && cfg.fp16) cfg.advsimd
+vecLaneEnabled cfg (vecIns _ _ _ _ _ _) = cfg.advsimd
+vecLaneEnabled cfg (vecPerm _ _ _ _ _ _) = cfg.advsimd
+vecLaneEnabled cfg (vecExt _ _ _ _ _) = cfg.advsimd
+vecLaneEnabled cfg (vecTbl _ _ _ _ _ _) = cfg.advsimd
+
+-- Class 1: `asimddiff` (26 ARMv8.2-A baseline entries; 64-bit `PMULL` with `size = 11` excluded).
+unfoldable pub vecDiffValid : Bool → Bits 2 → Bits 4 → Bool
+vecDiffValid u size opc =
+    let sz = size.val in
+    let op = opc.val in
+    let lt3 = nat_ltb sz 3 in
+    let isHS = nat_eqb sz 1 || nat_eqb sz 2 in
+    cond u ((nat_ltb op 9 || nat_eqb op 10 || nat_eqb op 12) && lt3) (
+      cond (nat_eqb op 9 || nat_eqb op 11 || nat_eqb op 13) isHS
+        (cond (nat_eqb op 14) (nat_eqb sz 0) (cond (nat_eqb op 15) false lt3)))
+
+-- Class 2: `asimdelem` (24 baseline entries: 16 integer/RDM + 4 FP32/64 + 4 FP16).
+unfoldable pub vecElemValid : Bool → Bool → Bits 2 → Bool → Bits 4 → Bool
+vecElemValid q u size l opc =
+    let sz = size.val in
+    let op = opc.val in
+    let isHS = nat_eqb sz 1 || nat_eqb sz 2 in
+    let fpOk = nat_eqb sz 0 || nat_eqb sz 2 || (nat_eqb sz 3 && q && not l) in
+    cond u
+      (cond (nat_eqb op 9) fpOk (
+        cond
+          (nat_eqb op 0
+            || nat_eqb op 2
+            || nat_eqb op 4
+            || nat_eqb op 6
+            || nat_eqb op 10
+            || nat_eqb op 13
+            || nat_eqb op 15)
+          isHS false))
+      (cond (nat_eqb op 1 || nat_eqb op 5 || nat_eqb op 9) fpOk
+        (cond (nat_eqb op 0 || nat_eqb op 4 || nat_eqb op 14 || nat_eqb op 15) false isHS))
+
+-- Class 3: `asimdshf` (28 baseline entries; `immh != 0000` plus ASL `immh`/`Q` rules).
+unfoldable pub vecShfValid : Bool → Bool → Bits 4 → Bits 5 → Bool
+vecShfValid q u immh opc =
+    let ih = immh.val in
+    let op = opc.val in
+    let nz = not (nat_eqb ih 0) in
+    let regOk = nz && (q || nat_ltb ih 8) in
+    let nwOk = nz && nat_ltb ih 8 in
+    let fixOk = not (nat_ltb ih 2) && (q || nat_ltb ih 8) in
+    cond
+      (nat_eqb op 0
+        || nat_eqb op 2
+        || nat_eqb op 4
+        || nat_eqb op 6
+        || nat_eqb op 10
+        || nat_eqb op 14)
+      regOk
+      (cond (nat_eqb op 8 || nat_eqb op 12) (u && regOk) (
+        cond (nat_eqb op 16 || nat_eqb op 17 || nat_eqb op 18 || nat_eqb op 19 || nat_eqb op 20)
+          nwOk (cond (nat_eqb op 28 || nat_eqb op 31) fixOk false)))
+
+-- Class 4: `asimdimm` (16 baseline entries: `MOVI`, `ORR`, `MVNI`, `BIC`, `FMOV` S/D/H).
+unfoldable pub vecImmValid : Bool → Bool → Bits 4 → Bool → Bool
+vecImmValid q op cmode o2 =
+    cond o2 (not op && nat_eqb cmode.val 15) (not (op && nat_eqb cmode.val 15 && not q))
+
+-- Class 5: `asimdins` (8 baseline entries: `DUP` elt/gen, `INS` gen/elt, `SMOV` W/X, `UMOV` W/X).
+unfoldable pub vecInsValid : Bool → Bool → Bits 5 → Bits 4 → Bool
+vecInsValid q op imm5 imm4 =
+    let lo4 = bit_and imm5.val 15 in
+    let lo3 = bit_and imm5.val 7 in
+    let lo2 = bit_and imm5.val 3 in
+    let i4 = imm4.val in
+    cond op (q && not (nat_eqb lo4 0)) (
+      cond (nat_eqb i4 0 || nat_eqb i4 1) (not (nat_eqb lo4 0) && (q || not (nat_eqb lo4 8))) (
+        cond (nat_eqb i4 3) (q && not (nat_eqb lo4 0)) (
+          cond (nat_eqb i4 5) (cond q (not (nat_eqb lo3 0)) (not (nat_eqb lo2 0)))
+            (cond (nat_eqb i4 7) (cond q (nat_eqb lo4 8) (not (nat_eqb lo3 0))) false))))
+
+-- Class 6: `asimdperm` (6 baseline entries: `UZP1`/`UZP2`, `TRN1`/`TRN2`, `ZIP1`/`ZIP2`).
+unfoldable pub vecPermValid : Bool → Bits 2 → Bits 3 → Bool
+vecPermValid q size opc = (q || not (nat_eqb size.val 3)) && not (nat_eqb (bit_and opc.val 3) 0)
+
+-- Class 7: `asimdext` (`EXT`, `Q == 0 && imm4[3] == 1` undefined).
+unfoldable pub vecExtValid : Bool → Bits 4 → Bool
+vecExtValid q imm4 = q || nat_ltb imm4.val 8
+
+-- =============================================================================
+-- Single-source 32-bit BitCodecs for all 8 classes
+-- =============================================================================
+
+-- Class 1: `asimddiff`
+-- 0[31] Q[30] U[29] 01110[28:24] size[23:22] 1[21] Rm[20:16] opc[15:12] 00[11:10] Rn[9:5] Rd[4:0]
+abbrev VecDiffRaw : Type 0
+VecDiffRaw = (Bool × Bool) × (Bits 2 × (VReg × (Bits 4 × (VReg × VReg))))
+
+unfoldable pub vecDiffLayout : BitCodec 32 VecDiffRaw
+vecDiffLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (14 # 5)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 1 (1 # 1)) (
+            pair vregCodec
+              (pair (bitsCodec 4) (ignoreL (constCodec 2 (0 # 2)) (pair vregCodec vregCodec))))))))
+
+unfoldable pub vecDiffIsValid : VecLane → Bool
+vecDiffIsValid (vecDiff _ u size _ opc _ _) = vecDiffValid u size opc
+vecDiffIsValid _ = false
+
+unfoldable pub vecDiffTo : VecDiffRaw → Option VecLane
+vecDiffTo ((q, u), (size, (rm, (opc, (rn, rd))))) = some (vecDiff q u size rm opc rn rd)
+
+unfoldable pub vecDiffFrom : VecLane → Option VecDiffRaw
+vecDiffFrom (vecDiff q u size rm opc rn rd) = some ((q, u), (size, (rm, (opc, (rn, rd)))))
+vecDiffFrom _ = none
+
+unfoldable pub vecDiffCodec : BitCodec 32 VecLane
+vecDiffCodec = guard vecDiffIsValid (partialIso vecDiffLayout vecDiffTo vecDiffFrom)
+
+pub vecDiffLayout_bijective : Bijective vecDiffLayout
+unfolding vecDiffLayout
+vecDiffLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (14 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 1 (1 # 1)) (
+            pair_bijective vregCodec_bijective (
+              pair_bijective (bitsCodec_bijective 4) (
+                ignoreL_bijective (constCodec_bijective 2 (0 # 2))
+                  (pair_bijective vregCodec_bijective vregCodec_bijective))))))))
+
+pub vecDiffCodec_bijective : Bijective vecDiffCodec
+unfolding vecDiffCodec vecDiffTo vecDiffFrom
+vecDiffCodec_bijective = guard_bijective (partialIso_bijective vecDiffLayout_bijective tf)
+  where
+    tf : (r : VecDiffRaw) (v : VecLane) → (vecDiffTo r ≡ some v) ↔ (vecDiffFrom v ≡ some r)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 2: `asimdelem`
+-- 0[31] Q[30] U[29] 01111[28:24] size[23:22] L[21] M[20] Rm4[19:16] opc[15:12] H[11] 0[10] Rn[9:5] Rd[4:0]
+abbrev VecElemRaw : Type 0
+VecElemRaw =
+    (Bool × Bool) × (Bits 2 × (Bool × (Bool × (Bits 4 × (Bits 4 × (Bool × (VReg × VReg)))))))
+
+unfoldable pub vecElemLayout : BitCodec 32 VecElemRaw
+vecElemLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 5 (15 # 5)) (
+        pair (bitsCodec 2) (
+          pair boolCodec (
+            pair boolCodec (
+              pair (bitsCodec 4) (
+                pair (bitsCodec 4) (
+                  pair boolCodec (ignoreL (constCodec 1 (0 # 1)) (pair vregCodec vregCodec))))))))))
+
+unfoldable pub vecElemIsValid : VecLane → Bool
+vecElemIsValid (vecElem q u size l _ _ opc _ _ _) = vecElemValid q u size l opc
+vecElemIsValid _ = false
+
+unfoldable pub vecElemTo : VecElemRaw → Option VecLane
+vecElemTo ((q, u), (size, (l, (m, (rm4, (opc, (h, (rn, rd)))))))) =
+    some (vecElem q u size l m rm4 opc h rn rd)
+
+unfoldable pub vecElemFrom : VecLane → Option VecElemRaw
+vecElemFrom (vecElem q u size l m rm4 opc h rn rd) =
+    some ((q, u), (size, (l, (m, (rm4, (opc, (h, (rn, rd))))))))
+vecElemFrom _ = none
+
+unfoldable pub vecElemCodec : BitCodec 32 VecLane
+vecElemCodec = guard vecElemIsValid (partialIso vecElemLayout vecElemTo vecElemFrom)
+
+pub vecElemLayout_bijective : Bijective vecElemLayout
+unfolding vecElemLayout
+vecElemLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 5 (15 # 5)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          pair_bijective boolCodec_bijective (
+            pair_bijective boolCodec_bijective (
+              pair_bijective (bitsCodec_bijective 4) (
+                pair_bijective (bitsCodec_bijective 4) (
+                  pair_bijective boolCodec_bijective (
+                    ignoreL_bijective (constCodec_bijective 1 (0 # 1))
+                      (pair_bijective vregCodec_bijective vregCodec_bijective))))))))))
+
+pub vecElemCodec_bijective : Bijective vecElemCodec
+unfolding vecElemCodec vecElemTo vecElemFrom
+vecElemCodec_bijective = guard_bijective (partialIso_bijective vecElemLayout_bijective tf)
+  where
+    tf : (r : VecElemRaw) (v : VecLane) → (vecElemTo r ≡ some v) ↔ (vecElemFrom v ≡ some r)
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 3: `asimdshf`
+-- 0[31] Q[30] U[29] 011110[28:23] immh[22:19] immb[18:16] opc[15:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev VecShfRaw : Type 0
+VecShfRaw = (Bool × Bool) × (Bits 4 × (Bits 3 × (Bits 5 × (VReg × VReg))))
+
+unfoldable pub vecShfLayout : BitCodec 32 VecShfRaw
+vecShfLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 6 (30 # 6)) (
+        pair (bitsCodec 4) (
+          pair (bitsCodec 3)
+            (pair (bitsCodec 5) (ignoreL (constCodec 1 (1 # 1)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub vecShfIsValid : VecLane → Bool
+vecShfIsValid (vecShf q u immh _ opc _ _) = vecShfValid q u immh opc
+vecShfIsValid _ = false
+
+unfoldable pub vecShfTo : VecShfRaw → Option VecLane
+vecShfTo ((q, u), (immh, (immb, (opc, (rn, rd))))) = some (vecShf q u immh immb opc rn rd)
+
+unfoldable pub vecShfFrom : VecLane → Option VecShfRaw
+vecShfFrom (vecShf q u immh immb opc rn rd) = some ((q, u), (immh, (immb, (opc, (rn, rd)))))
+vecShfFrom _ = none
+
+unfoldable pub vecShfCodec : BitCodec 32 VecLane
+vecShfCodec = guard vecShfIsValid (partialIso vecShfLayout vecShfTo vecShfFrom)
+
+pub vecShfLayout_bijective : Bijective vecShfLayout
+unfolding vecShfLayout
+vecShfLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 6 (30 # 6)) (
+        pair_bijective (bitsCodec_bijective 4) (
+          pair_bijective (bitsCodec_bijective 3) (
+            pair_bijective (bitsCodec_bijective 5) (
+              ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub vecShfCodec_bijective : Bijective vecShfCodec
+unfolding vecShfCodec vecShfTo vecShfFrom
+vecShfCodec_bijective = guard_bijective (partialIso_bijective vecShfLayout_bijective tf)
+  where
+    tf : (r : VecShfRaw) (v : VecLane) → (vecShfTo r ≡ some v) ↔ (vecShfFrom v ≡ some r)
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 4: `asimdimm`
+-- 0[31] Q[30] op[29] 0111100000[28:19] abc[18:16] cmode[15:12] o2[11] 1[10] defgh[9:5] Rd[4:0]
+abbrev VecImmRaw : Type 0
+VecImmRaw = (Bool × Bool) × (Bits 3 × (Bits 4 × (Bool × (Bits 5 × VReg))))
+
+unfoldable pub vecImmLayout : BitCodec 32 VecImmRaw
+vecImmLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 10 (480 # 10)) (
+        pair (bitsCodec 3) (
+          pair (bitsCodec 4)
+            (pair boolCodec (ignoreL (constCodec 1 (1 # 1)) (pair (bitsCodec 5) vregCodec)))))))
+
+unfoldable pub vecImmIsValid : VecLane → Bool
+vecImmIsValid (vecImm q op _ cmode o2 _ _) = vecImmValid q op cmode o2
+vecImmIsValid _ = false
+
+unfoldable pub vecImmTo : VecImmRaw → Option VecLane
+vecImmTo ((q, op), (abc, (cmode, (o2, (defgh, rd))))) = some (vecImm q op abc cmode o2 defgh rd)
+
+unfoldable pub vecImmFrom : VecLane → Option VecImmRaw
+vecImmFrom (vecImm q op abc cmode o2 defgh rd) = some ((q, op), (abc, (cmode, (o2, (defgh, rd)))))
+vecImmFrom _ = none
+
+unfoldable pub vecImmCodec : BitCodec 32 VecLane
+vecImmCodec = guard vecImmIsValid (partialIso vecImmLayout vecImmTo vecImmFrom)
+
+pub vecImmLayout_bijective : Bijective vecImmLayout
+unfolding vecImmLayout
+vecImmLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 10 (480 # 10)) (
+        pair_bijective (bitsCodec_bijective 3) (
+          pair_bijective (bitsCodec_bijective 4) (
+            pair_bijective boolCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                (pair_bijective (bitsCodec_bijective 5) vregCodec_bijective)))))))
+
+pub vecImmCodec_bijective : Bijective vecImmCodec
+unfolding vecImmCodec vecImmTo vecImmFrom
+vecImmCodec_bijective = guard_bijective (partialIso_bijective vecImmLayout_bijective tf)
+  where
+    tf : (r : VecImmRaw) (v : VecLane) → (vecImmTo r ≡ some v) ↔ (vecImmFrom v ≡ some r)
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 5: `asimdins`
+-- 0[31] Q[30] op[29] 01110000[28:21] imm5[20:16] 0[15] imm4[14:11] 1[10] Rn[9:5] Rd[4:0]
+abbrev VecInsRaw : Type 0
+VecInsRaw = (Bool × Bool) × (Bits 5 × (Bits 4 × (Bits 5 × Bits 5)))
+
+unfoldable pub vecInsLayout : BitCodec 32 VecInsRaw
+vecInsLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair (pair boolCodec boolCodec) (
+      ignoreL (constCodec 8 (112 # 8)) (
+        pair (bitsCodec 5) (
+          ignoreL (constCodec 1 (0 # 1)) (
+            pair (bitsCodec 4)
+              (ignoreL (constCodec 1 (1 # 1)) (pair (bitsCodec 5) (bitsCodec 5))))))))
+
+unfoldable pub vecInsIsValid : VecLane → Bool
+vecInsIsValid (vecIns q op imm5 imm4 _ _) = vecInsValid q op imm5 imm4
+vecInsIsValid _ = false
+
+unfoldable pub vecInsTo : VecInsRaw → Option VecLane
+vecInsTo ((q, op), (imm5, (imm4, (rn, rd)))) = some (vecIns q op imm5 imm4 rn rd)
+
+unfoldable pub vecInsFrom : VecLane → Option VecInsRaw
+vecInsFrom (vecIns q op imm5 imm4 rn rd) = some ((q, op), (imm5, (imm4, (rn, rd))))
+vecInsFrom _ = none
+
+unfoldable pub vecInsCodec : BitCodec 32 VecLane
+vecInsCodec = guard vecInsIsValid (partialIso vecInsLayout vecInsTo vecInsFrom)
+
+pub vecInsLayout_bijective : Bijective vecInsLayout
+unfolding vecInsLayout
+vecInsLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective (pair_bijective boolCodec_bijective boolCodec_bijective) (
+      ignoreL_bijective (constCodec_bijective 8 (112 # 8)) (
+        pair_bijective (bitsCodec_bijective 5) (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective (bitsCodec_bijective 4) (
+              ignoreL_bijective (constCodec_bijective 1 (1 # 1))
+                (pair_bijective (bitsCodec_bijective 5) (bitsCodec_bijective 5))))))))
+
+pub vecInsCodec_bijective : Bijective vecInsCodec
+unfolding vecInsCodec vecInsTo vecInsFrom
+vecInsCodec_bijective = guard_bijective (partialIso_bijective vecInsLayout_bijective tf)
+  where
+    tf : (r : VecInsRaw) (v : VecLane) → (vecInsTo r ≡ some v) ↔ (vecInsFrom v ≡ some r)
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 6: `asimdperm`
+-- 0[31] Q[30] 001110[29:24] size[23:22] 0[21] Rm[20:16] 0[15] opc[14:12] 10[11:10] Rn[9:5] Rd[4:0]
+abbrev VecPermRaw : Type 0
+VecPermRaw = Bool × (Bits 2 × (VReg × (Bits 3 × (VReg × VReg))))
+
+unfoldable pub vecPermLayout : BitCodec 32 VecPermRaw
+vecPermLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 6 (14 # 6)) (
+        pair (bitsCodec 2) (
+          ignoreL (constCodec 1 (0 # 1)) (
+            pair vregCodec (
+              ignoreL (constCodec 1 (0 # 1)) (
+                pair (bitsCodec 3)
+                  (ignoreL (constCodec 2 (2 # 2)) (pair vregCodec vregCodec)))))))))
+
+unfoldable pub vecPermIsValid : VecLane → Bool
+vecPermIsValid (vecPerm q size _ opc _ _) = vecPermValid q size opc
+vecPermIsValid _ = false
+
+unfoldable pub vecPermTo : VecPermRaw → Option VecLane
+vecPermTo (q, (size, (rm, (opc, (rn, rd))))) = some (vecPerm q size rm opc rn rd)
+
+unfoldable pub vecPermFrom : VecLane → Option VecPermRaw
+vecPermFrom (vecPerm q size rm opc rn rd) = some (q, (size, (rm, (opc, (rn, rd)))))
+vecPermFrom _ = none
+
+unfoldable pub vecPermCodec : BitCodec 32 VecLane
+vecPermCodec = guard vecPermIsValid (partialIso vecPermLayout vecPermTo vecPermFrom)
+
+pub vecPermLayout_bijective : Bijective vecPermLayout
+unfolding vecPermLayout
+vecPermLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 6 (14 # 6)) (
+        pair_bijective (bitsCodec_bijective 2) (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective vregCodec_bijective (
+              ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+                pair_bijective (bitsCodec_bijective 3) (
+                  ignoreL_bijective (constCodec_bijective 2 (2 # 2))
+                    (pair_bijective vregCodec_bijective vregCodec_bijective)))))))))
+
+pub vecPermCodec_bijective : Bijective vecPermCodec
+unfolding vecPermCodec vecPermTo vecPermFrom
+vecPermCodec_bijective = guard_bijective (partialIso_bijective vecPermLayout_bijective tf)
+  where
+    tf : (r : VecPermRaw) (v : VecLane) → (vecPermTo r ≡ some v) ↔ (vecPermFrom v ≡ some r)
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 7: `asimdext`
+-- 0[31] Q[30] 101110000[29:21] Rm[20:16] 0[15] imm4[14:11] 0[10] Rn[9:5] Rd[4:0]
+abbrev VecExtRaw : Type 0
+VecExtRaw = Bool × (VReg × (Bits 4 × (VReg × VReg)))
+
+unfoldable pub vecExtLayout : BitCodec 32 VecExtRaw
+vecExtLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 9 (368 # 9)) (
+        pair vregCodec (
+          ignoreL (constCodec 1 (0 # 1))
+            (pair (bitsCodec 4) (ignoreL (constCodec 1 (0 # 1)) (pair vregCodec vregCodec)))))))
+
+unfoldable pub vecExtIsValid : VecLane → Bool
+vecExtIsValid (vecExt q _ imm4 _ _) = vecExtValid q imm4
+vecExtIsValid _ = false
+
+unfoldable pub vecExtTo : VecExtRaw → Option VecLane
+vecExtTo (q, (rm, (imm4, (rn, rd)))) = some (vecExt q rm imm4 rn rd)
+
+unfoldable pub vecExtFrom : VecLane → Option VecExtRaw
+vecExtFrom (vecExt q rm imm4 rn rd) = some (q, (rm, (imm4, (rn, rd))))
+vecExtFrom _ = none
+
+unfoldable pub vecExtCodec : BitCodec 32 VecLane
+vecExtCodec = guard vecExtIsValid (partialIso vecExtLayout vecExtTo vecExtFrom)
+
+pub vecExtLayout_bijective : Bijective vecExtLayout
+unfolding vecExtLayout
+vecExtLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 9 (368 # 9)) (
+        pair_bijective vregCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective (bitsCodec_bijective 4) (
+              ignoreL_bijective (constCodec_bijective 1 (0 # 1))
+                (pair_bijective vregCodec_bijective vregCodec_bijective)))))))
+
+pub vecExtCodec_bijective : Bijective vecExtCodec
+unfolding vecExtCodec vecExtTo vecExtFrom
+vecExtCodec_bijective = guard_bijective (partialIso_bijective vecExtLayout_bijective tf)
+  where
+    tf : (r : VecExtRaw) (v : VecLane) → (vecExtTo r ≡ some v) ↔ (vecExtFrom v ≡ some r)
+    tf _ (vecExt _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Class 8: `asimdtbl`
+-- 0[31] Q[30] 001110000[29:21] Rm[20:16] 0[15] len[14:13] op[12] 00[11:10] Rn[9:5] Rd[4:0]
+abbrev VecTblRaw : Type 0
+VecTblRaw = Bool × (VReg × (Bits 2 × (Bool × (VReg × VReg))))
+
+unfoldable pub vecTblLayout : BitCodec 32 VecTblRaw
+vecTblLayout = ignoreL (constCodec 1 (0 # 1)) (
+    pair boolCodec (
+      ignoreL (constCodec 9 (112 # 9)) (
+        pair vregCodec (
+          ignoreL (constCodec 1 (0 # 1)) (
+            pair (bitsCodec 2)
+              (pair boolCodec (ignoreL (constCodec 2 (0 # 2)) (pair vregCodec vregCodec))))))))
+
+unfoldable pub vecTblTo : VecTblRaw → Option VecLane
+vecTblTo (q, (rm, (len, (op, (rn, rd))))) = some (vecTbl q rm len op rn rd)
+
+unfoldable pub vecTblFrom : VecLane → Option VecTblRaw
+vecTblFrom (vecTbl q rm len op rn rd) = some (q, (rm, (len, (op, (rn, rd)))))
+vecTblFrom _ = none
+
+unfoldable pub vecTblCodec : BitCodec 32 VecLane
+vecTblCodec = partialIso vecTblLayout vecTblTo vecTblFrom
+
+pub vecTblLayout_bijective : Bijective vecTblLayout
+unfolding vecTblLayout
+vecTblLayout_bijective = ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+    pair_bijective boolCodec_bijective (
+      ignoreL_bijective (constCodec_bijective 9 (112 # 9)) (
+        pair_bijective vregCodec_bijective (
+          ignoreL_bijective (constCodec_bijective 1 (0 # 1)) (
+            pair_bijective (bitsCodec_bijective 2) (
+              pair_bijective boolCodec_bijective (
+                ignoreL_bijective (constCodec_bijective 2 (0 # 2))
+                  (pair_bijective vregCodec_bijective vregCodec_bijective))))))))
+
+pub vecTblCodec_bijective : Bijective vecTblCodec
+unfolding vecTblCodec vecTblTo vecTblFrom
+vecTblCodec_bijective = partialIso_bijective vecTblLayout_bijective tf
+  where
+    tf : (r : VecTblRaw) (v : VecLane) → (vecTblTo r ≡ some v) ↔ (vecTblFrom v ≡ some r)
+    tf _ (vecTbl _ _ _ _ _ _) = (λ h. cc h, λ h. cc h)
+    tf _ (vecDiff _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecElem _ _ _ _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecShf _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecImm _ _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecIns _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecPerm _ _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+    tf _ (vecExt _ _ _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- =============================================================================
+-- Group-level dispatch (`decodeVecLane`, `encodeVecLane`)
+-- =============================================================================
+
+-- Compact tag witness proving `w` is disjoint from both `isVecArithOp7` and `isCryptoOp7`.
+abbrev pub VecLaneOp7Tag : Bits 32 → Type 0
+VecLaneOp7Tag w =
+    ((bitsAt 24 1 w).val ≡ 1)
+    ⊎ (((bitsAt 31 1 w).val ≡ 0)
+        × ((bitsAt 24 1 w).val ≡ 0)
+        × ((bitsAt 21 1 w).val ≡ 1)
+        × ((bitsAt 10 2 w).val ≡ 0)
+        × ((bitsAt 10 1 w).val ≡ 0)
+        × ((bitsAt 22 2 w).val < 3))
+    ⊎ (((bitsAt 31 1 w).val ≡ 0)
+        × ((bitsAt 24 1 w).val ≡ 0)
+        × ((bitsAt 21 1 w).val ≡ 0)
+        × ((bitsAt 10 1 w).val ≡ 0))
+    ⊎ (((bitsAt 31 1 w).val ≡ 0)
+        × ((bitsAt 24 1 w).val ≡ 0)
+        × ((bitsAt 22 1 w).val ≡ 0)
+        × ((bitsAt 21 1 w).val ≡ 0)
+        × ((bitsAt 15 1 w).val ≡ 0))
+
+unfoldable pub decodeVecLaneRaw : Bits 32 → Option VecLane
+decodeVecLaneRaw w =
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let immh = (bitsAt 19 4 w).val in
+    let b11 = (bitsAt 11 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    cond (nat_eqb b24 1)
+      (cond (nat_eqb b10 0) (vecElemCodec.dec w)
+        (cond (nat_eqb immh 0) (vecImmCodec.dec w) (vecShfCodec.dec w)))
+      (cond (nat_eqb b21 1) (vecDiffCodec.dec w) (
+        cond (nat_eqb b10 1) (vecInsCodec.dec w) (
+          cond (nat_eqb b29 1) (vecExtCodec.dec w)
+            (cond (nat_eqb b11 1) (vecPermCodec.dec w) (vecTblCodec.dec w)))))
+
+unfoldable pub encodeVecLaneRaw : VecLane → Option (Bits 32)
+encodeVecLaneRaw (vecDiff q u sz rm opc rn rd) = vecDiffCodec.enc (vecDiff q u sz rm opc rn rd)
+encodeVecLaneRaw (vecElem q u sz l m rm4 opc h rn rd) =
+    vecElemCodec.enc (vecElem q u sz l m rm4 opc h rn rd)
+encodeVecLaneRaw (vecShf q u immh immb opc rn rd) = vecShfCodec.enc (vecShf q u immh immb opc rn rd)
+encodeVecLaneRaw (vecImm q op abc cmode o2 defgh rd) =
+    vecImmCodec.enc (vecImm q op abc cmode o2 defgh rd)
+encodeVecLaneRaw (vecIns q op imm5 imm4 rn rd) = vecInsCodec.enc (vecIns q op imm5 imm4 rn rd)
+encodeVecLaneRaw (vecPerm q sz rm opc rn rd) = vecPermCodec.enc (vecPerm q sz rm opc rn rd)
+encodeVecLaneRaw (vecExt q rm imm4 rn rd) = vecExtCodec.enc (vecExt q rm imm4 rn rd)
+encodeVecLaneRaw (vecTbl q rm len op rn rd) = vecTblCodec.enc (vecTbl q rm len op rn rd)
+
+unfoldable pub decodeVecLane : DecodeConfig → Bits 32 → Option VecLane
+decodeVecLane cfg w = elim (decodeVecLaneRaw w) [
+  | none ↦ none
+  | some v ↦ cond (vecLaneEnabled cfg v) (some v) none
+]
+
+unfoldable pub encodeVecLane : DecodeConfig → VecLane → Option (Bits 32)
+encodeVecLane cfg v = cond (vecLaneEnabled cfg v) (encodeVecLaneRaw v) none
+
+-- =============================================================================
+-- Zero-axiom bijection and feature-monotonicity proofs
+-- =============================================================================
+
+ignoreL_const_dec :
+    {m n : ℕ} {B : Type 0} {tag : Bits m} {lo : BitCodec n B} {w : Bits (m + n)} {b : B}
+    → (ignoreL (constCodec m tag) lo).dec w ≡ some b
+    → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)
+unfolding ignoreL iso constCodec
+ignoreL_const_dec {m} {n} {tag = tag} {lo = lo} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some p ↦ some p.1 ] ≡ some b
+        → o ≡ (pair (constCodec m tag) lo).dec w
+        → (splitHi m n w ≡ tag) × (lo.dec (splitLo m n w) ≡ some b)}
+      ((pair (constCodec m tag) lo).dec w) (λ _ h' _. absurd (cc h'))
+      (λ p _ h' heq.
+        let ds = pair_dec_some {hi = constCodec m tag} {lo = lo} (sym heq) in
+        let s = splitHi m n w in
+        let htag : s ≡ tag =
+          by_cases {P = λ c. cond c (some tt) none ≡ some p.0 → eqb s tag ≡ c → s ≡ tag} (eqb s tag)
+            (λ _ _ hb. eq_of_Bits_eqb hb) (λ _ h'' _. absurd (cc h'')) ds.0 refl in
+        let eqb_p : p.1 ≡ b = cc h' in (htag, rw (← eqb_p) ds.1))
+      h refl
+
+guard_dec_pred : {n : ℕ} {A : Type 0} {p : A → Bool} {c : BitCodec n A} {w : Bits n} {a : A}
+    → (guard p c).dec w ≡ some a
+    → p a ≡ true
+unfolding guard
+guard_dec_pred {p = p} {c = c} {w = w} {a = a} h =
+    by_option
+      {P = λ o. elim o [ none ↦ none | some x ↦ cond (p x) (some x) none ] ≡ some a → p a ≡ true}
+      (c.dec w) (λ _ h'. absurd (cc h'))
+      (λ x _ h'.
+        by_cases {P = λ b. cond b (some x) none ≡ some a → p x ≡ b → p a ≡ true} (p x)
+          (λ _ h'' hpx. let eq : x ≡ a = cc h'' in rw (← eq) hpx) (λ _ h'' _. absurd (cc h'')) h'
+          refl)
+      h
+
+partialIso_dec_both :
+    {n : ℕ} {A B : Type 0} {c : BitCodec n A} {to : A → Option B} {from : B → Option A} {w : Bits n}
+    {b : B}
+    → (partialIso c to from).dec w ≡ some b
+    → (a : A) × (c.dec w ≡ some a) × (to a ≡ some b)
+unfolding partialIso
+partialIso_dec_both {c = c} {to = to} {w = w} {b = b} h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some a ↦ to a ] ≡ some b
+        → o ≡ c.dec w
+        → (a : _) × (c.dec w ≡ some a) × (to a ≡ some b)}
+      (c.dec w) (λ _ h' _. absurd (cc h')) (λ a _ h' heq. (a, sym heq, h')) h refl
+
+-- Bit-slice extraction helpers for tag lemmas.
+b31_from_hi1 : {w : Bits 32} → splitHi 1 31 w ≡ 0 # 1 → (bitsAt 31 1 w).val ≡ 0
+unfolding bitsAt splitHi ofNat toNat ◌#◌
+b31_from_hi1 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right w.val 31 ≡ 0 = cc h in
+    let hsh : shift_right w.val 31 ≡ w.val / 2147483648 = shift_right-div w.val 31 in
+    rw hsh (grind (h0, hsh, hw))
+
+tag28_24 : {k : ℕ} {w : Bits 32}
+    → ofNat 5 (shift_right (splitLo 1 31 w).val 24) ≡ ofNat 5 k
+    → ((bitsAt 25 4 w).val ≡ k % 32 / 2) × ((bitsAt 24 1 w).val ≡ k % 2)
+unfolding bitsAt splitLo ofNat toNat
+tag28_24 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 24 % 32 ≡ k % 32 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 24 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+tag28_23_30 : {w : Bits 32}
+    → ofNat 6 (shift_right (splitLo 1 31 w).val 23) ≡ 30 # 6
+    → ((bitsAt 25 4 w).val ≡ 7) × ((bitsAt 24 1 w).val ≡ 1)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag28_23_30 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 23 % 64 ≡ 30 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 23 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+tag28_19_480 : {w : Bits 32}
+    → ofNat 10 (shift_right (splitLo 1 31 w).val 19) ≡ 480 # 10
+    → ((bitsAt 25 4 w).val ≡ 7) × ((bitsAt 24 1 w).val ≡ 1) × ((bitsAt 19 4 w).val ≡ 0)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag28_19_480 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 19 % 1024 ≡ 480 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 19 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in
+    let s4 = shift_right-div w.val 19 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)))
+
+tag28_21_112 : {w : Bits 32}
+    → ofNat 8 (shift_right (splitLo 1 31 w).val 21) ≡ 112 # 8
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 22 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag28_21_112 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 21 % 256 ≡ 112 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 21 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in
+    let s4 = shift_right-div w.val 22 in
+    let s5 = shift_right-div w.val 21 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)),
+      rw s5 (grind (h0, s1, hw)))
+
+tag29_24_14 : {w : Bits 32}
+    → ofNat 6 (shift_right (splitLo 1 31 w).val 24) ≡ 14 # 6
+    → ((bitsAt 25 4 w).val ≡ 7) × ((bitsAt 24 1 w).val ≡ 0) × ((bitsAt 29 1 w).val ≡ 0)
+unfolding bitsAt splitLo ofNat toNat ◌#◌
+tag29_24_14 {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 24 % 64 ≡ 14 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 24 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in
+    let s4 = shift_right-div w.val 29 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)))
+
+tag29_21 : {k : ℕ} {w : Bits 32}
+    → ofNat 9 (shift_right (splitLo 1 31 w).val 21) ≡ ofNat 9 k
+    → ((bitsAt 25 4 w).val ≡ k % 512 / 16 % 16)
+      × ((bitsAt 24 1 w).val ≡ k % 512 / 8 % 2)
+      × ((bitsAt 29 1 w).val ≡ k % 512 / 256)
+      × ((bitsAt 21 1 w).val ≡ k % 2)
+unfolding bitsAt splitLo ofNat toNat
+tag29_21 {k = k} {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648) 21 % 512 ≡ k % 512 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648) 21 in
+    let s2 = shift_right-div w.val 25 in
+    let s3 = shift_right-div w.val 24 in
+    let s4 = shift_right-div w.val 29 in
+    let s5 = shift_right-div w.val 21 in
+    (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)), rw s4 (grind (h0, s1, hw)),
+      rw s5 (grind (h0, s1, hw)))
+
+b21_from_diff : {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))) ≡ 1 # 1
+    → (bitsAt 21 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_diff {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 21 ≡ 1 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+sz_from_diff : {w : Bits 32} {sz : Bits 2}
+    → splitHi 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))) ≡ sz
+    → (bitsAt 22 2 w).val ≡ sz.val
+unfolding bitsAt splitHi splitLo ofNat toNat
+sz_from_diff {w = w} {sz = sz} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 16777216) 22 ≡ sz.val = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 16777216) 22 in
+    let s2 = shift_right-div w.val 22 in rw s2 (grind (h0, s1, hw))
+
+b11_10_from_diff : {w : Bits 32}
+    → splitHi 2 10 (
+        splitLo 4 12 (
+          splitLo 5 16
+            (splitLo 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))))))
+      ≡ 0 # 2
+    → ((bitsAt 10 2 w).val ≡ 0) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_diff {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 4096) 10
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 65536 % 4096)
+        10 in
+    let s2 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s2 (grind (h0, s1, hw)))
+
+b10_from_elem : {w : Bits 32}
+    → splitHi 1 10 (
+        splitLo 1 11 (
+          splitLo 4 12 (
+            splitLo 4 16 (
+              splitLo 1 20
+                (splitLo 1 21 (splitLo 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w)))))))))
+      ≡ 0 # 1
+    → (bitsAt 10 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_elem {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 1048576 % 65536 % 4096
+            % 2048)
+          10
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 2147483648 % 536870912 % 16777216 % 4194304 % 2097152 % 1048576 % 65536 % 4096
+          % 2048)
+        10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+immh_from_shf : {w : Bits 32} {ih : Bits 4}
+    → splitHi 4 19 (splitLo 6 23 (splitLo 2 29 (splitLo 1 31 w))) ≡ ih
+    → (bitsAt 19 4 w).val ≡ ih.val
+unfolding bitsAt splitHi splitLo ofNat toNat
+immh_from_shf {w = w} {ih = ih} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 8388608) 19 ≡ ih.val = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 8388608) 19 in
+    let s2 = shift_right-div w.val 19 in rw s2 (grind (h0, s1, hw))
+
+b10_from_shf : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 5 11 (splitLo 3 16 (splitLo 4 19 (splitLo 6 23 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_shf {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 8388608 % 524288 % 65536 % 2048) 10 ≡ 1 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 536870912 % 8388608 % 524288 % 65536 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b10_from_imm : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 1 11 (splitLo 4 12 (splitLo 3 16 (splitLo 10 19 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_imm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 524288 % 65536 % 4096 % 2048) 10 ≡ 1 =
+      cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 524288 % 65536 % 4096 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b15_from_ins : {w : Bits 32}
+    → splitHi 1 15 (splitLo 5 16 (splitLo 8 21 (splitLo 2 29 (splitLo 1 31 w)))) ≡ 0 # 1
+    → (bitsAt 15 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b15_from_ins {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 2097152 % 65536) 15 ≡ 0 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 2097152 % 65536) 15 in
+    let s2 = shift_right-div w.val 15 in rw s2 (grind (h0, s1, hw))
+
+b10_from_ins : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 4 11 (splitLo 1 15 (splitLo 5 16 (splitLo 8 21 (splitLo 2 29 (splitLo 1 31 w))))))
+      ≡ 1 # 1
+    → (bitsAt 10 1 w).val ≡ 1
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_ins {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 536870912 % 2097152 % 65536 % 32768 % 2048) 10 ≡ 1 =
+      cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 536870912 % 2097152 % 65536 % 32768 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b21_from_perm : {w : Bits 32}
+    → splitHi 1 21 (splitLo 2 22 (splitLo 6 24 (splitLo 1 30 (splitLo 1 31 w)))) ≡ 0 # 1
+    → (bitsAt 21 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b21_from_perm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 1073741824 % 16777216 % 4194304) 21 ≡ 0 = cc h in
+    let s1 = shift_right-div (w.val % 2147483648 % 1073741824 % 16777216 % 4194304) 21 in
+    let s2 = shift_right-div w.val 21 in rw s2 (grind (h0, s1, hw))
+
+b11_10_from_perm : {w : Bits 32}
+    → splitHi 2 10 (
+        splitLo 3 12 (
+          splitLo 1 15 (
+            splitLo 5 16
+              (splitLo 1 21 (splitLo 2 22 (splitLo 6 24 (splitLo 1 30 (splitLo 1 31 w))))))))
+      ≡ 2 # 2
+    → ((bitsAt 11 1 w).val ≡ 1) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_perm {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right
+          (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536 % 32768 % 4096) 10
+        ≡ 2 =
+      cc h in
+    let s1 =
+      shift_right-div
+        (w.val % 2147483648 % 1073741824 % 16777216 % 4194304 % 2097152 % 65536 % 32768 % 4096)
+        10 in
+    let s2 = shift_right-div w.val 11 in
+    let s3 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+b10_from_ext : {w : Bits 32}
+    → splitHi 1 10
+        (splitLo 4 11 (splitLo 1 15 (splitLo 5 16 (splitLo 9 21 (splitLo 1 30 (splitLo 1 31 w))))))
+      ≡ 0 # 1
+    → (bitsAt 10 1 w).val ≡ 0
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b10_from_ext {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 1073741824 % 2097152 % 65536 % 32768 % 2048) 10 ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 1073741824 % 2097152 % 65536 % 32768 % 2048) 10 in
+    let s2 = shift_right-div w.val 10 in rw s2 (grind (h0, s1, hw))
+
+b11_10_from_tbl : {w : Bits 32}
+    → splitHi 2 10 (
+        splitLo 1 12 (
+          splitLo 2 13
+            (splitLo 1 15 (splitLo 5 16 (splitLo 9 21 (splitLo 1 30 (splitLo 1 31 w)))))))
+      ≡ 0 # 2
+    → ((bitsAt 11 1 w).val ≡ 0) × ((bitsAt 10 1 w).val ≡ 0)
+unfolding bitsAt splitHi splitLo ofNat toNat ◌#◌
+b11_10_from_tbl {w = w} h =
+    let hw : w.val < 4294967296 = toNat_lt w in
+    let h0 : shift_right (w.val % 2147483648 % 1073741824 % 2097152 % 65536 % 32768 % 8192 % 4096)
+          10
+        ≡ 0 =
+      cc h in
+    let s1 =
+      shift_right-div (w.val % 2147483648 % 1073741824 % 2097152 % 65536 % 32768 % 8192 % 4096)
+        10 in
+    let s2 = shift_right-div w.val 11 in
+    let s3 = shift_right-div w.val 10 in (rw s2 (grind (h0, s1, hw)), rw s3 (grind (h0, s1, hw)))
+
+-- Guard consequence lemmas: valid `vecDiff` has `size < 3`; valid `vecShf` has `immh != 0`.
+vecDiffValid_sz_lt3 :
+    {u : Bool} {sz : Bits 2} {opc : Bits 4} → vecDiffValid u sz opc ≡ true → sz.val < 3
+unfolding vecDiffValid
+vecDiffValid_sz_lt3 {sz = sz} h = let hs = toNat_lt sz in grind (h, hs)
+
+vecShfValid_immh_nz : {q u : Bool} {ih : Bits 4} {opc : Bits 5}
+    → vecShfValid q u ih opc ≡ true
+    → nat_eqb ih.val 0 ≡ false
+unfolding vecShfValid
+vecShfValid_immh_nz h = grind h
+
+-- Per-class tag lemmas proving top-level `op0 = 7`, `VecLaneOp7Tag w`, and internal dispatch.
+vecDiff_tag : {w : Bits 32} {q u : Bool} {sz : Bits 2} {rm : VReg} {opc : Bits 4} {rn rd : VReg}
+    → vecDiffCodec.dec w ≡ some (vecDiff q u sz rm opc rn rd)
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 1)
+unfolding vecDiffCodec vecDiffLayout vecDiffIsValid vecDiffTo bitsCodec ◌#◌
+vecDiff_tag {w = w} {q = q} {u = u} {sz = sz} {rm = rm} {opc = opc} {rn = rn} {rd = rd} h =
+    let hval : vecDiffValid u sz opc ≡ true = guard_dec_pred h in
+    let hlt3 : sz.val < 3 = vecDiffValid_sz_lt3 hval in
+    let raw = partialIso_dec_both {c = vecDiffLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_24 {k = 14} (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = ignoreL_const_dec d6.1 in
+    let hb21 = b21_from_diff d4.0 in
+    let hb10 = b11_10_from_diff d7.0 in
+    let hraw_sz : raw.0.1.0 ≡ sz = cc raw.2 in
+    let hd3 : splitHi 2 22 (splitLo 5 24 (splitLo 2 29 (splitLo 1 31 w))) ≡ sz =
+      cc (d3.0, hraw_sz) in
+    let hsz_eq : (bitsAt 22 2 w).val ≡ sz.val = sz_from_diff hd3 in
+    let hsz_lt3 : (bitsAt 22 2 w).val < 3 = rw hsz_eq hlt3 in
+    (tHi.0, inr (inl (hb31, tHi.1, hb21, hb10.0, hb10.1, hsz_lt3)), tHi.1, hb21)
+
+vecElem_tag : {w : Bits 32} {v : VecLane}
+    → vecElemCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 0)
+unfolding vecElemCodec vecElemLayout ◌#◌
+vecElem_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecElemLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag28_24 {k = 15} (pair_ignoreL_const_tag {hi = 2} {mid = 5} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = pair_dec_some d7.1 in
+    let d9 = ignoreL_const_dec d8.1 in
+    let hb10 = b10_from_elem d9.0 in (tHi.0, inl tHi.1, tHi.1, hb10)
+
+vecShf_tag : {w : Bits 32} {q u : Bool} {ih : Bits 4} {ib : Bits 3} {opc : Bits 5} {rn rd : VReg}
+    → vecShfCodec.dec w ≡ some (vecShf q u ih ib opc rn rd)
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 1)
+      × (nat_eqb (bitsAt 19 4 w).val 0 ≡ false)
+unfolding vecShfCodec vecShfLayout vecShfIsValid vecShfTo bitsCodec ◌#◌
+vecShf_tag {w = w} {q = q} {u = u} {ih = ih} {ib = ib} {opc = opc} {rn = rn} {rd = rd} h =
+    let hval : vecShfValid q u ih opc ≡ true = guard_dec_pred h in
+    let hnz : nat_eqb ih.val 0 ≡ false = vecShfValid_immh_nz hval in
+    let raw = partialIso_dec_both {c = vecShfLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag28_23_30 (pair_ignoreL_const_tag {hi = 2} {mid = 6} {lo = 23} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb10 = b10_from_shf d6.0 in
+    let hraw_ih : raw.0.1.0 ≡ ih = cc raw.2 in
+    let hd3 : splitHi 4 19 (splitLo 6 23 (splitLo 2 29 (splitLo 1 31 w))) ≡ ih =
+      cc (d3.0, hraw_ih) in
+    let hih_eq : (bitsAt 19 4 w).val ≡ ih.val = immh_from_shf hd3 in
+    let hih_nz : nat_eqb (bitsAt 19 4 w).val 0 ≡ false = rw hih_eq hnz in
+    (tHi.0, inl tHi.1, tHi.1, hb10, hih_nz)
+
+vecImm_tag : {w : Bits 32} {v : VecLane}
+    → vecImmCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 1)
+      × ((bitsAt 10 1 w).val ≡ 1)
+      × ((bitsAt 19 4 w).val ≡ 0)
+unfolding vecImmCodec vecImmLayout ◌#◌
+vecImm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecImmLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let tHi = tag28_19_480 (pair_ignoreL_const_tag {hi = 2} {mid = 10} {lo = 19} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = pair_dec_some d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb10 = b10_from_imm d6.0 in (tHi.0, inl tHi.1, tHi.1, hb10, tHi.2)
+
+vecIns_tag : {w : Bits 32} {v : VecLane}
+    → vecInsCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 10 1 w).val ≡ 1)
+unfolding vecInsCodec vecInsLayout ◌#◌
+vecIns_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecInsLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag28_21_112 (pair_ignoreL_const_tag {hi = 2} {mid = 8} {lo = 21} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb15 = b15_from_ins d4.0 in
+    let hb10 = b10_from_ins d6.0 in
+    (tHi.0, inr (inr (inr (hb31, tHi.1, tHi.2, tHi.3, hb15))), tHi.1, tHi.3, hb10)
+
+vecPerm_tag : {w : Bits 32} {v : VecLane}
+    → vecPermCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 1)
+unfolding vecPermCodec vecPermLayout ◌#◌
+vecPerm_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecPermLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag29_24_14 (pair_ignoreL_const_tag {hi = 1} {mid = 6} {lo = 24} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let d7 = pair_dec_some d6.1 in
+    let d8 = ignoreL_const_dec d7.1 in
+    let hb21 = b21_from_perm d4.0 in
+    let hb10 = b11_10_from_perm d8.0 in
+    (tHi.0, inr (inr (inl (hb31, tHi.1, hb21, hb10.1))), tHi.1, hb21, hb10.1, tHi.2, hb10.0)
+
+vecExt_tag : {w : Bits 32} {v : VecLane}
+    → vecExtCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 29 1 w).val ≡ 1)
+unfolding vecExtCodec vecExtLayout ◌#◌
+vecExt_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecExtLayout} (guard_dec_inner h) in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag29_21 {k = 368} (pair_ignoreL_const_tag {hi = 1} {mid = 9} {lo = 21} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = ignoreL_const_dec d5.1 in
+    let hb10 = b10_from_ext d6.0 in
+    (tHi.0, inr (inr (inl (hb31, tHi.1, tHi.3, hb10))), tHi.1, tHi.3, hb10, tHi.2)
+
+vecTbl_tag : {w : Bits 32} {v : VecLane}
+    → vecTblCodec.dec w ≡ some v
+    → ((bitsAt 25 4 w).val ≡ 7)
+      × VecLaneOp7Tag w
+      × ((bitsAt 24 1 w).val ≡ 0)
+      × ((bitsAt 21 1 w).val ≡ 0)
+      × ((bitsAt 10 1 w).val ≡ 0)
+      × ((bitsAt 29 1 w).val ≡ 0)
+      × ((bitsAt 11 1 w).val ≡ 0)
+unfolding vecTblCodec vecTblLayout ◌#◌
+vecTbl_tag {w = w} h =
+    let raw = partialIso_dec_raw {c = vecTblLayout} h in
+    let d0 = ignoreL_const_dec raw.1 in
+    let hb31 = b31_from_hi1 d0.0 in
+    let tHi = tag29_21 {k = 112} (pair_ignoreL_const_tag {hi = 1} {mid = 9} {lo = 21} d0.1) in
+    let d1 = pair_dec_some d0.1 in
+    let d2 = ignoreL_const_dec d1.1 in
+    let d3 = pair_dec_some d2.1 in
+    let d4 = ignoreL_const_dec d3.1 in
+    let d5 = pair_dec_some d4.1 in
+    let d6 = pair_dec_some d5.1 in
+    let d7 = ignoreL_const_dec d6.1 in
+    let hb10 = b11_10_from_tbl d7.0 in
+    (tHi.0, inr (inr (inl (hb31, tHi.1, tHi.3, hb10.1))), tHi.1, tHi.3, hb10.1, tHi.2, hb10.0)
+
+-- Raw forward bijection lifts.
+liftDiff : {w : Bits 32} (v : VecLane) → vecDiffCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecDiffCodec guard vecDiffIsValid encodeVecLaneRaw
+liftDiff (vecDiff _ _ _ _ _ _ _) h = h
+liftDiff _ h = absurd (cc h)
+
+liftElem : {w : Bits 32} (v : VecLane) → vecElemCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecElemCodec guard vecElemIsValid encodeVecLaneRaw
+liftElem (vecElem _ _ _ _ _ _ _ _ _ _) h = h
+liftElem _ h = absurd (cc h)
+
+liftShf : {w : Bits 32} (v : VecLane) → vecShfCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecShfCodec guard vecShfIsValid encodeVecLaneRaw
+liftShf (vecShf _ _ _ _ _ _ _) h = h
+liftShf _ h = absurd (cc h)
+
+liftImm : {w : Bits 32} (v : VecLane) → vecImmCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecImmCodec guard vecImmIsValid encodeVecLaneRaw
+liftImm (vecImm _ _ _ _ _ _ _) h = h
+liftImm _ h = absurd (cc h)
+
+liftIns : {w : Bits 32} (v : VecLane) → vecInsCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecInsCodec guard vecInsIsValid encodeVecLaneRaw
+liftIns (vecIns _ _ _ _ _ _) h = h
+liftIns _ h = absurd (cc h)
+
+liftPerm : {w : Bits 32} (v : VecLane) → vecPermCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecPermCodec guard vecPermIsValid encodeVecLaneRaw
+liftPerm (vecPerm _ _ _ _ _ _) h = h
+liftPerm _ h = absurd (cc h)
+
+liftExt : {w : Bits 32} (v : VecLane) → vecExtCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecExtCodec guard vecExtIsValid encodeVecLaneRaw
+liftExt (vecExt _ _ _ _ _) h = h
+liftExt _ h = absurd (cc h)
+
+liftTbl : {w : Bits 32} (v : VecLane) → vecTblCodec.enc v ≡ some w → encodeVecLaneRaw v ≡ some w
+unfolding vecTblCodec partialIso vecTblFrom encodeVecLaneRaw
+liftTbl (vecTbl _ _ _ _ _ _) h = h
+liftTbl _ h = absurd (cc h)
+
+pub decodeVecLaneRaw_encodes :
+    (w : Bits 32) (v : VecLane) → decodeVecLaneRaw w ≡ some v → encodeVecLaneRaw v ≡ some w
+unfolding decodeVecLaneRaw
+decodeVecLaneRaw_encodes w v h0 =
+    let b29 = (bitsAt 29 1 w).val in
+    let b24 = (bitsAt 24 1 w).val in
+    let b21 = (bitsAt 21 1 w).val in
+    let immh = (bitsAt 19 4 w).val in
+    let b11 = (bitsAt 11 1 w).val in
+    let b10 = (bitsAt 10 1 w).val in
+    let finish : (c : BitCodec 32 VecLane)
+        → Bijective c
+        → c.dec w ≡ some v
+        → ((x : VecLane) → c.enc x ≡ some w → encodeVecLaneRaw x ≡ some w)
+        → encodeVecLaneRaw v ≡ some w =
+      λ c bij hd lift. lift v ((bij w v).0 hd) in
+    by_cases
+      {P = λ c24.
+        cond c24
+            (cond (nat_eqb b10 0) (vecElemCodec.dec w)
+              (cond (nat_eqb immh 0) (vecImmCodec.dec w) (vecShfCodec.dec w)))
+            (cond (nat_eqb b21 1) (vecDiffCodec.dec w) (
+              cond (nat_eqb b10 1) (vecInsCodec.dec w) (
+                cond (nat_eqb b29 1) (vecExtCodec.dec w)
+                  (cond (nat_eqb b11 1) (vecPermCodec.dec w) (vecTblCodec.dec w)))))
+          ≡ some v
+        → encodeVecLaneRaw v ≡ some w}
+      (nat_eqb b24 1)
+      (λ _ h1.
+        by_cases
+          {P = λ c10.
+            cond c10 (vecElemCodec.dec w)
+                (cond (nat_eqb immh 0) (vecImmCodec.dec w) (vecShfCodec.dec w))
+              ≡ some v
+            → encodeVecLaneRaw v ≡ some w}
+          (nat_eqb b10 0) (λ _ hd. finish vecElemCodec vecElemCodec_bijective hd liftElem)
+          (λ _ h2.
+            by_cases
+              {P = λ cih.
+                cond cih (vecImmCodec.dec w) (vecShfCodec.dec w) ≡ some v
+                → encodeVecLaneRaw v ≡ some w}
+              (nat_eqb immh 0) (λ _ hd. finish vecImmCodec vecImmCodec_bijective hd liftImm)
+              (λ _ hd. finish vecShfCodec vecShfCodec_bijective hd liftShf) h2)
+          h1)
+      (λ _ h1.
+        by_cases
+          {P = λ c21.
+            cond c21 (vecDiffCodec.dec w) (
+                cond (nat_eqb b10 1) (vecInsCodec.dec w) (
+                  cond (nat_eqb b29 1) (vecExtCodec.dec w)
+                    (cond (nat_eqb b11 1) (vecPermCodec.dec w) (vecTblCodec.dec w))))
+              ≡ some v
+            → encodeVecLaneRaw v ≡ some w}
+          (nat_eqb b21 1) (λ _ hd. finish vecDiffCodec vecDiffCodec_bijective hd liftDiff)
+          (λ _ h2.
+            by_cases
+              {P = λ c10.
+                cond c10 (vecInsCodec.dec w) (
+                    cond (nat_eqb b29 1) (vecExtCodec.dec w)
+                      (cond (nat_eqb b11 1) (vecPermCodec.dec w) (vecTblCodec.dec w)))
+                  ≡ some v
+                → encodeVecLaneRaw v ≡ some w}
+              (nat_eqb b10 1) (λ _ hd. finish vecInsCodec vecInsCodec_bijective hd liftIns)
+              (λ _ h3.
+                by_cases
+                  {P = λ c29.
+                    cond c29 (vecExtCodec.dec w)
+                        (cond (nat_eqb b11 1) (vecPermCodec.dec w) (vecTblCodec.dec w))
+                      ≡ some v
+                    → encodeVecLaneRaw v ≡ some w}
+                  (nat_eqb b29 1) (λ _ hd. finish vecExtCodec vecExtCodec_bijective hd liftExt)
+                  (λ _ h4.
+                    by_cases
+                      {P = λ c11.
+                        cond c11 (vecPermCodec.dec w) (vecTblCodec.dec w) ≡ some v
+                        → encodeVecLaneRaw v ≡ some w}
+                      (nat_eqb b11 1)
+                      (λ _ hd. finish vecPermCodec vecPermCodec_bijective hd liftPerm)
+                      (λ _ hd. finish vecTblCodec vecTblCodec_bijective hd liftTbl) h4)
+                  h3)
+              h2)
+          h1)
+      h0
+
+pub encodeVecLaneRaw_decodes : (v : VecLane) (w : Bits 32)
+    → encodeVecLaneRaw v ≡ some w
+    → (decodeVecLaneRaw w ≡ some v) × ((bitsAt 25 4 w).val ≡ 7) × VecLaneOp7Tag w
+unfolding decodeVecLaneRaw encodeVecLaneRaw
+encodeVecLaneRaw_decodes (vecDiff q u sz rm opc rn rd) w h =
+    let hd = (vecDiffCodec_bijective w (vecDiff q u sz rm opc rn rd)).1 h in
+    let t = vecDiff_tag hd in (rw (t.2, t.3, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecElem q u sz l m rm4 opc hbit rn rd) w h =
+    let hd = (vecElemCodec_bijective w (vecElem q u sz l m rm4 opc hbit rn rd)).1 h in
+    let t = vecElem_tag hd in (rw (t.2, t.3, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecShf q u immh immb opc rn rd) w h =
+    let hd = (vecShfCodec_bijective w (vecShf q u immh immb opc rn rd)).1 h in
+    let t = vecShf_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecImm q op abc cmode o2 defgh rd) w h =
+    let hd = (vecImmCodec_bijective w (vecImm q op abc cmode o2 defgh rd)).1 h in
+    let t = vecImm_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecIns q op imm5 imm4 rn rd) w h =
+    let hd = (vecInsCodec_bijective w (vecIns q op imm5 imm4 rn rd)).1 h in
+    let t = vecIns_tag hd in (rw (t.2, t.3, t.4, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecPerm q sz rm opc rn rd) w h =
+    let hd = (vecPermCodec_bijective w (vecPerm q sz rm opc rn rd)).1 h in
+    let t = vecPerm_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecExt q rm imm4 rn rd) w h =
+    let hd = (vecExtCodec_bijective w (vecExt q rm imm4 rn rd)).1 h in
+    let t = vecExt_tag hd in (rw (t.2, t.3, t.4, t.5, hd) refl, t.0, t.1)
+encodeVecLaneRaw_decodes (vecTbl q rm len op rn rd) w h =
+    let hd = (vecTblCodec_bijective w (vecTbl q rm len op rn rd)).1 h in
+    let t = vecTbl_tag hd in (rw (t.2, t.3, t.4, t.5, t.6, hd) refl, t.0, t.1)
+
+-- Feature-gated group-level theorems exported to `AArch64.Proofs.Encode`.
+pub decodeVecLane_encodes : (cfg : DecodeConfig) (w : Bits 32) (v : VecLane)
+    → decodeVecLane cfg w ≡ some v
+    → encodeVecLane cfg v ≡ some w
+unfolding decodeVecLane encodeVecLane
+decodeVecLane_encodes cfg w v h =
+    by_option
+      {P = λ o.
+        elim o [ none ↦ none | some x ↦ cond (vecLaneEnabled cfg x) (some x) none ] ≡ some v
+        → o ≡ decodeVecLaneRaw w
+        → cond (vecLaneEnabled cfg v) (encodeVecLaneRaw v) none ≡ some w}
+      (decodeVecLaneRaw w) (λ _ h' _. absurd (cc h'))
+      (λ x _ h' heq.
+        by_cases
+          {P = λ b.
+            cond b (some x) none ≡ some v
+            → vecLaneEnabled cfg x ≡ b
+            → cond (vecLaneEnabled cfg v) (encodeVecLaneRaw v) none ≡ some w}
+          (vecLaneEnabled cfg x)
+          (λ _ hv hen.
+            let eq : x ≡ v = cc hv in
+            let henV : vecLaneEnabled cfg v ≡ true = rw (← eq) hen in
+            let hraw : decodeVecLaneRaw w ≡ some v = rw (← eq) (sym heq) in
+            rw henV (decodeVecLaneRaw_encodes w v hraw))
+          (λ _ hv _. absurd (cc hv)) h' refl)
+      h refl
+
+pub encodeVecLane_decodes : (cfg : DecodeConfig) (v : VecLane) (w : Bits 32)
+    → encodeVecLane cfg v ≡ some w
+    → (decodeVecLane cfg w ≡ some v) × ((bitsAt 25 4 w).val ≡ 7) × VecLaneOp7Tag w
+unfolding decodeVecLane encodeVecLane
+encodeVecLane_decodes cfg v w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeVecLaneRaw v) none ≡ some w
+        → vecLaneEnabled cfg v ≡ b
+        → (elim (decodeVecLaneRaw w) [
+          | none ↦ none
+          | some x ↦ cond (vecLaneEnabled cfg x) (some x) none
+        ]
+            ≡ some v)
+          × ((bitsAt 25 4 w).val ≡ 7)
+          × VecLaneOp7Tag w}
+      (vecLaneEnabled cfg v)
+      (λ _ hraw hen.
+        let res = encodeVecLaneRaw_decodes v w hraw in (rw (res.0, hen) refl, res.1, res.2))
+      (λ _ hraw _. absurd (cc hraw)) h refl
+
+vecLaneEnabled_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (v : VecLane) → vecLaneEnabled c₁ v ≡ true
+    → vecLaneEnabled c₂ v ≡ true
+unfolding vecLaneEnabled DecodeConfig-has
+vecLaneEnabled_extends ext (vecDiff _ _ _ _ _ _ _) h = ext featAdvSimd h
+vecLaneEnabled_extends {c₁} {c₂} ext (vecElem _ u size _ _ _ opc _ _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) (
+            cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (c₁.advsimd && c₁.rdm)
+              c₁.advsimd)
+          ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) (
+            cond (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15)) (c₂.advsimd && c₂.rdm)
+              c₂.advsimd)
+          ≡ true}
+      (nat_eqb size.val 0)
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'.
+        by_cases
+          {P = λ isRdm.
+            cond isRdm (c₁.advsimd && c₁.rdm) c₁.advsimd ≡ true
+            → cond isRdm (c₂.advsimd && c₂.rdm) c₂.advsimd ≡ true}
+          (u && (nat_eqb opc.val 13 || nat_eqb opc.val 15))
+          (λ _ h''.
+            let hA : c₁.advsimd ≡ true = grind h'' in
+            let hR : c₁.rdm ≡ true = grind h'' in
+            let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+            let hR2 : c₂.rdm ≡ true = ext featRdm hR in rw (hA2, hR2) refl)
+          (λ _ h''. ext featAdvSimd h'') h')
+      h
+vecLaneEnabled_extends {c₁} {c₂} ext (vecShf _ _ immh _ opc _ _) h =
+    by_cases
+      {P = λ isFp16.
+        cond isFp16 (c₁.advsimd && c₁.fp16) c₁.advsimd ≡ true
+        → cond isFp16 (c₂.advsimd && c₂.fp16) c₂.advsimd ≡ true}
+      ((nat_eqb opc.val 28 || nat_eqb opc.val 31) && (nat_eqb immh.val 2 || nat_eqb immh.val 3))
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'. ext featAdvSimd h') h
+vecLaneEnabled_extends {c₁} {c₂} ext (vecImm _ _ _ _ o2 _ _) h =
+    by_cases
+      {P = λ b.
+        cond b (c₁.advsimd && c₁.fp16) c₁.advsimd ≡ true
+        → cond b (c₂.advsimd && c₂.fp16) c₂.advsimd ≡ true}
+      o2
+      (λ _ h'.
+        let hA : c₁.advsimd ≡ true = grind h' in
+        let hF : c₁.fp16 ≡ true = grind h' in
+        let hA2 : c₂.advsimd ≡ true = ext featAdvSimd hA in
+        let hF2 : c₂.fp16 ≡ true = ext featFp16 hF in rw (hA2, hF2) refl)
+      (λ _ h'. ext featAdvSimd h') h
+vecLaneEnabled_extends ext (vecIns _ _ _ _ _ _) h = ext featAdvSimd h
+vecLaneEnabled_extends ext (vecPerm _ _ _ _ _ _) h = ext featAdvSimd h
+vecLaneEnabled_extends ext (vecExt _ _ _ _ _) h = ext featAdvSimd h
+vecLaneEnabled_extends ext (vecTbl _ _ _ _ _ _) h = ext featAdvSimd h
+
+pub encodeVecLane_extends : {c₁ c₂ : DecodeConfig}
+    → DecodeConfig-Extends c₁ c₂
+    → (v : VecLane) (w : Bits 32) → encodeVecLane c₁ v ≡ some w
+    → encodeVecLane c₂ v ≡ some w
+unfolding encodeVecLane
+encodeVecLane_extends {c₁} {c₂} ext v w h =
+    by_cases
+      {P = λ b.
+        cond b (encodeVecLaneRaw v) none ≡ some w
+        → vecLaneEnabled c₁ v ≡ b
+        → cond (vecLaneEnabled c₂ v) (encodeVecLaneRaw v) none ≡ some w}
+      (vecLaneEnabled c₁ v)
+      (λ _ hraw hen1. let hen2 = vecLaneEnabled_extends ext v hen1 in rw hen2 hraw)
+      (λ _ hraw _. absurd (cc hraw)) h refl

@@ -20,6 +20,7 @@ from audit import (  # noqa: E402
 )
 from manifest import (  # noqa: E402
     ADVSIMD_VEC_CORE_CLASSES,
+    ADVSIMD_VEC_LANE_CLASSES,
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     IMPLEMENTED_45_CLASSES,
@@ -194,6 +195,42 @@ class AuditTests(unittest.TestCase):
             report.unexpected_discrepancies,
             (),
             "Unexpected discrepancies in 6 AdvSIMD vector core classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
+    def test_live_audit_advsimd_vec_lane_8_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        report = audit_classes(
+            spec,
+            classes=sorted(ADVSIMD_VEC_LANE_CLASSES),
+            implemented_classes=IMPLEMENTED_CLASSES,
+        )
+        self.assertEqual(len(report.audited_classes), 8)
+        self.assertGreater(report.total_probes, 250)
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in 8 AdvSIMD vector lane classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
+    def test_live_audit_advsimd_vec_all_14_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        vec_14 = tuple(sorted((*ADVSIMD_VEC_CORE_CLASSES, *ADVSIMD_VEC_LANE_CLASSES)))
+        self.assertEqual(len(vec_14), 14)
+        report = audit_classes(
+            spec,
+            classes=vec_14,
+            implemented_classes=IMPLEMENTED_CLASSES,
+        )
+        self.assertEqual(len(report.audited_classes), 14)
+        self.assertGreater(report.total_probes, 800)
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in all 14 AdvSIMD vector classes:\n"
             + "\n".join(str(d) for d in report.unexpected_discrepancies),
         )
         self.assertTrue(report.passed)
