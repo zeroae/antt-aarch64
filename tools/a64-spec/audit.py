@@ -127,6 +127,11 @@ _CLASS_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
     "asimdext": (0x4000_4842, *_FILL_CANDIDATES),
     "asimdins": (0x0002_4842, *_FILL_CANDIDATES),
     "asimdshf": (0x0020_4842, *_FILL_CANDIDATES),
+    "asisddiff": (0x0040_4842, *_FILL_CANDIDATES),
+    "asisdelem": (0x0040_4842, *_FILL_CANDIDATES),
+    "asisdone": (0x0002_4842, *_FILL_CANDIDATES),
+    "asisdsame2": (0x0040_4842, *_FILL_CANDIDATES),
+    "asisdshf": (0x0020_4842, *_FILL_CANDIDATES),
 }
 
 _ENTRY_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
@@ -135,6 +140,8 @@ _ENTRY_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
     "SQDMLAL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
     "SQDMLSL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
     "SQDMULL_asimddiff_L": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQDMULH_asisdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
+    "SQRDMULH_asisdsame_only": (0x0040_4842, *_FILL_CANDIDATES),
 }
 
 

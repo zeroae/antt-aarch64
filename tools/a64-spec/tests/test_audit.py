@@ -19,6 +19,7 @@ from audit import (  # noqa: E402
     main as audit_main,
 )
 from manifest import (  # noqa: E402
+    ADVSIMD_SCALAR_CLASSES,
     ADVSIMD_VEC_CORE_CLASSES,
     ADVSIMD_VEC_LANE_CLASSES,
     DEFAULT_CACHE_DIR,
@@ -235,8 +236,28 @@ class AuditTests(unittest.TestCase):
         )
         self.assertTrue(report.passed)
 
+    def test_live_audit_advsimd_scalar_10_classes_zero_unexpected_discrepancies(self) -> None:
+        spec = self._require_spec()
+        self.assertEqual(len(ADVSIMD_SCALAR_CLASSES), 10)
+        report = audit_classes(
+            spec,
+            classes=sorted(ADVSIMD_SCALAR_CLASSES),
+            implemented_classes=IMPLEMENTED_CLASSES,
+        )
+        self.assertEqual(len(report.audited_classes), 10)
+        self.assertGreater(report.total_probes, 350)
+        self.assertEqual(
+            report.unexpected_discrepancies,
+            (),
+            "Unexpected discrepancies in 10 AdvSIMD scalar classes:\n"
+            + "\n".join(str(d) for d in report.unexpected_discrepancies),
+        )
+        self.assertTrue(report.passed)
+
     def test_live_audit_all_82_baseline_classes_cli_passes(self) -> None:
-        self._require_spec()
+        spec = self._require_spec()
+        self.assertEqual(len(IMPLEMENTED_CLASSES), 82)
+        self.assertEqual(IMPLEMENTED_CLASSES, frozenset(spec.baseline_classes.keys()))
         rc = audit_main(["--xml-dir", str(self.xml_dir), "--all"])
         self.assertEqual(rc, 0)
 
