@@ -204,9 +204,11 @@ ADVSIMD_STRUCT_LDST_CLASSES: tuple[str, ...] = (
 )
 
 # Currently implemented Encoding Classes in AArch64.Decode (updated as #19 slices land):
-# 45 core/scalar/LSE classes + 4 AdvSIMD structure load/store classes = 49 classes.
-IMPLEMENTED_CLASSES: frozenset[str] = IMPLEMENTED_45_CLASSES | frozenset(
-    ADVSIMD_STRUCT_LDST_CLASSES
+# 45 core/scalar/LSE classes + 9 scalar FP classes + 4 AdvSIMD structure load/store classes = 58.
+IMPLEMENTED_CLASSES: frozenset[str] = (
+    IMPLEMENTED_45_CLASSES
+    | frozenset(SCALAR_FP_CLASSES)
+    | frozenset(ADVSIMD_STRUCT_LDST_CLASSES)
 )
 
 FP_SIMD_TABLE_CLASSES: tuple[str, ...] = (

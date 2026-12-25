@@ -36,6 +36,7 @@ from manifest import (  # noqa: E402
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FEATURE_TO_ANTT,
+    IMPLEMENTED_45_CLASSES,
     IMPLEMENTED_CLASSES,
     REPO_ROOT,
 )
@@ -114,6 +115,13 @@ _FILL_CANDIDATES: tuple[int, ...] = (
     0xFFFF_FFFF,
 )
 
+# Per-class fill overrides for ASL-only bit constraints that conflict with the default fill
+# (e.g., `float2fix` requires `scale[5] = 1` when `sf = 0`, whereas 32-bit `bitfield`/`extract`
+# require `imms[5] = 0`).
+_CLASS_FILL_CANDIDATES: dict[str, tuple[int, ...]] = {
+    "float2fix": (0x0000_C842, *_FILL_CANDIDATES),
+}
+
 
 @dataclass(frozen=True)
 class AuditProbe:
@@ -166,12 +174,13 @@ def _synthesize_word(
     avoid_entries: Sequence[EncodingEntry] = (),
     should_be_mask: int = 0,
     should_be_value: int = 0,
+    fill_candidates: Sequence[int] = _FILL_CANDIDATES,
 ) -> int | None:
     """Deterministically synthesize a 32-bit word matching mask/value, should_be, and constraints."""
     eff_mask = fixed_mask | should_be_mask
     eff_value = (fixed_value & fixed_mask) | (should_be_value & (should_be_mask & ~fixed_mask))
     free_mask = (~eff_mask) & 0xFFFF_FFFF
-    for fill in _FILL_CANDIDATES:
+    for fill in fill_candidates:
         w = eff_value | (fill & free_mask)
         if any(c.is_violated(w) for c in constraints):
             continue
@@ -257,6 +266,7 @@ def build_audit_probes(
         ec = spec.classes[ic]
         baseline_entries = ec.baseline_entries
         unalloc_entries = ec.unallocated_entries
+        fills = _CLASS_FILL_CANDIDATES.get(ic, _FILL_CANDIDATES)
 
         # 1) Valid-word, feature-gate, and flat `!=` negative-constraint probes
         for entry in baseline_entries:
@@ -268,6 +278,7 @@ def build_audit_probes(
                 avoid_entries=unalloc_entries,
                 should_be_mask=entry.should_be_mask,
                 should_be_value=entry.should_be_value,
+                fill_candidates=fills,
             )
             if w is None:
                 continue
