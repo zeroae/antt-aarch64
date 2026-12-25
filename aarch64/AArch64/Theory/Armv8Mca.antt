@@ -1,0 +1,823 @@
+-- Constructive finite Execution Graph Armv8-MCA axiomatic reference model in Type 0 (ADR-0001-007).
+-- Aligned with Arm's user-mode Armv8-MCA specification (`UMArm` / `aarch64.cat` + FEAT_LSE `amo`)
+-- and `AArch64.Machine.Memory` (`UMPromising`), completely independent of `AArch64.Proofs.*`.
+
+from AArch64.Base.Address use Contents, Contents-read, Loc, Loc-Value, Loc-place, PAddr, overlap
+from AArch64.Base.Bits use Below_to_lt, Bits, NotGt, eqb as Bits_eqb
+from AArch64.Machine.Memory use
+    Agent, Agent-eqb, MemEvent, evBarrier, evBranch, evClearExcl, evLoad, evRmw, evStore,
+    evStoreExcl, isAcquire, isGlobalDomain, isRelease, nthOpt
+from AArch64.Machine.Request use Barrier, MemOrder, dmb, dsb, full, isb, ld, st
+from AArch64.Machine.Step use Idx, Idx-eqb
+from AArch64.State.RegFile use View, zeroView
+from Prim.Native.Nat use Ordering, compare, max, suc, zero, ℕ
+from native.Bool use all_below, eqb as nat_eqb, ltb as nat_ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Disjoint whole-Cells interface
+-- ---------------------------------------------------------------------------
+
+abbrev pub Cells : Type 0
+Cells = List Loc
+
+unfoldable pub inLoc : PAddr → Loc → Bool
+inLoc _ [] = false
+inLoc a (b ∷ rest) = nat_eqb a b || inLoc a rest
+
+unfoldable pub nodupLoc : Loc → Bool
+nodupLoc [] = true
+nodupLoc (a ∷ rest) = not (inLoc a rest) && nodupLoc rest
+
+unfoldable pub nonEmptyLoc : Loc → Bool
+nonEmptyLoc [] = false
+nonEmptyLoc (_ ∷ _) = true
+
+unfoldable pub locDisjointFromAll : Loc → Cells → Bool
+locDisjointFromAll _ [] = true
+locDisjointFromAll l (l' ∷ rest) = not (overlap l l') && locDisjointFromAll l rest
+
+-- Every cell is non-empty, duplicate-free, and pairwise byte-disjoint from all other cells.
+unfoldable pub Cells-disjoint : Cells → Bool
+Cells-disjoint [] = true
+Cells-disjoint (l ∷ rest) =
+    nonEmptyLoc l && nodupLoc l && locDisjointFromAll l rest && Cells-disjoint rest
+
+unfoldable pub nthLoc : Cells → ℕ → Loc
+nthLoc [] _ = []
+nthLoc (l ∷ _) zero = l
+nthLoc (_ ∷ rest) (suc n) = nthLoc rest n
+
+-- Total cell location lookup indexed by bounded `Idx (length cs)`.
+unfoldable pub Cells-loc : (cs : Cells) → Idx (length cs) → Loc
+Cells-loc cs c = nthLoc cs c.val
+
+-- Whole-cell memory valuation map for a cell layout `cs`.
+abbrev pub CellState : Cells → Type 0
+CellState cs = (c : Idx (length cs)) → Loc-Value (Cells-loc cs c)
+
+-- Extract all whole-cell values from byte-level `Contents`.
+unfoldable pub Cells-values : (cs : Cells) → Contents → CellState cs
+Cells-values cs mem c = Contents-read mem (Cells-loc cs c)
+
+-- ---------------------------------------------------------------------------
+-- 2. Finite `Idx k` boolean relations and constructive `k`-step closure `tc`
+-- ---------------------------------------------------------------------------
+
+abbrev pub Pred : ℕ → Type 0
+Pred k = Idx k → Bool
+
+abbrev pub Rel : ℕ → Type 0
+Rel k = Idx k → Idx k → Bool
+
+-- Apply `f : Idx k → A` to `i : ℕ` if `i < k`, else return `d`, using proof-erased `Below`.
+unfoldable pub atIdxGo {ℓ} :
+    {k : ℕ} {A : Type ℓ} → A → (Idx k → A) → (i : ℕ) (o : Ordering) → compare (suc i) k ≡ o → A
+atIdxGo _ f i Ordering.lt eq = f (record { val = i; isLt = subst⁻¹ NotGt eq tt })
+atIdxGo _ f i Ordering.eq eq = f (record { val = i; isLt = subst⁻¹ NotGt eq tt })
+atIdxGo d _ _ Ordering.gt _ = d
+
+unfoldable pub atIdx {ℓ} : {k : ℕ} {A : Type ℓ} → A → (Idx k → A) → ℕ → A
+atIdx {k} d f i = atIdxGo {k = k} d f i (compare (suc i) k) refl
+
+unfoldable pub any_below : ℕ → (ℕ → Bool) → Bool
+any_below zero _ = false
+any_below (suc n) p = p n || any_below n p
+
+unfoldable pub allIdx : {k : ℕ} → Pred k → Bool
+allIdx {k} p = all_below k (atIdx true p)
+
+unfoldable pub anyIdx : {k : ℕ} → Pred k → Bool
+anyIdx {k} p = any_below k (atIdx false p)
+
+unfoldable pub mapIdxGo {ℓ} : {k : ℕ} {A : Type ℓ}
+    → (Idx k → A)
+    → (start : ℕ) → List A
+    → (o : Ordering) → compare (suc start) k ≡ o
+    → List A
+mapIdxGo f start rest Ordering.lt eq = f (record { val = start; isLt = subst⁻¹ NotGt eq tt }) ∷ rest
+mapIdxGo f start rest Ordering.eq eq = f (record { val = start; isLt = subst⁻¹ NotGt eq tt }) ∷ rest
+mapIdxGo _ _ _ Ordering.gt _ = []
+
+unfoldable pub mapIdxAux {ℓ} : {k : ℕ} {A : Type ℓ} → (Idx k → A) → ℕ → ℕ → List A
+mapIdxAux _ _ zero = []
+mapIdxAux {k} f start (suc n) =
+    mapIdxGo {k = k} f start (mapIdxAux f (suc start) n) (compare (suc start) k) refl
+
+unfoldable pub mapIdx {ℓ} : {k : ℕ} {A : Type ℓ} → (Idx k → A) → List A
+mapIdx {k} f = mapIdxAux f 0 k
+
+unfoldable pub getBool : List Bool → ℕ → Bool
+getBool [] _ = false
+getBool (b ∷ _) zero = b
+getBool (_ ∷ bs) (suc n) = getBool bs n
+
+unfoldable pub getRow : List (List Bool) → ℕ → List Bool
+getRow [] _ = []
+getRow (r ∷ _) zero = r
+getRow (_ ∷ rs) (suc n) = getRow rs n
+
+unfoldable pub tabulateMat : {k : ℕ} → Rel k → List (List Bool)
+tabulateMat r = mapIdx λ i. mapIdx λ j. r i j
+
+unfoldable pub getMat : {k : ℕ} → List (List Bool) → Rel k
+getMat m i j = getBool (getRow m i.val) j.val
+
+-- Standard boolean relation combinators on `Rel k`.
+unfoldable pub relEmpty : {k : ℕ} → Rel k
+relEmpty _ _ = false
+
+unfoldable pub relUnion : {k : ℕ} → Rel k → Rel k → Rel k
+relUnion r₁ r₂ a b = r₁ a b || r₂ a b
+
+unfoldable pub relInter : {k : ℕ} → Rel k → Rel k → Rel k
+relInter r₁ r₂ a b = r₁ a b && r₂ a b
+
+unfoldable pub relDiff : {k : ℕ} → Rel k → Rel k → Rel k
+relDiff r₁ r₂ a b = r₁ a b && not (r₂ a b)
+
+unfoldable pub relInv : {k : ℕ} → Rel k → Rel k
+relInv r a b = r b a
+
+unfoldable pub relSeq : {k : ℕ} → Rel k → Rel k → Rel k
+relSeq r₁ r₂ a b = anyIdx λ c. r₁ a c && r₂ c b
+
+unfoldable pub relDom : {k : ℕ} → Pred k → Rel k → Rel k
+relDom p r a b = p a && r a b
+
+unfoldable pub relRan : {k : ℕ} → Rel k → Pred k → Rel k
+relRan r q a b = r a b && q b
+
+unfoldable pub relRestrict : {k : ℕ} → Pred k → Rel k → Pred k → Rel k
+relRestrict p r q a b = p a && r a b && q b
+
+unfoldable pub relRangePred : {k : ℕ} → Rel k → Pred k
+relRangePred r b = anyIdx λ a. r a b
+
+unfoldable pub relSub : {k : ℕ} → Rel k → Rel k → Bool
+relSub r₁ r₂ = allIdx λ a. allIdx λ b. not (r₁ a b) || r₂ a b
+
+unfoldable pub relDisjoint : {k : ℕ} → Rel k → Rel k → Bool
+relDisjoint r₁ r₂ = allIdx λ a. allIdx λ b. not (r₁ a b && r₂ a b)
+
+unfoldable pub irrefl : {k : ℕ} → Rel k → Bool
+irrefl r = allIdx λ a. not (r a a)
+
+-- Constructive `k`-step BFS transitive closure `tc` over a materialized `k × k` matrix.
+-- Evaluates in `O(k^3)` steps under `refl` and satisfies `tc r a b ≡ true ↔ RelPath r a b`.
+unfoldable pub reachStep : {k : ℕ} → Rel k → List Bool → List Bool
+reachStep r vis = mapIdx λ j. getBool vis j.val || anyIdx λ i. getBool vis i.val && r i j
+
+unfoldable pub reachIter : {k : ℕ} → Rel k → ℕ → List Bool → List Bool
+reachIter _ zero vis = vis
+reachIter r (suc n) vis = reachIter r n (reachStep r vis)
+
+unfoldable pub tc : {k : ℕ} → Rel k → Rel k
+tc {k} r =
+    let mat = tabulateMat r in
+    let mr = getMat {k = k} mat in λ a b. getBool (reachIter mr k (getRow mat a.val)) b.val
+
+unfoldable pub acyclic : {k : ℕ} → Rel k → Bool
+acyclic r = irrefl (tc r)
+
+-- ---------------------------------------------------------------------------
+-- 3. Dependency-annotated whole-cell `CellAccess`, `Program`, and `Performs`
+-- ---------------------------------------------------------------------------
+
+-- Per-agent syntactic dependency indices referencing earlier per-agent reads.
+pub record Deps : Type 0 where
+  pub addr : List ℕ
+  pub dataDep : List ℕ
+  pub ctrl : List ℕ
+
+unfoldable pub noDeps : Deps
+noDeps = record { addr = []; dataDep = []; ctrl = [] }
+
+-- Whole-cell concurrency operations mirroring the 7 data/barrier `MemEvent` constructors.
+pub data CellAccess (cs : Cells) : Type 0 where
+  caLoad :
+      (c : Idx (length cs)) → MemOrder → Bool → Deps → Loc-Value (Cells-loc cs c) → CellAccess cs
+  caStore : (c : Idx (length cs)) → MemOrder → Deps → Loc-Value (Cells-loc cs c) → CellAccess cs
+  caStoreExcl :
+      (c : Idx (length cs)) → MemOrder → Deps → Loc-Value (Cells-loc cs c) → Bool → CellAccess cs
+  caClearExcl : CellAccess cs
+  caRmw : (c : Idx (length cs))
+      → MemOrder
+      → Bool
+      → Deps
+      → Loc-Value (Cells-loc cs c)
+      → Option (Loc-Value (Cells-loc cs c))
+      → CellAccess cs
+  caBarrier : Barrier → CellAccess cs
+  caBranch : List ℕ → CellAccess cs
+
+-- Finite multi-agent whole-cell program (list of `(agent, per-agent access sequence)`).
+abbrev pub Program : Type 0 → Cells → Type 0
+Program π cs = List (Agent π × List (CellAccess cs))
+
+unfoldable pub programHasAgent :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} → Program π cs → Agent π → Bool
+programHasAgent prog i = any prog λ p. Agent-eqb p.0 i
+
+unfoldable pub Program-nodupAgents :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} → Program π cs → Bool
+Program-nodupAgents [] = true
+Program-nodupAgents ((i, _) ∷ rest) = not (programHasAgent rest i) && Program-nodupAgents rest
+
+-- Trace projection and `Performs` linking `List (Agent π × Option MemEvent)` to `Program π cs`.
+unfoldable pub traceEventsFor :
+    {π : Type 0} ⦃d : Discrete π⦄ → Agent π → List (Agent π × Option MemEvent) → List MemEvent
+traceEventsFor _ [] = []
+traceEventsFor i ((_, none) ∷ rest) = traceEventsFor i rest
+traceEventsFor i ((ag, some ev) ∷ rest) =
+    cond (Agent-eqb ag i) (ev ∷ traceEventsFor i rest) (traceEventsFor i rest)
+
+unfoldable pub memEventReadView : MemEvent → View
+memEventReadView (evLoad _ _ _ _ _ _ pv) = pv
+memEventReadView (evRmw _ _ _ _ _ _ _ _ pv) = pv
+memEventReadView _ = zeroView
+
+unfoldable pub viewAt : List View → ℕ → View
+viewAt [] _ = zeroView
+viewAt (v ∷ _) zero = v
+viewAt (_ ∷ vs) (suc n) = viewAt vs n
+
+unfoldable pub depView : List View → List ℕ → View
+depView _ [] = zeroView
+depView views (q ∷ qs) = max (viewAt views q) (depView views qs)
+
+abbrev pub OptBitsValEq : {n m : ℕ} → Option (Bits n) → Option (Bits m) → Type 0
+OptBitsValEq none none = Unit {0}
+OptBitsValEq (some a) (some b) = a.val ≡ b.val
+OptBitsValEq _ _ = ⊥
+
+abbrev pub MatchAccess : {cs : Cells} → List View → CellAccess cs → MemEvent → Type 0
+MatchAccess {cs} views (caLoad c ord excl deps val) (evLoad loc ord' excl' av cv val' _) =
+    (loc ≡ Cells-loc cs c)
+    × (ord' ≡ ord)
+    × (excl' ≡ excl)
+    × (av ≡ depView views deps.addr)
+    × (cv ≡ depView views deps.ctrl)
+    × (val'.val ≡ val.val)
+MatchAccess {cs} views (caStore c ord deps val) (evStore bs ord' av dv cv) =
+    (bs ≡ Loc-place (Cells-loc cs c) val)
+    × (ord' ≡ ord)
+    × (av ≡ depView views deps.addr)
+    × (dv ≡ depView views deps.dataDep)
+    × (cv ≡ depView views deps.ctrl)
+MatchAccess {cs} views (caStoreExcl c ord deps val ok) (evStoreExcl bs ord' av dv cv ok' _) =
+    (bs ≡ Loc-place (Cells-loc cs c) val)
+    × (ord' ≡ ord)
+    × (av ≡ depView views deps.addr)
+    × (dv ≡ depView views deps.dataDep)
+    × (cv ≡ depView views deps.ctrl)
+    × (ok' ≡ ok)
+MatchAccess _ caClearExcl evClearExcl = Unit {0}
+MatchAccess {cs} views (caRmw c ord rdd deps oldVal newVal)
+      (evRmw loc ord' rdd' av dv cv oldVal' newVal' _) =
+    (loc ≡ Cells-loc cs c)
+    × (ord' ≡ ord)
+    × (rdd' ≡ rdd)
+    × (av ≡ depView views deps.addr)
+    × (dv ≡ depView views deps.dataDep)
+    × (cv ≡ depView views deps.ctrl)
+    × (oldVal'.val ≡ oldVal.val)
+    × OptBitsValEq newVal' newVal
+MatchAccess _ (caBarrier b) (evBarrier b') = b' ≡ b
+MatchAccess views (caBranch ctrlDeps) (evBranch cv) = cv ≡ depView views ctrlDeps
+MatchAccess _ _ _ = ⊥
+
+abbrev pub PerformsAgent : {cs : Cells} → List View → List (CellAccess cs) → List MemEvent → Type 0
+PerformsAgent _ [] [] = Unit {0}
+PerformsAgent views (ca ∷ cas) (ev ∷ evs) =
+    MatchAccess views ca ev × PerformsAgent (views ++ [ memEventReadView ev ]) cas evs
+PerformsAgent _ _ _ = ⊥
+
+abbrev pub TraceOnlyProgramAgents : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells}
+    → Program π cs
+    → List (Agent π × Option MemEvent)
+    → Type 0
+TraceOnlyProgramAgents _ [] = Unit {0}
+TraceOnlyProgramAgents prog ((_, none) ∷ rest) = TraceOnlyProgramAgents prog rest
+TraceOnlyProgramAgents prog ((i, some _) ∷ rest) =
+    (programHasAgent prog i ≡ true) × TraceOnlyProgramAgents prog rest
+
+abbrev pub PerformsAll : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells}
+    → Program π cs
+    → List (Agent π × Option MemEvent)
+    → Type 0
+PerformsAll [] _ = Unit {0}
+PerformsAll ((i, cas) ∷ rest) tr = PerformsAgent [] cas (traceEventsFor i tr) × PerformsAll rest tr
+
+abbrev pub Performs : {π : Type 0} ⦃d : Discrete π⦄ (cs : Cells)
+    → Program π cs
+    → List (Agent π × Option MemEvent)
+    → Type 0
+Performs _ prog tr =
+    (Program-nodupAgents prog ≡ true) × TraceOnlyProgramAgents prog tr × PerformsAll prog tr
+
+-- ---------------------------------------------------------------------------
+-- 4. Constructive finite Execution Graph representation
+-- ---------------------------------------------------------------------------
+
+pub data EventKind (cs : Cells) : Type 0 where
+  evRead : (c : Idx (length cs)) → MemOrder → Bool → Loc-Value (Cells-loc cs c) → EventKind cs
+  evWrite : (c : Idx (length cs)) → MemOrder → Bool → Loc-Value (Cells-loc cs c) → EventKind cs
+  evFence : Barrier → EventKind cs
+  evCtrl : EventKind cs
+
+pub record Event (π : Type 0) (cs : Cells) : Type 0 where
+  pub agent : Agent π
+  pub kind : EventKind cs
+
+pub record ExecGraph (π : Type 0) (cs : Cells) (k : ℕ) : Type 0 where
+  pub event : Idx k → Event π cs
+  pub po : Rel k
+  pub addr : Rel k
+  pub dataDep : Rel k
+  pub ctrl : Rel k
+  pub rmw : Rel k
+  pub amo : Rel k
+  pub rf : Rel k
+  pub co : Rel k
+
+-- Event classification predicates.
+unfoldable pub isRead : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isRead g e = elim (g.event e).kind [ evRead _ _ _ _ ↦ true | _ ↦ false ]
+
+unfoldable pub isWrite : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isWrite g e = elim (g.event e).kind [ evWrite _ _ _ _ ↦ true | _ ↦ false ]
+
+unfoldable pub isMem : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isMem g e = isRead g e || isWrite g e
+
+unfoldable pub isCtrl : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isCtrl g e = elim (g.event e).kind [ evCtrl ↦ true | _ ↦ false ]
+
+unfoldable pub isAcquireEvent : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isAcquireEvent g e = elim (g.event e).kind [ evRead _ ord _ _ ↦ isAcquire ord | _ ↦ false ]
+
+unfoldable pub isReleaseEvent : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isReleaseEvent g e = elim (g.event e).kind [ evWrite _ ord _ _ ↦ isRelease ord | _ ↦ false ]
+
+unfoldable pub isDmbLd : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDmbLd g e = elim (g.event e).kind [ evFence (dmb dom ld) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isDmbSt : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDmbSt g e = elim (g.event e).kind [ evFence (dmb dom st) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isDmbFull : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDmbFull g e = elim (g.event e).kind [ evFence (dmb dom full) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isDsbLd : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDsbLd g e = elim (g.event e).kind [ evFence (dsb dom ld) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isDsbSt : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDsbSt g e = elim (g.event e).kind [ evFence (dsb dom st) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isDsbFull : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isDsbFull g e = elim (g.event e).kind [ evFence (dsb dom full) ↦ isGlobalDomain dom | _ ↦ false ]
+
+unfoldable pub isIsb : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+isIsb g e = elim (g.event e).kind [ evFence isb ↦ true | _ ↦ false ]
+
+unfoldable pub eventCell : {cs : Cells} → EventKind cs → Option (Idx (length cs))
+eventCell (evRead c _ _ _) = some c
+eventCell (evWrite c _ _ _) = some c
+eventCell _ = none
+
+unfoldable pub eventValNat : {cs : Cells} → EventKind cs → Option ℕ
+eventValNat (evRead _ _ _ v) = some v.val
+eventValNat (evWrite _ _ _ v) = some v.val
+eventValNat _ = none
+
+unfoldable pub sameAgent :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+sameAgent g a b = Agent-eqb (g.event a).agent (g.event b).agent
+
+unfoldable pub sameCell : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+sameCell g a b = elim (eventCell (g.event a).kind) [
+  | none ↦ false
+  | some c₁ ↦ elim (eventCell (g.event b).kind) [ none ↦ false | some c₂ ↦ Idx-eqb c₁ c₂ ]
+]
+
+unfoldable pub sameVal : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+sameVal g a b = elim (eventValNat (g.event a).kind) [
+  | none ↦ false
+  | some v₁ ↦ elim (eventValNat (g.event b).kind) [ none ↦ false | some v₂ ↦ nat_eqb v₁ v₂ ]
+]
+
+unfoldable pub isAccessOfCell :
+    {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Idx (length cs) → Pred k
+isAccessOfCell g c e = elim (eventCell (g.event e).kind) [ none ↦ false | some c' ↦ Idx-eqb c c' ]
+
+-- ---------------------------------------------------------------------------
+-- 5. Derived relations (`fr`, `rfi/rfe`, `coi/coe`, `fri/fre`, `obs`, `dob`, `aob`, `bob`, `ob`)
+-- ---------------------------------------------------------------------------
+
+unfoldable pub poLoc : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+poLoc g = relInter g.po (sameCell g)
+
+unfoldable pub intRel :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k → Rel k
+intRel g r = relInter r (sameAgent g)
+
+unfoldable pub extRel :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k → Rel k
+extRel g r a b = r a b && not (sameAgent g a b)
+
+unfoldable pub hasRf : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Pred k
+hasRf g r = anyIdx λ w. g.rf w r
+
+-- From-read (`fr`): `r` reads from `w'` with `co w' w`, OR `r` reads initial memory (`¬ hasRf r`).
+unfoldable pub fr : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+fr g r w =
+    isRead g r
+    && isWrite g w
+    && sameCell g r w
+    && (anyIdx (λ w'. g.rf w' r && g.co w' w) || not (hasRf g r))
+
+unfoldable pub rfi : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+rfi g = intRel g g.rf
+
+unfoldable pub rfe : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+rfe g = extRel g g.rf
+
+unfoldable pub coi : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+coi g = intRel g g.co
+
+unfoldable pub co_e : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+co_e g = extRel g g.co
+
+unfoldable pub fri : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+fri g = intRel g (fr g)
+
+unfoldable pub fre : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+fre g = extRel g (fr g)
+
+-- Observed-by (`obs = rfe ∪ fr ∪ co`, matching `UMArm.v` & `snu-sf/promising-arm`).
+unfoldable pub obs : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+obs g = relUnion (rfe g) (relUnion (fr g) g.co)
+
+-- Dependency-ordered-before (`dob`).
+unfoldable pub dob : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+dob g =
+    let ad = relUnion g.addr g.dataDep in
+    let wOrIsb : Pred _ = λ e. isWrite g e || isIsb g e in
+    let ctrlOrAddrPo = relUnion g.ctrl (relUnion (relSeq g.ctrl g.po) (relSeq g.addr g.po)) in
+    relUnion ad (relUnion (relRan ctrlOrAddrPo wOrIsb) (relSeq ad (rfi g)))
+
+-- Atomic-ordered-before (`aob = rmw ∪ ([range(rmw)] ; rfi ; [A])`).
+unfoldable pub aob : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+aob g = relUnion g.rmw (relRestrict (relRangePred g.rmw) (rfi g) (isAcquireEvent g))
+
+-- Barrier-ordered-before (`bob`), aligned with `UMArm` / `aarch64.cat` / `UMPromising` (`DMB`/`DSB`/`ISB`,
+-- `[A];po;[M]`, `[M];po;[L]`, `[L];po;[A]`, and `[range([A];amo;[L])];po;[M]`).
+unfoldable pub bob : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+bob g =
+    let rDmbLd = relRestrict (isRead g) g.po λ e. isDmbLd g e || isDsbLd g e in
+    let wDmbSt = relRestrict (isWrite g) g.po λ e. isDmbSt g e || isDsbSt g e in
+    let mFull = relRestrict (isMem g) g.po λ e. isDmbFull g e || isDsbFull g e in
+    let dmbStW = relRestrict (isDmbSt g) g.po (isWrite g) in
+    let barM =
+      relRestrict
+        (λ e.
+          isDmbLd g e || isDmbFull g e || isDsbLd g e || isDsbSt g e || isDsbFull g e || isIsb g e)
+        g.po (isMem g) in
+    let acqM = relRestrict (isAcquireEvent g) g.po (isMem g) in
+    let mRel = relRestrict (isMem g) g.po (isReleaseEvent g) in
+    let relAcq = relRestrict (isReleaseEvent g) g.po (isAcquireEvent g) in
+    let amoAlM =
+      relRestrict (relRangePred (relRestrict (isAcquireEvent g) g.amo (isReleaseEvent g))) g.po
+        (isMem g) in
+    relUnion rDmbLd (
+      relUnion wDmbSt (
+        relUnion mFull (
+          relUnion dmbStW
+            (relUnion barM (relUnion acqM (relUnion mRel (relUnion relAcq amoAlM)))))))
+
+-- One-step ordered-before `ob1` and full transitive closure `ob = tc ob1`.
+unfoldable pub ob1 : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+ob1 g = relUnion (obs g) (relUnion (dob g) (relUnion (aob g) (bob g)))
+
+unfoldable pub ob : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+ob g = tc (ob1 g)
+
+-- ---------------------------------------------------------------------------
+-- 6. Decidable Armv8-MCA well-formedness & axioms (`Internal`, `External`, `Atomic`)
+-- ---------------------------------------------------------------------------
+
+unfoldable pub scPerLocRel : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Rel k
+scPerLocRel g = relUnion (poLoc g) (relUnion g.rf (relUnion g.co (fr g)))
+
+unfoldable pub internalOk : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+internalOk g = irrefl (tc (scPerLocRel g))
+
+unfoldable pub externalOk :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+externalOk g = irrefl (ob g)
+
+unfoldable pub atomicOk :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+atomicOk g = relDisjoint g.rmw (relSeq (fre g) (co_e g))
+
+unfoldable pub poWf : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+poWf g = allIdx λ a.
+    not (g.po a a)
+    && allIdx λ b.
+      (not (g.po a b) || sameAgent g a b)
+      && (not (sameAgent g a b && not (Idx-eqb a b)) || g.po a b || g.po b a)
+      && allIdx λ c. not (g.po a b && g.po b c) || g.po a c
+
+unfoldable pub depsWf : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+depsWf g = allIdx λ a. allIdx λ b.
+    (not (g.addr a b) || (isRead g a && (isMem g b || isCtrl g b) && g.po a b))
+    && (not (g.dataDep a b) || (isRead g a && isWrite g b && g.po a b))
+    && (not (g.ctrl a b) || (isRead g a && g.po a b))
+
+unfoldable pub rmwWf : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+rmwWf g = allIdx λ a. allIdx λ b.
+    (not (g.rmw a b) || (isRead g a && isWrite g b && sameCell g a b && g.po a b))
+    && (not (g.amo a b) || g.rmw a b)
+    && allIdx λ c.
+      (not (g.rmw a b && g.rmw a c) || Idx-eqb b c) && (not (g.rmw a c && g.rmw b c) || Idx-eqb a b)
+
+unfoldable pub rfWf : {π : Type 0} {cs : Cells} {k : ℕ} → Contents → ExecGraph π cs k → Bool
+rfWf init g =
+    let edgesOk = allIdx λ w. allIdx λ r.
+      (not (g.rf w r) || (isWrite g w && isRead g r && sameCell g w r && sameVal g w r))
+      && allIdx λ w'. not (g.rf w r && g.rf w' r) || Idx-eqb w w' in
+    let initOk = allIdx λ r. elim (g.event r).kind [
+      | evRead c _ _ v ↦ hasRf g r || Bits_eqb v (Cells-values _ init c)
+      | _ ↦ true
+    ] in
+    edgesOk && initOk
+
+unfoldable pub coWf : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Bool
+coWf g = allIdx λ a.
+    not (g.co a a)
+    && allIdx λ b.
+      (not (g.co a b) || (isWrite g a && isWrite g b && sameCell g a b))
+      && (not (isWrite g a && isWrite g b && sameCell g a b && not (Idx-eqb a b))
+          || g.co a b
+          || g.co b a)
+      && allIdx λ c. not (g.co a b && g.co b c) || g.co a c
+
+unfoldable pub finalOk :
+    {π : Type 0} {cs : Cells} {k : ℕ} → Contents → Contents → ExecGraph π cs k → Bool
+finalOk {cs = cs} init fin g = allIdx {k = length cs} λ c.
+    let hasWrite = anyIdx λ w. isWrite g w && isAccessOfCell g c w in
+    cond hasWrite
+      (allIdx λ w. elim (g.event w).kind [
+        | evWrite c' _ _ v ↦
+            cond (Idx-eqb c c' && not (anyIdx λ w'. g.co w w'))
+              (nat_eqb v.val (Cells-values cs fin c).val) true
+        | _ ↦ true
+      ])
+      (Bits_eqb (Cells-values cs fin c) (Cells-values cs init c))
+
+unfoldable pub wfOk : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ}
+    → Contents
+    → Contents
+    → ExecGraph π cs k
+    → Bool
+wfOk init fin g = poWf g && depsWf g && rmwWf g && rfWf init g && coWf g && finalOk init fin g
+
+unfoldable pub armv8McaValidBool : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ}
+    → Contents
+    → Contents
+    → ExecGraph π cs k
+    → Bool
+armv8McaValidBool init fin g = wfOk init fin g && internalOk g && externalOk g && atomicOk g
+
+abbrev pub GraphWf : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ}
+    → Contents
+    → Contents
+    → ExecGraph π cs k
+    → Type 0
+GraphWf init fin g = wfOk init fin g ≡ true
+
+abbrev pub Internal : {π : Type 0} {cs : Cells} {k : ℕ} → ExecGraph π cs k → Type 0
+Internal g = internalOk g ≡ true
+
+abbrev pub External : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Type 0
+External g = externalOk g ≡ true
+
+abbrev pub Atomic : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ} → ExecGraph π cs k → Type 0
+Atomic g = atomicOk g ≡ true
+
+abbrev pub Armv8McaValid : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} {k : ℕ}
+    → Contents
+    → Contents
+    → ExecGraph π cs k
+    → Type 0
+Armv8McaValid init fin g = GraphWf init fin g × Internal g × External g × Atomic g
+
+-- ---------------------------------------------------------------------------
+-- 7. Compiling `Program π cs` to `Skeleton π cs` and `Armv8McaAllows`
+-- ---------------------------------------------------------------------------
+
+unfoldable pub nthOr {ℓ} : {A : Type ℓ} → A → List A → ℕ → A
+nthOr d [] _ = d
+nthOr _ (x ∷ _) zero = x
+nthOr d (_ ∷ xs) (suc n) = nthOr d xs n
+
+unfoldable pub listToIdxFn {ℓ} : {A : Type ℓ} (xs : List A) → Idx (length xs) → A
+listToIdxFn [] i = absurd (omega (Below_to_lt i.isLt))
+listToIdxFn (x ∷ rest) i = nthOr x (x ∷ rest) i.val
+
+unfoldable pub hasEdge : List (ℕ × ℕ) → ℕ → ℕ → Bool
+hasEdge edges a b = any edges λ p. nat_eqb p.0 a && nat_eqb p.1 b
+
+unfoldable pub edgesRel : {k : ℕ} → List (ℕ × ℕ) → Rel k
+edgesRel edges a b = hasEdge edges a.val b.val
+
+pub record Skeleton (π : Type 0) (cs : Cells) : Type 0 where
+  pub events : List (Event π cs)
+  pub addrEdges : List (ℕ × ℕ)
+  pub dataEdges : List (ℕ × ℕ)
+  pub ctrlEdges : List (ℕ × ℕ)
+  pub rmwEdges : List (ℕ × ℕ)
+  pub amoEdges : List (ℕ × ℕ)
+
+unfoldable pub mkExecGraph : {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} (sk : Skeleton π cs)
+    → Rel (length sk.events)
+    → Rel (length sk.events)
+    → ExecGraph π cs (length sk.events)
+mkExecGraph sk rf co =
+    let evFn = listToIdxFn sk.events in
+    record {
+      event = evFn;
+      po = λ a b. Agent-eqb (evFn a).agent (evFn b).agent && nat_ltb a.val b.val;
+      addr = edgesRel sk.addrEdges;
+      dataDep = edgesRel sk.dataEdges;
+      ctrl = edgesRel sk.ctrlEdges;
+      rmw = edgesRel sk.rmwEdges;
+      amo = edgesRel sk.amoEdges;
+      rf = rf;
+      co = co;
+    }
+
+unfoldable pub depEdges : List (Option ℕ) → List ℕ → ℕ → List (ℕ × ℕ)
+depEdges _ [] _ = []
+depEdges readEids (q ∷ qs) dst = elim (nthOpt readEids q) [
+  | some (some src) ↦ (src, dst) ∷ depEdges readEids qs dst
+  | _ ↦ depEdges readEids qs dst
+]
+
+pub record BuildAcc (π : Type 0) (cs : Cells) : Type 0 where
+  pub nextId : ℕ
+  pub events : List (Event π cs)
+  pub addrEdges : List (ℕ × ℕ)
+  pub dataEdges : List (ℕ × ℕ)
+  pub ctrlEdges : List (ℕ × ℕ)
+  pub rmwEdges : List (ℕ × ℕ)
+  pub amoEdges : List (ℕ × ℕ)
+
+unfoldable pub emptyBuildAcc : {π : Type 0} {cs : Cells} → BuildAcc π cs
+emptyBuildAcc = record {
+  nextId = 0;
+  events = [];
+  addrEdges = [];
+  dataEdges = [];
+  ctrlEdges = [];
+  rmwEdges = [];
+  amoEdges = [];
+}
+
+unfoldable pub buildAgentAux : {π : Type 0} {cs : Cells}
+    → Agent π
+    → List (Option ℕ)
+    → Option (ℕ × Idx (length cs))
+    → List (CellAccess cs)
+    → BuildAcc π cs
+    → Option (BuildAcc π cs)
+buildAgentAux _ _ _ [] acc = some acc
+buildAgentAux ag readEids curXcl (caLoad c ord excl deps val ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evRead c ord excl val } in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc e;
+      events = acc.events ++ [ ev ];
+      addrEdges = acc.addrEdges ++ depEdges readEids deps.addr e;
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl e;
+    } in
+    let xcl' = cond excl (some (e, c)) curXcl in
+    buildAgentAux ag (readEids ++ [ some e ]) xcl' rest acc'
+buildAgentAux ag readEids curXcl (caStore c ord deps val ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evWrite c ord false val } in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc e;
+      events = acc.events ++ [ ev ];
+      addrEdges = acc.addrEdges ++ depEdges readEids deps.addr e;
+      dataEdges = acc.dataEdges ++ depEdges readEids deps.dataDep e;
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl e;
+    } in
+    buildAgentAux ag (readEids ++ [ none ]) curXcl rest acc'
+buildAgentAux ag readEids curXcl (caStoreExcl c ord deps val true ∷ rest) acc = elim curXcl [
+  | none ↦ none
+  | some p ↦
+      cond (Idx-eqb p.1 c)
+        (let e = acc.nextId in
+          let ev : Event _ _ = record { agent = ag; kind = evWrite c ord true val } in
+          let acc' : BuildAcc _ _ = record acc {
+            nextId = suc e;
+            events = acc.events ++ [ ev ];
+            addrEdges = acc.addrEdges ++ depEdges readEids deps.addr e;
+            dataEdges = acc.dataEdges ++ depEdges readEids deps.dataDep e;
+            ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl e;
+            rmwEdges = acc.rmwEdges ++ [ (p.0, e) ];
+          } in
+          buildAgentAux ag (readEids ++ [ none ]) none rest acc')
+        none
+]
+buildAgentAux ag readEids _ (caStoreExcl _ _ deps _ false ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evCtrl } in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc e;
+      events = acc.events ++ [ ev ];
+      addrEdges = acc.addrEdges ++ depEdges readEids deps.addr e;
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl e;
+    } in
+    buildAgentAux ag (readEids ++ [ none ]) none rest acc'
+buildAgentAux ag readEids _ (caClearExcl ∷ rest) acc =
+    buildAgentAux ag (readEids ++ [ none ]) none rest acc
+buildAgentAux ag readEids curXcl (caRmw c ord _ deps oldVal none ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evRead c ord false oldVal } in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc e;
+      events = acc.events ++ [ ev ];
+      addrEdges = acc.addrEdges ++ depEdges readEids deps.addr e;
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl e;
+    } in
+    buildAgentAux ag (readEids ++ [ some e ]) curXcl rest acc'
+buildAgentAux ag readEids curXcl (caRmw c ord rdd deps oldVal (some newVal) ∷ rest) acc =
+    let eR = acc.nextId in
+    let eW = suc eR in
+    let evR : Event _ _ = record { agent = ag; kind = evRead c ord false oldVal } in
+    let evW : Event _ _ = record { agent = ag; kind = evWrite c ord false newVal } in
+    let rddEdge : List (ℕ × ℕ) = cond rdd [ (eR, eW) ] [] in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc eW;
+      events = acc.events ++ [ evR, evW ];
+      addrEdges = acc.addrEdges ++ depEdges readEids deps.addr eR ++ depEdges readEids deps.addr eW;
+      dataEdges = acc.dataEdges ++ depEdges readEids deps.dataDep eW ++ rddEdge;
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids deps.ctrl eR ++ depEdges readEids deps.ctrl eW;
+      rmwEdges = acc.rmwEdges ++ [ (eR, eW) ];
+      amoEdges = acc.amoEdges ++ [ (eR, eW) ];
+    } in
+    buildAgentAux ag (readEids ++ [ some eR ]) curXcl rest acc'
+buildAgentAux ag readEids curXcl (caBarrier b ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evFence b } in
+    let acc' : BuildAcc _ _ = record acc { nextId = suc e; events = acc.events ++ [ ev ] } in
+    buildAgentAux ag (readEids ++ [ none ]) curXcl rest acc'
+buildAgentAux ag readEids curXcl (caBranch ctrlDeps ∷ rest) acc =
+    let e = acc.nextId in
+    let ev : Event _ _ = record { agent = ag; kind = evCtrl } in
+    let acc' : BuildAcc _ _ = record acc {
+      nextId = suc e;
+      events = acc.events ++ [ ev ];
+      ctrlEdges = acc.ctrlEdges ++ depEdges readEids ctrlDeps e;
+    } in
+    buildAgentAux ag (readEids ++ [ none ]) curXcl rest acc'
+
+unfoldable pub buildProgAux :
+    {π : Type 0} {cs : Cells} → Program π cs → BuildAcc π cs → Option (BuildAcc π cs)
+buildProgAux [] acc = some acc
+buildProgAux ((ag, cas) ∷ rest) acc = elim (buildAgentAux ag [] none cas acc) [
+  | none ↦ none
+  | some acc' ↦ buildProgAux rest acc'
+]
+
+unfoldable pub buildSkeleton :
+    {π : Type 0} ⦃d : Discrete π⦄ {cs : Cells} → Program π cs → Option (Skeleton π cs)
+buildSkeleton prog =
+    cond (Program-nodupAgents prog)
+      (elim (buildProgAux prog emptyBuildAcc) [
+        | none ↦ none
+        | some acc ↦ some (record {
+          events = acc.events;
+          addrEdges = acc.addrEdges;
+          dataEdges = acc.dataEdges;
+          ctrlEdges = acc.ctrlEdges;
+          rmwEdges = acc.rmwEdges;
+          amoEdges = acc.amoEdges;
+        })
+      ])
+      none
+
+-- Whole-cell Armv8-MCA axiomatic allowance predicate in constructive Type 0.
+abbrev pub Armv8McaAllows :
+    {π : Type 0} ⦃d : Discrete π⦄ (cs : Cells) → Contents → Contents → Program π cs → Type 0
+Armv8McaAllows cs init fin prog =
+    (sk : Skeleton _ cs) × (buildSkeleton prog ≡ some sk)
+    × (rf : Rel (length sk.events)) × (co : Rel (length sk.events)) × Armv8McaValid init fin
+        (mkExecGraph sk rf co)
