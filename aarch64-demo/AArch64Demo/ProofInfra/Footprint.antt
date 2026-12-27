@@ -1,0 +1,617 @@
+-- Memory footprint and virtual-to-physical mapping guarantees for `AArch64Demo`.
+-- Partitions the constant process `AddressSpace` into:
+--   * stable RX code bytes (`codeStart .. codeStart + length code`), unwritable in `space`,
+--   * writable 16-byte-aligned RW stack bytes (`stackLow .. stackTop`), injective in `space`,
+-- with translation, `Permits`, `nodupLoc`, `Buffer-accessible`, and virtual 64-bit stack
+-- read/write helpers for downstream instruction/syscall (#103) and ELF-load (#104) proofs.
+
+from AArch64.Base.Address use
+    Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr, byteAfter,
+    overlap, placeAux
+from AArch64.Base.Bits use Bits, Byte, ofBytes, ofNat, ofNat64, toNat, trunc64, ◌#◌
+from AArch64.Base.List use rangeFrom
+from AArch64.Base.Table use get
+from AArch64.Proofs.Bytes use
+    Contents-get_write, Contents-read_write_disjoint, Contents-read_write_place, Loc-place_loc,
+    byteAfter_none_of_not_inLoc, inLoc, inLoc_cons_cases, inLoc_head, inLoc_nil, inLoc_tail,
+    nodupLoc, nodupLoc_cons, nodupLoc_nil
+from AArch64.State.Translation use Access, AccessKind, execute, normal, ok, read, write
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Buffer-accessible, Buffer-addresses, Buffer-loc, Permits, lookup, optIsSome,
+    translate as spaceTranslate, translateByte, translateBytes
+from AArch64User.Proofs.Basics use split_bool
+from AArch64User.Proofs.Lent use overlap_eq_false
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_laws
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true
+from std.List use List, Memᴰ, [], all, filter_map, map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, path_j, refl, subst, subst_refl, sym, sym_refl, ◌∙◌, ◌≡◌
+
+-- A physical address `a` has no `write`-permitted virtual mapping in `sp`.
+abbrev pub Unwritable : AddressSpace → PAddr → Type 0
+Unwritable sp a = (la : ℕ) → lookup sp write la ≢ some a
+
+-- Static single-thread memory footprint for a compiled `AArch64Demo` executable:
+-- fixed `AddressSpace`, RX non-writable code bytes, and 16-byte-aligned injective RW stack.
+pub record Footprint : Type 0 where
+  pub space : AddressSpace
+  pub codeStart : ℕ
+  pub code : List Byte
+  pub codeEnd_lt : codeStart + length code < 2 ^ 64
+  pub codeMapped : (off : ℕ)
+      → off < length code
+      → (pa : PAddr) × (lookup space execute (codeStart + off) ≡ some pa) × Unwritable space pa
+  pub stackLow : ℕ
+  pub stackTop : ℕ
+  pub stackOrdered : stackLow ≤ stackTop
+  pub stackTop_lt : stackTop < 2 ^ 64
+  pub stackLow_align16 : stackLow % 16 ≡ 0
+  pub stackTop_align16 : stackTop % 16 ≡ 0
+  pub stackMapped : (va : ℕ)
+      → stackLow ≤ va
+      → va < stackTop
+      → (pa : PAddr) × (lookup space read va ≡ some pa) × (lookup space write va ≡ some pa)
+  pub stackInjective : (va₁ va₂ : ℕ) (pa : PAddr)
+      → stackLow ≤ va₁
+      → va₁ < stackTop
+      → stackLow ≤ va₂
+      → va₂ < stackTop
+      → lookup space read va₁ ≡ some pa
+      → lookup space read va₂ ≡ some pa
+      → va₁ ≡ va₂
+
+-- Physical addresses belonging to the stable (unwritable) partition, RX code, and RW stack.
+abbrev pub Footprint-stable : Footprint → PAddr → Type 0
+Footprint-stable f pa = Unwritable f.space pa
+
+abbrev pub Footprint-inCode : Footprint → PAddr → Type 0
+Footprint-inCode f pa = (off : ℕ) × (h : off < length f.code) × ((f.codeMapped off h).0 ≡ pa)
+
+abbrev pub Footprint-writable : Footprint → PAddr → Type 0
+Footprint-writable f pa =
+    (va : ℕ) × (f.stackLow ≤ va) × (va < f.stackTop) × (lookup f.space write va ≡ some pa)
+
+-- Initial memory contents hold every assembled byte of `f.code`.
+abbrev pub CodeLoaded : Footprint → Contents → Type 0
+CodeLoaded f c =
+    (off : ℕ) (h : off < length f.code) → get c (f.codeMapped off h).0 ≡ get_or f.code off (0 # 8)
+
+-- Every code byte is stable (unwritable in `f.space`).
+pub Footprint-code_stable :
+    (f : Footprint) (pa : PAddr) → Footprint-inCode f pa → Footprint-stable f pa
+Footprint-code_stable f pa (off, hLt, hEq) = rw (← hEq) (f.codeMapped off hLt).2
+
+-- RX code bytes and RW stack bytes are strictly disjoint.
+pub Footprint-code_disjoint_writable :
+    (f : Footprint) (pa : PAddr) → Footprint-inCode f pa → Footprint-writable f pa → ⊥
+Footprint-code_disjoint_writable f pa hCode (va, _, _, hWr) =
+    Footprint-code_stable f pa hCode va hWr
+
+-- Helper: `toNat (ofNat64 n) ≡ n` when `n < 2 ^ 64`.
+pub toNat_ofNat64_lt : (n : ℕ) → n < 2 ^ 64 → toNat (ofNat64 n) ≡ n
+unfolding toNat ofNat64 trunc64 AArch64.Base.Bits.mask64
+toNat_ofNat64_lt n hLt = let hMod : n % 2 ^ 64 ≡ n = mod-eq_of_lt hLt in grind (bit_laws, hMod)
+
+-- Lookup helpers: `lookup sp k va ≡ some pa` implies `translateByte sp k va ≡ some pa`.
+pub translateByte_of_lookup : (sp : AddressSpace) (k : AccessKind) (va : ℕ) (pa : PAddr)
+    → lookup sp k va ≡ some pa
+    → translateByte sp k va ≡ some pa
+unfolding translateByte
+translateByte_of_lookup sp k va pa h = rw h refl
+
+-- Convenience virtual-to-physical address extractors.
+pub Footprint-codePa : (f : Footprint) (off : ℕ) → off < length f.code → PAddr
+Footprint-codePa f off h = (f.codeMapped off h).0
+
+pub Footprint-stackPa : (f : Footprint) (va : ℕ) → f.stackLow ≤ va → va < f.stackTop → PAddr
+Footprint-stackPa f va hLo hHi = (f.stackMapped va hLo hHi).0
+
+pub Footprint-codePa_lookup : (f : Footprint) (off : ℕ) (h : off < length f.code)
+    → lookup f.space execute (f.codeStart + off) ≡ some (Footprint-codePa f off h)
+unfolding Footprint-codePa
+Footprint-codePa_lookup f off h = (f.codeMapped off h).1
+
+pub Footprint-codePa_unwritable : (f : Footprint) (off : ℕ) (h : off < length f.code)
+    → Unwritable f.space (Footprint-codePa f off h)
+unfolding Footprint-codePa
+Footprint-codePa_unwritable f off h = (f.codeMapped off h).2
+
+pub Footprint-codePa_eq :
+    (f : Footprint) (off₁ off₂ : ℕ) (h₁ : off₁ < length f.code) (h₂ : off₂ < length f.code)
+    → off₁ ≡ off₂
+    → Footprint-codePa f off₁ h₁ ≡ Footprint-codePa f off₂ h₂
+Footprint-codePa_eq f off₁ off₂ h₁ h₂ hEq =
+    let p₁ = Footprint-codePa_lookup f off₁ h₁ in
+    let p₂ = Footprint-codePa_lookup f off₂ h₂ in let p₁' = rw hEq at p₁ in cc (sym p₁' ∙ p₂)
+
+pub Footprint-stackPa_read :
+    (f : Footprint) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va < f.stackTop)
+    → lookup f.space read va ≡ some (Footprint-stackPa f va hLo hHi)
+unfolding Footprint-stackPa
+Footprint-stackPa_read f va hLo hHi = (f.stackMapped va hLo hHi).1
+
+pub Footprint-stackPa_write :
+    (f : Footprint) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va < f.stackTop)
+    → lookup f.space write va ≡ some (Footprint-stackPa f va hLo hHi)
+unfolding Footprint-stackPa
+Footprint-stackPa_write f va hLo hHi = (f.stackMapped va hLo hHi).2
+
+pub Footprint-stackPa_eq :
+    (f : Footprint) (va₁ va₂ : ℕ) (hLo₁ : f.stackLow ≤ va₁) (hHi₁ : va₁ < f.stackTop)
+    (hLo₂ : f.stackLow ≤ va₂) (hHi₂ : va₂ < f.stackTop)
+    → va₁ ≡ va₂
+    → Footprint-stackPa f va₁ hLo₁ hHi₁ ≡ Footprint-stackPa f va₂ hLo₂ hHi₂
+Footprint-stackPa_eq f va₁ va₂ hLo₁ hHi₁ hLo₂ hHi₂ hEq =
+    let p₁ = Footprint-stackPa_read f va₁ hLo₁ hHi₁ in
+    let p₂ = Footprint-stackPa_read f va₂ hLo₂ hHi₂ in let p₁' = rw hEq at p₁ in cc (sym p₁' ∙ p₂)
+
+pub Footprint-stackPa_inj :
+    (f : Footprint) (va₁ va₂ : ℕ) (hLo₁ : f.stackLow ≤ va₁) (hHi₁ : va₁ < f.stackTop)
+    (hLo₂ : f.stackLow ≤ va₂) (hHi₂ : va₂ < f.stackTop)
+    → Footprint-stackPa f va₁ hLo₁ hHi₁ ≡ Footprint-stackPa f va₂ hLo₂ hHi₂
+    → va₁ ≡ va₂
+Footprint-stackPa_inj f va₁ va₂ hLo₁ hHi₁ hLo₂ hHi₂ hEq =
+    f.stackInjective va₁ va₂ (Footprint-stackPa f va₂ hLo₂ hHi₂) hLo₁ hHi₁ hLo₂ hHi₂
+      (Footprint-stackPa_read f va₁ hLo₁ hHi₁ ∙ ap some hEq)
+      (Footprint-stackPa_read f va₂ hLo₂ hHi₂)
+
+-- ## Code physical `Loc` translation (arbitrary length `n`, specialized to 4-byte A64 fetches)
+
+pub Footprint-codeLoc : (f : Footprint) (off n : ℕ) → off + n ≤ length f.code → Loc
+Footprint-codeLoc _ _ zero _ = []
+Footprint-codeLoc f off (suc k) h =
+    Footprint-codePa f off omega ∷ Footprint-codeLoc f (suc off) k omega
+
+pub Footprint-codeLoc_length : (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code)
+    → length (Footprint-codeLoc f off n h) ≡ n
+unfolding Footprint-codeLoc
+Footprint-codeLoc_length _ _ zero _ = refl
+Footprint-codeLoc_length f off (suc k) h = ap suc (Footprint-codeLoc_length f (suc off) k omega)
+
+pub Footprint-codeLoc_mem : (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code) (a : PAddr)
+    → Memᴰ a (Footprint-codeLoc f off n h)
+    → (k : ℕ) × (k < n) × (hLt : off + k < length f.code) × (Footprint-codePa f (off + k) hLt ≡ a)
+unfolding Footprint-codeLoc
+Footprint-codeLoc_mem _ _ zero _ _ m = elim m [ ]
+Footprint-codeLoc_mem f off (suc n) h a (Memᴰ.head hEq) =
+    (0, omega, omega, Footprint-codePa_eq f (off + 0) off omega omega omega ∙ sym hEq)
+Footprint-codeLoc_mem f off (suc n) h a (Memᴰ.tail m) =
+    let (k, hk, hLt, hPa) = Footprint-codeLoc_mem f (suc off) n omega a m in
+    (suc k, omega, omega, Footprint-codePa_eq f (off + suc k) (suc off + k) omega hLt omega ∙ hPa)
+
+pub Footprint-codeLoc_unwritable :
+    (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code) (a : PAddr)
+    → Memᴰ a (Footprint-codeLoc f off n h)
+    → Unwritable f.space a
+Footprint-codeLoc_unwritable f off n h a m =
+    let (_, _, hLt, hPa) = Footprint-codeLoc_mem f off n h a m in
+    rw (← hPa) (Footprint-codePa_unwritable f _ hLt)
+
+pub Footprint-codeLoc_permits : (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code)
+    → Permits f.space execute (Footprint-codeLoc f off n h)
+Footprint-codeLoc_permits f off n h a m =
+    let (k, _, hLt, hPa) = Footprint-codeLoc_mem f off n h a m in
+    (f.codeStart + (off + k), Footprint-codePa_lookup f (off + k) hLt ∙ ap some hPa)
+
+translateBytes_codeLoc : (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code)
+    → translateBytes f.space execute (rangeFrom (f.codeStart + off) n)
+      ≡ some (Footprint-codeLoc f off n h)
+unfolding Footprint-codeLoc translateBytes rangeFrom
+translateBytes_codeLoc _ _ zero _ = refl
+translateBytes_codeLoc f off (suc k) h =
+    let hHead =
+      translateByte_of_lookup f.space execute (f.codeStart + off) (Footprint-codePa f off omega)
+        (Footprint-codePa_lookup f off omega) in
+    let hSuc : suc (f.codeStart + off) ≡ f.codeStart + suc off = omega in
+    let ih = translateBytes_codeLoc f (suc off) k omega in rw (hHead, hSuc, ih) refl
+
+pub Footprint-translate_code :
+    (f : Footprint) (off n : ℕ) (h : off + n ≤ length f.code) (acc : Access)
+    → acc.kind ≡ execute
+    → spaceTranslate f.space (ofNat64 (f.codeStart + off)) n acc
+      ≡ ok (Footprint-codeLoc f off n h) normal
+unfolding spaceTranslate
+Footprint-translate_code f off n h acc hKind =
+    let hToNat = toNat_ofNat64_lt (f.codeStart + off) (omega f.codeEnd_lt) in
+    rw (hToNat, hKind, translateBytes_codeLoc f off n h) refl
+
+cons_eq {ℓ} : {A : Type ℓ} {x y : A} {xs ys : List A} → x ≡ y → xs ≡ ys → x ∷ xs ≡ y ∷ ys
+cons_eq hx hxs = rw (hx, hxs) refl
+
+-- Reading `Footprint-codeLoc f off 4 h` from any `CodeLoaded` memory yields the exact 32-bit word.
+codeLoc_map_get : (f : Footprint) (c : Contents) (off n : ℕ) (h : off + n ≤ length f.code)
+    → CodeLoaded f c
+    → map (get c) (Footprint-codeLoc f off n h)
+      ≡ map (λ k. get_or f.code k (0 # 8)) (rangeFrom off n)
+unfolding Footprint-codeLoc Footprint-codePa rangeFrom
+codeLoc_map_get _ _ _ zero _ _ = refl
+codeLoc_map_get f c off (suc k) h hLoaded =
+    cons_eq (hLoaded off _) (codeLoc_map_get f c (suc off) k _ hLoaded)
+
+pub Footprint-codeLoc4_read : (f : Footprint) (c : Contents) (off : ℕ) (h : off + 4 ≤ length f.code)
+    → CodeLoaded f c
+    → subst
+        (λ k. Bits (8 * k))
+        (Footprint-codeLoc_length f off 4 h)
+        (Contents-read c (Footprint-codeLoc f off 4 h))
+      ≡ ofBytes 32 [ get_or f.code off (0 # 8), get_or f.code (off + 1) (0 # 8),
+          get_or f.code (off + 2) (0 # 8), get_or f.code (off + 3) (0 # 8) ]
+unfolding Contents-read Footprint-codeLoc Footprint-codeLoc_length rangeFrom
+Footprint-codeLoc4_read f c off h hLoaded =
+    let hMap : map (get c) (Footprint-codeLoc f off 4 h) ≡ [ get_or f.code off (0 # 8),
+        get_or f.code (suc off) (0 # 8), get_or f.code (suc (suc off)) (0 # 8),
+        get_or f.code (suc (suc (suc off))) (0 # 8) ] =
+      codeLoc_map_get f c off 4 h hLoaded in
+    let e1 : suc off ≡ off + 1 = omega in
+    let e2 : suc (suc off) ≡ off + 2 = omega in
+    let e3 : suc (suc (suc off)) ≡ off + 3 = omega in
+    let g : ℕ → Byte = λ k. get_or f.code k (0 # 8) in
+    let hMap' =
+      hMap ∙ cons_eq refl (cons_eq (ap g e1) (cons_eq (ap g e2) (cons_eq (ap g e3) refl))) in
+    subst_refl (λ k. Bits (8 * k)) {x = 4} (ofBytes 32 (map (get c) (Footprint-codeLoc f off 4 h)))
+    ∙ ap (ofBytes 32) hMap'
+
+-- ## Stack physical `Loc` translation, injectivity, `nodupLoc`, and virtual 64-bit stack ops
+
+pub Footprint-stackLoc : (f : Footprint) (va n : ℕ) → f.stackLow ≤ va → va + n ≤ f.stackTop → Loc
+Footprint-stackLoc _ _ zero _ _ = []
+Footprint-stackLoc f va (suc k) hLo hHi =
+    Footprint-stackPa f va hLo omega ∷ Footprint-stackLoc f (suc va) k omega omega
+
+pub Footprint-stackLoc_length :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → length (Footprint-stackLoc f va n hLo hHi) ≡ n
+unfolding Footprint-stackLoc
+Footprint-stackLoc_length _ _ zero _ _ = refl
+Footprint-stackLoc_length f va (suc k) hLo hHi =
+    ap suc (Footprint-stackLoc_length f (suc va) k omega omega)
+
+pub Footprint-stackLoc_mem :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop) (a : PAddr)
+    → Memᴰ a (Footprint-stackLoc f va n hLo hHi)
+    → (k : ℕ) × (k < n)
+      × (hLo' : f.stackLow ≤ va + k) × (hHi' : va + k < f.stackTop) × (Footprint-stackPa f
+            (va + k)
+            hLo' hHi'
+          ≡ a)
+unfolding Footprint-stackLoc
+Footprint-stackLoc_mem _ _ zero _ _ _ m = elim m [ ]
+Footprint-stackLoc_mem f va (suc n) hLo hHi a (Memᴰ.head hEq) = (0, omega, omega, omega,
+    Footprint-stackPa_eq f (va + 0) va omega omega hLo omega omega ∙ sym hEq)
+Footprint-stackLoc_mem f va (suc n) hLo hHi a (Memᴰ.tail m) =
+    let (k, hk, hLoK, hHiK, hPa) = Footprint-stackLoc_mem f (suc va) n omega omega a m in
+    (suc k, omega, omega, omega,
+      Footprint-stackPa_eq f (va + suc k) (suc va + k) omega omega hLoK hHiK omega ∙ hPa)
+
+-- Bridge between boolean `inLoc` and inductive `Memᴰ`.
+pub mem_of_inLoc : (a : PAddr) (loc : Loc) → inLoc a loc ≡ true → Memᴰ a loc
+mem_of_inLoc a [] h = absurd (cc (sym (inLoc_nil a) ∙ h))
+mem_of_inLoc a (b ∷ rest) h = elim (inLoc_cons_cases a b rest h) [
+  | inl eq ↦ Memᴰ.head eq
+  | inr hr ↦ Memᴰ.tail (mem_of_inLoc a rest hr)
+]
+
+pub inLoc_of_mem : (a : PAddr) (loc : Loc) → Memᴰ a loc → inLoc a loc ≡ true
+inLoc_of_mem _ _ (Memᴰ.head eq) = rw eq (inLoc_head _ _)
+inLoc_of_mem a (b ∷ rest) (Memᴰ.tail m) = inLoc_tail a b rest (inLoc_of_mem a rest m)
+
+pub Footprint-stackLoc_inLoc_out :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop) (vb : ℕ)
+    (hLoB : f.stackLow ≤ vb) (hHiB : vb < f.stackTop)
+    → (vb < va ⊎ va + n ≤ vb)
+    → inLoc (Footprint-stackPa f vb hLoB hHiB) (Footprint-stackLoc f va n hLo hHi) ≡ false
+Footprint-stackLoc_inLoc_out f va n hLo hHi vb hLoB hHiB hOut =
+    split_bool (inLoc (Footprint-stackPa f vb hLoB hHiB) (Footprint-stackLoc f va n hLo hHi))
+      (λ ht.
+        let (k, hk, hLoK, hHiK, hEq) =
+          Footprint-stackLoc_mem f va n hLo hHi (Footprint-stackPa f vb hLoB hHiB)
+            (mem_of_inLoc _ _ ht) in
+        let hVa : va + k ≡ vb = Footprint-stackPa_inj f (va + k) vb hLoK hHiK hLoB hHiB hEq in
+        elim hOut [ inl lt ↦ absurd omega | inr ge ↦ absurd omega ])
+      λ hf. hf
+
+pub Footprint-stackLoc_nodup :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → nodupLoc (Footprint-stackLoc f va n hLo hHi) ≡ true
+unfolding Footprint-stackLoc
+Footprint-stackLoc_nodup _ _ zero _ _ = nodupLoc_nil
+Footprint-stackLoc_nodup f va (suc k) hLo hHi =
+    let hNot = Footprint-stackLoc_inLoc_out f (suc va) k omega omega va hLo omega (inl omega) in
+    let ih = Footprint-stackLoc_nodup f (suc va) k omega omega in
+    nodupLoc_cons _ _ ∙ rw (hNot, ih) refl
+
+pub Footprint-stackLoc_disjoint :
+    (f : Footprint) (va₁ n₁ va₂ n₂ : ℕ) (hLo₁ : f.stackLow ≤ va₁) (hHi₁ : va₁ + n₁ ≤ f.stackTop)
+    (hLo₂ : f.stackLow ≤ va₂) (hHi₂ : va₂ + n₂ ≤ f.stackTop)
+    → (va₁ + n₁ ≤ va₂ ⊎ va₂ + n₂ ≤ va₁)
+    → overlap (Footprint-stackLoc f va₁ n₁ hLo₁ hHi₁) (Footprint-stackLoc f va₂ n₂ hLo₂ hHi₂)
+      ≡ false
+Footprint-stackLoc_disjoint f va₁ n₁ va₂ n₂ hLo₁ hHi₁ hLo₂ hHi₂ hDisj =
+    (overlap_eq_false _ _).1 λ a m₁ m₂.
+      let (k₁, hk₁, hLoK₁, hHiK₁, hEq₁) = Footprint-stackLoc_mem f va₁ n₁ hLo₁ hHi₁ a m₁ in
+      let (k₂, hk₂, hLoK₂, hHiK₂, hEq₂) = Footprint-stackLoc_mem f va₂ n₂ hLo₂ hHi₂ a m₂ in
+      let hVa : va₁ + k₁ ≡ va₂ + k₂ =
+        Footprint-stackPa_inj f (va₁ + k₁) (va₂ + k₂) hLoK₁ hHiK₁ hLoK₂ hHiK₂ (hEq₁ ∙ sym hEq₂) in
+      elim hDisj [ inl h1 ↦ absurd omega | inr h2 ↦ absurd omega ]
+
+pub Footprint-stackLoc_permits_read :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → Permits f.space read (Footprint-stackLoc f va n hLo hHi)
+Footprint-stackLoc_permits_read f va n hLo hHi a m =
+    let (k, _, hLoK, hHiK, hEq) = Footprint-stackLoc_mem f va n hLo hHi a m in
+    (va + k, Footprint-stackPa_read f (va + k) hLoK hHiK ∙ ap some hEq)
+
+pub Footprint-stackLoc_permits_write :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → Permits f.space write (Footprint-stackLoc f va n hLo hHi)
+Footprint-stackLoc_permits_write f va n hLo hHi a m =
+    let (k, _, hLoK, hHiK, hEq) = Footprint-stackLoc_mem f va n hLo hHi a m in
+    (va + k, Footprint-stackPa_write f (va + k) hLoK hHiK ∙ ap some hEq)
+
+translateBytes_stackLoc_read :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → translateBytes f.space read (rangeFrom va n) ≡ some (Footprint-stackLoc f va n hLo hHi)
+unfolding Footprint-stackLoc translateBytes rangeFrom
+translateBytes_stackLoc_read _ _ zero _ _ = refl
+translateBytes_stackLoc_read f va (suc k) hLo hHi =
+    let hHead =
+      translateByte_of_lookup f.space read va (Footprint-stackPa f va hLo omega)
+        (Footprint-stackPa_read f va hLo omega) in
+    let ih = translateBytes_stackLoc_read f (suc va) k omega omega in rw (hHead, ih) refl
+
+translateBytes_stackLoc_write :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → translateBytes f.space write (rangeFrom va n) ≡ some (Footprint-stackLoc f va n hLo hHi)
+unfolding Footprint-stackLoc translateBytes rangeFrom
+translateBytes_stackLoc_write _ _ zero _ _ = refl
+translateBytes_stackLoc_write f va (suc k) hLo hHi =
+    let hHead =
+      translateByte_of_lookup f.space write va (Footprint-stackPa f va hLo omega)
+        (Footprint-stackPa_write f va hLo omega) in
+    let ih = translateBytes_stackLoc_write f (suc va) k omega omega in rw (hHead, ih) refl
+
+pub Footprint-translate_stack_read :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop) (acc : Access)
+    → acc.kind ≡ read
+    → spaceTranslate f.space (ofNat64 va) n acc ≡ ok (Footprint-stackLoc f va n hLo hHi) normal
+unfolding spaceTranslate
+Footprint-translate_stack_read f va n hLo hHi acc hKind =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    rw (hToNat, hKind, translateBytes_stackLoc_read f va n hLo hHi) refl
+
+pub Footprint-translate_stack_write :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop) (acc : Access)
+    → acc.kind ≡ write
+    → spaceTranslate f.space (ofNat64 va) n acc ≡ ok (Footprint-stackLoc f va n hLo hHi) normal
+unfolding spaceTranslate
+Footprint-translate_stack_write f va n hLo hHi acc hKind =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    rw (hToNat, hKind, translateBytes_stackLoc_write f va n hLo hHi) refl
+
+-- Stack read buffer accessibility and physical `Buffer-loc` (for `write(1, sp, len)`).
+bufferAddrs_stack_read :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → map (lookup f.space read) (rangeFrom va n) ≡ map some (Footprint-stackLoc f va n hLo hHi)
+unfolding Footprint-stackLoc rangeFrom
+bufferAddrs_stack_read _ _ zero _ _ = refl
+bufferAddrs_stack_read f va (suc k) hLo hHi =
+    let hHead = Footprint-stackPa_read f va hLo omega in
+    let ih = bufferAddrs_stack_read f (suc va) k omega omega in rw (hHead, ih) refl
+
+all_optIsSome_map_some : {A : Type 0} (xs : List A) → all (map some xs) optIsSome ≡ true
+unfolding optIsSome all
+all_optIsSome_map_some [] = refl
+all_optIsSome_map_some (_ ∷ rest) = all_optIsSome_map_some rest
+
+filter_map_id_map_some : {A : Type 0} (xs : List A) → filter_map (λ a. a) (map some xs) ≡ xs
+unfolding filter_map
+filter_map_id_map_some [] = refl
+filter_map_id_map_some (x ∷ rest) = ap (λ r. x ∷ r) (filter_map_id_map_some rest)
+
+pub Footprint-stackBuffer_accessible :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → Buffer-accessible (record { start = ofNat64 va; size = n; kind = read }) f.space ≡ true
+unfolding Buffer-accessible Buffer-addresses
+Footprint-stackBuffer_accessible f va n hLo hHi =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    rw (hToNat, bufferAddrs_stack_read f va n hLo hHi)
+      (all_optIsSome_map_some (Footprint-stackLoc f va n hLo hHi))
+
+pub Footprint-stackBuffer_loc :
+    (f : Footprint) (va n : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + n ≤ f.stackTop)
+    → Buffer-loc (record { start = ofNat64 va; size = n; kind = read }) f.space
+      ≡ Footprint-stackLoc f va n hLo hHi
+unfolding Buffer-loc Buffer-addresses
+Footprint-stackBuffer_loc f va n hLo hHi =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    rw (hToNat, bufferAddrs_stack_read f va n hLo hHi)
+      (filter_map_id_map_some (Footprint-stackLoc f va n hLo hHi))
+
+-- ## Virtual-address stack read/write helpers on `Contents`
+
+subst_sym_cancel {ℓ} : {A : Type ℓ} (P : A → Type 0) {x y : A} (p : x ≡ y) (v : P y)
+    → subst P p (subst P (sym p) v) ≡ v
+subst_sym_cancel P {x = x} p v =
+    path_j (λ y' q. (w : P y') → subst P q (subst P (sym q) w) ≡ w)
+      (λ w.
+        subst_refl P (subst P (sym refl) w)
+        ∙ ap (λ q. subst P q w) (sym_refl {a = x})
+        ∙ subst_refl P w)
+      p v
+
+pub Footprint-readByte :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va < f.stackTop) → Byte
+Footprint-readByte f c va hLo hHi = get c (Footprint-stackPa f va hLo hHi)
+
+pub Footprint-read64 :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    → Bits 64
+Footprint-read64 f c va hLo hHi =
+    subst (λ k. Bits (8 * k)) (Footprint-stackLoc_length f va 8 hLo hHi)
+      (Contents-read c (Footprint-stackLoc f va 8 hLo hHi))
+
+pub Footprint-write64 :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    (v : Bits 64)
+    → Contents
+Footprint-write64 f c va hLo hHi v =
+    let loc = Footprint-stackLoc f va 8 hLo hHi in
+    let v' : Loc-Value loc =
+      subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) v in
+    Contents-write c (Loc-place loc v')
+
+pub Footprint-read64_write64_same :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    (v : Bits 64)
+    → Footprint-read64 f (Footprint-write64 f c va hLo hHi v) va hLo hHi ≡ v
+unfolding Footprint-read64 Footprint-write64
+Footprint-read64_write64_same f c va hLo hHi v =
+    let loc = Footprint-stackLoc f va 8 hLo hHi in
+    let hLen = Footprint-stackLoc_length f va 8 hLo hHi in
+    let hNd = Footprint-stackLoc_nodup f va 8 hLo hHi in
+    let v' : Loc-Value loc = subst (λ k. Bits (8 * k)) (sym hLen) v in
+    ap (subst (λ k. Bits (8 * k)) hLen) (Contents-read_write_place c loc v' hNd)
+    ∙ subst_sym_cancel (λ k. Bits (8 * k)) hLen v
+
+pub Footprint-read64_write64_disjoint :
+    (f : Footprint) (c : Contents) (va₁ va₂ : ℕ) (hLo₁ : f.stackLow ≤ va₁)
+    (hHi₁ : va₁ + 8 ≤ f.stackTop) (hLo₂ : f.stackLow ≤ va₂) (hHi₂ : va₂ + 8 ≤ f.stackTop)
+    (v : Bits 64)
+    → (va₁ + 8 ≤ va₂ ⊎ va₂ + 8 ≤ va₁)
+    → Footprint-read64 f (Footprint-write64 f c va₁ hLo₁ hHi₁ v) va₂ hLo₂ hHi₂
+      ≡ Footprint-read64 f c va₂ hLo₂ hHi₂
+unfolding Footprint-read64 Footprint-write64
+Footprint-read64_write64_disjoint f c va₁ va₂ hLo₁ hHi₁ hLo₂ hHi₂ v hDisj =
+    let loc₁ = Footprint-stackLoc f va₁ 8 hLo₁ hHi₁ in
+    let loc₂ = Footprint-stackLoc f va₂ 8 hLo₂ hHi₂ in
+    let v' : Loc-Value loc₁ =
+      subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va₁ 8 hLo₁ hHi₁)) v in
+    let hOv : overlap (Bytes-loc (Loc-place loc₁ v')) loc₂ ≡ false =
+      rw (Loc-place_loc loc₁ v')
+        (Footprint-stackLoc_disjoint f va₁ 8 va₂ 8 hLo₁ hHi₁ hLo₂ hHi₂ hDisj) in
+    ap (subst (λ k. Bits (8 * k)) (Footprint-stackLoc_length f va₂ 8 hLo₂ hHi₂))
+      (Contents-read_write_disjoint c (Loc-place loc₁ v') loc₂ hOv)
+
+pub Footprint-readByte_def :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va < f.stackTop)
+    → Footprint-readByte f c va hLo hHi ≡ get c (Footprint-stackPa f va hLo hHi)
+unfolding Footprint-readByte
+Footprint-readByte_def _ _ _ _ _ = refl
+
+pub Footprint-read64_def :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    → Footprint-read64 f c va hLo hHi
+      ≡ subst
+          (λ k. Bits (8 * k))
+          (Footprint-stackLoc_length f va 8 hLo hHi)
+          (Contents-read c (Footprint-stackLoc f va 8 hLo hHi))
+unfolding Footprint-read64
+Footprint-read64_def _ _ _ _ _ = refl
+
+pub Footprint-write64_def :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    (v : Bits 64)
+    → Footprint-write64 f c va hLo hHi v
+      ≡ Contents-write c (
+          Loc-place
+            (Footprint-stackLoc f va 8 hLo hHi)
+            (subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) v))
+unfolding Footprint-write64
+Footprint-write64_def _ _ _ _ _ _ = refl
+
+pub Footprint-stackLoc_one :
+    (f : Footprint) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 1 ≤ f.stackTop)
+    (hHi' : va < f.stackTop)
+    → Footprint-stackLoc f va 1 hLo hHi ≡ [ Footprint-stackPa f va hLo hHi' ]
+unfolding Footprint-stackLoc
+Footprint-stackLoc_one f va hLo hHi hHi' =
+    ap (λ a. [ a ]) (Footprint-stackPa_eq f va va hLo _ hLo hHi' refl)
+
+pub Footprint-stackLoc_zero :
+    (f : Footprint) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 0 ≤ f.stackTop)
+    → Footprint-stackLoc f va 0 hLo hHi ≡ []
+unfolding Footprint-stackLoc
+Footprint-stackLoc_zero _ _ _ _ = refl
+
+pub Footprint-stackLoc_suc :
+    (f : Footprint) (va k : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + suc k ≤ f.stackTop)
+    (hHi0 : va < f.stackTop) (hLo1 : f.stackLow ≤ suc va) (hHi1 : suc va + k ≤ f.stackTop)
+    → Footprint-stackLoc f va (suc k) hLo hHi
+      ≡ Footprint-stackPa f va hLo hHi0 ∷ Footprint-stackLoc f (suc va) k hLo1 hHi1
+unfolding Footprint-stackLoc
+Footprint-stackLoc_suc f va k hLo hHi hHi0 hLo1 hHi1 =
+    cons_eq (Footprint-stackPa_eq f va va hLo _ hLo hHi0 refl) (go k (suc va) _ _ hLo1 hHi1)
+  where
+    go :
+        (n v : ℕ) (l₁ : f.stackLow ≤ v) (u₁ : v + n ≤ f.stackTop) (l₂ : f.stackLow ≤ v)
+        (u₂ : v + n ≤ f.stackTop)
+        → Footprint-stackLoc f v n l₁ u₁ ≡ Footprint-stackLoc f v n l₂ u₂
+    go zero _ _ _ _ _ = refl
+    go (suc m) v l₁ u₁ l₂ u₂ =
+        cons_eq (Footprint-stackPa_eq f v v l₁ _ l₂ _ refl) (go m (suc v) _ _ _ _)
+
+bytesLoc_placeAux : (loc : Loc) (x : ℕ) → Bytes-loc (placeAux loc x) ≡ loc
+unfolding Bytes-loc placeAux
+bytesLoc_placeAux [] _ = refl
+bytesLoc_placeAux (a ∷ rest) x = ap (λ r. a ∷ r) (bytesLoc_placeAux rest _)
+
+nat_eqb_refl : (n : ℕ) → native.Bool.eqb n n ≡ true
+nat_eqb_refl n = grind
+
+pub Footprint-readByte_irrel :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo₁ hLo₂ : f.stackLow ≤ va)
+    (hHi₁ hHi₂ : va < f.stackTop)
+    → Footprint-readByte f c va hLo₁ hHi₁ ≡ Footprint-readByte f c va hLo₂ hHi₂
+Footprint-readByte_irrel f c va hLo₁ hLo₂ hHi₁ hHi₂ =
+    ap (λ h. Footprint-readByte f c va h hHi₁) (native.Bridge.le_prop hLo₁ hLo₂)
+    ∙ ap (λ h. Footprint-readByte f c va hLo₂ h) (native.Bridge.le_prop hHi₁ hHi₂)
+
+pub Footprint-readByte_write64_low :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    (hLt : va < f.stackTop) (v : Bits 64)
+    → Footprint-readByte f (Footprint-write64 f c va hLo hHi v) va hLo hLt ≡ ofNat 8 v.val
+unfolding Footprint-write64 Footprint-readByte Loc-place Footprint-stackLoc_length placeAux
+    byteAfter toNat
+Footprint-readByte_write64_low f c va hLo hHi hLt v =
+    let loc = Footprint-stackLoc f va 8 hLo hHi in
+    let pa = Footprint-stackPa f va hLo hLt in
+    let tailLoc = Footprint-stackLoc f (suc va) 7 omega omega in
+    let v' : Bits (8 * length loc) =
+      subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) v in
+    let hValEq : v'.val ≡ v.val =
+      ap (λ (x : Bits 64). x.val) (subst_refl (λ k. Bits (8 * k)) {x = 8} v) in
+    let hLocEq : loc ≡ pa ∷ tailLoc = Footprint-stackLoc_suc f va 7 hLo hHi hLt omega omega in
+    let hNotIn : inLoc pa (Bytes-loc (placeAux tailLoc (Prim.Native.Nat.shift_right v'.val 8)))
+        ≡ false =
+      rw (bytesLoc_placeAux tailLoc _)
+        (Footprint-stackLoc_inLoc_out f (suc va) 7 omega omega va hLo hLt (inl omega)) in
+    let hTailNone : byteAfter (placeAux tailLoc (Prim.Native.Nat.shift_right v'.val 8)) pa ≡ none =
+      byteAfter_none_of_not_inLoc _ pa hNotIn in
+    let hByteAfter : byteAfter (placeAux loc v'.val) pa ≡ some (ofNat 8 v'.val) =
+      ap (λ l. byteAfter (placeAux l v'.val) pa) hLocEq ∙ rw (hTailNone, nat_eqb_refl pa) refl in
+    Contents-get_write c (Loc-place loc v') pa
+    ∙ ap (λ o. elim o as (λ _. Byte) [ none ↦ get c pa | some b ↦ b ]) hByteAfter
+    ∙ ap (ofNat 8) hValEq
+
+pub Footprint-readByte_write64_disjoint :
+    (f : Footprint) (c : Contents) (va₁ va₂ : ℕ) (hLo₁ : f.stackLow ≤ va₁)
+    (hHi₁ : va₁ + 8 ≤ f.stackTop) (hLo₂ : f.stackLow ≤ va₂) (hHi₂ : va₂ < f.stackTop) (v : Bits 64)
+    → (va₂ < va₁ ⊎ va₁ + 8 ≤ va₂)
+    → Footprint-readByte f (Footprint-write64 f c va₁ hLo₁ hHi₁ v) va₂ hLo₂ hHi₂
+      ≡ Footprint-readByte f c va₂ hLo₂ hHi₂
+unfolding Footprint-write64 Footprint-readByte
+Footprint-readByte_write64_disjoint f c va₁ va₂ hLo₁ hHi₁ hLo₂ hHi₂ v hOut =
+    let loc₁ = Footprint-stackLoc f va₁ 8 hLo₁ hHi₁ in
+    let pa₂ = Footprint-stackPa f va₂ hLo₂ hHi₂ in
+    let v' : Bits (8 * length loc₁) =
+      subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va₁ 8 hLo₁ hHi₁)) v in
+    let hNotIn : inLoc pa₂ (Bytes-loc (Loc-place loc₁ v')) ≡ false =
+      rw (Loc-place_loc loc₁ v')
+        (Footprint-stackLoc_inLoc_out f va₁ 8 hLo₁ hHi₁ va₂ hLo₂ hHi₂ hOut) in
+    let hNone : byteAfter (Loc-place loc₁ v') pa₂ ≡ none =
+      byteAfter_none_of_not_inLoc _ pa₂ hNotIn in
+    Contents-get_write c (Loc-place loc₁ v') pa₂ ∙ rw hNone refl

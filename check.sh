@@ -43,7 +43,7 @@ check_project() {
     echo "FAIL: missing $dir/$proved_file" >&2
     return 1
   fi
-  if ! grep -Eq "^(pub )?(from ${proved_mod} use |use ${proved_mod}\b)" "$lib_file"; then
+  if ! grep -Eq "^(pub )?(from ${proved_mod} use\b|use ${proved_mod}\b)" "$lib_file"; then
     echo "FAIL: $lib_file does not import $proved_mod" >&2
     return 1
   fi
@@ -185,9 +185,7 @@ check_fmt_dir "negative-control" "src"
 if [ -d "aarch64-user/AArch64User" ]; then
   check_fmt_dir "aarch64-user" "AArch64User"
 fi
-if [ -d "aarch64-demo/AArch64Demo" ]; then
-  check_fmt_dir "aarch64-demo" "AArch64Demo"
-fi
+check_fmt_dir "aarch64-demo" "AArch64Demo"
 echo "OK: all .antt files match antt fmt"
 
 python3 tools/gen-unfold.py --check
@@ -224,10 +222,8 @@ if [ -f "aarch64-user/AArch64User/Lib.antt" ]; then
   check_project "aarch64-user" "AArch64User" "AArch64User.Proofs.Proved"
 fi
 
-if [ -f "aarch64-demo/AArch64Demo/Lib.antt" ]; then
-  echo "=== Stage 4: Checking AArch64Demo (full kernel check, --no-cache) ==="
-  check_project "aarch64-demo" "AArch64Demo" "AArch64Demo.Proofs.Proved"
-fi
+echo "=== Stage 4: Checking AArch64Demo (full kernel check, --no-cache) ==="
+check_project "aarch64-demo" "AArch64Demo" "AArch64Demo.Proofs.Proved"
 
 echo "=== Stage 5: Checking unified root negative-control suite ==="
 check_negative_controls

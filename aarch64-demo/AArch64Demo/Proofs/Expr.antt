@@ -1,0 +1,211 @@
+-- Inductive expression codegen correctness (`expr_correct`) for `AArch64Demo`.
+--
+-- Proves by structural induction on `e : Expr` that executing `exprCode e` from a 16-byte-aligned
+-- `SP` with at least `16 * length (exprCode e)` bytes of stack room leaves `eval e` in `X0`,
+-- restores `SP` (preserving 16-byte alignment), advances `PC` by `4 * length (exprCode e)`,
+-- leaves the trace untouched, and preserves every 64-bit stack slot at or above `SP`.
+
+from AArch64.Base.Address use Contents
+from AArch64.Base.Bits use ofNat64
+from AArch64.State.RegFile use
+    GprMap-get, GprMap-get_set_other, GprMap-get_set_same, GprMap-set, x0, x1
+from AArch64.State.Regs use UserRegs
+from AArch64Demo.Compiler use Expr, binOpInstr, eval, exprCode, pop, push, unOpInstr
+from AArch64Demo.ProofInfra.Footprint use
+    Footprint, Footprint-read64, Footprint-read64_write64_disjoint, Footprint-read64_write64_same,
+    Footprint-write64
+from AArch64Demo.ProofInfra.Instrs use
+    AllEncode_append, InstrsAt_single_enc, InstrsAt_split_enc, allEncode_exprCode,
+    encode_binOpInstr, encode_pop, encode_push, encode_unOpInstr, ends_binOpInstr, ends_movImm64,
+    ends_pop, ends_push, ends_unOpInstr
+from AArch64Demo.ProofInfra.Plan use Ends, Ends-seq
+from AArch64Demo.ProofInfra.Sees use QuietWorld
+from AArch64Demo.ProofInfra.Step use DemoInterp, DemoStage, InstrsAt, InstrsAt_cons_elim
+from AArch64User.Linux.Interface use interface
+from AArch64User.Linux.State use State
+from AArch64User.Machine.Interface use Event
+from AArch64User.Machine.UserConfig use UserConfig, Valid as UserConfig-Valid
+from AArch64User.Machine.World use World
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from native.Bridge use le_prop
+from native.List use length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Proof irrelevance for `Footprint-read64` bounds.
+pub Footprint-read64_irrel :
+    (f : Footprint) (c : Contents) (va : ℕ) (hLo₁ hLo₂ : f.stackLow ≤ va)
+    (hHi₁ hHi₂ : va + 8 ≤ f.stackTop)
+    → Footprint-read64 f c va hLo₁ hHi₁ ≡ Footprint-read64 f c va hLo₂ hHi₂
+Footprint-read64_irrel f c va hLo₁ hLo₂ hHi₁ hHi₂ =
+    ap (λ h. Footprint-read64 f c va h hHi₁) (le_prop hLo₁ hLo₂)
+    ∙ ap (λ h. Footprint-read64 f c va hLo₂ h) (le_prop hHi₁ hHi₂)
+
+-- All 64-bit stack words at virtual addresses `va ≥ spVal` are preserved from `mem` to `mem'`.
+abbrev pub StackPreserved64 : Footprint → ℕ → Contents → Contents → Type 0
+StackPreserved64 f spVal mem mem' =
+    (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    → spVal ≤ va
+    → Footprint-read64 f mem' va hLo hHi ≡ Footprint-read64 f mem va hLo hHi
+
+-- Helper: every compiled expression has at least 4 instructions (base case `movImm64`).
+pub exprCode_length_ge4 : (e : Expr) → 4 ≤ length (exprCode e)
+unfolding exprCode AArch64Demo.Compiler.movImm64
+exprCode_length_ge4 (Expr.const _) = omega
+exprCode_length_ge4 (Expr.un _ e) = rw length-append (omega (exprCode_length_ge4 e))
+exprCode_length_ge4 (Expr.bin _ l r) =
+    rw (length-append, length-append, length-append)
+      (omega (exprCode_length_ge4 l, exprCode_length_ge4 r))
+
+-- Inductive expression codegen correctness theorem.
+pub expr_correct :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    (e : Expr) {off spVal : ℕ} {u : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → QuietWorld W
+    → InstrsAt f off (exprCode e)
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 spVal
+    → spVal % 16 ≡ 0
+    → spVal ≤ f.stackTop
+    → f.stackLow + 16 * length (exprCode e) ≤ spVal
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st.
+          (u' : UserRegs) × (mem' : Contents) × (st ≡ DemoStage.ready u' mem' tr)
+          × (u'.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (exprCode e))))
+          × (u'.sp ≡ ofNat64 spVal)
+          × (GprMap-get u'.gpr x0 ≡ eval e)
+          × StackPreserved64 f spVal mem mem')
+        (DemoStage.ready u mem tr)
+unfolding exprCode eval
+expr_correct {f = f} (Expr.const v) {off = off} {spVal = spVal} {u = u} {mem = mem} hValid qw hIns
+      hPc hSp _ _ _ =
+    Ends-seq (ends_movImm64 x0 v hValid qw hIns hPc) λ _ hSt. Ends.done (_, mem, hSt,
+      ap (λ k. ofNat64 (f.codeStart + k)) unfold AArch64Demo.Compiler.movImm64 in omega, hSp,
+      GprMap-get_set_same u.gpr x0 v, λ _ _ _ _. refl)
+expr_correct {f = f} (Expr.un op e) {off = off} {spVal = spVal} {u = u} {mem = mem} hValid qw hIns
+      hPc hSp hAlign hTop hRoom =
+    let hLenUn : length (exprCode e ++ [ unOpInstr op ]) ≡ length (exprCode e) + 1 =
+      rw length-append omega in
+    let (hEIns, hOpInsL) = InstrsAt_split_enc {f = f} hIns (allEncode_exprCode e) in
+    let hOpIns = InstrsAt_single_enc {f = f} hOpInsL (encode_unOpInstr op) in
+    Ends-seq (expr_correct e hValid qw hEIns hPc hSp hAlign hTop (omega (hRoom, hLenUn)))
+      λ _ (u1, mem1, hS1, hPc1, hSp1, hX0_1, hPres1). rw hS1 (
+        Ends-seq (ends_unOpInstr op hValid qw hOpIns hPc1) λ _ hS2. Ends.done (_, mem1, hS2,
+          ap (λ k. ofNat64 (f.codeStart + k)) (omega hLenUn), hSp1,
+          GprMap-get_set_same u1.gpr x0 _ ∙ ap (AArch64Demo.Compiler.evalUn op) hX0_1, hPres1))
+expr_correct {f = f} (Expr.bin op l r) {off = off} {spVal = spVal} {u = u} {mem = mem} hValid qw
+      hIns hPc hSp hAlign hTop hRoom =
+    let hLenL = exprCode_length_ge4 l in
+    let hLenR = exprCode_length_ge4 r in
+    let hLenLP : length (exprCode l ++ [ push x0 ]) ≡ length (exprCode l) + 1 =
+      rw length-append omega in
+    let hLenLPR : length ((exprCode l ++ [ push x0 ]) ++ exprCode r)
+        ≡ length (exprCode l) + 1 + length (exprCode r) =
+      rw (length-append, hLenLP) omega in
+    let hLenBin : length (((exprCode l ++ [ push x0 ]) ++ exprCode r) ++ [ pop x1, binOpInstr op ])
+        ≡ length (exprCode l) + 1 + length (exprCode r) + 2 =
+      rw (length-append, hLenLPR) omega in
+    let hEncLP = AllEncode_append (allEncode_exprCode l) (encode_push x0, tt) in
+    let hEncLPR = AllEncode_append hEncLP (allEncode_exprCode r) in
+    let (hLPRIns, hPopBinIns) = InstrsAt_split_enc {f = f} hIns hEncLPR in
+    let (hLPIns, hRIns) = InstrsAt_split_enc {f = f} hLPRIns hEncLP in
+    let (hLIns, hPushInsL) = InstrsAt_split_enc {f = f} hLPIns (allEncode_exprCode l) in
+    let hPushIns = InstrsAt_single_enc {f = f} hPushInsL (encode_push x0) in
+    let (hPopIns, hBinInsL) = InstrsAt_cons_elim {f = f} hPopBinIns (encode_pop x1).1 in
+    let hBinIns = InstrsAt_single_enc {f = f} hBinInsL (encode_binOpInstr op) in
+    -- Step 1: evaluate left operand `l` at `spVal`.
+    Ends-seq (expr_correct l hValid qw hLIns hPc hSp hAlign hTop (omega (hRoom, hLenBin)))
+      λ _ (u1, mem1, hS1, hPc1, hSp1, hX0_1, hPres1).
+        rw hS1
+          let hLo16 : f.stackLow ≤ spVal - 16 = omega (hRoom, hLenBin, hLenL, hLenR) in
+            let hHi16 : (spVal - 16) + 8 ≤ f.stackTop =
+              omega (hTop, hRoom, hLenBin, hLenL, hLenR) in
+            let hGe16 : 16 ≤ spVal = omega (hRoom, hLenBin, hLenL, hLenR) in
+            -- Step 2: `push x0` onto `[spVal - 16]`.
+            Ends-seq (ends_push x0 hLo16 hHi16 hGe16 hAlign hTop hValid qw hPushIns hPc1 hSp1)
+              λ _ hS2.
+                rw hS2
+                  let u2 : UserRegs = record u1 {
+                    sp = ofNat64 (spVal - 16);
+                    pc = ofNat64 (f.codeStart + (off + 4 * length (exprCode l) + 4));
+                  } in
+                    let mem2 =
+                      Footprint-write64 f mem1 (spVal - 16) hLo16 hHi16 (GprMap-get u1.gpr x0) in
+                    let hPc2 : u2.pc ≡ ofNat64
+                          (f.codeStart + (off + 4 * length (exprCode l ++ [ push x0 ]))) =
+                      ap (λ k. ofNat64 (f.codeStart + k)) (omega hLenLP) in
+                    -- Step 3: evaluate right operand `r` at `spVal - 16`.
+                    Ends-seq
+                      (expr_correct r hValid qw hRIns hPc2 refl (omega (hAlign, hGe16))
+                        (omega (hTop, hGe16)) (omega (hRoom, hLenBin, hLenL)))
+                      λ _ (u3, mem3, hS3, hPc3, hSp3, hX0_3, hPres3).
+                        rw hS3
+                          let hPc3' : u3.pc ≡ ofNat64 (
+                                  f.codeStart
+                                  + (off
+                                      + 4 * length ((exprCode l ++ [ push x0 ]) ++ exprCode r))) =
+                              hPc3
+                              ∙ ap (λ k. ofNat64 (f.codeStart + k)) (omega (hLenLP, hLenLPR)) in
+                            -- Step 4: `pop x1` from `[spVal - 16]`, restoring `SP := spVal`.
+                            Ends-seq
+                              (ends_pop x1 hLo16 hHi16 (omega (hAlign, hGe16)) (omega (hTop, hGe16))
+                                hValid qw hPopIns hPc3' hSp3)
+                              λ _ hS4.
+                                rw hS4
+                                  let u4 : UserRegs = record u3 {
+                                    gpr =
+                                        GprMap-set u3.gpr x1
+                                          (Footprint-read64 f mem3 (spVal - 16) hLo16 hHi16);
+                                    sp = ofNat64 (spVal - 16 + 16);
+                                    pc = ofNat64 (
+                                        f.codeStart
+                                        + (off
+                                            + 4 * length ((exprCode l ++ [ push x0 ]) ++ exprCode r)
+                                            + 4));
+                                  } in
+                                    -- Step 5: `binOpInstr op` computing `evalBin op X1 X0` into `X0`.
+                                    Ends-seq (ends_binOpInstr op hValid qw hBinIns refl) λ _ hS5.
+                                      let hX1_4 : GprMap-get u4.gpr x1 ≡ eval l =
+                                        GprMap-get_set_same u3.gpr x1 _
+                                        ∙ hPres3 (spVal - 16) hLo16 hHi16 omega
+                                        ∙ Footprint-read64_write64_same f mem1 (spVal - 16) hLo16
+                                            hHi16 _
+                                        ∙ hX0_1 in
+                                      let hX0_4 : GprMap-get u4.gpr x0 ≡ eval r =
+                                        GprMap-get_set_other u3.gpr _ cc ∙ hX0_3 in
+                                      let hX0_5 : GprMap-get
+                                            (GprMap-set u4.gpr x0 (
+                                              AArch64Demo.Compiler.evalBin op (GprMap-get u4.gpr x1)
+                                                (GprMap-get u4.gpr x0)))
+                                            x0
+                                          ≡ AArch64Demo.Compiler.evalBin op (eval l) (eval r) =
+                                        GprMap-get_set_same u4.gpr x0 _ ∙ rw (hX1_4, hX0_4) refl in
+                                      let hSp5 : ofNat64 (spVal - 16 + 16) ≡ ofNat64 spVal =
+                                        ap ofNat64 (omega hGe16) in
+                                      let hPc5 : ofNat64 (
+                                            f.codeStart
+                                            + (off
+                                                + 4
+                                                  * length
+                                                      ((exprCode l ++ [ push x0 ]) ++ exprCode r)
+                                                + 4
+                                                + 4))
+                                          ≡ ofNat64 (
+                                              f.codeStart
+                                              + (off
+                                                  + 4
+                                                    * length (
+                                                        ((exprCode l ++ [ push x0 ]) ++ exprCode r)
+                                                        ++ [ pop x1, binOpInstr op ]))) =
+                                        ap (λ k. ofNat64 (f.codeStart + k))
+                                          (omega (hLenLPR, hLenBin)) in
+                                      let hPresAll : StackPreserved64 f spVal mem mem3 =
+                                        λ va hLoV hHiV hGeSp.
+                                          hPres3 va hLoV hHiV (omega (hGe16, hGeSp))
+                                          ∙ Footprint-read64_write64_disjoint f mem1 (spVal - 16) va
+                                              hLo16 hHi16 hLoV hHiV _ (inl (omega (hGe16, hGeSp)))
+                                          ∙ hPres1 va hLoV hHiV hGeSp in
+                                      Ends.done (_, mem3, hS5, hPc5, hSp5, hX0_5, hPresAll)

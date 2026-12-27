@@ -1,0 +1,845 @@
+-- Signed 64-bit decimal formatting and stdout/exit epilogue correctness (`print_correct`)
+-- for `AArch64Demo`.
+--
+-- Proves that `printAndExit` (with `X0 = v` and `SP = f.stackTop`, given at least 4096 bytes of
+-- stack room and `f.stackTop ≤ taskSize`) formats `v` (including `0` and `INT64_MIN = -2^63`)
+-- into `signedDecimal v ++ [ 10 # 8 ]` on the hardware stack via `ifNegative` + `UDIV`/`MSUB` +
+-- `CBNZ`, writes every byte to stdout (`fd = 1`) via `repeatUntilZero x3 writeOne`, and exits
+-- cleanly with status `0` via `exitWith (0 # 16)`, establishing `Prints (signedDecimal v ++ [ 10 # 8 ])`.
+
+from AArch64.Base.Address use Contents
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, ext as Bits_ext, mask64, msb, mul as bits_mul, neg as bits_neg,
+    ofNat, ofNat64, sub as bits_sub, toNat, toNat_lt, trunc64, ◌#◌
+from AArch64.Base.Size use w64
+from AArch64.State.RegFile use
+    GprMap-get, GprMap-get_set_other, GprMap-get_set_same, GprMap-set, x0, x1, x2, x3, x4, x5
+from AArch64.State.Regs use UserRegs
+from AArch64.Syntax.Alias use addImm, mov, neg as asm_neg
+from AArch64.Syntax.Operand use gprSp, gprZr
+from AArch64Demo.Compiler use
+    decimalDigitsAux, exitWith, ifNegative, movImm16, printAndExit, push, pushDigit,
+    repeatUntilZero, signedDecimal, unsignedDecimal, writeOne
+from AArch64Demo.Output use Prints, World-reliableOutput, isTransfer, output, writeCalls
+from AArch64Demo.ProofInfra.Footprint use
+    Footprint, Footprint-readByte, Footprint-readByte_irrel, Footprint-readByte_write64_disjoint,
+    Footprint-readByte_write64_low, Footprint-write64, toNat_ofNat64_lt
+from AArch64Demo.ProofInfra.Instrs use
+    AllEncode, AllEncode_append, InstrsAt_single_enc, InstrsAt_split_enc, allEncode_ifNegative,
+    allEncode_movImm16, allEncode_pushDigit, allEncode_repeatUntilZero, allEncode_writeOne,
+    encode_addImm, encode_mov, encode_msub, encode_neg, encode_push, encode_udiv, ends_addImm_gpr,
+    ends_ifNegative, ends_mov, ends_movImm16, ends_msub, ends_neg, ends_push, ends_repeatUntilZero,
+    ends_udiv, msub_div10_mod10
+from AArch64Demo.ProofInfra.Plan use Ends, Ends-seq, Ends-thenPlan, Plan
+from AArch64Demo.ProofInfra.Sees use KernelOk, QuietWorld, QuietWorld_reliableOutput
+from AArch64Demo.ProofInfra.Step use DemoInterp, DemoStage, InstrsAt, InstrsAt_cons_elim
+from AArch64Demo.ProofInfra.Syscall use ends_writeOne, plan_exitWith0
+from AArch64User.Abi.Limits use taskSize
+from AArch64User.Linux.Interface use interface
+from AArch64User.Linux.State use State
+from AArch64User.Machine.Interface use Event
+from AArch64User.Machine.UserConfig use UserConfig, Valid as UserConfig-Valid
+from AArch64User.Machine.World use World
+from Prim use no, yes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_laws
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from native.List use length, length-append
+from native.Nat use pow-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], all, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Pure decimal & 64-bit arithmetic lemmas
+
+decimalDigitsAux_append : (fuel n : ℕ) (acc ys : List Byte)
+    → decimalDigitsAux fuel n (acc ++ ys) ≡ decimalDigitsAux fuel n acc ++ ys
+unfolding decimalDigitsAux
+decimalDigitsAux_append zero _ _ _ = refl
+decimalDigitsAux_append (suc fuel) n acc ys =
+    let d : Byte = ofNat 8 (48 + n % 10) in
+    go d (nat_eqb (n / 10) 0) (decimalDigitsAux_append fuel (n / 10) (d ∷ acc) ys)
+  where
+    go : (d : Byte) (b : Bool)
+        → decimalDigitsAux fuel (n / 10) ((d ∷ acc) ++ ys)
+          ≡ decimalDigitsAux fuel (n / 10) (d ∷ acc) ++ ys
+        → cond b (d ∷ (acc ++ ys)) (decimalDigitsAux fuel (n / 10) (d ∷ (acc ++ ys)))
+          ≡ cond b (d ∷ acc) (decimalDigitsAux fuel (n / 10) (d ∷ acc)) ++ ys
+    go _ true _ = refl
+    go _ false ih = ih
+
+unsignedDecimal_newline :
+    (n : ℕ) → decimalDigitsAux 20 n [ 10 # 8 ] ≡ unsignedDecimal n ++ [ 10 # 8 ]
+unfolding unsignedDecimal
+unsignedDecimal_newline n = decimalDigitsAux_append 20 n [] [ 10 # 8 ]
+
+div10_lt_pow10 : (k n : ℕ) → n < 10 ^ suc k → n / 10 < 10 ^ k
+div10_lt_pow10 k n hLt =
+    let hExp : suc k ≡ 1 + k = omega in
+    let hPow : 10 ^ suc k ≡ 10 * 10 ^ k = rw hExp (pow-add 10 1 k) in omega (rw hPow at hLt)
+
+bits_add_ofNat64_small :
+    (a b : ℕ) → a + b < 2 ^ 64 → bits_add (ofNat64 a) (ofNat64 b) ≡ ofNat64 (a + b)
+unfolding bits_add ofNat64 ofNat trunc64 mask64 toNat
+bits_add_ofNat64_small a b hLt = Bits_ext (grind (bit_laws, hLt))
+
+bits_sub_ofNat64_1 : (k : ℕ) → suc k < 2 ^ 64 → bits_sub (ofNat64 (suc k)) (1 # 64) ≡ ofNat64 k
+unfolding bits_sub ofNat64 ofNat trunc64 mask64 ◌#◌ toNat
+bits_sub_ofNat64_1 k hLt = Bits_ext (grind (bit_laws, hLt))
+
+ofNat8_ofNat64_small : (n : ℕ) → n < 2 ^ 64 → ofNat 8 (ofNat64 n).val ≡ ofNat 8 n
+ofNat8_ofNat64_small n hLt = ap (ofNat 8) unfold toNat in toNat_ofNat64_lt n hLt
+
+ofNat64_10_eq : ofNat64 (10 # 16).val ≡ ofNat64 10
+unfolding ◌#◌ ofNat
+ofNat64_10_eq = refl
+
+ofNat64_1_16_eq : ofNat64 (1 # 16).val ≡ ofNat64 1
+unfolding ◌#◌ ofNat
+ofNat64_1_16_eq = refl
+
+ofNat64_1_12_eq : ofNat64 (1 # 12).val ≡ ofNat64 1
+unfolding ◌#◌ ofNat
+ofNat64_1_12_eq = refl
+
+ofNat64_48_12_eq : ofNat64 (48 # 12).val ≡ ofNat64 48
+unfolding ◌#◌ ofNat
+ofNat64_48_12_eq = refl
+
+ofNat8_10_eq : ofNat 8 (ofNat64 10).val ≡ 10 # 8
+unfolding ofNat64 trunc64 mask64 ofNat ◌#◌
+ofNat8_10_eq = refl
+
+ofNat8_45_eq : ofNat 8 (ofNat64 (45 # 16).val).val ≡ 45 # 8
+unfolding ofNat64 trunc64 mask64 ofNat ◌#◌
+ofNat8_45_eq = refl
+
+ofNat64_10_val : (ofNat64 10).val ≡ 10
+unfolding ofNat64 trunc64 mask64
+ofNat64_10_val = refl
+
+-- ## 2. Byte-stack invariant (`StackBytes`) for 16-byte-aligned hardware `SP` slots
+
+-- `StackBytes f mem sp bs` asserts that bytes `bs` occupy the low byte of consecutive 16-byte
+-- hardware stack slots from `sp` up to `f.stackTop`.
+abbrev pub StackBytes : Footprint → Contents → ℕ → List Byte → Type 0
+StackBytes f _ sp [] = sp ≡ f.stackTop
+StackBytes f mem sp (b ∷ rest) =
+    (hLo : f.stackLow ≤ sp) × (hHi : sp + 16 ≤ f.stackTop) × (Footprint-readByte f mem sp hLo omega
+      ≡ b)
+    × StackBytes f mem (sp + 16) rest
+
+StackBytes_sp_eq : (f : Footprint) (mem : Contents) (sp : ℕ) (bs : List Byte)
+    → StackBytes f mem sp bs
+    → sp + 16 * length bs ≡ f.stackTop
+StackBytes_sp_eq _ _ _ [] h = omega h
+StackBytes_sp_eq f mem sp (_ ∷ rest) (_, _, _, hRest) =
+    omega (StackBytes_sp_eq f mem (sp + 16) rest hRest)
+
+StackBytes_write64_below :
+    (f : Footprint) (mem : Contents) (va sp : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop)
+    (v : Bits 64) (bs : List Byte)
+    → va + 8 ≤ sp
+    → StackBytes f mem sp bs
+    → StackBytes f (Footprint-write64 f mem va hLo hHi v) sp bs
+StackBytes_write64_below _ _ _ _ _ _ _ [] _ h = h
+StackBytes_write64_below f mem va sp hLo hHi v (_ ∷ rest) hBelow (hLoS, hHiS, hByte, hRest) = (hLoS,
+    hHiS, Footprint-readByte_write64_disjoint f mem va sp hLo hHi hLoS omega v (inr hBelow) ∙ hByte,
+    StackBytes_write64_below f mem va (sp + 16) hLo hHi v rest (omega hBelow) hRest)
+
+StackBytes_push :
+    (f : Footprint) (mem : Contents) (sp : ℕ) (hLo : f.stackLow ≤ sp - 16)
+    (hHi : (sp - 16) + 8 ≤ f.stackTop) (hGe16 : 16 ≤ sp) (hSpTop : sp ≤ f.stackTop) (v : Bits 64)
+    (bs : List Byte)
+    → StackBytes f mem sp bs
+    → StackBytes f (Footprint-write64 f mem (sp - 16) hLo hHi v) (sp - 16) (ofNat 8 v.val ∷ bs)
+StackBytes_push f mem sp hLo hHi hGe16 hSpTop v bs hSb =
+    let hSubAdd : sp - 16 + 16 ≡ sp = omega hGe16 in
+    let hRest = StackBytes_write64_below f mem (sp - 16) sp hLo hHi v bs (omega hGe16) hSb in
+    (hLo, omega (hGe16, hSpTop),
+      Footprint-readByte_irrel f _ (sp - 16) hLo hLo _ omega
+        ∙ Footprint-readByte_write64_low f mem (sp - 16) hLo hHi omega v,
+      subst (λ x. StackBytes f (Footprint-write64 f mem (sp - 16) hLo hHi v) x bs) (sym hSubAdd)
+        hRest)
+
+-- ## 3. Single digit-extraction step (`ends_pushDigit`)
+
+ends_pushDigit :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off spVal : ℕ} {bs : List Byte} {u : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → QuietWorld W
+    → InstrsAt f off pushDigit
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 spVal
+    → GprMap-get u.gpr x5 ≡ ofNat64 10
+    → GprMap-get u.gpr x3 ≡ ofNat64 (length bs)
+    → length bs + 1 < 2 ^ 64
+    → f.stackLow + 16 ≤ spVal
+    → StackBytes f mem spVal bs
+    → let n = (GprMap-get u.gpr x0).val in
+      let d : Byte = ofNat 8 (48 + n % 10) in
+      Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st.
+          (u' : UserRegs) × (mem' : Contents) × (st ≡ DemoStage.ready u' mem' tr)
+          × (u'.pc ≡ ofNat64 (f.codeStart + (off + 4 * length pushDigit)))
+          × (u'.sp ≡ ofNat64 (spVal - 16))
+          × (GprMap-get u'.gpr x0 ≡ ofNat64 (n / 10))
+          × (GprMap-get u'.gpr x3 ≡ ofNat64 (length (d ∷ bs)))
+          × (GprMap-get u'.gpr x4 ≡ GprMap-get u.gpr x4)
+          × (GprMap-get u'.gpr x5 ≡ ofNat64 10)
+          × StackBytes f mem' (spVal - 16) (d ∷ bs))
+        (DemoStage.ready u mem tr)
+unfolding pushDigit
+ends_pushDigit {f = f} {off = off} {spVal = spVal} {bs = bs} {u = u} {mem = mem} hValid qw hIns hPc
+      hSp hX5 hX3 hCntLt hRoom hSb =
+    let (hI0, hR1) =
+      InstrsAt_cons_elim {f = f} hIns (encode_udiv (gprZr x1) (gprZr x0) (gprZr x5)).1 in
+    let (hI1, hR2) =
+      InstrsAt_cons_elim {f = f} hR1 (encode_msub (gprZr x2) (gprZr x1) (gprZr x5) (gprZr x0)).1 in
+    let (hI2, hR3) =
+      InstrsAt_cons_elim {f = f} hR2 (encode_addImm (gprSp x2) (gprSp x2) (48 # 12) false).1 in
+    let (hI3, hR4) = InstrsAt_cons_elim {f = f} hR3 (encode_push x2).1 in
+    let (hI4, hR5) =
+      InstrsAt_cons_elim {f = f} hR4 (encode_addImm (gprSp x3) (gprSp x3) (1 # 12) false).1 in
+    let hI5 = InstrsAt_single_enc {f = f} hR5 (encode_mov (gprZr x0) (gprZr x1)) in
+    let hSpEq = StackBytes_sp_eq f mem spVal bs hSb in
+    let hSpTop : spVal ≤ f.stackTop = omega hSpEq in
+    let hAlign : spVal % 16 ≡ 0 = omega (hSpEq, f.stackTop_align16) in
+    let hGe16 : 16 ≤ spVal = omega hRoom in
+    let hLo16 : f.stackLow ≤ spVal - 16 = omega hRoom in
+    let hHi16 : (spVal - 16) + 8 ≤ f.stackTop = omega (hSpTop, hGe16) in
+    let x0Val = GprMap-get u.gpr x0 in
+    let n = x0Val.val in
+    let hNlt : n < 2 ^ 64 = unfold toNat in toNat_lt x0Val in
+    -- 1. `UDIV X1, X0, X5`
+    Ends-seq (ends_udiv x1 x0 x5 hValid qw hI0 hPc) λ _ hS1. rw hS1 (
+      -- 2. `MSUB X2, X1, X5, X0`
+      Ends-seq (ends_msub x2 x1 x5 x0 hValid qw hI1 refl) λ _ hS2. rw hS2 (
+        -- 3. `ADD X2, X2, #48`
+        Ends-seq (ends_addImm_gpr x2 x2 (48 # 12) hValid qw hI2 refl) λ _ hS3. rw hS3 (
+          -- 4. `STR X2, [SP, #-16]!`
+          Ends-seq (ends_push x2 hLo16 hHi16 hGe16 hAlign hSpTop hValid qw hI3 refl hSp) λ _ hS4.
+            rw hS4 (
+              -- 5. `ADD X3, X3, #1`
+              Ends-seq (ends_addImm_gpr x3 x3 (1 # 12) hValid qw hI4 refl) λ _ hS5. rw hS5 (
+                -- 6. `MOV X0, X1`
+                Ends-seq (ends_mov x0 x1 hValid qw hI5 refl) λ _ hS6.
+                  let qBits = ofNat64 (
+                    cond (nat_eqb (GprMap-get u.gpr x5).val 0) 0 (n / (GprMap-get u.gpr x5).val)) in
+                  let hQBits : qBits ≡ ofNat64 (n / 10) = rw (hX5, ofNat64_10_val) refl in
+                  let g1 = GprMap-set u.gpr x1 qBits in
+                  let remBits =
+                    bits_sub (GprMap-get g1 x0) (bits_mul (GprMap-get g1 x1) (GprMap-get g1 x5)) in
+                  let hRemBits : remBits ≡ ofNat64 (n % 10) =
+                    rw (GprMap-get_set_other u.gpr _ cc, GprMap-get_set_same u.gpr x1 _,
+                        GprMap-get_set_other u.gpr _ cc, hQBits, hX5)
+                      (msub_div10_mod10 x0Val) in
+                  let g2 = GprMap-set g1 x2 remBits in
+                  let digBits = bits_add (GprMap-get g2 x2) (ofNat64 (48 # 12).val) in
+                  let hDigBits : digBits ≡ ofNat64 (48 + n % 10) =
+                    rw (GprMap-get_set_same g1 x2 _, hRemBits, ofNat64_48_12_eq)
+                      (bits_add_ofNat64_small (n % 10) 48 omega ∙ ap ofNat64 omega) in
+                  let g3 = GprMap-set g2 x2 digBits in
+                  let g4 = GprMap-set g3 x3 (bits_add (GprMap-get g3 x3) (ofNat64 (1 # 12).val)) in
+                  let g5 = GprMap-set g4 x0 (GprMap-get g4 x1) in
+                  let hDigByte : ofNat 8 (GprMap-get g3 x2).val ≡ ofNat 8 (48 + n % 10) =
+                    ap (λ (b : Bits 64). ofNat 8 b.val) (GprMap-get_set_same g2 x2 _ ∙ hDigBits)
+                    ∙ ofNat8_ofNat64_small (48 + n % 10) omega in
+                  let hSb' : StackBytes f
+                      (Footprint-write64 f mem (spVal - 16) hLo16 hHi16 (GprMap-get g3 x2))
+                      (spVal - 16) (ofNat 8 (48 + n % 10) ∷ bs) =
+                    rw (← hDigByte)
+                      (StackBytes_push f mem spVal hLo16 hHi16 hGe16 hSpTop _ bs hSb) in
+                  let hX1_4 : GprMap-get g4 x1 ≡ ofNat64 (n / 10) =
+                    GprMap-get_set_other g3 _ cc
+                    ∙ GprMap-get_set_other g2 _ cc
+                    ∙ GprMap-get_set_other g1 _ cc
+                    ∙ GprMap-get_set_same u.gpr x1 _
+                    ∙ hQBits in
+                  let hX0_5 : GprMap-get g5 x0 ≡ ofNat64 (n / 10) =
+                    GprMap-get_set_same g4 x0 _ ∙ hX1_4 in
+                  let hX3_3 : GprMap-get g3 x3 ≡ ofNat64 (length bs) =
+                    GprMap-get_set_other g2 _ cc
+                    ∙ GprMap-get_set_other g1 _ cc
+                    ∙ GprMap-get_set_other u.gpr _ cc
+                    ∙ hX3 in
+                  let hX3_5 : GprMap-get g5 x3 ≡ ofNat64 (length (ofNat 8 (48 + n % 10) ∷ bs)) =
+                    GprMap-get_set_other g4 _ cc
+                    ∙ GprMap-get_set_same g3 x3 _
+                    ∙ rw (hX3_3, ofNat64_1_12_eq)
+                        (bits_add_ofNat64_small (length bs) 1 hCntLt ∙ ap ofNat64 omega) in
+                  let hX4_5 : GprMap-get g5 x4 ≡ GprMap-get u.gpr x4 =
+                    GprMap-get_set_other g4 _ cc
+                    ∙ GprMap-get_set_other g3 _ cc
+                    ∙ GprMap-get_set_other g2 _ cc
+                    ∙ GprMap-get_set_other g1 _ cc
+                    ∙ GprMap-get_set_other u.gpr _ cc in
+                  let hX5_5 : GprMap-get g5 x5 ≡ ofNat64 10 =
+                    GprMap-get_set_other g4 _ cc
+                    ∙ GprMap-get_set_other g3 _ cc
+                    ∙ GprMap-get_set_other g2 _ cc
+                    ∙ GprMap-get_set_other g1 _ cc
+                    ∙ GprMap-get_set_other u.gpr _ cc
+                    ∙ hX5 in
+                  let hPc6 : ofNat64 (f.codeStart + (off + 4 + 4 + 4 + 4 + 4 + 4))
+                      ≡ ofNat64 (f.codeStart + (off + 4 * length pushDigit)) =
+                    ap (λ k. ofNat64 (f.codeStart + k)) omega in
+                  Ends.done (_, _, hS6, hPc6, refl, hX0_5, hX3_5, hX4_5, hX5_5, hSb'))))))
+
+-- ## 4. Base-10 digit push loop (`repeatUntilZero x0 pushDigit`)
+
+ends_pushDigits_loop :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off : ℕ} {mag origVal : Bits 64} {u : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → QuietWorld W
+    → f.stackLow + 4096 ≤ f.stackTop
+    → InstrsAt f off (repeatUntilZero x0 pushDigit)
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 (f.stackTop - 16)
+    → GprMap-get u.gpr x0 ≡ mag
+    → GprMap-get u.gpr x3 ≡ ofNat64 1
+    → GprMap-get u.gpr x4 ≡ origVal
+    → GprMap-get u.gpr x5 ≡ ofNat64 10
+    → StackBytes f mem (f.stackTop - 16) [ 10 # 8 ]
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st.
+          (u' : UserRegs) × (mem' : Contents) × (bs' : List Byte) × (sp' : ℕ) × (st
+            ≡ DemoStage.ready u' mem' tr)
+          × (u'.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (repeatUntilZero x0 pushDigit))))
+          × (u'.sp ≡ ofNat64 sp')
+          × (GprMap-get u'.gpr x3 ≡ ofNat64 (length bs'))
+          × (GprMap-get u'.gpr x4 ≡ origVal)
+          × (0 < length bs')
+          × (length bs' ≤ 21)
+          × (bs' ≡ unsignedDecimal mag.val ++ [ 10 # 8 ])
+          × StackBytes f mem' sp' bs')
+        (DemoStage.ready u mem tr)
+ends_pushDigits_loop {h = h} {f = f} {off = off} {mag = mag} {origVal = origVal} {u = u₀}
+      {mem = mem₀} {tr = tr₀} hValid qw hStackRoom hIns hPc0 hSp0 hX0_0 hX3_0 hX4_0 hX5_0 hSb0 =
+    let hBodyPos : 0 < length pushDigit = unfold pushDigit in omega in
+    let hBodyLe : length pushDigit ≤ 2 ^ 18 = unfold pushDigit in omega in
+    let Inv : UserRegs → Contents → List (Event interface) → Type 0 = λ ur mm tr1.
+      (fuel : ℕ) × (bs : List Byte) × (spVal : ℕ) × (tr1 ≡ tr₀)
+      × (0 < fuel)
+      × (fuel + length bs ≤ 21)
+      × ((GprMap-get ur.gpr x0).val < 10 ^ fuel)
+      × (decimalDigitsAux fuel (GprMap-get ur.gpr x0).val bs
+          ≡ unsignedDecimal mag.val ++ [ 10 # 8 ])
+      × (ur.sp ≡ ofNat64 spVal)
+      × (GprMap-get ur.gpr x3 ≡ ofNat64 (length bs))
+      × (GprMap-get ur.gpr x4 ≡ origVal)
+      × (GprMap-get ur.gpr x5 ≡ ofNat64 10)
+      × StackBytes f mm spVal bs in
+    let Post : UserRegs → Contents → List (Event interface) → Type 0 = λ ur mm tr1.
+      (bs' : List Byte) × (sp' : ℕ) × (tr1 ≡ tr₀)
+      × (ur.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (repeatUntilZero x0 pushDigit))))
+      × (ur.sp ≡ ofNat64 sp')
+      × (GprMap-get ur.gpr x3 ≡ ofNat64 (length bs'))
+      × (GprMap-get ur.gpr x4 ≡ origVal)
+      × (0 < length bs')
+      × (length bs' ≤ 21)
+      × (bs' ≡ unsignedDecimal mag.val ++ [ 10 # 8 ])
+      × StackBytes f mm sp' bs' in
+    let hMagLt : mag.val < 10 ^ 20 =
+      let h64 : mag.val < 2 ^ 64 = unfold toNat in toNat_lt mag in omega h64 in
+    let hInv0 : Inv u₀ mem₀ tr₀ = (20, [ 10 # 8 ], f.stackTop - 16, refl, omega, omega,
+      rw hX0_0 hMagLt, rw hX0_0 (unsignedDecimal_newline mag.val), hSp0, hX3_0, hX4_0, hX5_0,
+      hSb0) in
+    Ends-seq
+      (ends_repeatUntilZero x0 pushDigit allEncode_pushDigit hBodyPos hBodyLe Inv
+        (λ ur _ _. (GprMap-get ur.gpr x0).val) Post hValid qw hIns
+        (λ ur mm tr1
+            (fuel, bs, spVal, hTrEq, hFuelPos, hSumLe, hValLt, hDecEq, hSp, hX3, hX4, hX5, hSb) hPc
+            hBodyIns.
+          let (f', hFuelEq) : (f' : ℕ) × (fuel ≡ suc f') =
+            elim fuel as (λ k. 0 < k → (f' : ℕ) × (k ≡ suc f')) [
+              | zero ↦ λ hz. absurd (omega hz)
+              | suc k ↦ λ _. (k, refl)
+            ]
+              hFuelPos in
+          let hSpEq = StackBytes_sp_eq f mm spVal bs hSb in
+          let hRoom : f.stackLow + 16 ≤ spVal = omega (hStackRoom, hSpEq, hFuelPos, hSumLe) in
+          let hCntLt : length bs + 1 < 2 ^ 64 = omega hSumLe in
+          Ends-seq (ends_pushDigit hValid qw hBodyIns hPc hSp hX5 hX3 hCntLt hRoom hSb)
+            λ _ (ur', mm', hS', hPc', hSp', hX0', hX3', hX4', hX5', hSb').
+              let n = (GprMap-get ur.gpr x0).val in
+              let d : Byte = ofNat 8 (48 + n % 10) in
+              let q = n / 10 in
+              let hNlt : n < 2 ^ 64 = unfold toNat in toNat_lt (GprMap-get ur.gpr x0) in
+              let hQVal : (GprMap-get ur'.gpr x0).val ≡ q =
+                ap (λ (b : Bits 64). b.val) hX0'
+                ∙ unfold toNat in toNat_ofNat64_lt q (omega hNlt) in
+              let hDecStep : cond (nat_eqb q 0) (d ∷ bs) (decimalDigitsAux f' q (d ∷ bs))
+                  ≡ unsignedDecimal mag.val ++ [ 10 # 8 ] =
+                unfold decimalDigitsAux in rw hFuelEq at hDecEq in
+              let hQLt : q < 10 ^ f' = div10_lt_pow10 f' n (rw hFuelEq at hValLt) in
+              let hLenRep : length (repeatUntilZero x0 pushDigit) ≡ length pushDigit + 1 =
+                unfold repeatUntilZero in rw length-append omega in
+              Ends.done (ur', mm', tr1, hS', hPc',
+                elim (ℕ_discrete q 0) [
+                  | yes hQ0 ↦
+                      let hDecDone : d ∷ bs ≡ unsignedDecimal mag.val ++ [ 10 # 8 ] =
+                        rw hQ0 at hDecStep in
+                      inl (hQVal ∙ hQ0, (d ∷ bs, spVal - 16, hTrEq,
+                        ap (λ k. ofNat64 (f.codeStart + k)) (omega hLenRep), hSp', hX3', hX4' ∙ hX4,
+                        omega, omega (hFuelPos, hSumLe), hDecDone, hSb'))
+                  | no hQNe ↦
+                      let hQPos : 0 < q = omega hQNe in
+                      let hEqFalse : nat_eqb q 0 ≡ false = grind hQPos in
+                      let hValFalse : nat_eqb (GprMap-get ur'.gpr x0).val 0 ≡ false =
+                        rw hQVal hEqFalse in
+                      let hF'Pos : 0 < f' =
+                        elim f' as (λ k. q < 10 ^ k → 0 < k) [
+                          | zero ↦ λ hLt1. absurd (omega (hQPos, hLt1))
+                          | suc _ ↦ λ _. omega
+                        ]
+                          hQLt in
+                      let hDecNext : decimalDigitsAux f' q (d ∷ bs)
+                          ≡ unsignedDecimal mag.val ++ [ 10 # 8 ] =
+                        rw hEqFalse at hDecStep in
+                      inr (hValFalse, (f', d ∷ bs, spVal - 16, hTrEq, hF'Pos,
+                          omega (hFuelEq, hSumLe), rw hQVal hQLt, rw hQVal hDecNext, hSp', hX3',
+                          hX4' ∙ hX4, hX5', hSb'),
+                        rw hQVal (omega hQPos))
+                ]))
+        hInv0 hPc0)
+      λ _ (u', mem', tr', hS', (bs', sp', hTr', hPc', hSp', hX3', hX4', hPos, hLe21, hBsEq, hSb')).
+        Ends.done
+          (u', mem', bs', sp', hS' ∙ rw hTr' refl, hPc', hSp', hX3', hX4', hPos, hLe21, hBsEq, hSb')
+
+-- ## 5. Stdout byte-writing loop (`repeatUntilZero x3 writeOne`)
+
+ends_writeBytes_loop :
+    {h : UserConfig} {f : Footprint} {x₀ : State} {off sp₀ : ℕ} {fullBs : List Byte} {u : UserRegs}
+    {mem : Contents} {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → KernelOk f x₀
+    → f.stackTop ≤ taskSize
+    → InstrsAt f off (repeatUntilZero x3 writeOne)
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 sp₀
+    → GprMap-get u.gpr x3 ≡ ofNat64 (length fullBs)
+    → 0 < length fullBs
+    → length fullBs ≤ 22
+    → all tr (isTransfer writeCalls 1) ≡ true
+    → output 1 tr ≡ []
+    → StackBytes f mem sp₀ fullBs
+    → Ends h
+        (World-reliableOutput 1)
+        (DemoInterp f h x₀ tt)
+        (λ st.
+          (u' : UserRegs) × (tr' : List (Event interface)) × (st ≡ DemoStage.ready u' mem tr')
+          × (u'.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (repeatUntilZero x3 writeOne))))
+          × (all tr' (isTransfer writeCalls 1) ≡ true)
+          × (output 1 tr' ≡ fullBs))
+        (DemoStage.ready u mem tr)
+ends_writeBytes_loop {h = h} {f = f} {x₀ = x₀} {off = off} {sp₀ = sp₀} {fullBs = fullBs} {u = u₀}
+      {mem = mem₀} {tr = tr₀} hValid hk hTask hIns hPc0 hSp0 hX3_0 hPos0 hLe22_0 hAll0 hOut0 hSb0 =
+    let qw = QuietWorld_reliableOutput 1 in
+    let hBodyPos : 0 < length writeOne = unfold writeOne exitWith movImm16 in omega in
+    let hBodyLe : length writeOne ≤ 2 ^ 18 = unfold writeOne exitWith movImm16 in omega in
+    let Inv : UserRegs → Contents → List (Event interface) → Type 0 = λ ur mm tr1.
+      (rem : List Byte) × (spVal : ℕ) × (mm ≡ mem₀)
+      × (0 < length rem)
+      × (length rem ≤ 22)
+      × (ur.sp ≡ ofNat64 spVal)
+      × (GprMap-get ur.gpr x3 ≡ ofNat64 (length rem))
+      × (all tr1 (isTransfer writeCalls 1) ≡ true)
+      × (output 1 tr1 ++ rem ≡ fullBs)
+      × StackBytes f mm spVal rem in
+    let Post : UserRegs → Contents → List (Event interface) → Type 0 = λ ur mm tr1.
+      (mm ≡ mem₀)
+      × (ur.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (repeatUntilZero x3 writeOne))))
+      × (all tr1 (isTransfer writeCalls 1) ≡ true)
+      × (output 1 tr1 ≡ fullBs) in
+    let hInv0 : Inv u₀ mem₀ tr₀ =
+      (fullBs, sp₀, refl, hPos0, hLe22_0, hSp0, hX3_0, hAll0, rw hOut0 refl, hSb0) in
+    Ends-seq
+      (ends_repeatUntilZero x3 writeOne allEncode_writeOne hBodyPos hBodyLe Inv
+        (λ ur _ _. (GprMap-get ur.gpr x3).val) Post hValid qw hIns
+        (λ ur mm tr1 (rem, spVal, hMmEq, hRemPos, hRemLe, hSp, hX3, hAll1, hOutEq, hSb) hPc
+            hBodyIns.
+          let (b, rest, hRemEq) : (b : Byte) × (rest : List Byte) × (rem ≡ b ∷ rest) =
+            elim rem as (λ xs. 0 < length xs → (b : Byte) × (rest : List Byte) × (xs ≡ b ∷ rest)) [
+              | [] ↦ λ hz. absurd (omega hz)
+              | b ∷ rest ↦ λ _. (b, rest, refl)
+            ]
+              hRemPos in
+          let (hLo, hHi, hByte, hSbRest) = rw hRemEq at hSb in
+          let hSpTask : spVal ≤ taskSize = omega (hHi, hTask) in
+          Ends-seq (ends_writeOne hLo hHi hSpTask hValid hk hBodyIns hPc hSp)
+            λ _ (ur', tr', hS', hPc', hSp', hX3', _, _, hOut', hAllImp).
+              let hAll' : all tr' (isTransfer writeCalls 1) ≡ true = hAllImp hAll1 in
+              let hLenRem : length rem ≡ suc (length rest) = ap length hRemEq in
+              let hX3Rest : GprMap-get ur'.gpr x3 ≡ ofNat64 (length rest) =
+                hX3'
+                ∙ ap (λ x. bits_sub x (1 # 64)) (hX3 ∙ ap ofNat64 hLenRem)
+                ∙ bits_sub_ofNat64_1 (length rest) (omega (hRemLe, hLenRem)) in
+              let hX3Val : (GprMap-get ur'.gpr x3).val ≡ length rest =
+                ap (λ (x : Bits 64). x.val) hX3Rest
+                ∙ unfold toNat in toNat_ofNat64_lt (length rest) (omega (hRemLe, hLenRem)) in
+              let hOldX3Val : (GprMap-get ur.gpr x3).val ≡ suc (length rest) =
+                ap (λ (x : Bits 64). x.val) (hX3 ∙ ap ofNat64 hLenRem)
+                ∙ unfold toNat in toNat_ofNat64_lt (suc (length rest)) (omega (hRemLe, hLenRem)) in
+              let hByteIrrel : Footprint-readByte f mm spVal hLo omega ≡ b =
+                Footprint-readByte_irrel f mm spVal hLo hLo omega omega ∙ hByte in
+              let hOutNext : output 1 tr' ++ rest ≡ fullBs =
+                ap (λ xs. xs ++ rest) (hOut' ∙ ap (λ x. output 1 tr1 ++ [ x ]) hByteIrrel)
+                ∙ append_assoc (output 1 tr1) [ b ] rest
+                ∙ ap (λ xs. output 1 tr1 ++ xs) (sym hRemEq)
+                ∙ hOutEq in
+              let hLenRep : length (repeatUntilZero x3 writeOne) ≡ length writeOne + 1 =
+                unfold repeatUntilZero in rw length-append omega in
+              Ends.done (ur', mm, tr', hS', hPc',
+                elim rest
+                    as (λ rs.
+                      (GprMap-get ur'.gpr x3 ≡ ofNat64 (length rs))
+                      → ((GprMap-get ur'.gpr x3).val ≡ length rs)
+                      → ((GprMap-get ur.gpr x3).val ≡ suc (length rs))
+                      → (output 1 tr' ++ rs ≡ fullBs)
+                      → StackBytes f mm (spVal + 16) rs
+                      → (length rs ≤ 22)
+                      → ((GprMap-get ur'.gpr x3).val ≡ 0
+                          × Post
+                              (record ur' {
+                                pc = ofNat64 (f.codeStart + (off + 4 * length writeOne + 4));
+                              })
+                              mm tr')
+                        ⊎ (nat_eqb (GprMap-get ur'.gpr x3).val 0 ≡ false
+                            × Inv (record ur' { pc = ofNat64 (f.codeStart + off) }) mm tr'
+                            × ((GprMap-get (record ur' { pc = ofNat64 (f.codeStart + off) }).gpr
+                                  x3).val
+                                < (GprMap-get ur.gpr x3).val))) [
+                                  | [] ↦ λ _ hZ _ hOutDone _ _. inl (hZ, (hMmEq,
+                                      ap (λ k. ofNat64 (f.codeStart + k)) (omega hLenRep), hAll',
+                                      sym (append-nil (output 1 tr')) ∙ hOutDone))
+                                  | b2 ∷ rs2 ↦ λ hX3R hVR hVOld hOutR hSbR hLeR.
+                                      let hNz : nat_eqb (GprMap-get ur'.gpr x3).val 0 ≡ false =
+                                        grind hVR in
+                                      inr (hNz, (b2 ∷ rs2, spVal + 16, hMmEq, omega, hLeR, hSp',
+                                          hX3R, hAll', hOutR, hSbR),
+                                        omega (hVR, hVOld))
+                                ]
+                  hX3Rest hX3Val hOldX3Val hOutNext hSbRest (omega (hRemLe, hLenRem))))
+        hInv0 hPc0)
+      λ _ (u', mem', tr', hS', (hMm', hPc', hAll', hOut')).
+        Ends.done (u', tr', hS' ∙ rw hMm' refl, hPc', hAll', hOut')
+
+-- ## 6. Full `printAndExit` epilogue proof (`print_correct`)
+
+pub print_correct :
+    {h : UserConfig} {f : Footprint} {x₀ : State} {off : ℕ} {u : UserRegs} {mem : Contents}
+    {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → KernelOk f x₀
+    → f.stackLow + 4096 ≤ f.stackTop
+    → f.stackTop ≤ taskSize
+    → InstrsAt f off printAndExit
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 f.stackTop
+    → all tr (isTransfer writeCalls 1) ≡ true
+    → output 1 tr ≡ []
+    → Plan h
+        (World-reliableOutput 1)
+        (DemoInterp f h x₀ tt)
+        (λ _ tr' st. Prints (signedDecimal (GprMap-get u.gpr x0) ++ [ 10 # 8 ]) tr' st)
+        (DemoStage.ready u mem tr)
+unfolding printAndExit
+print_correct {h = h} {f = f} {x₀ = x₀} {off = off} {u = u} {mem = mem} {tr = tr0} hValid hk
+      hStackRoom hTask hIns hPc hSp hAll0 hOut0 =
+    let qw = QuietWorld_reliableOutput 1 in
+    let v = GprMap-get u.gpr x0 in
+    let mag = cond (msb v) (bits_neg v) v in
+    let s1 = [ mov w64 (gprZr x4) (gprZr x0) ] in
+    let negBody = [ asm_neg w64 (gprZr x0) (gprZr x0) ] in
+    let s2 = ifNegative x4 negBody in
+    let s3 = movImm16 x5 (10 # 16) in
+    let s4 = [ push x5 ] in
+    let s5 = movImm16 x3 (1 # 16) in
+    let s6 = repeatUntilZero x0 pushDigit in
+    let minusBody =
+      movImm16 x1 (45 # 16) ++ [ push x1, addImm w64 (gprSp x3) (gprSp x3) (1 # 12) false ] in
+    let s7 = ifNegative x4 minusBody in
+    let s8 = repeatUntilZero x3 writeOne in
+    let s9 = exitWith (0 # 16) in
+    let hE1 : AllEncode s1 = (encode_mov (gprZr x4) (gprZr x0), tt) in
+    let hENeg : AllEncode negBody = (encode_neg (gprZr x0) (gprZr x0), tt) in
+    let hE2 : AllEncode s2 = allEncode_ifNegative x4 negBody hENeg in
+    let hE3 : AllEncode s3 = allEncode_movImm16 x5 (10 # 16) in
+    let hE4 : AllEncode s4 = (encode_push x5, tt) in
+    let hE5 : AllEncode s5 = allEncode_movImm16 x3 (1 # 16) in
+    let hE6 : AllEncode s6 = allEncode_repeatUntilZero x0 pushDigit allEncode_pushDigit in
+    let hEMinus : AllEncode minusBody =
+      AllEncode_append {xs = movImm16 x1 (45 # 16)} (allEncode_movImm16 x1 (45 # 16))
+        (encode_push x1, (encode_addImm (gprSp x3) (gprSp x3) (1 # 12) false, tt)) in
+    let hE7 : AllEncode s7 = allEncode_ifNegative x4 minusBody hEMinus in
+    let hE8 : AllEncode s8 = allEncode_repeatUntilZero x3 writeOne allEncode_writeOne in
+    let p2 = AllEncode_append {xs = s1} {ys = s2} hE1 hE2 in
+    let p3 = AllEncode_append {xs = s1 ++ s2} {ys = s3} p2 hE3 in
+    let p4 = AllEncode_append {xs = s1 ++ s2 ++ s3} {ys = s4} p3 hE4 in
+    let p5 = AllEncode_append {xs = s1 ++ s2 ++ s3 ++ s4} {ys = s5} p4 hE5 in
+    let p6 = AllEncode_append {xs = s1 ++ s2 ++ s3 ++ s4 ++ s5} {ys = s6} p5 hE6 in
+    let p7 = AllEncode_append {xs = s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6} {ys = s7} p6 hE7 in
+    let p8 = AllEncode_append {xs = s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6 ++ s7} {ys = s8} p7 hE8 in
+    let (hP8, hS9) = InstrsAt_split_enc {f = f} hIns p8 in
+    let (hP7, hS8) = InstrsAt_split_enc {f = f} hP8 p7 in
+    let (hP6, hS7) = InstrsAt_split_enc {f = f} hP7 p6 in
+    let (hP5, hS6) = InstrsAt_split_enc {f = f} hP6 p5 in
+    let (hP4, hS5) = InstrsAt_split_enc {f = f} hP5 p4 in
+    let (hP3, hS4L) = InstrsAt_split_enc {f = f} hP4 p3 in
+    let (hP2, hS3) = InstrsAt_split_enc {f = f} hP3 p2 in
+    let (hS1L, hS2) = InstrsAt_split_enc {f = f} hP2 hE1 in
+    let hS1 = InstrsAt_single_enc {f = f} hS1L (encode_mov (gprZr x4) (gprZr x0)) in
+    let hS4 = InstrsAt_single_enc {f = f} hS4L (encode_push x5) in
+    let hL1 : length s1 ≡ 1 = refl in
+    let hL2 : length s2 ≡ 3 = unfold ifNegative in refl in
+    let hL3 : length s3 ≡ 1 = unfold movImm16 in refl in
+    let hL4 : length s4 ≡ 1 = refl in
+    let hL5 : length s5 ≡ 1 = unfold movImm16 in refl in
+    let hL6 : length s6 ≡ 7 = unfold repeatUntilZero pushDigit in refl in
+    let hL7 : length s7 ≡ 5 = unfold ifNegative movImm16 in refl in
+    let hL8 : length s8 ≡ 13 = unfold repeatUntilZero writeOne exitWith movImm16 in refl in
+    let hLP2 : length (s1 ++ s2) ≡ 4 = rw (length-append, hL2) omega in
+    let hLP3 : length (s1 ++ s2 ++ s3) ≡ 5 = rw (length-append, hLP2, hL3) omega in
+    let hLP4 : length (s1 ++ s2 ++ s3 ++ s4) ≡ 6 = rw (length-append, hLP3) omega in
+    let hLP5 : length (s1 ++ s2 ++ s3 ++ s4 ++ s5) ≡ 7 = rw (length-append, hLP4, hL5) omega in
+    let hLP6 : length (s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6) ≡ 14 =
+      rw (length-append, hLP5, hL6) omega in
+    let hLP7 : length (s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6 ++ s7) ≡ 19 =
+      rw (length-append, hLP6, hL7) omega in
+    let hLP8 : length (s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6 ++ s7 ++ s8) ≡ 32 =
+      rw (length-append, hLP7, hL8) omega in
+    -- Step 1: `MOV X4, X0`
+    Ends-thenPlan (ends_mov x4 x0 hValid qw hS1 hPc) λ _ hSt1.
+      rw hSt1
+        let u1 : UserRegs = record u {
+          gpr = GprMap-set u.gpr x4 v;
+          pc = ofNat64 (f.codeStart + (off + 4));
+        } in
+          let hX4_1 : GprMap-get u1.gpr x4 ≡ v = GprMap-get_set_same u.gpr x4 v in
+          let hX0_1 : GprMap-get u1.gpr x0 ≡ v = GprMap-get_set_other u.gpr v cc in
+          let AfterNeg : DemoStage → Type 0 = λ st.
+            (u2 : UserRegs) × (st ≡ DemoStage.ready u2 mem tr0)
+            × (u2.pc ≡ ofNat64 (f.codeStart + (off + 4 * length (s1 ++ s2))))
+            × (u2.sp ≡ ofNat64 f.stackTop)
+            × (GprMap-get u2.gpr x0 ≡ mag)
+            × (GprMap-get u2.gpr x4 ≡ v) in
+          -- Step 2: `ifNegative x4 [ neg x0 x0 ]`
+          Ends-thenPlan {Q = AfterNeg}
+            (ends_ifNegative x4 negBody hENeg omega hValid qw hS2
+              (ap (λ k. ofNat64 (f.codeStart + k)) omega)
+              (λ hNeg hNegIns.
+                let hINeg =
+                  InstrsAt_single_enc {f = f} hNegIns (encode_neg (gprZr x0) (gprZr x0)) in
+                let hMsbV : msb v ≡ true = rw hX4_1 at hNeg in
+                Ends-seq (ends_neg x0 x0 hValid qw hINeg refl) λ _ hSt2. Ends.done (_, hSt2,
+                  ap (λ k. ofNat64 (f.codeStart + k)) (omega hLP2), hSp,
+                  GprMap-get_set_same u1.gpr x0 _ ∙ ap bits_neg hX0_1 ∙ rw hMsbV refl,
+                  GprMap-get_set_other u1.gpr _ cc ∙ hX4_1))
+              λ hPos.
+                let hMsbV : msb v ≡ false = rw hX4_1 at hPos in
+                (_, refl, ap (λ k. ofNat64 (f.codeStart + k)) (omega hLP2), hSp,
+                  hX0_1 ∙ rw hMsbV refl, hX4_1))
+            λ _ (u2, hSt2, hPc2, hSp2, hX0_2, hX4_2). rw hSt2 (
+              -- Step 3: `movImm16 x5 (10 # 16)`
+              Ends-thenPlan (ends_movImm16 x5 (10 # 16) hValid qw hS3 hPc2) λ _ hSt3.
+                rw hSt3
+                  let u3 : UserRegs = record u2 {
+                    gpr = GprMap-set u2.gpr x5 (ofNat64 (10 # 16).val);
+                    pc = ofNat64 (f.codeStart + (off + 4 * length (s1 ++ s2) + 4));
+                  } in
+                    let hLo16 : f.stackLow ≤ f.stackTop - 16 = omega hStackRoom in
+                    let hHi16 : (f.stackTop - 16) + 8 ≤ f.stackTop = omega hStackRoom in
+                    let hGe16 : 16 ≤ f.stackTop = omega hStackRoom in
+                    -- Step 4: `push x5` (`'\n'` onto `[stackTop - 16]`)
+                    Ends-thenPlan
+                      (ends_push x5 hLo16 hHi16 hGe16 f.stackTop_align16 omega hValid qw hS4
+                        (ap (λ k. ofNat64 (f.codeStart + k)) (omega (hLP2, hLP3))) hSp2)
+                      λ _ hSt4.
+                        rw hSt4
+                          let mem4 =
+                              Footprint-write64 f mem (f.stackTop - 16) hLo16 hHi16
+                                (GprMap-get u3.gpr x5) in
+                            let hX5_3 : GprMap-get u3.gpr x5 ≡ ofNat64 10 =
+                              GprMap-get_set_same u2.gpr x5 _ ∙ ofNat64_10_eq in
+                            let hByte10 : ofNat 8 (GprMap-get u3.gpr x5).val ≡ 10 # 8 =
+                              ap (λ (b : Bits 64). ofNat 8 b.val) hX5_3 ∙ ofNat8_10_eq in
+                            let hSb4 : StackBytes f mem4 (f.stackTop - 16) [ 10 # 8 ] =
+                              rw (← hByte10) (
+                                StackBytes_push f mem f.stackTop hLo16 hHi16 hGe16 omega _ []
+                                  refl) in
+                            -- Step 5: `movImm16 x3 (1 # 16)`
+                            Ends-thenPlan
+                              (ends_movImm16 x3 (1 # 16) hValid qw hS5
+                                (ap (λ k. ofNat64 (f.codeStart + k)) (omega (hLP3, hLP4))))
+                              λ _ hSt5.
+                                rw hSt5
+                                  let u5 : UserRegs = record u3 {
+                                    gpr = GprMap-set u3.gpr x3 (ofNat64 (1 # 16).val);
+                                    sp = ofNat64 (f.stackTop - 16);
+                                    pc = ofNat64 (
+                                        f.codeStart
+                                        + (off + 4 * length (s1 ++ s2 ++ s3 ++ s4) + 4));
+                                  } in
+                                    let hX0_5 : GprMap-get u5.gpr x0 ≡ mag =
+                                      GprMap-get_set_other u3.gpr _ cc
+                                      ∙ GprMap-get_set_other u2.gpr _ cc
+                                      ∙ hX0_2 in
+                                    let hX3_5 : GprMap-get u5.gpr x3 ≡ ofNat64 1 =
+                                      GprMap-get_set_same u3.gpr x3 _ ∙ ofNat64_1_16_eq in
+                                    let hX4_5 : GprMap-get u5.gpr x4 ≡ v =
+                                      GprMap-get_set_other u3.gpr _ cc
+                                      ∙ GprMap-get_set_other u2.gpr _ cc
+                                      ∙ hX4_2 in
+                                    let hX5_5 : GprMap-get u5.gpr x5 ≡ ofNat64 10 =
+                                      GprMap-get_set_other u3.gpr _ cc ∙ hX5_3 in
+                                    -- Step 6: `repeatUntilZero x0 pushDigit`
+                                    Ends-thenPlan
+                                      (ends_pushDigits_loop hValid qw hStackRoom hS6
+                                        (ap (λ k. ofNat64 (f.codeStart + k)) (omega (hLP4, hLP5)))
+                                        refl hX0_5 hX3_5 hX4_5 hX5_5 hSb4)
+                                      λ _ (u6, mem6, bs6, sp6, hSt6, hPc6, hSp6, hX3_6, hX4_6,
+                                            hPos6, hLe21, hBs6, hSb6).
+                                        rw hSt6
+                                          let fullBs = signedDecimal v ++ [ 10 # 8 ] in
+                                            let AfterMinus : DemoStage → Type 0 = λ st.
+                                              (u7 : UserRegs) × (mem7 : Contents) × (sp7 : ℕ) × (st
+                                                ≡ DemoStage.ready u7 mem7 tr0)
+                                              × (u7.pc ≡ ofNat64 (
+                                                    f.codeStart
+                                                    + (off
+                                                        + 4
+                                                          * length (
+                                                            s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6
+                                                            ++ s7))))
+                                              × (u7.sp ≡ ofNat64 sp7)
+                                              × (GprMap-get u7.gpr x3 ≡ ofNat64 (length fullBs))
+                                              × (0 < length fullBs)
+                                              × (length fullBs ≤ 22)
+                                              × StackBytes f mem7 sp7 fullBs in
+                                            -- Step 7: `ifNegative x4 (movImm16 x1 45 ++ [ push x1, addImm x3 x3 1 ])`
+                                            Ends-thenPlan {Q = AfterMinus}
+                                              (ends_ifNegative x4 minusBody hEMinus
+                                                (unfold movImm16 in omega) hValid qw hS7
+                                                (hPc6
+                                                  ∙ ap (λ k. ofNat64 (f.codeStart + k))
+                                                      (omega (hLP5, hL6, hLP6)))
+                                                (λ hNeg hMinusIns.
+                                                  let hMsbV : msb v ≡ true = rw hX4_6 at hNeg in
+                                                  let (hMov45, hPushAdd) =
+                                                    InstrsAt_split_enc {f = f}
+                                                      {xs = movImm16 x1 (45 # 16)} hMinusIns
+                                                      (allEncode_movImm16 x1 (45 # 16)) in
+                                                  let (hPush1, hAddX3L) =
+                                                    InstrsAt_cons_elim {f = f} hPushAdd
+                                                      (encode_push x1).1 in
+                                                  let hAddX3 = InstrsAt_single_enc {f = f} hAddX3L (
+                                                    encode_addImm (gprSp x3) (gprSp x3) (1 # 12)
+                                                      false) in
+                                                  let hSp6Eq =
+                                                    StackBytes_sp_eq f mem6 sp6 bs6 hSb6 in
+                                                  let hLo6 : f.stackLow ≤ sp6 - 16 =
+                                                    omega (hStackRoom, hSp6Eq, hLe21) in
+                                                  let hHi6 : (sp6 - 16) + 8 ≤ f.stackTop =
+                                                    omega (hStackRoom, hSp6Eq, hLe21) in
+                                                  let hGe16_6 : 16 ≤ sp6 =
+                                                    omega (hStackRoom, hSp6Eq, hLe21) in
+                                                  let hAl6 : sp6 % 16 ≡ 0 =
+                                                    omega (hSp6Eq, f.stackTop_align16) in
+                                                  let hTop6 : sp6 ≤ f.stackTop = omega hSp6Eq in
+                                                  Ends-seq
+                                                    (ends_movImm16 x1 (45 # 16) hValid qw hMov45
+                                                      refl)
+                                                    λ _ hM1. rw hM1 (
+                                                      Ends-seq
+                                                        (ends_push x1 hLo6 hHi6 hGe16_6 hAl6 hTop6
+                                                          hValid qw hPush1
+                                                          (ap (λ k. ofNat64 (f.codeStart + k))
+                                                            unfold movImm16 in omega)
+                                                          hSp6)
+                                                        λ _ hM2. rw hM2 (
+                                                          Ends-seq
+                                                            (ends_addImm_gpr x3 x3 (1 # 12) hValid
+                                                            qw hAddX3
+                                                            (ap (λ k. ofNat64 (f.codeStart + k))
+                                                            unfold movImm16 in omega))
+                                                            λ _ hM3.
+                                                            let g6a =
+                                                            GprMap-set u6.gpr x1
+                                                            (ofNat64 (45 # 16).val) in
+                                                            let hBs6Neg : bs6 ≡ unsignedDecimal
+                                                            (bits_neg v).val
+                                                            ++ [ 10 # 8 ] =
+                                                            hBs6 ∙ rw hMsbV refl in
+                                                            let hFullEq : (45 # 8) ∷ bs6 ≡ fullBs =
+                                                            ap (λ xs. (45 # 8) ∷ xs) hBs6Neg
+                                                            ∙ unfold signedDecimal in
+                                                            rw hMsbV refl in
+                                                            let hByte45 : ofNat 8
+                                                            (GprMap-get g6a x1).val
+                                                            ≡ 45 # 8 =
+                                                            ap (λ (b : Bits 64). ofNat 8 b.val)
+                                                            (GprMap-get_set_same u6.gpr x1 _)
+                                                            ∙ ofNat8_45_eq in
+                                                            let hSb7 : StackBytes f _ (sp6 - 16)
+                                                            fullBs =
+                                                            rw (← hFullEq, ← hByte45)
+                                                            (StackBytes_push f mem6 sp6 hLo6 hHi6
+                                                            hGe16_6 hTop6 _ bs6 hSb6) in
+                                                            let hX3_7 : GprMap-get
+                                                            (GprMap-set g6a x3 (
+                                                            bits_add (GprMap-get g6a x3)
+                                                            (ofNat64 (1 # 12).val)))
+                                                            x3
+                                                            ≡ ofNat64 (length fullBs) =
+                                                            GprMap-get_set_same g6a x3 _
+                                                            ∙ rw (GprMap-get_set_other u6.gpr _ cc,
+                                                            hX3_6, ofNat64_1_12_eq)
+                                                            (bits_add_ofNat64_small (length bs6) 1
+                                                            (omega hLe21)
+                                                            ∙ ap ofNat64
+                                                            (omega ∙ ap length hFullEq)) in
+                                                            Ends.done (_, _, sp6 - 16, hM3,
+                                                            ap (λ k. ofNat64 (f.codeStart + k))
+                                                            unfold movImm16 in omega (hLP6, hLP7),
+                                                            refl, hX3_7,
+                                                            rw (← ap length hFullEq) omega,
+                                                            rw (← ap length hFullEq) (omega hLe21),
+                                                            hSb7))))
+                                                λ hPos.
+                                                  let hMsbV : msb v ≡ false = rw hX4_6 at hPos in
+                                                  let hBs6Pos : bs6 ≡ unsignedDecimal v.val
+                                                        ++ [ 10 # 8 ] =
+                                                    hBs6 ∙ rw hMsbV refl in
+                                                  let hFullEq : bs6 ≡ fullBs =
+                                                    hBs6Pos
+                                                    ∙ unfold signedDecimal in rw hMsbV refl in
+                                                  (_, mem6, sp6, refl,
+                                                    ap (λ k. ofNat64 (f.codeStart + k))
+                                                      unfold movImm16 in omega (hLP6, hLP7),
+                                                    hSp6,
+                                                    hX3_6 ∙ ap (λ xs. ofNat64 (length xs)) hFullEq,
+                                                    rw (← ap length hFullEq) hPos6,
+                                                    rw (← ap length hFullEq) (omega hLe21),
+                                                    rw hFullEq at hSb6))
+                                              λ _ (u7, mem7, sp7, hSt7, hPc7, hSp7, hX3_7, hPos7,
+                                                    hLe22_7, hSb7).
+                                                rw hSt7 (
+                                                  -- Step 8: `repeatUntilZero x3 writeOne`
+                                                  Ends-thenPlan
+                                                    (ends_writeBytes_loop hValid hk hTask hS8 hPc7
+                                                      hSp7 hX3_7 hPos7 hLe22_7 hAll0 hOut0 hSb7)
+                                                    λ _ (u8, tr8, hSt8, hPc8, hAll8, hOut8).
+                                                      rw hSt8 (
+                                                        -- Step 9: `exitWith (0 # 16)`
+                                                        plan_exitWith0 hValid qw hk hS9
+                                                          (hPc8
+                                                            ∙ ap (λ k. ofNat64 (f.codeStart + k))
+                                                            (omega (hLP7, hL8, hLP8)))
+                                                          hAll8 hOut8)))

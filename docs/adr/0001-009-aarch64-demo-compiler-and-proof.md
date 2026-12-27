@@ -1,6 +1,6 @@
 # AArch64Demo verified compiler, UMPromising logic, and native extraction
 
-Status: Proposed
+Status: Accepted
 
 `AArch64Demo` proves the full `AArch64` + `AArch64User` stack end-to-end in zero-axiom constructive AnTT (`Type 0`) by mirroring `X86Demo`'s 64-bit signed expression compiler and universal `CompilerCorrect` theorem over `World.reliableOutput 1`. The compiler emits a ~16-instruction baseline ARMv8.2-A subset using 16-byte hardware `SP` stack slots (`STR`/`LDR` pre/post-index satisfying `SCTLR_EL1.SA0 = 1`), fixed-length `MOVZ`/`MOVK` immediates, `UDIV`+`MSUB` decimal conversion, `ANDS`/`SUBS`+`B.PL` and `CBNZ` branching, `ADD (imm)` for `SP` moves, and `SVC #0` (`write = 64`, `exit_group = 94`) into a static 2-segment `EM_AARCH64` ELF64 executable (`base = 0x400000`, `stackTop = 0xAAAAAAAAA000`). Correctness is proved via a self-contained constructive `AArch64Demo/ProofInfra/` single-thread program logic over `UMPromising` (replacing `X86Demo`'s `Classical.choice` `Nonempty` wrapper and TSO store-buffer `Sees`), bundled in `AArch64Demo/Proofs/Proved.antt` alongside a concrete `ready_exists` non-vacuity witness and a `negative-control/` fixture, with `tools/demo-compile` extracting real ELF binaries via `antt nf --whole` for native `linux-arm64` CI smoke testing.
 

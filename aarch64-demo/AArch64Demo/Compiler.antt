@@ -1,0 +1,283 @@
+-- Trusted specification of the `AArch64Demo` verified 64-bit signed expression compiler
+-- (ADR-0001-009): source language, pure AnTT `signedDecimal`, baseline ARMv8.2-A A64 codegen,
+-- static 2-`PT_LOAD` `EM_AARCH64` ELF64 emission, `Ready`, and `CompilerCorrect`.
+-- Zero imports from `ProofInfra` or `Proofs`.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, msb, mul as bits_mul, neg as bits_neg, ofNat, ofNat64, slice,
+    sub as bits_sub, toBytes, ~~~◌, ◌#◌, ◌&&&◌, ◌^^^◌, ◌|||◌
+from AArch64.Base.Size use w64
+from AArch64.Config.DecodeConfig use DecodeConfig-baseline
+from AArch64.Encode use encodeBytes
+from AArch64.Isa use aarch64Isa
+from AArch64.State.RegFile use Gpr, x0, x1, x2, x3, x4, x5, x8
+from AArch64.Syntax.Alias use
+    addImm, addReg, andReg, bCond, cbnz, eorReg, ldrPost, mov, movSp, movk, movz, msub,
+    mul as asm_mul, mvn, neg as asm_neg, orrReg, strPre, subReg, subsReg, svc, tst, udiv
+from AArch64.Syntax.Instr use Instr
+from AArch64.Syntax.Operand use condPl, gprSp, gprZr, sp
+from AArch64Demo.Output use Prints, SeccompFilter-Passes, World-reliableOutput
+from AArch64User.Abi.Elf use File, File-ofList
+from AArch64User.Abi.ElfNumbers use EM_AARCH64, ET_EXEC, PT_LOAD
+from AArch64User.Abi.Limits use ELF_ET_DYN_BASE
+from AArch64User.Abi.Sysno use Sysno, number as sysno_number
+from AArch64User.Correct use Correct
+from AArch64User.Linux.Execve.Loaded use Launch, Launch-valid
+from AArch64User.Linux.Host use Host, Valid as Host-Valid
+from AArch64User.Linux.Interface use interface
+use AArch64User.Linux.Mm.Allocator as Alloc
+from AArch64User.Linux.State use Scope-alone
+from AArch64User.Machine.World use World
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from native.Bool use eqb as nat_eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, Memᴰ, [], flat_map, ◌++◌, ◌∷◌
+from std.Option use get_or as opt_get_or
+from std.Path use ◌≡◌
+
+-- ## 1. Source language and 64-bit two's-complement semantics
+
+pub data UnOp : Type 0 where
+  neg not : UnOp
+
+pub data BinOp : Type 0 where
+  add sub mul and or xor : BinOp
+
+pub data Expr : Type 0 where
+  const : (v : Bits 64) → Expr
+  un : (op : UnOp) (e : Expr) → Expr
+  bin : (op : BinOp) (l r : Expr) → Expr
+
+unfoldable pub evalUn : UnOp → Bits 64 → Bits 64
+evalUn UnOp.neg x = bits_neg x
+evalUn UnOp.not x = ~~~ x
+
+unfoldable pub evalBin : BinOp → Bits 64 → Bits 64 → Bits 64
+evalBin BinOp.add x y = bits_add x y
+evalBin BinOp.sub x y = bits_sub x y
+evalBin BinOp.mul x y = bits_mul x y
+evalBin BinOp.and x y = x &&& y
+evalBin BinOp.or x y = x ||| y
+evalBin BinOp.xor x y = x ^^^ y
+
+unfoldable pub eval : Expr → Bits 64
+eval (Expr.const v) = v
+eval (Expr.un op e) = evalUn op (eval e)
+eval (Expr.bin op l r) = evalBin op (eval l) (eval r)
+
+-- ## 2. Pure AnTT signed 64-bit decimal ASCII formatting
+
+-- Base-10 ASCII digits of `n` prepended onto `acc` using `fuel` steps
+-- (`20` steps suffice for every 64-bit unsigned integer since `2^64 < 10^20`).
+unfoldable pub decimalDigitsAux : (fuel n : ℕ) (acc : List Byte) → List Byte
+decimalDigitsAux zero _ acc = acc
+decimalDigitsAux (suc fuel) n acc =
+    let d : Byte = ofNat 8 (48 + n % 10) in
+    let q = n / 10 in cond (nat_eqb q 0) (d ∷ acc) (decimalDigitsAux fuel q (d ∷ acc))
+
+unfoldable pub unsignedDecimal : ℕ → List Byte
+unsignedDecimal n = decimalDigitsAux 20 n []
+
+-- Signed two's-complement decimal ASCII bytes (without trailing newline).
+-- Explicitly handles `INT64_MIN = 2^63` via unsigned negation `bits_neg n` (`val = 2^63`).
+unfoldable pub signedDecimal : Bits 64 → List Byte
+signedDecimal n = cond (msb n) ((45 # 8) ∷ unsignedDecimal (bits_neg n).val) (unsignedDecimal n.val)
+
+-- ## 3. Static ELF64 layout parameters and `fits` bound
+
+-- Fixed load base for the RX code segment (page-aligned, well above `pageBytes`).
+unfoldable pub base : ℕ
+base = 0x400000
+
+-- 64-byte ELF64 header + two 56-byte `PT_LOAD` program headers = 176 bytes (4-byte aligned entry).
+unfoldable pub headerSize : ℕ
+headerSize = 64 + 2 * 56
+
+-- Top of the static RW stack segment (`0xAAAAAAAAA000`: 4 KiB- and 16-byte-aligned; valid under
+-- both 48-bit and 52-bit virtual addressing).
+unfoldable pub stackTop : ℕ
+stackTop = ELF_ET_DYN_BASE
+
+-- Page-aligned stack size strictly exceeding `16 * fileSize` bytes (16 bytes per hardware SP slot).
+unfoldable pub stackSize : (fileSize : ℕ) → ℕ
+stackSize fileSize = (16 * fileSize / pageBytes + 1) * pageBytes
+
+-- The RX code segment `[base, base + fileSize)` and RW stack `[stackTop - stackSize, stackTop)`
+-- do not overlap.
+abbrev pub fits : (fileSize : ℕ) → Type 0
+fits fileSize = base + fileSize + stackSize fileSize ≤ stackTop
+
+-- ## 4. Baseline ARMv8.2-A A64 code generation
+
+-- Materialize a 16-bit unsigned constant into `rd` (`MOVZ Xd, #v`).
+unfoldable pub movImm16 : Gpr → Bits 16 → List Instr
+movImm16 rd v = [ movz w64 (gprZr rd) v (0 # 2) ]
+
+-- Materialize an arbitrary 64-bit constant into `rd` via fixed 4-instruction `MOVZ` + 3× `MOVK`.
+unfoldable pub movImm64 : Gpr → Bits 64 → List Instr
+movImm64 rd v = [ movz w64 (gprZr rd) (slice 0 16 v) (0 # 2),
+    movk w64 (gprZr rd) (slice 16 16 v) (1 # 2), movk w64 (gprZr rd) (slice 32 16 v) (2 # 2),
+    movk w64 (gprZr rd) (slice 48 16 v) (3 # 2) ]
+
+-- Push `r` onto the 16-byte-aligned hardware stack (`STR Xr, [SP, #-16]!`, low 8 bytes at `[SP]`).
+unfoldable pub push : Gpr → Instr
+push r = strPre w64 (gprZr r) sp (496 # 9)
+
+-- Pop 64-bit value from the 16-byte-aligned hardware stack into `r` (`LDR Xr, [SP], #16`).
+unfoldable pub pop : Gpr → Instr
+pop r = ldrPost w64 (gprZr r) sp (16 # 9)
+
+unfoldable pub unOpInstr : UnOp → Instr
+unOpInstr UnOp.neg = asm_neg w64 (gprZr x0) (gprZr x0)
+unOpInstr UnOp.not = mvn w64 (gprZr x0) (gprZr x0)
+
+-- Left operand in `X1`, right operand in `X0`, result in `X0`.
+unfoldable pub binOpInstr : BinOp → Instr
+binOpInstr BinOp.add = addReg w64 (gprZr x0) (gprZr x1) (gprZr x0)
+binOpInstr BinOp.sub = subReg w64 (gprZr x0) (gprZr x1) (gprZr x0)
+binOpInstr BinOp.mul = asm_mul w64 (gprZr x0) (gprZr x1) (gprZr x0)
+binOpInstr BinOp.and = andReg w64 (gprZr x0) (gprZr x1) (gprZr x0)
+binOpInstr BinOp.or = orrReg w64 (gprZr x0) (gprZr x1) (gprZr x0)
+binOpInstr BinOp.xor = eorReg w64 (gprZr x0) (gprZr x1) (gprZr x0)
+
+-- Evaluate expression `e` leaving its 64-bit result in `X0` and `SP` restored.
+unfoldable pub exprCode : Expr → List Instr
+exprCode (Expr.const v) = movImm64 x0 v
+exprCode (Expr.un op e) = exprCode e ++ [ unOpInstr op ]
+exprCode (Expr.bin op l r) = exprCode l ++ [ push x0 ] ++ exprCode r ++ [ pop x1, binOpInstr op ]
+
+-- Run `body` only when bit 63 of `r` is set (`ANDS XZR, Xr, Xr` + `B.PL #(1 + length body)`).
+unfoldable pub ifNegative : Gpr → List Instr → List Instr
+ifNegative r body =
+    [ tst w64 (gprZr r) (gprZr r), bCond condPl (ofNat 19 (1 + length body)) ] ++ body
+
+-- Execute `body` repeatedly until `r` is zero (`CBNZ Xr, #(-length body)`).
+unfoldable pub repeatUntilZero : Gpr → List Instr → List Instr
+repeatUntilZero r body = body ++ [ cbnz w64 (gprZr r) (ofNat 19 (2 ^ 19 - length body)) ]
+
+-- Exit the process with status `code` via `SVC #0` (`__NR_exit_group = 94`).
+unfoldable pub exitWith : Bits 16 → List Instr
+exitWith code =
+    movImm16 x0 code ++ movImm16 x8 (ofNat 16 (sysno_number Sysno.exit_group)) ++ [ svc (0 # 16) ]
+
+-- Extract one base-10 ASCII digit from `X0` (with `X5 = 10`), push it onto `[SP]`, increment
+-- byte counter `X3`, and update `X0 := X0 / 10`.
+unfoldable pub pushDigit : List Instr
+pushDigit = [ udiv w64 (gprZr x1) (gprZr x0) (gprZr x5),
+    msub w64 (gprZr x2) (gprZr x1) (gprZr x5) (gprZr x0),
+    addImm w64 (gprSp x2) (gprSp x2) (48 # 12) false, push x2,
+    addImm w64 (gprSp x3) (gprSp x3) (1 # 12) false, mov w64 (gprZr x0) (gprZr x1) ]
+
+-- Write the single byte at `[SP]` to stdout (`fd = 1`, `__NR_write = 64`), exit with status 1 if
+-- `write` returns `< 1` (`SUBS X0, X0, X2` + `B.PL`), pop the 16-byte stack slot, and decrement
+-- remaining byte count `X3` by `X2 = 1`.
+unfoldable pub writeOne : List Instr
+writeOne =
+    let onFail = exitWith (1 # 16) in
+    movImm16 x0 (1 # 16)
+    ++ [ movSp w64 (gprSp x1) sp ]
+    ++ movImm16 x2 (1 # 16)
+    ++ movImm16 x8 (ofNat 16 (sysno_number Sysno.write))
+    ++ [ svc (0 # 16), subsReg w64 (gprZr x0) (gprZr x0) (gprZr x2),
+        bCond condPl (ofNat 19 (1 + length onFail)) ]
+    ++ onFail
+    ++ [ addImm w64 sp sp (16 # 12) false, subReg w64 (gprZr x3) (gprZr x3) (gprZr x2) ]
+
+-- Convert signed 64-bit `X0` to decimal ASCII + `'\n'` on the stack, write all bytes to stdout,
+-- and exit cleanly with status 0.
+unfoldable pub printAndExit : List Instr
+printAndExit =
+    [ mov w64 (gprZr x4) (gprZr x0) ]
+    ++ ifNegative x4 [ asm_neg w64 (gprZr x0) (gprZr x0) ]
+    ++ movImm16 x5 (10 # 16)
+    ++ [ push x5 ]
+    ++ movImm16 x3 (1 # 16)
+    ++ repeatUntilZero x0 pushDigit
+    ++ ifNegative x4
+        (movImm16 x1 (45 # 16) ++ [ push x1, addImm w64 (gprSp x3) (gprSp x3) (1 # 12) false ])
+    ++ repeatUntilZero x3 writeOne
+    ++ exitWith (0 # 16)
+
+-- Complete program: initialize 16-byte-aligned `SP := stackTop`, evaluate `e`, print & exit.
+unfoldable pub programCode : Expr → List Instr
+programCode e =
+    movImm64 x0 (ofNat64 stackTop) ++ [ movSp w64 sp (gprSp x0) ] ++ exprCode e ++ printAndExit
+
+-- Encode one baseline ARMv8.2-A instruction as 4 little-endian bytes.
+unfoldable pub encodeInstr : Instr → List Byte
+encodeInstr i = opt_get_or (encodeBytes DecodeConfig-baseline i) []
+
+unfoldable pub assemble : List Instr → List Byte
+assemble = flat_map encodeInstr
+
+-- ## 5. Minimal static 2-`PT_LOAD` `EM_AARCH64` ELF64 emission
+
+unfoldable pub elfHeader : (entry : ℕ) → List Byte
+elfHeader entry =
+    -- `e_ident`: `\x7fELF`, 64-bit, little-endian, version 1, 9 zero padding bytes (16 bytes)
+    [ 0x7F # 8, 0x45 # 8, 0x4C # 8, 0x46 # 8, 2 # 8, 1 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8,
+      0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+    ++ toBytes (ET_EXEC # 16)
+    ++ toBytes (EM_AARCH64 # 16)
+    ++ toBytes (1 # 32)
+    ++ toBytes (ofNat64 entry)
+    ++ toBytes (64 # 64)
+    ++ toBytes (0 # 64)
+    ++ toBytes (0 # 32)
+    ++ toBytes (64 # 16)
+    ++ toBytes (56 # 16)
+    ++ toBytes (2 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+
+unfoldable pub progHeader : (flags offset vaddr fileSize memSize : ℕ) → List Byte
+progHeader flags offset vaddr fileSize memSize =
+    toBytes (PT_LOAD # 32)
+    ++ toBytes (ofNat 32 flags)
+    ++ toBytes (ofNat64 offset)
+    ++ toBytes (ofNat64 vaddr)
+    ++ toBytes (ofNat64 vaddr)
+    ++ toBytes (ofNat64 fileSize)
+    ++ toBytes (ofNat64 memSize)
+    ++ toBytes (ofNat64 pageBytes)
+
+-- Raw bytes of the compiled static 2-`PT_LOAD` `EM_AARCH64` ELF64 executable.
+unfoldable pub executable : Expr → List Byte
+executable e =
+    let code = assemble (programCode e) in
+    let fileSize = headerSize + length code in
+    let stSize = stackSize fileSize in
+    let stBase = stackTop - stSize in
+    elfHeader (base + headerSize)
+    ++ progHeader 5 0 base fileSize fileSize
+    ++ progHeader 6 0 stBase 0 stSize
+    ++ code
+
+-- Compiled ELF64 `File` suitable for `AArch64User.Correct`.
+unfoldable pub compile : Expr → File
+compile e = File-ofList (executable e)
+
+-- ## 6. Trusted correctness theorem statement
+
+-- Execution environment assumptions for `CompilerCorrect`: valid host, valid launch, seccomp
+-- permitting `write` and `exit_group`, open stdout descriptor `1`, and `World-reliableOutput 1`.
+pub record Ready (h : Host) (launch : Launch) (world : World interface (Unit {0})) : Type 1 where
+  pub host : Host-Valid h
+  pub launchValid : Launch-valid launch ≡ true
+  pub passWrite : SeccompFilter-Passes launch.seccomp Sysno.write
+  pub passExit : SeccompFilter-Passes launch.seccomp Sysno.exit_group
+  pub hasStdout : Memᴰ 1 launch.descriptors
+  pub worldEq : world ≡ World-reliableOutput 1
+
+-- Universal end-to-end compiler correctness over all fitting expressions, valid hosts (48-bit or
+-- 52-bit VA, any Profile and core count), valid launches, `Allocator.any`, and `Scope.alone`.
+abbrev pub CompilerCorrect : Type 1
+CompilerCorrect =
+    (e : Expr)
+    → fits (compile e).size
+    → (h : Host) (launch : Launch) (world : World interface (Unit {0})) → Ready h launch world
+    → Correct aarch64Isa h Alloc.any Scope-alone world (compile e) launch
+        λ _ trace status. Prints (signedDecimal (eval e) ++ [ 10 # 8 ]) trace status
