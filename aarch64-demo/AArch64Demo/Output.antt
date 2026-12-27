@@ -4,19 +4,19 @@
 
 from AArch64.Base.Bits use Byte, eqb as bits_eqb, toNat, ◌#◌
 from AArch64.Base.List use contains
+from AArch64User.Abi.Signal use Signo
 from AArch64User.Abi.Sysno use Sysno, Sysno-discrete, number as sysno_number
 from AArch64User.Linux.Interface use Arg, ExitStatus, Request, Request-Reply, interface
 from AArch64User.Linux.Monad use isErrno
 from AArch64User.Linux.State use SeccompFilter, listIsEmpty
-from AArch64User.Machine.AddressSpace use optIsSome
 from AArch64User.Machine.Interface use Event, U64
 from AArch64User.Machine.World use World
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb as nat_eqb
 from native.List use take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], flat_map, ◌∷◌
-from std.Option use none
+from std.List use List, [], all, flat_map, ◌∷◌
+from std.Option use Option, none
 from std.Path use ◌≡◌
 
 -- A seccomp filter that never intercepts `call`, for any syscall arguments.
@@ -27,23 +27,38 @@ SeccompFilter-Passes filter call = (args : List U64) → filter (sysno_number ca
 unfoldable pub writeCalls : List Sysno
 writeCalls = [ Sysno.write, Sysno.writev ]
 
--- A `write` or `writev` request targeting descriptor `fd` with a valid input buffer.
-unfoldable pub isTransfer : (fd : ℕ) → Request → Bool
-isTransfer fd (Request.syscall call (Arg.value f ∷ Arg.input _ ∷ _) _) =
-    contains ⦃d = Sysno-discrete⦄ writeCalls call && nat_eqb (toNat f) fd
-isTransfer _ _ = false
+-- One of these calls, on this descriptor.
+unfoldable pub isCallOn : List Sysno → ℕ → Request → Bool
+isCallOn calls fd (Request.syscall call (Arg.value f ∷ _) _) =
+    contains ⦃d = Sysno-discrete⦄ calls call && nat_eqb (toNat f) fd
+isCallOn _ _ _ = false
 
--- The reply to a syscall failed with an errno or transferred zero bytes of a non-empty buffer.
-unfoldable pub movedNothing : (q : Request) → Request-Reply q → Bool
-movedNothing (Request.syscall _ (_ ∷ Arg.input bs ∷ _) _) a =
-    isErrno a.result || (bits_eqb a.result (0 # 64) && not (listIsEmpty bs))
-movedNothing (Request.syscall _ _ _) a = isErrno a.result || bits_eqb a.result (0 # 64)
-movedNothing _ _ = false
+-- As `isCallOn`, for at least one byte.
+unfoldable pub transfers : List Sysno → ℕ → Request → Bool
+transfers calls fd (Request.syscall call (a0 ∷ Arg.input contents ∷ rest) cut) =
+    isCallOn calls fd (Request.syscall call (a0 ∷ Arg.input contents ∷ rest) cut)
+    && not (listIsEmpty contents)
+transfers calls fd (Request.syscall call (a0 ∷ Arg.output size ∷ rest) cut) =
+    isCallOn calls fd (Request.syscall call (a0 ∷ Arg.output size ∷ rest) cut)
+    && not (nat_eqb size 0)
+transfers _ _ _ = false
 
--- The reply to a syscall raised a signal on the calling thread (such as `SIGPIPE` or `SIGXFSZ`).
-unfoldable pub raisedSignal : (q : Request) → Request-Reply q → Bool
-raisedSignal (Request.syscall _ _ _) a = optIsSome a.signal
-raisedSignal _ _ = false
+-- Request or reply event transferring at least one byte via `calls` on descriptor `fd`.
+unfoldable pub isTransfer : List Sysno → ℕ → Event interface → Bool
+isTransfer calls fd (Event.request _ q) = transfers calls fd q
+isTransfer calls fd (Event.reply _ q _) = transfers calls fd q
+isTransfer _ _ _ = false
+
+-- A call returns zero or an error.
+unfoldable pub movedNothing : Event interface → Bool
+movedNothing (Event.reply _ (Request.syscall _ _ _) a) =
+    bits_eqb a.result (0 # 64) || isErrno a.result
+movedNothing _ = false
+
+-- Signal raised by a syscall reply, if any.
+unfoldable pub raisedSignal : Event interface → Option Signo
+raisedSignal (Event.reply _ (Request.syscall _ _ _) a) = a.signal
+raisedSignal _ = none
 
 -- Bytes written to descriptor `fd` by a single trace event.
 unfoldable pub bytesWritten : (fd : ℕ) → Event interface → List Byte
@@ -59,28 +74,38 @@ bytesWritten _ _ = []
 unfoldable pub output : (fd : ℕ) → List (Event interface) → List Byte
 output fd trace = flat_map (bytesWritten fd) trace
 
--- The process exited cleanly with status 0 and wrote exactly `expected` to stdout (`fd = 1`).
+-- The program has written `expected` to standard output (`fd = 1`), shown nothing else (not even a
+-- sample), and exited with zero.
 abbrev pub Prints :
     (expected : List Byte) (trace : List (Event interface)) (status : ExitStatus) → Type 0
-Prints expected trace status = (status ≡ ExitStatus.exited (0 # 8)) × (output 1 trace ≡ expected)
+Prints expected trace status =
+    (all trace (isTransfer writeCalls 1) ≡ true)
+    × (output 1 trace ≡ expected)
+    × (status ≡ ExitStatus.exited (0 # 8))
 
--- A quiet stateless world (no asynchronous actions) that answers every request with any reply
--- admitted by `ok`.
+-- A world that never acts: signals come only with replies, and mapped files do not change. It
+-- describes only the requests that are `due`, which are sure to get a reply. Any sample may come.
 unfoldable pub World-ofReplies :
-    (ok : (q : Request) → Request-Reply q → Bool) → World interface (Unit {0})
-World-ofReplies ok = record {
+    (replies : Unit {0} → ℕ → (q : Request) → Request-Reply q → Unit {0} → Type 0)
+    (due : Request → Bool)
+    → World interface (Unit {0})
+World-ofReplies replies due = record {
   Initial = λ _ _. Unit {0};
   input = λ _ _. tt;
-  describes = λ _ _ _. true;
-  Replies = λ _ _ q a _. ok q a ≡ true;
-  willReply = λ _ _ _. true;
+  describes = λ _ _ q. due q;
+  Replies = replies;
+  willReply = λ _ _ q. due q;
   Samples = λ _ _ _ _ _. Unit {0};
   Moves = λ _ _ _ _. ⊥;
   willMove = λ _ _. false;
 }
 
--- A quiet world where writes to descriptor `fd` never fail, never move zero bytes of a non-empty
--- buffer, and never raise `SIGPIPE` or `SIGXFSZ`.
+-- Writes of some bytes to `fd` are sure to get a reply, which takes at least one byte and raises
+-- no signal.
 unfoldable pub World-reliableOutput : (fd : ℕ) → World interface (Unit {0})
 World-reliableOutput fd =
-    World-ofReplies λ q a. not (isTransfer fd q && (movedNothing q a || raisedSignal q a))
+    World-ofReplies
+      (λ _ i q a _.
+        transfers writeCalls fd q ≡ true
+        → (movedNothing (Event.reply i q a) ≡ false) × (raisedSignal (Event.reply i q a) ≡ none))
+      (transfers writeCalls fd)
