@@ -1,0 +1,80 @@
+-- `membarrier` (`MEMBARRIER_CMD_QUERY`, `GLOBAL`, `GLOBAL_EXPEDITED`, `PRIVATE_EXPEDITED`,
+-- `PRIVATE_EXPEDITED_SYNC_CORE` via `KernelReq.flushCode`, `PRIVATE_EXPEDITED_RSEQ`,
+-- `GET_REGISTRATIONS`, and registration tracking).
+
+from AArch64.Base.Bits use ◌#◌
+from AArch64.Base.List use contains
+from AArch64User.Abi.Errno use EINVAL, EPERM
+from AArch64User.Abi.Flags use
+    MEMBARRIER_CMD_FLAG_CPU, MEMBARRIER_CMD_GET_REGISTRATIONS, MEMBARRIER_CMD_GLOBAL,
+    MEMBARRIER_CMD_GLOBAL_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+    MEMBARRIER_CMD_QUERY
+from AArch64User.Linux.Interface use Notice
+from AArch64User.Linux.Monad use
+    M, demand, drain, fail, inAnyOrder, modifyState, notify, returnZero, unmodelled, when
+from AArch64User.Linux.State use State, mmUsers, processes
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, request
+from AArch64User.Machine.KernelProg use KernelReq, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], any, flat_map, ◌∷◌
+
+-- Thread `j` is drained. With `syncCore` it first drops the code it fetched early
+-- (`KernelReq.flushCode` cleans PoU, advances `icIvau`, and drops prefetched code for thread `j`).
+unfoldable pub membarrierIpi : (syncCore : Bool) (j : ℕ) → M (Unit {0})
+membarrierIpi syncCore j =
+    when syncCore (request (KernelReq.flushCode λ _ thread _. nat_eqb thread j))
+    >> request (KernelReq.drainOther j)
+
+-- As far as threads can tell, the stores of each reach memory at some time during the call.
+unfoldable pub barrier : (threads : State → List ℕ) (syncCore : Bool) → M (Unit {0})
+barrier threads syncCore =
+    drain >> get >>= λ x. inAnyOrder (membarrierIpi syncCore) (threads x) (length (threads x))
+
+-- A barrier for the caller's address space. Aimed at `oneCpu`, it may reach no other thread.
+unfoldable pub privateBarrier : (syncCore oneCpu : Bool) → M (Unit {0})
+privateBarrier syncCore oneCpu = get >>= λ x.
+    when (not (nat_eqb (length (mmUsers x)) 1) || syncCore)
+      (cond oneCpu drain (barrier mmUsers syncCore))
+
+unfoldable pub expedited : List ℕ
+expedited = [ MEMBARRIER_CMD_GLOBAL_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ ]
+
+-- Each command is one bit, and the query lists them. The command that registers for a barrier has
+-- twice its number. `MEMBARRIER_CMD_GLOBAL` orders all processes and needs no registering, but is
+-- missing under `nohzFull`.
+unfoldable pub orderThreads : (kind flags : ℕ) → M U64
+orderThreads kind flags = get >>= λ x.
+    let oneCpu =
+      nat_eqb kind MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ && nat_eqb flags MEMBARRIER_CMD_FLAG_CPU in
+    cond (not (nat_eqb flags 0) && not oneCpu) (fail EINVAL) (
+      cond (nat_eqb kind MEMBARRIER_CMD_QUERY)
+        (cond x.boot.nohzFull (pure (0x3FE # 64)) (pure (0x3FF # 64)))
+        (cond (nat_eqb kind MEMBARRIER_CMD_GLOBAL)
+          (cond x.boot.nohzFull (fail EINVAL)
+            (returnZero (barrier (λ y. flat_map (λ z. z.threads) (processes y)) false)))
+          (cond (any expedited λ y. nat_eqb (2 * y) kind)
+            (returnZero (modifyState λ y. record y { barriers = kind / 2 ∷ y.barriers }))
+            (cond (nat_eqb kind MEMBARRIER_CMD_GLOBAL_EXPEDITED) unmodelled (
+              cond (contains ⦃d = ℕ_discrete⦄ x.barriers kind)
+                (returnZero
+                  (privateBarrier (nat_eqb kind MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) oneCpu))
+                (demand (not (nat_eqb kind MEMBARRIER_CMD_GET_REGISTRATIONS))
+                  >> fail (cond (contains ⦃d = ℕ_discrete⦄ expedited kind) EPERM EINVAL)))))))
+
+-- Registering again does nothing.
+unfoldable pub membarrier : (kind flags : ℕ) → M U64
+membarrier kind flags =
+    let global = MEMBARRIER_CMD_GLOBAL_EXPEDITED in
+    get >>= λ x.
+    let again = nat_eqb kind (2 * global) && contains ⦃d = ℕ_discrete⦄ x.barriers global in
+    orderThreads kind flags >>= λ result.
+    when (not again && contains ⦃d = ℕ_discrete⦄ [ MEMBARRIER_CMD_GLOBAL, 2 * global ] kind)
+      (drain >> notify (Notice.barrier kind))
+    >> pure result

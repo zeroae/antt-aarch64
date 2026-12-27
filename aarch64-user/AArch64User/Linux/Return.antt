@@ -19,19 +19,21 @@ from AArch64User.Abi.Sysno.Sysno use
     clock_nanosleep, futex, kill, nanosleep, restart_syscall, rt_sigprocmask, rt_sigqueueinfo
 from AArch64User.Linux.Choose use choose
 from AArch64User.Linux.Exit use exitGroup, exitThread
+from AArch64User.Linux.External.Marshal use disjointFrom
 from AArch64User.Linux.Interface use ExitStatus, KernelChoice, Notice, SigInfo
-from AArch64User.Linux.Interface.Chance use orphaned, signalStolen, signalUnnoticed
+from AArch64User.Linux.Interface.Chance use notMigrated, orphaned, signalStolen, signalUnnoticed
 from AArch64User.Linux.Mm.Freed use fillingFreed
 from AArch64User.Linux.Monad use
     M, block, callNumber, chance, drain, errnoOf, forM, modifyState, negErrno, notify, syscallArgs,
-    void
+    void, when
+from AArch64User.Linux.Rseq use refreshRseq, rseqAreaBytes, updateRseqCpu
 from AArch64User.Linux.Signal.Frame use
     FaultFrame, FaultFrame-none, State-sigframeRoom, findsRoom, setupSigframe
 from AArch64User.Linux.Signal.Pending use
     Disposition, Disposition-eqb, State-checked, State-disposition, State-effectiveDisposition,
     State-mustDeliver, State-nextSignal, State-recipients, State-signalPending, State-unblocked,
-    changeMask, checkTimer, dequeueSignal, forceSignal, nameWoken, setHandler, sigset, takeAtOnce,
-    timerOf
+    changeMask, checkTimer, dequeueSignal, forceSignal, nameWoken, setHandler, setSigpending,
+    sigset, takeAtOnce, timerOf
 from AArch64User.Linux.State use
     KernelTask, Restart, Sigaction, State, ThreadGroup-dying, task, updateTask
 from AArch64User.Machine.AddressSpace use optIsSome
@@ -48,7 +50,7 @@ from std.Option use Option, get_or as optGetOr, none, some
 
 -- Return to user code with registers intact (zero x86 896-bit `clobberOnReturn`).
 unfoldable pub returnLive : (i : ℕ) (u : UserRegs) (x : State) → M UserRegs
-returnLive _ u _ = pure u
+returnLive i u x = refreshRseq i x >> pure u
 
 -- The thread ends if the process is dying. Otherwise the result is the state.
 unfoldable pub unlessGroupExit : (i : ℕ) → M State
@@ -116,13 +118,14 @@ stopProcess i signo = chance orphaned >>= λ isOrphaned.
       stopped = x.stopped || (holds && contains ⦃d = ℕ_discrete⦄ x.halting i);
     }
 
--- Wait for the next CONT.
+-- Wait for the next CONT. Linux may still have to update the `rseq` area.
 unfoldable pub waitWhileStopped : (i : ℕ) → M (Unit {0})
-waitWhileStopped i =
-    request (KernelReq.unpin λ _. false)
+waitWhileStopped i = get >>= λ x.
+    request (KernelReq.unpin λ y. not (disjointFrom (task x i).rseq rseqAreaBytes y))
+    >> refreshRseq i x
     >> drain
     >> notify Notice.halted
-    >> block λ x. ThreadGroup-dying x.group || not (contains ⦃d = ℕ_discrete⦄ x.halting i)
+    >> block λ y. ThreadGroup-dying y.group || not (contains ⦃d = ℕ_discrete⦄ y.halting i)
 
 -- A lost frame brings SEGV. If it was for SEGV, that handler is dropped.
 unfoldable pub loseFrame : (i : ℕ) (signo : Signo) (u : UserRegs) → M UserRegs
@@ -134,10 +137,11 @@ loseFrame i signo u =
 
 unfoldable pub startHandler :
     (i : ℕ) (a : Sigaction) (g : SigInfo) (trap : FaultFrame) (u : UserRegs) → M UserRegs
-startHandler i a g trap u = drain >> get >>= λ x. findsRoom i a u.sp >>= λ room.
+startHandler i a g trap u = drain >> get >>= λ x. refreshRseq i x >> findsRoom i a u.sp >>= λ room.
     let frame = [ State-sigframeRoom x i a u.sp ] in
     cond room (fillingFreed x.mm frame (λ _. frame) (setupSigframe i a g trap u))
       (loseFrame i g.signo u)
+    >>= λ v. refreshRseq i x >> pure v
 
 -- This also clears the marks of having been woken.
 unfoldable pub restoreSavedMask : (i : ℕ) (x : State) → State
@@ -161,7 +165,7 @@ restoreMaskThen i u more = getModifyState (restoreSavedMask i) >>= λ x.
     cond
       (optAny (λ m. not (bits_eqb m (task x i).blocked)) (task x i).savedMask
         || State-mustDeliver x i)
-      more (exitLeaving i u)
+      (refreshRseq i x >> more) (exitLeaving i u)
 
 -- A thread that may have been woken for nothing may leave what other threads can take.
 unfoldable pub leavesSignals : (i : ℕ) (x : State) → M Bool
@@ -292,11 +296,23 @@ looksForSignals i = get >>= λ x.
         && (State-signalPending x i || contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken i))
       (chance signalUnnoticed >>= λ unnoticed. pure (not unnoticed)) (pure false)
 
--- The call starts again or gets its result in `x0`.
+-- The call starts again or gets its result in `x0`. A signal may come after Linux has looked for
+-- signals, during work left for the way back. Linux then updates the `rseq` area first.
 unfoldable pub syscallReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs
 syscallReturn i u result = get >>= λ x.
     let code = errnoOf result in
     let restarts = asksToRepeat code || (nat_eqb code ERESTART_RESTARTBLOCK && timedWait u) in
     let waited = not (sysno_among [ kill, rt_sigqueueinfo, rt_sigprocmask ] (callNumber u)) in
     cond ((task x i).sigpending && restarts) (handleRestart i u code)
-      (exitOrDeliver i (record u { gpr = GprMap-set u.gpr x0 result }) waited x)
+      (refreshRseq i x >> exitOrDeliver i (record u { gpr = GprMap-set u.gpr x0 result }) waited x)
+
+-- After `rseq`, Linux fills a new area before or after it takes the signals that it finds.
+unfoldable pub rseqReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs
+rseqReturn i u result = get >>= λ x.
+    let t = task x i in
+    let fill =
+      when (bits_eqb result (0 # 64) && not (bits_eqb t.rseq (0 # 64)))
+        (updateRseqCpu i x t.rseq t.rseqLen) in
+    chance notMigrated >>= λ late. when (not late) fill >> looksForSignals i >>= λ looks.
+    when looks (modifyState (setSigpending i)) >> syscallReturn i u result >>= λ v.
+    when late fill >> pure v
