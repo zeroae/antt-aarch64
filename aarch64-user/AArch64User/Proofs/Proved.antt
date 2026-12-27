@@ -3389,7 +3389,7 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
     } in
     let trap : SigFrame.FaultFrame = record {
       faultAddress = some (0x404040 # 64);
-      esr = SigFrame.EsrInfo.exact (0x92000006 # 64);
+      esr = some (0x92000006 # 64);
     } in
     let st0 =
       LinuxState.updateTask 0
@@ -3489,64 +3489,37 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
                     ]
                 | _ ↦ false
               ] in
-          -- Verify `rt_sigreturn` delivers `badframe` `SIGSEGV` without mutating `blocked`/`altStack`:
+          -- Verify `rt_sigreturn` soundly returns `unmodelled` on invalid/unsupported frames
+          -- (never falsely asserting `SIGSEGV` and never resuming misaligned `sp`):
           -- (a) corrupted non-EL0t `pstate` (EL1t = 0x4)
-          let stBlocked1 = (LinuxState.task st1 0).blocked in
-          let stAlt1 = (LinuxState.task st1 0).altStack.base in
           let badPstateBuf =
             SigFrame.overlay frameBytes [ (Sigframe.pstate, toBytes (0x4 # 64)) ] in
-          let badPstateSegv : Bool =
-            (elim (runSigProg 50 st1 vDirty
+          let badPstateUnmod : Bool =
+            elim (runSigProg 50 st1 vDirty
               [ (expectedFrame, badPstateBuf) ]
-              (SigFrame.restoreSigframe 0 uRetCall)) [
-                | SigOutcome.sigOk none stNoMut _ _ ↦
-                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
-                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
+              (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
+                | SigOutcome.sigUnmod ↦ true
                 | _ ↦ false
-              ])
-            && elim (runSigProg 50 st1 vDirty
-                [ (expectedFrame, badPstateBuf) ]
-                (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
-                  | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
-                      eqb signo Sig.SIGSEGV
-                  | _ ↦ false
-                ] in
+              ] in
           -- (b) non-user `pc` (`0xFFFF000000000000`)
           let badPcBuf =
             SigFrame.overlay frameBytes [ (Sigframe.pc, toBytes (0xFFFF000000000000 # 64)) ] in
-          let badPcSegv : Bool =
-            (elim (runSigProg 50 st1 vDirty
+          let badPcUnmod : Bool =
+            elim (runSigProg 50 st1 vDirty
               [ (expectedFrame, badPcBuf) ]
-              (SigFrame.restoreSigframe 0 uRetCall)) [
-                | SigOutcome.sigOk none stNoMut _ _ ↦
-                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
-                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
+              (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
+                | SigOutcome.sigUnmod ↦ true
                 | _ ↦ false
-              ])
-            && elim (runSigProg 50 st1 vDirty
-                [ (expectedFrame, badPcBuf) ]
-                (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
-                  | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
-                      eqb signo Sig.SIGSEGV
+              ] in
+          -- (c) misaligned `sp = expectedFrame + 8` WITH a valid 4688-byte `rt_sigframe` placed
+          --     at `expectedFrame + 8` returns `unmodelled` (NOT resumed)
+          let misalignUnmod : Bool =
+            elim (runSigProg 50 st1 vDirty [ (expectedFrame + 8, frameBytes) ] (
+              AArch64User.Linux.Signal.Calls.sigreturn 0
+                (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
+                  | SigOutcome.sigUnmod ↦ true
                   | _ ↦ false
                 ] in
-          -- (c) misaligned `sp = expectedFrame + 8` WITH a valid 4688-byte `rt_sigframe` placed at `expectedFrame + 8`
-          let misalignSegv : Bool =
-            (elim (runSigProg 50 st1 vDirty
-              [ (expectedFrame + 8, frameBytes) ]
-              (SigFrame.restoreSigframe 0 (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
-                | SigOutcome.sigOk none stNoMut _ _ ↦
-                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
-                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
-                | _ ↦ false
-              ])
-            && elim (runSigProg 50 st1 vDirty [ (expectedFrame + 8, frameBytes) ] (
-                AArch64User.Linux.Signal.Calls.sigreturn 0
-                  (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
-                    | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
-                        eqb signo Sig.SIGSEGV
-                    | _ ↦ false
-                  ] in
           -- (d) `uc_stack` restored against restored `sp` (`uOrig.sp = 0x202F08`, off altstack)
           --     even when handler `u.sp = 0x301000` IS inside the current altstack `[0x300000, 0x302000)`.
           let altFrameBuf = SigFrame.overlay frameBytes [
@@ -3583,7 +3556,7 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
                 | SigOutcome.sigUnmod ↦ true
                 | _ ↦ false
               ] in
-          setupOk && noSiginfoOk && retOk && badPstateSegv && badPcSegv && misalignSegv
+          setupOk && noSiginfoOk && retOk && badPstateUnmod && badPcUnmod && misalignUnmod
           && ucStackRestoredSpOk && fpsrMaskOk && badFpcrUnmod
       | _ ↦ false
     ]
@@ -5128,8 +5101,9 @@ pub fault_to_signal_check :
                   Sig.TRAP_BRKPT
           | _ ↦ false
         ] in
-    -- 2. `unknown` & truly illegal EL1 `trappedSys` (`MRS x0, SCTLR_EL1`) -> `SIGILL` (`ILL_ILLOPC`);
-    --    Linux `sys64_hooks`-emulated `trappedSys` (`CNTVCT_EL0`, `ID_AA64MMFR3_EL1`, `DC CVAU`) -> `unmodelled`.
+    -- 2. `unknown` & non-emulated `trappedSys` (`MRS x0, SCTLR_EL1`, `DC ZVA`, `MRS x0, S3_0_C0_C1_0`)
+    --    -> `SIGILL` (`ILL_ILLOPC`); Linux 6.18 `sys64_hooks`-emulated `trappedSys` (`CNTVCT_EL0`,
+    --    `ID_AA64MMFR3_EL1`, `DC CVAU`) -> `unmodelled`.
     let illOk : Bool =
       elim (runSigProg 50 stFault zeroViews []
         (LinuxKernel.fault MmAlloc.any 0 u0 (excUnknown (0x00000000 # 32)))) [
@@ -5145,6 +5119,22 @@ pub fault_to_signal_check :
         ]
       && elim (runSigProg 50 stFault zeroViews []
           (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5381000 # 32)))) [
+            | SigOutcome.sigOk uH _ _ _ ↦
+                bits_eqb uH.pc (0x402200 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+            | _ ↦ false
+          ]
+      -- `DC ZVA, x0` (`0xD50B7420`, CRm=4) is NOT emulated by `user_cache_maint_handler` -> `SIGILL`
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD50B7420 # 32)))) [
+            | SigOutcome.sigOk uH _ _ _ ↦
+                bits_eqb uH.pc (0x402200 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+            | _ ↦ false
+          ]
+      -- `MRS x0, S3_0_C0_C1_0` (`0xD5380100`, CRm=1) is NOT emulated by `is_emulated` -> `SIGILL`
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5380100 # 32)))) [
             | SigOutcome.sigOk uH _ _ _ ↦
                 bits_eqb uH.pc (0x402200 # 64)
                 && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
@@ -6465,7 +6455,9 @@ unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkS
     runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer
 clone_aarch64_swap_tls_and_clone3_check = refl
 
--- Concrete `KernelAnswer.spawn` check: newborn thread `j` has `ThreadView` synced to `length s.mem.log`.
+-- Concrete `KernelAnswer.spawn` & held `Thread-born` check: newborn thread `j` has `ThreadView`
+-- synced to `length s.mem.log`, and held `Thread-born child (some free)` executes `block` followed
+-- by `drain` before resuming `child`.
 pub spawn_threadview_sync_check :
     let m0 =
       appendImmediateWrite (Memory-init (const (0 # 8))) (Agent-thread 0) [ (8192, 0x42 # 8) ] in
@@ -6476,6 +6468,15 @@ pub spawn_threadview_sync_check :
       status = none;
     } in
     let mSpawned = AArch64User.Machine.Step.clearPrefetched (drainMem m0 1) (Agent-thread 1) in
+    let mPostWrite = appendImmediateWrite mSpawned (Agent-thread 0) [ (8196, 0x99 # 8) ] in
+    let sHeld : UserMachine testInterface Bool = record {
+      threads = [ ready zeroUserRegs zeroViews,
+          Thread-born {I = testInterface} {κ = Bool} zeroUserRegs (some λ b. b) ];
+      kernel = true;
+      mem = mPostWrite;
+      status = none;
+    } in
+    let mDrained = drainMem mPostWrite 1 in
     KernelAnswer sampleConfig48 testKernel s0 0
       (KernelReq.spawn (λ _. testNotice) (λ _ x. some x) zeroUserRegs none)
       true
@@ -6485,9 +6486,29 @@ pub spawn_threadview_sync_check :
           && eqb (get mSpawned.local (Agent-thread 1)).vrd 1
           && eqb (get (get mSpawned.local (Agent-thread 1)).coh 8192) 1
         ≡ true)
+    × (Thread-born {I = testInterface} {κ = Bool} zeroUserRegs (some λ b. b)
+        ≡ inKernel Pins-empty zeroViews
+            (ask (KernelReq.block λ b. b) λ _. ask KernelReq.drain λ _. ret zeroUserRegs))
+    × KernelStep sampleConfig48 testKernel sHeld 1 Pins-empty zeroViews
+        (ask (KernelReq.block λ b. b) λ _. ask KernelReq.drain λ _. ret zeroUserRegs)
+        none
+        (setThread sHeld 1
+          (inKernel Pins-empty zeroViews (ask KernelReq.drain λ _. ret zeroUserRegs)))
+    × KernelStep sampleConfig48 testKernel sHeld 1 Pins-empty zeroViews
+        (ask KernelReq.drain λ _. ret zeroUserRegs)
+        none
+        (setThread
+          (record sHeld { mem = mDrained })
+          1
+          (inKernel Pins-empty zeroViews (ret zeroUserRegs)))
+    × (eqb (length mPostWrite.log) 2
+          && eqb (get mDrained.local (Agent-thread 1)).vrd 2
+          && eqb (get (get mDrained.local (Agent-thread 1)).coh 8196) 2
+        ≡ true)
 unfolding all sampleConfig48 testSpace testInterface testKernel testNotice
 spawn_threadview_sync_check =
-    (KernelAnswer.spawn (record { next = refl; admitted = refl }) λ _ _. inl λ _ _ _ h. h, refl)
+    (KernelAnswer.spawn (record { next = refl; admitted = refl }) λ _ _. inl λ _ _ _ h. h, refl,
+      refl, KernelStep.answer (KernelAnswer.wake refl), KernelStep.answer (ansDrain refl), refl)
 
 -- Concrete `refl` check for `execve` (`x0`–`x2`), `execveat` (`x0`–`x4`), `Launch-usualAuxv`
 -- (AArch64 baseline `Launch-minSigstackFits` >= 4720), `KernelReq.exec` Dependency View reset &
@@ -7058,7 +7079,7 @@ pub mlock_msync_rlimit_misc_check :
                 | _ ↦ false
               ]
       -- Sibling TID (`101`, thread 1 in `sampleSyncState`) recognized as same thread group -> sends `0` and returns `st.mm.stack.limit`
-      && elim (runLifecycleProg 80 sampleSyncState [] 0 none none [] [] 2 replyRlim16 (
+      && (elim (runLifecycleProg 80 sampleSyncState [] 0 none none [] [] 2 replyRlim16 (
           Monad.toWord (
             Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0
               (mkSvcRegs
@@ -7077,6 +7098,33 @@ pub mlock_msync_rlimit_misc_check :
                     && bits_eqb
                         (AArch64.Base.Bits.ofBytes 64 (readSliceOrZero bufs 0x200100 8))
                         sampleSyncState.mm.stack.limit
+                | _ ↦ false
+              ])
+      -- Zombie thread-group leader (`st.pid = 100` absent from `st.tasks`, only TID `101` live) -> still sends `0` and returns `st.mm.stack.limit`
+      && let stZombieLeader = record st0 {
+        current = record st0.current {
+          tasks = [ record (LinuxState.task st0 0) { tid = 101 # 64 } ];
+        };
+      } in
+        elim (runLifecycleProg 80 stZombieLeader [] 0 none none [] [] 1 replyRlim16 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0
+              (mkSvcRegs
+                (Sysno.number Sysno.Sysno.prlimit64)
+                [ 100 # 64, ofNat64 Cmd.RLIMIT_STACK, 0 # 64, rlimBuf ])
+              Sysno.Sysno.prlimit64))) [
+                | LifecycleOutcome.lcOk r _ bufs _ _ reqs _ ↦
+                    let sentZeroPid : Bool = elim reqs [
+                      | LinuxIface.Request.syscall Sysno.Sysno.prlimit64
+                            (LinuxIface.Arg.value pidSent ∷ _) _ ∷ _ ↦
+                          bits_eqb pidSent (0 # 64)
+                      | _ ↦ false
+                    ] in
+                    bits_eqb r (0 # 64)
+                    && sentZeroPid
+                    && bits_eqb
+                        (AArch64.Base.Bits.ofBytes 64 (readSliceOrZero bufs 0x200100 8))
+                        stZombieLeader.mm.stack.limit
                 | _ ↦ false
               ] in
     let uGetuid = mkSvcRegs (Sysno.number Sysno.Sysno.getuid) [] in

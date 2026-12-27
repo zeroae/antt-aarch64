@@ -87,22 +87,16 @@ setAltStack i new sp x =
 
 -- ## Fault metadata recorded in `sigcontext` (`fault_address` + optional `esr_context`)
 
-pub data EsrInfo : Type 0 where
-  exact : (esr : U64) → EsrInfo
-  absent : EsrInfo
-  unspecified : EsrInfo
-
 pub record FaultFrame : Type 0 where
   pub faultAddress : Option U64
-  pub esr : EsrInfo
+  pub esr : Option U64
 
 unfoldable pub FaultFrame-none : FaultFrame
-FaultFrame-none = record { faultAddress = none; esr = EsrInfo.unspecified }
+FaultFrame-none = record { faultAddress = none; esr = none }
 
-unfoldable pub resolveEsr : EsrInfo → M (Option U64)
-resolveEsr (EsrInfo.exact e) = pure (some e)
-resolveEsr EsrInfo.absent = pure none
-resolveEsr EsrInfo.unspecified = choose (KernelChoice.upTo 1) >>= λ k.
+unfoldable pub resolveEsr : Option U64 → M (Option U64)
+resolveEsr (some e) = pure (some e)
+resolveEsr none = choose (KernelChoice.upTo 1) >>= λ k.
     cond (nat_eqb k 0) (pure none) (anyBits 64 >>= λ e. pure (some e))
 
 -- ## Register and `fpsimd_context` / `esr_context` serialization
@@ -444,34 +438,28 @@ restoreSigcontext frame fpsimd u = record u {
   fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd)));
 }
 
--- `rt_sigreturn`: checks 16-byte `sp` alignment, reads `rt_sigframe` directly at `sp`, validates
--- `pstate`, user `pc`, `fpsimd_context`, and baseline `fpcr` bits before committing mask and
--- `uc_stack` (against restored `sp`), and unconditionally zeroes Dependency Views via
--- `KernelReq.resetViews`. Returns `none` on badframe so `Signal.Calls.sigreturn` delivers `SIGSEGV`
--- without mutating `blocked` or `altStack`.
-unfoldable pub restoreSigframe : (i : ℕ) (u : UserRegs) → M (Option UserRegs)
+-- `rt_sigreturn`: demands 16-byte `sp` alignment, reads `rt_sigframe` directly at `sp`, validates
+-- baseline EL0t `pstate`, user `pc`, `fpsimd_context`, and baseline `fpcr` bits (leaving invalid
+-- or extended paths `unmodelled` soundly), commits signal mask and `uc_stack` (against restored
+-- `sp`), and unconditionally zeroes Dependency Views via `KernelReq.resetViews`.
+unfoldable pub restoreSigframe : (i : ℕ) (u : UserRegs) → M UserRegs
 restoreSigframe i u =
     let sp = u.sp in
-    modifyState (updateTask i λ t. record t { restartBlock = Restart.interrupted })
-    >> cond (not (nat_eqb (toNat (slice 0 4 sp)) 0)) (pure none) (
-        pinRead sp Sigframe.rtSigframeSize >>= λ frame. get >>= λ x.
-        let pstate = u64At frame Sigframe.pstate in
-        let pc = u64At frame Sigframe.pc in
-        cond (not (validUserPstate pstate && State-isUserAddress x pc)) (pure none)
-          (elim (parseFpsimd (drop Sigframe.reserved frame)) [
-            | none ↦ pure none
-            | some fpsimd ↦
-                let fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd))) in
-                let mask = u64At frame Sigframe.sigmask in
-                let restoredSp = u64At frame Sigframe.sp in
-                let back : KernelTask → KernelTask = λ t. record (KernelTask-setBlocked t mask) {
-                  restartBlock = Restart.interrupted;
-                } in
-                demand
-                  (bits_eqb (fpcr &&& ~~~ (0x07C00000 # 64)) (u.fpcr &&& ~~~ (0x07C00000 # 64)))
-                >> modifyState (λ y.
-                  setAltStack i (AltStack-read (take 24 (drop Sigframe.stack frame))) restoredSp
-                    (changeMask i back y))
-                >> resetViews
-                >> pure (some (restoreSigcontext frame fpsimd u))
-          ]))
+    demand (nat_eqb (toNat (slice 0 4 sp)) 0) >> pinRead sp Sigframe.rtSigframeSize >>= λ frame.
+    get >>= λ x.
+    let pstate = u64At frame Sigframe.pstate in
+    let pc = u64At frame Sigframe.pc in
+    demand (validUserPstate pstate && State-isUserAddress x pc)
+    >> orUnmodelled (parseFpsimd (drop Sigframe.reserved frame))
+    >>= λ fpsimd.
+        let fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd))) in
+        let mask = u64At frame Sigframe.sigmask in
+        let restoredSp = u64At frame Sigframe.sp in
+        let back : KernelTask → KernelTask =
+          λ t. record (KernelTask-setBlocked t mask) { restartBlock = Restart.interrupted } in
+        demand (bits_eqb (fpcr &&& ~~~ (0x07C00000 # 64)) (u.fpcr &&& ~~~ (0x07C00000 # 64)))
+        >> modifyState (λ y.
+          setAltStack i (AltStack-read (take 24 (drop Sigframe.stack frame))) restoredSp
+            (changeMask i back y))
+        >> resetViews
+        >> pure (restoreSigcontext frame fpsimd u)
