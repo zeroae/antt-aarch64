@@ -1,0 +1,2325 @@
+-- Universal single-instruction stepping engine for `AArch64Demo.ProofInfra`.
+--
+-- Quantifies over any `UserConfig-Valid` Host (48-bit or 52-bit `va52`, any Profile and core
+-- count) and any `QuietWorld`, factoring out fetch + decode (`EncodeBytesDecodes` +
+-- `EncodeExtendsDecodes`), `UserStep.start`, `UserStep.interrupt` + `exitToUser`,
+-- `UserStep.pageFault` + `delayedFault` + `KernelOk_pageFault_retry`, and `UMPromising`
+-- background steps (`promise`/`prefetch`/`forget`/`stutter`) once for all instruction shapes:
+--   * `stepPure`: pure ALU / immediate / flag-setting instructions (`translate -> fetch -> done`),
+--   * `stepBranch`: conditional/compare branches (`translate -> fetch -> branch -> done`),
+--   * `stepLoad`: aligned 8-byte stack loads (`translate -> fetch -> translate -> load -> done`),
+--   * `stepStore`: aligned 8-byte stack stores (`translate -> fetch -> translate -> store -> done`),
+--   * `stepSvc`: `SVC #0` syscall entry (`translate -> fetch -> exit (raise (svc 0))`).
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr,
+    placeAux
+from AArch64.Base.Bits use
+    Bits, Byte, ext as Bits_ext, ofBytes, ofNat32, ofNat64, toBytes, toNat, toNat_lt, ◌#◌
+from AArch64.Base.List use contains, rangeFrom
+from AArch64.Base.Table use get
+from AArch64.Config.CpuModel use instruction as epInstruction
+from AArch64.Config.DecodeConfig use DecodeConfig-Extends, DecodeConfig-baseline, DecodeConfig-has
+from AArch64.Config.Feature use advsimd, crc32, fp, fp16, lpa2, lse, rdm
+from AArch64.Decode use decode, decodeBytes, ok as decOk
+from AArch64.Encode use encode, encodeBytes
+from AArch64.Isa use aarch64Isa, aarch64IsaWithin, advancePc, allInstrs, cycleWithin, execInstr
+from AArch64.Machine.Memory use
+    Memory, Memory-clearExcl, fulfill, serveBranch, serveLoad, serveStore, stepPrefetch, stepPromise
+from AArch64.Machine.Prog use Prog, Prog-map
+from AArch64.Machine.Request use Exit, MemOrder, Req, Resp
+from AArch64.Machine.Step use Idx
+from AArch64.Proofs.Encode use EncodeBytesDecodes, EncodeComplete, EncodeExtendsDecodes
+from AArch64.State.Exception use Exception
+from AArch64.State.RegFile use View
+from AArch64.State.Regs use RegViews, Regs, UserRegs
+from AArch64.State.Translation use
+    AbortCause, Access, Access-fetch, AccessKind, El-eqb, Translation, el0, execute, fault, normal,
+    ok, read, write
+from AArch64.Syntax.Instr use Instr
+from AArch64Demo.Compiler use assemble, encodeInstr
+from AArch64Demo.Output use output
+from AArch64Demo.ProofInfra.Footprint use
+    CodeLoaded, Footprint, Footprint-codeLoc, Footprint-codeLoc4_read, Footprint-codeLoc_length,
+    Footprint-codeLoc_permits, Footprint-codeLoc_unwritable, Footprint-codePa_lookup,
+    Footprint-read64, Footprint-read64_def, Footprint-stackLoc, Footprint-stackLoc_length,
+    Footprint-stackLoc_mem, Footprint-stackLoc_permits_write, Footprint-stackPa_read,
+    Footprint-stackPa_write, Footprint-translate_code, Footprint-translate_stack_read,
+    Footprint-translate_stack_write, Footprint-write64, Footprint-write64_def, Unwritable,
+    toNat_ofNat64_lt, translateByte_of_lookup
+from AArch64Demo.ProofInfra.Plan use
+    Ends, Ends-single, KernelOk_exitToUser_afterGet, KernelOk_pageFault_retry,
+    Sees_closedModelled_get, Sees_closedModelled_ret, Sees_enterKernel, Sees_inKernel_step_cases,
+    Sees_kernel_get, Sees_kernel_ret, Sees_setThread0, Terminated, linux_enter_interrupt_eq
+from AArch64Demo.ProofInfra.Sees use
+    KernelOk, KernelOk_linuxSpace, KernelOk_seenKernel, KernelOk_seenSpace,
+    KernelOk_signalPending_false, MemSees, MemSees_fetch_unwritable, MemSees_stepBranch,
+    MemSees_stepLoad, MemSees_stepStore, QuietWorld, RegViews-Bounded, RegViews-Bounded_mono,
+    RegViews-Bounded_svcViews, Sees, Sees_background_step, Sees_closedModelled, Sees_disturbed_none,
+    Sees_no_contest, Sees_not_unknown_of_mapped, Thread-Uncontested, Thread-ViewsBounded,
+    bytesAgreeOutside_place_eq, memSeen
+from AArch64Demo.ProofInfra.WriteSafe use Prog-WriteSafe, Thread-WriteSafe, aarch64Isa_writeSafe
+from AArch64User.Linux.Interface use ExitStatus, interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.State use State
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Permits, lookup, optIsSome, translate as spaceTranslate, translateByte,
+    translateBytes
+from AArch64User.Machine.Closed use Closed, Label, Step as ClosedStep
+from AArch64User.Machine.Entry use NothingPending, svcContext, svcViews
+from AArch64User.Machine.Interface use Event, U64
+from AArch64User.Machine.Kernel use KernelEntry, MayReachBytes, MayReachLoc
+from AArch64User.Machine.KernelProg use KernelProg, ret
+from AArch64User.Machine.Modelled use Closed-Modelled, Thread-Modelled
+from AArch64User.Machine.Properties use Closed-blocked
+from AArch64User.Machine.Step use
+    Activity, Step as MachineStep, UserAnswer, UserCertify, UserStep, clearPrefetched, isPagingAbort
+from AArch64User.Machine.UserConfig use
+    UserConfig, UserMode, Valid as UserConfig-Valid, requiredFeatures
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pins, Pins-empty, Serves, Thread, Thread-entering, Threads-get, Threads-set,
+    UserMachine, absent, inKernel, ready, running, seenBy, setThread
+from AArch64User.Machine.World use Step as WorldStep, World
+from AArch64User.Proofs.Basics use contains_iff, split_bool
+from Prim use no, yes
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_laws
+from native.Bool use eqb as nat_eqb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, Memᴰ, [], all, flat_map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, path_j, refl, subst, subst_refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Universal Host decode monotonicity & code-slice predicates (`BytesAt`, `InstrAt`, `InstrsAt`)
+
+pub UserConfig-Valid_extends_baseline : {h : UserConfig}
+    → UserConfig-Valid h
+    → (j : Idx (suc h.lastCore)) → DecodeConfig-Extends DecodeConfig-baseline (h.cfg.cpu j).decode
+unfolding DecodeConfig-baseline DecodeConfig-has requiredFeatures all
+UserConfig-Valid_extends_baseline {h = h} hValid j feat hHas =
+    let hReq = hValid.features j in
+    elim feat
+        as (λ f'.
+          DecodeConfig-has DecodeConfig-baseline f' ≡ true
+          → DecodeConfig-has (h.cfg.cpu j).decode f' ≡ true) [
+            | fp ↦ λ _. grind_qf hReq
+            | advsimd ↦ λ _. grind_qf hReq
+            | lse ↦ λ _. grind_qf hReq
+            | crc32 ↦ λ _. grind_qf hReq
+            | rdm ↦ λ _. grind_qf hReq
+            | fp16 ↦ λ hf. absurd (cc hf)
+            | lpa2 ↦ λ hf. absurd (cc hf)
+          ]
+      hHas
+
+-- Byte slice `bs` sits at offset `off` inside `f.code`.
+abbrev pub BytesAt : (f : Footprint) (off : ℕ) (bs : List Byte) → Type 0
+BytesAt f off bs =
+    (off + length bs ≤ length f.code)
+    × ((k : ℕ) → k < length bs → get_or f.code (off + k) (0 # 8) ≡ get_or bs k (0 # 8))
+
+-- Single baseline-encodable instruction `instr` sits at 4-byte-aligned offset `off` inside `f.code`.
+abbrev pub InstrAt : (f : Footprint) (off : ℕ) (instr : Instr) → Type 0
+InstrAt f off instr =
+    ((f.codeStart + off) % 4 ≡ 0)
+    × (off + 4 ≤ length f.code)
+    × (encodeBytes DecodeConfig-baseline instr
+        ≡ some [ get_or f.code off (0 # 8), get_or f.code (off + 1) (0 # 8),
+            get_or f.code (off + 2) (0 # 8), get_or f.code (off + 3) (0 # 8) ])
+
+-- Assembled instruction list `ins` sits at 4-byte-aligned offset `off` inside `f.code`.
+abbrev pub InstrsAt : (f : Footprint) (off : ℕ) (ins : List Instr) → Type 0
+InstrsAt f off ins = ((f.codeStart + off) % 4 ≡ 0) × BytesAt f off (assemble ins)
+
+get_or_append_left {ℓ} : {A : Type ℓ} (xs ys : List A) (k : ℕ) (d : A)
+    → k < length xs
+    → get_or (xs ++ ys) k d ≡ get_or xs k d
+get_or_append_left [] _ _ _ hLt = absurd (omega hLt)
+get_or_append_left (_ ∷ _) _ zero _ _ = refl
+get_or_append_left (_ ∷ xs) ys (suc k) d hLt = get_or_append_left xs ys k d omega
+
+get_or_append_right {ℓ} : {A : Type ℓ} (xs ys : List A) (k : ℕ) (d : A)
+    → get_or (xs ++ ys) (length xs + k) d ≡ get_or ys k d
+get_or_append_right [] ys k d = let h0 : 0 + k ≡ k = omega in rw h0 refl
+get_or_append_right (_ ∷ xs) ys k d =
+    let hS : suc (length xs) + k ≡ suc (length xs + k) = omega in
+    rw hS (get_or_append_right xs ys k d)
+
+length_append {ℓ} : {A : Type ℓ} (xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys
+length_append [] _ = omega
+length_append (_ ∷ xs) ys = omega (length_append xs ys)
+
+pub BytesAt_split : {f : Footprint} {off : ℕ} {bs₁ bs₂ : List Byte}
+    → BytesAt f off (bs₁ ++ bs₂)
+    → BytesAt f off bs₁ × BytesAt f (off + length bs₁) bs₂
+BytesAt_split {f = f} {off = off} {bs₁ = bs₁} {bs₂ = bs₂} (hLen, hGet) =
+    let hLA = length_append bs₁ bs₂ in
+    ((omega (hLen, hLA),
+        λ k hk. hGet k (omega (hk, hLA)) ∙ get_or_append_left bs₁ bs₂ k (0 # 8) hk),
+      (omega (hLen, hLA),
+      λ k hk.
+        let hIdx : off + length bs₁ + k ≡ off + (length bs₁ + k) = omega in
+        ap (λ idx. get_or f.code idx (0 # 8)) hIdx
+        ∙ hGet (length bs₁ + k) (omega (hk, hLA))
+        ∙ get_or_append_right bs₁ bs₂ k (0 # 8)))
+
+pub assemble_append : (xs ys : List Instr) → assemble (xs ++ ys) ≡ assemble xs ++ assemble ys
+unfolding assemble flat_map
+assemble_append [] _ = refl
+assemble_append (x ∷ xs) ys =
+    ap (λ r. encodeInstr x ++ r) (assemble_append xs ys)
+    ∙ sym (std.List.append_assoc (encodeInstr x) (assemble xs) (assemble ys))
+
+pub InstrsAt_split : {f : Footprint} {off : ℕ} {xs ys : List Instr}
+    → InstrsAt f off (xs ++ ys)
+    → (length (assemble xs) % 4 ≡ 0)
+    → InstrsAt f off xs × InstrsAt f (off + length (assemble xs)) ys
+InstrsAt_split {f = f} {off = off} {xs = xs} {ys = ys} (hAlign, hBytes) hMod4 =
+    let (hB1, hB2) =
+      BytesAt_split {f = f} {bs₁ = assemble xs} {bs₂ = assemble ys}
+        (rw (assemble_append xs ys) at hBytes) in
+    ((hAlign, hB1), (omega (hAlign, hMod4), hB2))
+
+pub length_toBytes32 : (w : Bits 32) → length (toBytes w) ≡ 4
+unfolding toBytes AArch64.Base.Bits.toBytesAux
+length_toBytes32 _ = refl
+
+pub toBytes32_elems : (w : Bits 32)
+    → toBytes w ≡ [ get_or (toBytes w) 0 (0 # 8), get_or (toBytes w) 1 (0 # 8),
+        get_or (toBytes w) 2 (0 # 8), get_or (toBytes w) 3 (0 # 8) ]
+unfolding toBytes AArch64.Base.Bits.toBytesAux
+toBytes32_elems _ = refl
+
+pub encodeInstr_of_encode : (instr : Instr) (w : Bits 32)
+    → encode DecodeConfig-baseline instr ≡ some w
+    → encodeInstr instr ≡ toBytes w
+unfolding encodeInstr encodeBytes
+encodeInstr_of_encode _ _ hEnc = rw hEnc refl
+
+pub encodeBytes_of_encode : (instr : Instr) (w : Bits 32)
+    → encode DecodeConfig-baseline instr ≡ some w
+    → encodeBytes DecodeConfig-baseline instr ≡ some (toBytes w)
+unfolding encodeBytes
+encodeBytes_of_encode _ _ hEnc = rw hEnc refl
+
+pub InstrsAt_cons_elim : {f : Footprint} {off : ℕ} {i : Instr} {rest : List Instr} {w : Bits 32}
+    → InstrsAt f off (i ∷ rest)
+    → encode DecodeConfig-baseline i ≡ some w
+    → InstrAt f off i × InstrsAt f (off + 4) rest
+unfolding assemble flat_map
+InstrsAt_cons_elim {f = f} {off = off} {i = i} {rest = rest} {w = w} (hAlign, hBytes) hEnc =
+    let hEncI : encodeInstr i ≡ toBytes w = encodeInstr_of_encode i w hEnc in
+    let hB' : BytesAt f off (toBytes w ++ flat_map encodeInstr rest) = rw hEncI at hBytes in
+    let (hB1, hB2) =
+      BytesAt_split {f = f} {bs₁ = toBytes w} {bs₂ = flat_map encodeInstr rest} hB' in
+    let hLen4 = length_toBytes32 w in
+    let hOff0 : off ≡ off + 0 = omega in
+    let h0 : get_or f.code off (0 # 8) ≡ get_or (toBytes w) 0 (0 # 8) =
+      ap (λ idx. get_or f.code idx (0 # 8)) hOff0 ∙ hB1.1 0 (rw hLen4 omega) in
+    let h1 : get_or f.code (off + 1) (0 # 8) ≡ get_or (toBytes w) 1 (0 # 8) =
+      hB1.1 1 (rw hLen4 omega) in
+    let h2 : get_or f.code (off + 2) (0 # 8) ≡ get_or (toBytes w) 2 (0 # 8) =
+      hB1.1 2 (rw hLen4 omega) in
+    let h3 : get_or f.code (off + 3) (0 # 8) ≡ get_or (toBytes w) 3 (0 # 8) =
+      hB1.1 3 (rw hLen4 omega) in
+    let hList : [ get_or f.code off (0 # 8), get_or f.code (off + 1) (0 # 8),
+          get_or f.code (off + 2) (0 # 8), get_or f.code (off + 3) (0 # 8) ]
+        ≡ toBytes w =
+      rw (h0, h1, h2, h3) (sym (toBytes32_elems w)) in
+    ((hAlign, rw hLen4 at hB1.0, encodeBytes_of_encode i w hEnc ∙ ap some (sym hList)),
+      (omega hAlign, rw hLen4 at hB2))
+
+pub InstrsAt_single_of_encode : {f : Footprint} {off : ℕ} {i : Instr} {w : Bits 32}
+    → InstrsAt f off [ i ]
+    → encode DecodeConfig-baseline i ≡ some w
+    → InstrAt f off i
+InstrsAt_single_of_encode {f = f} hIns hEnc = (InstrsAt_cons_elim {f = f} hIns hEnc).0
+
+pub InstrAt_word : Footprint → ℕ → Bits 32
+InstrAt_word f off = ofBytes 32 [ get_or f.code off (0 # 8), get_or f.code (off + 1) (0 # 8),
+    get_or f.code (off + 2) (0 # 8), get_or f.code (off + 3) (0 # 8) ]
+
+-- Bridge: `InstrAt f off instr` + `UserConfig-Valid h` yields universal decoding on ANY core `j`!
+pub InstrAt_decode : {h : UserConfig} {f : Footprint} {off : ℕ} {instr : Instr}
+    → UserConfig-Valid h
+    → InstrAt f off instr
+    → (j : Idx (suc h.lastCore)) → decode (h.cfg.cpu j).decode (InstrAt_word f off) ≡ decOk instr
+unfolding InstrAt_word
+InstrAt_decode {f = f} {off = off} {instr = instr} hValid (_, _, hEncBytes) j =
+    let bs = [ get_or f.code off (0 # 8), get_or f.code (off + 1) (0 # 8),
+      get_or f.code (off + 2) (0 # 8), get_or f.code (off + 3) (0 # 8) ] in
+    let hDecBase : decode DecodeConfig-baseline (ofBytes 32 bs) ≡ decOk instr =
+      unfold decodeBytes in EncodeBytesDecodes DecodeConfig-baseline instr bs hEncBytes in
+    let hEncW : encode DecodeConfig-baseline instr ≡ some (ofBytes 32 bs) =
+      (EncodeComplete DecodeConfig-baseline (ofBytes 32 bs) instr).0 hDecBase in
+    EncodeExtendsDecodes (UserConfig-Valid_extends_baseline hValid j) instr (ofBytes 32 bs) hEncW
+
+ofNat32_val_eq : (w : Bits 32) → ofNat32 w.val ≡ w
+unfolding ofNat32 AArch64.Base.Bits.trunc32 AArch64.Base.Bits.mask32 toNat AArch64.Base.Bits.erase
+ofNat32_val_eq w =
+    let hLt = toNat_lt w in
+    let hMod : w.val % 2 ^ 32 ≡ w.val = native.Nat.mod-eq_of_lt unfold toNat in hLt in
+    Bits_ext (grind (bit_laws, hMod))
+
+subst_val_eq :
+    {m n : ℕ} (p : m ≡ n) (x : Bits (8 * m)) → (subst (λ k. Bits (8 * k)) p x).val ≡ x.val
+subst_val_eq p x =
+    path_j (λ _ q. (v : Bits (8 * _)) → (subst (λ k. Bits (8 * k)) q v).val ≡ v.val)
+      (λ v. ap (λ (b : Bits _). b.val) (subst_refl (λ k. Bits (8 * k)) v)) p x
+
+pub codeLoc4_ofNat32 : (f : Footprint) (c : Contents) (off : ℕ) (h : off + 4 ≤ length f.code)
+    → CodeLoaded f c
+    → ofNat32 (Contents-read c (Footprint-codeLoc f off 4 h)).val ≡ InstrAt_word f off
+unfolding InstrAt_word
+codeLoc4_ofNat32 f c off h hLoaded =
+    let hRd = Footprint-codeLoc4_read f c off h hLoaded in
+    let hVal =
+      subst_val_eq (Footprint-codeLoc_length f off 4 h)
+        (Contents-read c (Footprint-codeLoc f off 4 h)) in
+    ap ofNat32 (sym hVal ∙ ap (λ (b : Bits 32). b.val) hRd) ∙ ofNat32_val_eq _
+
+pub placeAux_eq_Loc_place_stack8 :
+    (f : Footprint) (va : ℕ) (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop) (v : Bits 64)
+    → let loc = Footprint-stackLoc f va 8 hLo hHi in
+      let vLoc : Loc-Value loc =
+        subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) v in
+      placeAux loc v.val ≡ Loc-place loc vLoc
+unfolding Loc-place toNat
+placeAux_eq_Loc_place_stack8 f va hLo hHi v =
+    let loc = Footprint-stackLoc f va 8 hLo hHi in
+    let hLen = Footprint-stackLoc_length f va 8 hLo hHi in
+    ap (placeAux loc) (sym (subst_val_eq (sym hLen) v))
+
+-- ## 2. Translation determinism (`MayReachLoc` on mapped code/stack bytes)
+
+MayReachBytes_eq_of_lookup :
+    {f : Footprint} {x : State} (hk : KernelOk f x) (k : AccessKind) (va sz : ℕ) (loc loc' : Loc)
+    → va + sz ≤ 2 ^ 64
+    → ((j : ℕ) → j < sz → (pa : PAddr) × (lookup f.space k (va + j) ≡ some pa))
+    → translateBytes f.space k (rangeFrom va sz) ≡ some loc
+    → MayReachBytes linux x k va sz loc'
+    → loc' ≡ loc
+unfolding translateBytes rangeFrom
+MayReachBytes_eq_of_lookup _ _ _ zero loc _ _ _ hTr MayReachBytes.nil = sym (cc hTr)
+MayReachBytes_eq_of_lookup {f = f} {x = x} hk k va (suc sz) loc _ hLt64 hMapped hTr
+      (MayReachBytes.cons {a = a} {rest = rest} hHead hTail) =
+    let (pa, hLk0) = hMapped 0 omega in
+    let hVa0 : va + 0 ≡ va = omega in
+    let hLk : lookup f.space k va ≡ some pa = rw hVa0 at hLk0 in
+    let hTbPa : translateByte f.space k va ≡ some pa =
+      translateByte_of_lookup f.space k va pa hLk in
+    let hSp : linux.space x ≡ f.space = KernelOk_linuxSpace hk in
+    let hA : a ≡ pa = elim hHead [
+      | inl hTbA ↦ cc (sym (rw hSp at hTbA) ∙ hTbPa)
+      | inr (hMayMap, _) ↦
+          let hRef : lookup f.space k (toNat (ofNat64 va)) ≡ none = rw hSp at hMayMap.refused in
+          let hToNat : toNat (ofNat64 va) ≡ va = toNat_ofNat64_lt va omega in
+          absurd (cc (sym hLk ∙ (rw hToNat at hRef)))
+    ] in
+    let hTr' = rw hTbPa at hTr in
+    go pa a hA (translateBytes f.space k (rangeFrom (suc va) sz)) refl hTr' λ pas hPas.
+      MayReachBytes_eq_of_lookup hk k (suc va) sz pas rest omega
+        (λ j hj.
+          let (pb, hLkb) = hMapped (suc j) omega in
+          let hAdd : va + suc j ≡ suc va + j = omega in (pb, rw hAdd at hLkb))
+        hPas let hAdd1 : va + 1 ≡ suc va = omega in rw hAdd1 at hTail
+  where
+    go : (pa0 a0 : PAddr)
+        → a0 ≡ pa0
+        → (o : Option Loc) → translateBytes f.space k (rangeFrom (suc va) sz) ≡ o
+        → elim o [ none ↦ none | some pas ↦ some (pa0 ∷ pas) ] ≡ some loc
+        → ((pas : Loc) → translateBytes f.space k (rangeFrom (suc va) sz) ≡ some pas → rest ≡ pas)
+        → a0 ∷ rest ≡ loc
+    go _ _ _ none _ hf _ = absurd (cc hf)
+    go pa0 _ hA0 (some pas) hPas hEq rec =
+        let hLoc : pa0 ∷ pas ≡ loc = cc hEq in rw (hA0, rec pas hPas) hLoc
+
+spaceTranslate_some : {sp : AddressSpace} {la : U64} {sz : ℕ} {acc : Access} {loc : Loc}
+    → spaceTranslate sp la sz acc ≡ ok loc normal
+    → translateBytes sp acc.kind (rangeFrom (toNat la) sz) ≡ some loc
+unfolding spaceTranslate
+spaceTranslate_some {sp = sp} {la = la} {sz = sz} {acc = acc} {loc = loc} h =
+    go (translateBytes sp acc.kind (rangeFrom (toNat la) sz)) refl h
+  where
+    go : (o : Option Loc)
+        → translateBytes sp acc.kind (rangeFrom (toNat la) sz) ≡ o
+        → elim o [
+          | some l ↦ ok l normal
+          | none ↦
+              cond
+                (all
+                  (rangeFrom (toNat la) sz)
+                  λ va. optIsSome (get sp (va / AArch64.Base.Address.pageBytes)))
+                (fault (AArch64.State.Translation.permission 3))
+                (fault (AArch64.State.Translation.translation 3))
+        ]
+          ≡ ok loc normal
+        → translateBytes sp acc.kind (rangeFrom (toNat la) sz) ≡ some loc
+    go none _ hf =
+        split_bool
+          (all (rangeFrom (toNat la) sz)
+            λ va. optIsSome (get sp (va / AArch64.Base.Address.pageBytes)))
+          (λ ht. absurd (cc (rw ht at hf))) λ hf'. absurd (cc (rw hf' at hf))
+    go (some l) hEq hOk = hEq ∙ ap some (cc hOk)
+
+pub MayReachLoc_code :
+    {f : Footprint} {x : State} (hk : KernelOk f x) (off n : ℕ) (h : off + n ≤ length f.code)
+    (acc : Access) (loc' : Loc)
+    → acc.kind ≡ execute
+    → MayReachLoc linux x acc.kind (ofNat64 (f.codeStart + off)) n loc'
+    → loc' ≡ Footprint-codeLoc f off n h
+MayReachLoc_code {f = f} hk off n h acc loc' hKind hMay =
+    let hToNat = toNat_ofNat64_lt (f.codeStart + off) (omega f.codeEnd_lt) in
+    let hTr = spaceTranslate_some (Footprint-translate_code f off n h acc hKind) in
+    MayReachBytes_eq_of_lookup hk execute (f.codeStart + off) n (Footprint-codeLoc f off n h) loc'
+      (omega f.codeEnd_lt)
+      (λ j hj.
+        let hLt : off + j < length f.code = omega in
+        let hAdd : f.codeStart + (off + j) ≡ f.codeStart + off + j = omega in
+        (_, rw hAdd at (Footprint-codePa_lookup f (off + j) hLt)))
+      (rw (hKind, hToNat) at hTr) (rw (hKind, hToNat) at hMay)
+
+pub MayReachLoc_stack_read :
+    {f : Footprint} {x : State} (hk : KernelOk f x) (va n : ℕ) (hLo : f.stackLow ≤ va)
+    (hHi : va + n ≤ f.stackTop) (acc : Access) (loc' : Loc)
+    → acc.kind ≡ read
+    → MayReachLoc linux x acc.kind (ofNat64 va) n loc'
+    → loc' ≡ Footprint-stackLoc f va n hLo hHi
+MayReachLoc_stack_read {f = f} hk va n hLo hHi acc loc' hKind hMay =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    let hTr = spaceTranslate_some (Footprint-translate_stack_read f va n hLo hHi acc hKind) in
+    MayReachBytes_eq_of_lookup hk read va n (Footprint-stackLoc f va n hLo hHi) loc'
+      (omega f.stackTop_lt) (λ j hj. (_, Footprint-stackPa_read f (va + j) omega omega))
+      (rw (hKind, hToNat) at hTr) (rw (hKind, hToNat) at hMay)
+
+pub MayReachLoc_stack_write :
+    {f : Footprint} {x : State} (hk : KernelOk f x) (va n : ℕ) (hLo : f.stackLow ≤ va)
+    (hHi : va + n ≤ f.stackTop) (acc : Access) (loc' : Loc)
+    → acc.kind ≡ write
+    → MayReachLoc linux x acc.kind (ofNat64 va) n loc'
+    → loc' ≡ Footprint-stackLoc f va n hLo hHi
+MayReachLoc_stack_write {f = f} hk va n hLo hHi acc loc' hKind hMay =
+    let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+    let hTr = spaceTranslate_some (Footprint-translate_stack_write f va n hLo hHi acc hKind) in
+    MayReachBytes_eq_of_lookup hk write va n (Footprint-stackLoc f va n hLo hHi) loc'
+      (omega f.stackTop_lt) (λ j hj. (_, Footprint-stackPa_write f (va + j) omega omega))
+      (rw (hKind, hToNat) at hTr) (rw (hKind, hToNat) at hMay)
+
+-- ## 3. Non-faulting intra-instruction execution trace (`ReachInsn`)
+
+pub data ReachInsn (f : Footprint) (cInit : Contents) (n : ℕ)
+    : Prog Regs → Contents → Prog Regs → Contents → Type 0 where
+  nil : {p : Prog Regs} {c : Contents} → ReachInsn f cInit n p c p c
+  stepTr :
+      {la : U64} {sz : ℕ} {acc : Access} {cont : Translation → Prog Regs} {loc : Loc}
+      {c0 c1 : Contents} {pEnd : Prog Regs}
+      → spaceTranslate f.space la sz acc ≡ ok loc normal
+      → ReachInsn f cInit n (cont (ok loc normal)) c0 pEnd c1
+      → ReachInsn f cInit n (Prog.step (Req.translate la sz acc) cont) c0 pEnd c1
+  stepFetch :
+      {loc : Loc} {cont : Option (Loc-Value loc) → Prog Regs} {c0 c1 : Contents} {pEnd : Prog Regs}
+      → ((a : PAddr) → Memᴰ a loc → Unwritable f.space a)
+      → ReachInsn f cInit n (cont (some (Contents-read cInit loc))) c0 pEnd c1
+      → ReachInsn f cInit n (Prog.step (Req.fetch loc) cont) c0 pEnd c1
+  rLoad :
+      {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View}
+      {cont : Loc-Value loc × View → Prog Regs} {pv : View} {c0 c1 : Contents} {pEnd : Prog Regs}
+      → pv ≤ n
+      → ReachInsn f cInit n (cont (Contents-read c0 loc, pv)) c0 pEnd c1
+      → ReachInsn f cInit n (Prog.step (Req.load loc ord excl av cv) cont) c0 pEnd c1
+  rStore :
+      {bs : Bytes} {ord : MemOrder} {av dv cv : View} {cont : Unit {0} → Prog Regs}
+      {c0 c1 : Contents} {pEnd : Prog Regs}
+      → ReachInsn f cInit n (cont tt) (Contents-write c0 bs) pEnd c1
+      → ReachInsn f cInit n (Prog.step (Req.store bs ord av dv cv) cont) c0 pEnd c1
+  rBranch : {cv : View} {cont : Unit {0} → Prog Regs} {c0 c1 : Contents} {pEnd : Prog Regs}
+      → ReachInsn f cInit n (cont tt) c0 pEnd c1
+      → ReachInsn f cInit n (Prog.step (Req.branch cv) cont) c0 pEnd c1
+
+pub ReachInsn_mono :
+    {f : Footprint} {cInit : Contents} {n₁ n₂ : ℕ} {p0 p1 : Prog Regs} {c0 c1 : Contents}
+    → n₁ ≤ n₂
+    → ReachInsn f cInit n₁ p0 c0 p1 c1
+    → ReachInsn f cInit n₂ p0 c0 p1 c1
+ReachInsn_mono _ ReachInsn.nil = ReachInsn.nil
+ReachInsn_mono hLe (ReachInsn.stepTr hTr r) = ReachInsn.stepTr hTr (ReachInsn_mono hLe r)
+ReachInsn_mono hLe (ReachInsn.stepFetch hU r) = ReachInsn.stepFetch hU (ReachInsn_mono hLe r)
+ReachInsn_mono hLe (ReachInsn.rLoad hPv r) =
+    ReachInsn.rLoad (omega (hPv, hLe)) (ReachInsn_mono hLe r)
+ReachInsn_mono hLe (ReachInsn.rStore r) = ReachInsn.rStore (ReachInsn_mono hLe r)
+ReachInsn_mono hLe (ReachInsn.rBranch r) = ReachInsn.rBranch (ReachInsn_mono hLe r)
+
+pub ReachInsn_trans :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {p0 p1 p2 : Prog Regs} {c0 c1 c2 : Contents}
+    → ReachInsn f cInit n p0 c0 p1 c1
+    → ReachInsn f cInit n p1 c1 p2 c2
+    → ReachInsn f cInit n p0 c0 p2 c2
+ReachInsn_trans ReachInsn.nil r2 = r2
+ReachInsn_trans (ReachInsn.stepTr hTr r1) r2 = ReachInsn.stepTr hTr (ReachInsn_trans r1 r2)
+ReachInsn_trans (ReachInsn.stepFetch hU r1) r2 = ReachInsn.stepFetch hU (ReachInsn_trans r1 r2)
+ReachInsn_trans (ReachInsn.rLoad hPv r1) r2 = ReachInsn.rLoad hPv (ReachInsn_trans r1 r2)
+ReachInsn_trans (ReachInsn.rStore r1) r2 = ReachInsn.rStore (ReachInsn_trans r1 r2)
+ReachInsn_trans (ReachInsn.rBranch r1) r2 = ReachInsn.rBranch (ReachInsn_trans r1 r2)
+
+pub ReachInsn_inv_done :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {r : Regs} {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.done r) c0 rest c1
+    → (rest ≡ Prog.done r) × (c1 ≡ c0)
+ReachInsn_inv_done ReachInsn.nil = (refl, refl)
+
+pub ReachInsn_inv_exit :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {e : Exit} {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.exit e) c0 rest c1
+    → (rest ≡ Prog.exit e) × (c1 ≡ c0)
+ReachInsn_inv_exit ReachInsn.nil = (refl, refl)
+
+pub ReachInsn_inv_tr :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {la : U64} {sz : ℕ} {acc : Access}
+    {cont : Translation → Prog Regs} {loc : Loc} {c0 c1 : Contents} {rest : Prog Regs}
+    → spaceTranslate f.space la sz acc ≡ ok loc normal
+    → ReachInsn f cInit n (Prog.step (Req.translate la sz acc) cont) c0 rest c1
+    → ((rest ≡ Prog.step (Req.translate la sz acc) cont) × (c1 ≡ c0))
+      ⊎ ReachInsn f cInit n (cont (ok loc normal)) c0 rest c1
+ReachInsn_inv_tr _ ReachInsn.nil = inl (refl, refl)
+ReachInsn_inv_tr {loc = loc} hTr (ReachInsn.stepTr {loc = loc'} hTr' r) =
+    let hLoc : loc' ≡ loc = cc (sym hTr' ∙ hTr) in inr (rw hLoc at r)
+
+pub ReachInsn_inv_fetch :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {loc : Loc}
+    {cont : Option (Loc-Value loc) → Prog Regs} {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.step (Req.fetch loc) cont) c0 rest c1
+    → ((rest ≡ Prog.step (Req.fetch loc) cont) × (c1 ≡ c0))
+      ⊎ ReachInsn f cInit n (cont (some (Contents-read cInit loc))) c0 rest c1
+ReachInsn_inv_fetch ReachInsn.nil = inl (refl, refl)
+ReachInsn_inv_fetch (ReachInsn.stepFetch _ r) = inr r
+
+pub ReachInsn_inv_load :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool}
+    {av cv : View} {cont : Loc-Value loc × View → Prog Regs} {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.step (Req.load loc ord excl av cv) cont) c0 rest c1
+    → ((rest ≡ Prog.step (Req.load loc ord excl av cv) cont) × (c1 ≡ c0))
+      ⊎ ((pv : View) × (pv ≤ n) × ReachInsn f cInit n (cont (Contents-read c0 loc, pv)) c0 rest c1)
+ReachInsn_inv_load ReachInsn.nil = inl (refl, refl)
+ReachInsn_inv_load (ReachInsn.rLoad hPv r) = inr (_, hPv, r)
+
+pub ReachInsn_inv_store :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    {cont : Unit {0} → Prog Regs} {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.step (Req.store bs ord av dv cv) cont) c0 rest c1
+    → ((rest ≡ Prog.step (Req.store bs ord av dv cv) cont) × (c1 ≡ c0))
+      ⊎ ReachInsn f cInit n (cont tt) (Contents-write c0 bs) rest c1
+ReachInsn_inv_store ReachInsn.nil = inl (refl, refl)
+ReachInsn_inv_store (ReachInsn.rStore r) = inr r
+
+pub ReachInsn_inv_branch :
+    {f : Footprint} {cInit : Contents} {n : ℕ} {cv : View} {cont : Unit {0} → Prog Regs}
+    {c0 c1 : Contents} {rest : Prog Regs}
+    → ReachInsn f cInit n (Prog.step (Req.branch cv) cont) c0 rest c1
+    → ((rest ≡ Prog.step (Req.branch cv) cont) × (c1 ≡ c0))
+      ⊎ ReachInsn f cInit n (cont tt) c0 rest c1
+ReachInsn_inv_branch ReachInsn.nil = inl (refl, refl)
+ReachInsn_inv_branch (ReachInsn.rBranch r) = inr r
+
+-- ## 4. Unified `DemoStage`, `MidInstr`, and `DemoInterp` (shared by `Instrs` and `Syscall`)
+
+pub data DemoStage : Type 0 where
+  ready : (u : UserRegs) (mem : Contents) (tr : List (Event interface)) → DemoStage
+  inKernel :
+      (pins : Pins) (prog : KernelProg interface State UserRegs) (mem : Contents)
+      (tr : List (Event interface))
+      → DemoStage
+  terminated : (expected : List Byte) (code : Bits 8) → DemoStage
+
+pub record PagingAbortInfo (f : Footprint) (e : Exception) : Type 0 where
+  pub la : U64
+  pub cause : AbortCause
+  pub kind : AccessKind
+  pub isAbort :
+      (e ≡ Exception.instAbort la cause × kind ≡ execute)
+      ⊎ ((isWrite : Bool) × (e ≡ Exception.dataAbort la cause isWrite)
+          × (kind ≡ cond isWrite write read))
+  pub paging : isPagingAbort cause ≡ true
+  pub mapped : optIsSome (lookup f.space kind (toNat la)) ≡ true
+
+pub data MidInstr {ω : Type 0} (h : UserConfig) (f : Footprint) (u : UserRegs) (mem : Contents)
+    (s : Closed interface State ω) : Type 0 where
+  atReady : (v : RegViews)
+      → Threads-get s.threads 0 ≡ ready u v
+      → memSeen s.mem ≡ mem
+      → MidInstr h f u mem s
+  atInterrupt : (v : RegViews)
+      → Threads-get s.threads 0 ≡ inKernel Pins-empty v (linux.enter 0 u KernelEntry.interrupt)
+      → memSeen s.mem ≡ mem
+      → MidInstr h f u mem s
+  atRet : (v : RegViews)
+      → Threads-get s.threads 0 ≡ inKernel Pins-empty v (ret u)
+      → memSeen s.mem ≡ mem
+      → MidInstr h f u mem s
+  atPageFault : (v : RegViews) (e : Exception)
+      → PagingAbortInfo f e
+      → Threads-get s.threads 0 ≡ inKernel Pins-empty v (linux.enter 0 u (KernelEntry.fault e))
+      → memSeen s.mem ≡ mem
+      → MidInstr h f u mem s
+  atDelayedFault : (r : Regs) (e : Exception)
+      → r.user ≡ u
+      → PagingAbortInfo f e
+      → Threads-get s.threads 0 ≡ running r true (Prog.exit (Exit.raise e))
+      → memSeen s.mem ≡ mem
+      → MidInstr h f u mem s
+  atRunning : (j : Idx (suc h.lastCore)) (r : Regs) (rest : Prog Regs)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views (length s.mem.log)
+      → Threads-get s.threads 0 ≡ running r false rest
+      → ReachInsn f s.mem.initial
+          (length s.mem.log)
+          (aarch64Isa (h.cfg.cpu j) r epInstruction)
+          mem rest
+          (memSeen s.mem)
+      → MidInstr h f u mem s
+
+abbrev pub DemoInterp : {ω : Type 0} (f : Footprint) (h : UserConfig) (x₀ : State) (w₀ : ω)
+    → DemoStage
+    → Closed interface State ω
+    → Type 0
+DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s =
+    Sees f s × (s.kernel ≡ x₀) × (s.world ≡ w₀) × (s.trace ≡ tr) × MidInstr h f u mem s
+DemoInterp f _ x₀ w₀ (DemoStage.inKernel pins prog mem tr) s =
+    Sees f s
+    × (s.kernel ≡ x₀)
+    × (s.world ≡ w₀)
+    × (s.trace ≡ tr)
+    × (memSeen s.mem ≡ mem)
+    × ((get s.mem.local (Agent-thread 0)).prom ≡ [])
+    × ((v : RegViews) × (Threads-get s.threads 0 ≡ inKernel pins v prog))
+DemoInterp _ _ _ _ (DemoStage.terminated expected code) s =
+    Terminated (λ _ tr st. (st ≡ ExitStatus.exited code) × (output 1 tr ≡ expected)) s
+
+pub DemoInterp_of_ready :
+    {ω : Type 0} {f : Footprint} {h : UserConfig} {x₀ : State} {w₀ : ω} {u : UserRegs}
+    {v : RegViews} {mem : Contents} {tr : List (Event interface)} {s : Closed interface State ω}
+    → Sees f s
+    → s.kernel ≡ x₀
+    → s.world ≡ w₀
+    → s.trace ≡ tr
+    → memSeen s.mem ≡ mem
+    → Threads-get s.threads 0 ≡ ready u v
+    → DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s
+DemoInterp_of_ready hs hK hW hTr hMem hTh0 = (hs, hK, hW, hTr, MidInstr.atReady _ hTh0 hMem)
+
+-- ## 5. Closed helpers, background steps, and common non-running transitions
+
+pub Closed_ext : {ω : Type 0} {a b : Closed interface State ω}
+    → a.machine ≡ b.machine
+    → a.world ≡ b.world
+    → a.trace ≡ b.trace
+    → a ≡ b
+Closed_ext {a = a} {b = b} hm hw ht =
+    ap (λ m. record { machine = m; world = a.world; trace = a.trace }) hm
+    ∙ ap (λ w. record { machine = b.machine; world = w; trace = a.trace }) hw
+    ∙ ap (λ t. record { machine = b.machine; world = b.world; trace = t }) ht
+
+get_set0_same : (ts : List (Thread interface State)) (t : Thread interface State)
+    → Threads-get (Threads-set ts 0 t) 0 ≡ t
+unfolding Threads-get Threads-set
+get_set0_same [] _ = refl
+get_set0_same (_ ∷ _) _ = refl
+
+get_set0_other : (ts : List (Thread interface State)) (t : Thread interface State) (j : ℕ)
+    → j ≢ 0
+    → Threads-get (Threads-set ts 0 t) j ≡ Threads-get ts j
+unfolding Threads-get Threads-set
+get_set0_other _ _ zero hNe = absurd (hNe refl)
+get_set0_other [] _ (suc _) _ = refl
+get_set0_other (_ ∷ _) _ (suc _) _ = refl
+
+pub Sees_setThread0_mem :
+    {ω : Type 0} {f : Footprint} {s : Closed interface State ω} (hs : Sees f s)
+    (t' : Thread interface State) (m' : Memory ℕ)
+    → MemSees f m'
+    → Thread-WriteSafe f.space t'
+    → Thread-ViewsBounded (length m'.log) t'
+    → Thread-Uncontested t'
+    → Sees f (record s { machine = record (setThread s.machine 0 t') { mem = m' } })
+unfolding setThread
+Sees_setThread0_mem {s = s} hs t' m' hm' hWs hVb hUnc = record {
+  runningStatus = hs.runningStatus;
+  otherAbsent = λ i hNe. get_set0_other s.threads t' i hNe ∙ hs.otherAbsent i hNe;
+  kernelOk = hs.kernelOk;
+  memSees = hm';
+  thread0WriteSafe = rw (get_set0_same s.threads t') hWs;
+  thread0Views = rw (get_set0_same s.threads t') hVb;
+  thread0Uncontested = rw (get_set0_same s.threads t') hUnc;
+}
+
+userStep_not_bg :
+    {h : UserConfig} {s0 : UserMachine interface State} {i : ℕ} {old new : Thread interface State}
+    {l : AArch64User.Machine.Step.StepLabel interface} {m : Memory ℕ}
+    → UserStep aarch64Isa h linux s0 i old l new m
+    → l.0 ≡ Activity.background
+    → ⊥
+userStep_not_bg (UserStep.start _ _ _) hEq = cc hEq
+userStep_not_bg (UserStep.answer _) hEq = cc hEq
+userStep_not_bg (UserStep.sample _) hEq = cc hEq
+userStep_not_bg (UserStep.pageFault _ _) hEq = cc hEq
+userStep_not_bg UserStep.commit hEq = cc hEq
+userStep_not_bg UserStep.wfe hEq = cc hEq
+userStep_not_bg (UserStep.svc _) hEq = cc hEq
+userStep_not_bg (UserStep.fault _ _) hEq = cc hEq
+userStep_not_bg (UserStep.delayedFault _ _) hEq = cc hEq
+userStep_not_bg (UserStep.interrupt _) hEq = cc hEq
+userStep_not_bg (UserStep.signal _ _) hEq = cc hEq
+
+Sees_background_mem_info :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint}
+    {s s' : Closed interface State ω} {lbl : Label}
+    → QuietWorld W
+    → Sees f s
+    → ClosedStep aarch64Isa h linux W s lbl s'
+    → lbl.activity ≡ Activity.background
+    → (s'.mem.initial ≡ s.mem.initial) × (length s.mem.log ≤ length s'.mem.log)
+unfolding stepPromise stepPrefetch clearPrefetched
+Sees_background_mem_info qw _ (ClosedStep.ofWorld _ (WorldStep.internal hMov)) _ =
+    absurd (qw.noMoves _ _ none _ hMov)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine (MachineStep.user _ st _ _ _)) hAct =
+    absurd (userStep_not_bg st hAct)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine (MachineStep.kernel _ _ _)) hAct =
+    absurd (cc hAct)
+Sees_background_mem_info _ hs (ClosedStep.ofMachine (MachineStep.contest a hNe hRace)) _ =
+    absurd (Sees_no_contest hs _ _ a hNe hRace)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine (MachineStep.promise _ _ _ _ _)) _ =
+    (refl, omega)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine (MachineStep.prefetch _ _ _ _ hPf _)) _ =
+    let hM : _ ≡ _ = go hPf in (sym (ap (λ m. m.initial) hM), rw (ap (λ m. length m.log) hM) omega)
+  where
+    go : {A : Type 0} {b : Bool} {x y : A} → cond b (some x) none ≡ some y → x ≡ y
+    go {b = true} hEq = cc hEq
+    go {b = false} hEq = absurd (cc hEq)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine (MachineStep.forget _ _)) _ = (refl, omega)
+Sees_background_mem_info _ _ (ClosedStep.ofMachine MachineStep.stutter) _ = (refl, omega)
+Sees_background_mem_info _ _ (ClosedStep.sync (MachineStep.user _ st _ _ _) _) hAct =
+    absurd (userStep_not_bg st hAct)
+Sees_background_mem_info _ _ (ClosedStep.sync (MachineStep.kernel _ _ _) _) hAct = absurd (cc hAct)
+Sees_background_mem_info qw _ (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov))
+      _ =
+    absurd (qw.noMoves _ _ (some _) _ hMov)
+Sees_background_mem_info _ hs (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) _ =
+    absurd (cc (sym (Sees_disturbed_none hs i) ∙ hDist))
+
+MidInstr_background :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {u : UserRegs} {mem : Contents} {tr : List (Event interface)} {s s' : Closed interface State ω}
+    {lbl : Label}
+    → QuietWorld W
+    → DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s
+    → ClosedStep aarch64Isa h linux W s lbl s'
+    → lbl.activity ≡ Activity.background
+    → (lbl.activity ≢ Activity.commit 0) × DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s'
+MidInstr_background qw (hs, hK, hW, hTr, mid) st hBg =
+    let (hs', hTh, hK', hSeen, hW', hTr') = Sees_background_step qw hs st hBg in
+    let (hInit, hLogLe) = Sees_background_mem_info qw hs st hBg in
+    let mid' : MidInstr _ _ _ _ _ = elim mid [
+      | MidInstr.atReady v hTh0 hMem ↦
+          MidInstr.atReady v (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0) (hSeen ∙ hMem)
+      | MidInstr.atInterrupt v hTh0 hMem ↦
+          MidInstr.atInterrupt v (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0) (hSeen ∙ hMem)
+      | MidInstr.atRet v hTh0 hMem ↦
+          MidInstr.atRet v (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0) (hSeen ∙ hMem)
+      | MidInstr.atPageFault v e info hTh0 hMem ↦
+          MidInstr.atPageFault v e info (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0) (hSeen ∙ hMem)
+      | MidInstr.atDelayedFault r e hRu info hTh0 hMem ↦
+          MidInstr.atDelayedFault r e hRu info (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0)
+            (hSeen ∙ hMem)
+      | MidInstr.atRunning j r rest hRu hMode hHid hRv hTh0 hTrace ↦
+          MidInstr.atRunning j r rest hRu hMode hHid (RegViews-Bounded_mono hLogLe hRv)
+            (ap (λ ts. Threads-get ts 0) hTh ∙ hTh0)
+            (ReachInsn_mono hLogLe (simp (hInit, hSeen) hTrace))
+    ] in
+    (λ hC. cc (sym hBg ∙ hC), (hs', hK' ∙ hK, hW' ∙ hW, hTr' ∙ hTr, mid'))
+
+KernelOk_seenMachine :
+    {f : Footprint} {m : UserMachine interface State} → KernelOk f m.kernel → seenBy linux m 0 ≡ m
+unfolding seenBy
+KernelOk_seenMachine {m = m} hk = ap (λ x. record m { kernel = x }) (KernelOk_seenKernel {m = m} hk)
+
+userStep_not_absent :
+    {h : UserConfig} {s : UserMachine interface State} {i : ℕ}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State} {m : Memory ℕ}
+    → UserStep aarch64Isa h linux s i absent l new m
+    → ⊥
+userStep_not_absent st = elim st [ ]
+
+pub Sees_user_step_cases :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint}
+    {s s' : Closed interface State ω} {lbl : Label} {t0 : Thread interface State}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ t0
+    → ((pins : Pins) (v : RegViews) (prog : KernelProg interface State UserRegs)
+        → t0 ≢ inKernel pins v prog)
+    → ClosedStep aarch64Isa h linux W s lbl s'
+    → (lbl.activity ≡ Activity.background)
+      ⊎ ((l : AArch64User.Machine.Step.StepLabel interface) × (new : Thread interface State)
+          × (m' : Memory ℕ) × (cert : List AArch64.Machine.Step.CertAction) × (lbl.activity ≡ l.0)
+          × UserStep aarch64Isa h linux s.machine 0 t0 l new m'
+          × UserCertify aarch64Isa h f.space 0 new m' cert
+          × (s'.machine ≡ record (setThread s.machine 0 new) { mem = m' })
+          × (l.1 ≡ none → (s'.world ≡ s.world) × (s'.trace ≡ s.trace)))
+Sees_user_step_cases _ _ _ _ (ClosedStep.ofWorld _ _) = inl refl
+Sees_user_step_cases {f = f} {s = s} {t0 = t0} _ hs hTh0 _
+      (ClosedStep.ofMachine (
+        MachineStep.user {i = i} {old = old} {new = new} {l = (act, none)} {m = m'} hNow uStep cert
+          hCert _)) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq : old ≡ t0 = sym (rw h0 at hNow) ∙ hTh0 in
+          let uStep0 =
+            rw (hEq, KernelOk_seenMachine {m = s.machine} hs.kernelOk) at (rw h0 at uStep) in
+          let hSp = KernelOk_seenSpace {m = s.machine} hs.kernelOk in
+          let hCert0 = rw hSp at (rw h0 at hCert) in
+          inr ((act, none), new, m', cert, refl, uStep0, hCert0, rw h0 refl, λ _. (refl, refl))
+      | no hNe ↦
+          let hAbs : old ≡ absent = sym hNow ∙ hs.otherAbsent i hNe in
+          absurd (userStep_not_absent (rw hAbs at uStep))
+    ]
+Sees_user_step_cases _ hs hTh0 hNotK (ClosedStep.ofMachine (MachineStep.kernel {i = i} hNow _ _)) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦ absurd (hNotK _ _ _ (sym hTh0 ∙ (rw h0 at hNow)))
+      | no hNe ↦ absurd (cc (sym hNow ∙ hs.otherAbsent i hNe))
+    ]
+Sees_user_step_cases _ hs _ _ (ClosedStep.ofMachine (MachineStep.contest a hNe hRace)) =
+    absurd (Sees_no_contest hs _ _ a hNe hRace)
+Sees_user_step_cases _ _ _ _ (ClosedStep.ofMachine (MachineStep.promise _ _ _ _ _)) = inl refl
+Sees_user_step_cases _ _ _ _ (ClosedStep.ofMachine (MachineStep.prefetch _ _ _ _ _ _)) = inl refl
+Sees_user_step_cases _ _ _ _ (ClosedStep.ofMachine (MachineStep.forget _ _)) = inl refl
+Sees_user_step_cases _ _ _ _ (ClosedStep.ofMachine MachineStep.stutter) = inl refl
+Sees_user_step_cases {f = f} {s = s} {t0 = t0} _ hs hTh0 _
+      (ClosedStep.sync
+        (MachineStep.user {i = i} {old = old} {new = new} {l = (act, some e)} {m = m'} hNow uStep
+          cert hCert _)
+        _) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq : old ≡ t0 = sym (rw h0 at hNow) ∙ hTh0 in
+          let uStep0 =
+            rw (hEq, KernelOk_seenMachine {m = s.machine} hs.kernelOk) at (rw h0 at uStep) in
+          let hSp = KernelOk_seenSpace {m = s.machine} hs.kernelOk in
+          let hCert0 = rw hSp at (rw h0 at hCert) in
+          inr ((act, some e), new, m', cert, refl, uStep0, hCert0, rw h0 refl,
+            λ hNone. absurd (cc hNone))
+      | no hNe ↦
+          let hAbs : old ≡ absent = sym hNow ∙ hs.otherAbsent i hNe in
+          absurd (userStep_not_absent (rw hAbs at uStep))
+    ]
+Sees_user_step_cases _ hs hTh0 hNotK (ClosedStep.sync (MachineStep.kernel {i = i} hNow _ _) _) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦ absurd (hNotK _ _ _ (sym hTh0 ∙ (rw h0 at hNow)))
+      | no hNe ↦ absurd (cc (sym hNow ∙ hs.otherAbsent i hNe))
+    ]
+Sees_user_step_cases qw _ _ _ (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov)) =
+    absurd (qw.noMoves _ _ (some _) _ hMov)
+Sees_user_step_cases _ hs _ _ (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) =
+    absurd (cc (sym (Sees_disturbed_none hs i) ∙ hDist))
+
+-- Clause-based `UserStep` inversion helpers (avoid indexed `elim` over outer variables).
+userStep_inv_ready :
+    {h : UserConfig} {f : Footprint} {m : UserMachine interface State} {u : UserRegs} {v : RegViews}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m' : Memory ℕ}
+    → KernelOk f m.kernel
+    → UserStep aarch64Isa h linux m 0 (ready u v) l new m'
+    → ((j : Idx (suc h.lastCore)) × (r : Regs) × (r.user ≡ u)
+        × (r.views ≡ v)
+        × UserMode h r.sys
+        × NothingPending r.hidden
+        × (l ≡ (Activity.progress 0, none))
+        × (new ≡ running r false (aarch64Isa (h.cfg.cpu j) r epInstruction))
+        × (m' ≡ m.mem))
+      ⊎ (((get m.mem.local (Agent-thread 0)).prom ≡ [])
+          × (l ≡ (Activity.delay 0, none))
+          × (new ≡ inKernel Pins-empty v (linux.enter 0 u KernelEntry.interrupt))
+          × (m' ≡ Memory-clearExcl ⦃d = ℕ_discrete⦄ m.mem (Agent-thread 0)))
+unfolding Thread-entering
+userStep_inv_ready _ (UserStep.start {r = r} j hMode hHid) =
+    inl (j, r, refl, refl, hMode, hHid, refl, refl, refl)
+userStep_inv_ready _ (UserStep.interrupt hProm) = inr (hProm, refl, refl, refl)
+userStep_inv_ready hk (UserStep.signal hDue _) =
+    absurd (cc (sym (KernelOk_signalPending_false hk) ∙ hDue))
+
+userStep_inv_delayedFault :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {e : Exception}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m' : Memory ℕ}
+    → AArch64User.Machine.Entry.isSvc e ≡ false
+    → UserStep aarch64Isa h linux m 0 (running r true (Prog.exit (Exit.raise e))) l new m'
+    → ((get m.mem.local (Agent-thread 0)).prom ≡ [])
+      × (l ≡ (Activity.delay 0, none))
+      × (new ≡ inKernel Pins-empty r.views (linux.enter 0 r.user (KernelEntry.fault e)))
+      × (m' ≡ Memory-clearExcl ⦃d = ℕ_discrete⦄ m.mem (Agent-thread 0))
+unfolding Thread-entering AArch64User.Machine.Entry.isSvc
+userStep_inv_delayedFault hNotSvc (UserStep.svc _) = absurd (cc hNotSvc)
+userStep_inv_delayedFault _ (UserStep.delayedFault _ hProm) = (hProm, refl, refl, refl)
+
+userStep_inv_done :
+    {h : UserConfig} {m : UserMachine interface State} {r r' : Regs}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0 (running r false (Prog.done r')) l new m'
+    → (l ≡ (Activity.commit 0, none)) × (new ≡ ready r'.user r'.views) × (m' ≡ m.mem)
+userStep_inv_done UserStep.commit = (refl, refl, refl)
+
+userStep_inv_translate :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {la : U64} {sz : ℕ} {acc : Access}
+    {k : Translation → Prog Regs} {l : AArch64User.Machine.Step.StepLabel interface}
+    {new : Thread interface State} {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0
+        (running r false (Prog.step (Req.translate la sz acc) k))
+        l new m'
+    → ((l ≡ (Activity.progress 0, none))
+        × (new ≡ running r false
+              (k (spaceTranslate (AArch64User.Machine.UserMachine.space linux m) la sz acc)))
+        × (m' ≡ m.mem))
+      ⊎ ((loc' : Loc) × MayReachLoc linux m.kernel acc.kind la sz loc'
+          × (l ≡ (Activity.progress 0, none))
+          × (new ≡ running r false (k (ok loc' normal)))
+          × (m' ≡ m.mem))
+      ⊎ ((cause : AbortCause) × (isPagingAbort cause ≡ true)
+          × (l ≡ (Activity.delay 0, none))
+          × (new ≡ running r true (k (fault cause)))
+          × (m' ≡ m.mem))
+userStep_inv_translate (UserStep.answer UserAnswer.translate) = inl (refl, refl, refl)
+userStep_inv_translate (UserStep.answer (UserAnswer.unpromised strays)) =
+    inr (inl (_, strays, refl, refl, refl))
+userStep_inv_translate (UserStep.pageFault cause hPaging) =
+    inr (inr (cause, hPaging, refl, refl, refl))
+
+userStep_inv_fetch :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {loc : Loc}
+    {k : Option (Loc-Value loc) → Prog Regs} {l : AArch64User.Machine.Step.StepLabel interface}
+    {new : Thread interface State} {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0 (running r false (Prog.step (Req.fetch loc) k)) l new m'
+    → (b : Option (Loc-Value loc)) × Serves h m 0 (AArch64.Machine.Memory.evFetch loc b) m'
+      × (l ≡ (Activity.progress 0, none))
+      × (new ≡ running r false (k b))
+userStep_inv_fetch (UserStep.answer (UserAnswer.fetch hServe)) = (_, hServe, refl, refl)
+
+userStep_inv_branch :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {cv : View}
+    {k : Unit {0} → Prog Regs} {l : AArch64User.Machine.Step.StepLabel interface}
+    {new : Thread interface State} {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0 (running r false (Prog.step (Req.branch cv) k)) l new m'
+    → (AArch64.Machine.Memory.stepBranch ⦃d = ℕ_discrete⦄ m.mem (Agent-thread 0) cv ≡ some m')
+      × (l ≡ (Activity.progress 0, none))
+      × (new ≡ running r false (k tt))
+userStep_inv_branch (UserStep.answer (UserAnswer.branch (serveBranch hStep))) = (hStep, refl, refl)
+
+userStep_inv_load :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {loc : Loc} {ord : MemOrder}
+    {excl : Bool} {av cv : View} {k : Loc-Value loc × View → Prog Regs}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0
+        (running r false (Prog.step (Req.load loc ord excl av cv) k))
+        l new m'
+    → (free : Loc) × ((a : PAddr)
+        → Memᴰ a free
+        → AArch64User.Machine.Pins.UserMachine-Unknown linux m a)
+      × (raw : Loc-Value loc) × (v : Loc-Value loc) × (pv : View) × (tread : View)
+      × (AArch64.Machine.Memory.stepLoad ⦃d = ℕ_discrete⦄ m.mem
+            (Agent-thread 0)
+            loc ord excl av cv tread
+          ≡ some (raw, pv, m'))
+      × (AArch64User.Machine.Step.bytesAgreeOutside free (Loc-place loc raw) (Loc-place loc v)
+          ≡ true)
+      × (l ≡ (Activity.progress 0, none))
+      × (new ≡ running r false (k (v, pv)))
+userStep_inv_load (UserStep.answer (UserAnswer.load free anyFree (serveLoad tread hStep) agrees)) =
+    (free, anyFree, _, _, _, tread, hStep, agrees, refl, refl)
+
+userStep_inv_store :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs} {bs : Bytes} {ord : MemOrder}
+    {av dv cv : View} {k : Unit {0} → Prog Regs} {l : AArch64User.Machine.Step.StepLabel interface}
+    {new : Thread interface State} {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0
+        (running r false (Prog.step (Req.store bs ord av dv cv) k))
+        l new m'
+    → (mode : AArch64.Machine.Memory.WriteMode) × (AArch64.Machine.Memory.stepStore ⦃d = ℕ_discrete⦄
+          m.mem
+          (Agent-thread 0)
+          bs ord av dv cv mode
+        ≡ some m')
+      × (l ≡ (Activity.progress 0, none))
+      × (new ≡ running r false (k tt))
+userStep_inv_store (UserStep.answer (UserAnswer.store (serveStore mode hStep))) =
+    (mode, hStep, refl, refl)
+
+userStep_inv_svc :
+    {h : UserConfig} {m : UserMachine interface State} {r : Regs}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m' : Memory ℕ}
+    → UserStep aarch64Isa h linux m 0
+        (running r false (Prog.exit (Exit.raise (Exception.svc (0 # 16)))))
+        l new m'
+    → ((get m.mem.local (Agent-thread 0)).prom ≡ [])
+      × (l ≡ (Activity.commit 0, none))
+      × (new ≡ inKernel Pins-empty
+            (svcViews r.views)
+            (linux.enter 0 (svcContext r) KernelEntry.syscall))
+      × (m' ≡ Memory-clearExcl ⦃d = ℕ_discrete⦄ m.mem (Agent-thread 0))
+unfolding Thread-entering AArch64User.Machine.Entry.isSvc
+userStep_inv_svc (UserStep.svc hProm) = (hProm, refl, refl, refl)
+userStep_inv_svc (UserStep.fault hNotSvc _) = absurd (cc hNotSvc)
+
+Sees_closedModelled_ready :
+    {ω : Type 0} {W : World interface ω} {f : Footprint} {s : Closed interface State ω}
+    {u : UserRegs} {v : RegViews}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ ready u v
+    → Closed-Modelled linux W s × (Closed-blocked linux W s 0 ≡ false)
+unfolding Closed-blocked
+Sees_closedModelled_ready qw hs hTh0 =
+    (Sees_closedModelled qw hs (rw hTh0 tt) λ _ _ _ _ _ _ hEq _ _. absurd (cc (sym hTh0 ∙ hEq)),
+      rw hTh0 refl)
+
+Sees_closedModelled_running :
+    {ω : Type 0} {W : World interface ω} {f : Footprint} {s : Closed interface State ω} {r : Regs}
+    {d : Bool} {rest : Prog Regs}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ running r d rest
+    → Thread-Modelled linux
+        (seenBy linux s.machine 0).kernel
+        (length s.mem.log)
+        0
+        (running r d rest)
+    → Closed-Modelled linux W s × (Closed-blocked linux W s 0 ≡ false)
+unfolding Closed-blocked
+Sees_closedModelled_running qw hs hTh0 hTm =
+    (Sees_closedModelled qw hs (rw hTh0 hTm) λ _ _ _ _ _ _ hEq _ _. absurd (cc (sym hTh0 ∙ hEq)),
+      rw hTh0 refl)
+
+-- Handle all 5 non-running cases of `MidInstr` (`atReady`, `atInterrupt`, `atRet`, `atPageFault`,
+-- `atDelayedFault`) uniformly! Each stays in `DemoStage.ready u mem tr` with `act ≢ commit 0`.
+MidInstr_step_nonRunning :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {u : UserRegs} {mem : Contents} {tr : List (Event interface)} {target : DemoStage}
+    (qw : QuietWorld W) (s : Closed interface State ω) (hs : Sees f s) (hK : s.kernel ≡ x₀)
+    (hW : s.world ≡ w₀) (hTr : s.trace ≡ tr) (mid : MidInstr h f u mem s)
+    (onRunning : (j : Idx (suc h.lastCore)) (r : Regs) (rest : Prog Regs)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views (length s.mem.log)
+      → Threads-get s.threads 0 ≡ running r false rest
+      → ReachInsn f s.mem.initial
+          (length s.mem.log)
+          (aarch64Isa (h.cfg.cpu j) r epInstruction)
+          mem rest
+          (memSeen s.mem)
+      → Closed-Modelled linux W s
+        × (s.status ≡ none)
+        × (Closed-blocked linux W s 0 ≡ false)
+        × ((lbl : Label) (s' : Closed interface State ω)
+            → ClosedStep aarch64Isa h linux W s lbl s'
+            → ((lbl.activity ≢ Activity.commit 0)
+                × DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s')
+              ⊎ DemoInterp f h x₀ w₀ target s'))
+    → Closed-Modelled linux W s
+      × (s.status ≡ none)
+      × (Closed-blocked linux W s 0 ≡ false)
+      × ((lbl : Label) (s' : Closed interface State ω)
+          → ClosedStep aarch64Isa h linux W s lbl s'
+          → ((lbl.activity ≢ Activity.commit 0)
+              × DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s')
+            ⊎ DemoInterp f h x₀ w₀ target s')
+unfolding setThread
+MidInstr_step_nonRunning {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {mem = mem} {tr = tr} qw s hs
+      hK hW hTr (MidInstr.atReady v hTh0 hMem) _ =
+    let (hMod, hNb) = Sees_closedModelled_ready qw hs hTh0 in
+    let hFull : DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s =
+      (hs, hK, hW, hTr, MidInstr.atReady v hTh0 hMem) in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh0 (λ _ _ _. cc) st) [
+        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+            elim (userStep_inv_ready hs.kernelOk uStep) [
+              | inl (j, r, hRu, hRvEq, hMode, hHid, hL, hNew, hM1) ↦
+                  let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                  let newT = running r false (aarch64Isa (h.cfg.cpu j) r epInstruction) in
+                  let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                    hMach
+                    ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew
+                    ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                  let hS' = Closed_ext hM' hW' hTr' in
+                  let hV : RegViews-Bounded r.views (length s.mem.log) =
+                    rw hRvEq (rw hTh0 at hs.thread0Views) in
+                  let hs' =
+                    Sees_setThread0 hs newT
+                      (aarch64Isa_writeSafe f.space (h.cfg.cpu j) r epInstruction) hV tt in
+                  inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+                    ap (λ m. m.kernel) hM' ∙ hK, hW' ∙ hW, hTr' ∙ hTr,
+                    MidInstr.atRunning j r (aarch64Isa (h.cfg.cpu j) r epInstruction) hRu hMode hHid
+                      (rw (ap (λ m. length m.mem.log) hM') hV)
+                      (ap (λ m. Threads-get m.threads 0) hM' ∙ get_set0_same s.threads newT)
+                      (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                          ap (λ m. memSeen m.mem) hM' ∙ hMem)
+                        ReachInsn.nil)))
+              | inr (hProm, hL, hNew, hM1) ↦
+                  let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                  let newT = Thread.inKernel Pins-empty v (linux.enter 0 u KernelEntry.interrupt) in
+                  let hM' : s'.machine ≡ record (setThread s.machine 0 newT) {
+                    mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread 0);
+                  } =
+                    hMach
+                    ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew
+                    ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                  let hS' = Closed_ext hM' hW' hTr' in
+                  let hV : RegViews-Bounded v (length s.mem.log) = rw hTh0 at hs.thread0Views in
+                  let (hs', hSeen, hTh', _) =
+                    Sees_enterKernel hs hProm v hV (linux.enter 0 u KernelEntry.interrupt) in
+                  inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+                    ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                    MidInstr.atInterrupt v (ap (λ m. Threads-get m.threads 0) hM' ∙ hTh')
+                      (ap (λ m. memSeen m.mem) hM' ∙ hSeen ∙ hMem)))
+            ]
+      ])
+MidInstr_step_nonRunning {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {mem = mem} {tr = tr} qw s hs hK hW hTr
+      (MidInstr.atInterrupt v hTh0 hMem) _ =
+    let hTh0' = hTh0 ∙ ap (Thread.inKernel Pins-empty v) (linux_enter_interrupt_eq u) in
+    let (hMod, hNb) = Sees_closedModelled_get qw hs hTh0' in
+    let hFull : DemoInterp f _ x₀ w₀ (DemoStage.ready u mem tr) s =
+      (hs, hK, hW, hTr, MidInstr.atInterrupt v hTh0 hMem) in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_inKernel_step_cases qw hs hTh0' st) [
+        | inl (hBg, _, _, _, _, _, _) ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (e, p, hProg, ks, hMach, hWt) ↦
+            let (hENone, hs', hTh', hK', hM') = Sees_kernel_get hs hTh0' ks in
+            let hAfter = KernelOk_exitToUser_afterGet u hs.kernelOk in
+            let (hW', hTr') = hWt hENone in
+            let hS' = Closed_ext hMach hW' hTr' in
+            inl (λ hC. cc (sym hProg ∙ hC), (rw hS' hs', ap (λ m. m.kernel) hMach ∙ hK' ∙ hK,
+              hW' ∙ hW, hTr' ∙ hTr,
+              MidInstr.atRet v
+                (ap (λ m. Threads-get m.threads 0) hMach
+                  ∙ hTh'
+                  ∙ ap (Thread.inKernel Pins-empty v) hAfter)
+                (ap (λ m. memSeen m.mem) hMach ∙ hM' ∙ hMem)))
+      ])
+MidInstr_step_nonRunning {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {mem = mem} {tr = tr} qw s hs hK hW hTr
+      (MidInstr.atRet v hTh0 hMem) _ =
+    let (hMod, hNb) = Sees_closedModelled_ret qw hs hTh0 in
+    let hFull : DemoInterp f _ x₀ w₀ (DemoStage.ready u mem tr) s =
+      (hs, hK, hW, hTr, MidInstr.atRet v hTh0 hMem) in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_inKernel_step_cases qw hs hTh0 st) [
+        | inl (hBg, _, _, _, _, _, _) ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (e, p, hProg, ks, hMach, hWt) ↦
+            let (hENone, hs', hTh', hK', hM') = Sees_kernel_ret hs hTh0 ks in
+            let (hW', hTr') = hWt hENone in
+            let hS' = Closed_ext hMach hW' hTr' in
+            inl (λ hC. cc (sym hProg ∙ hC), (rw hS' hs', ap (λ m. m.kernel) hMach ∙ hK' ∙ hK,
+              hW' ∙ hW, hTr' ∙ hTr,
+              MidInstr.atReady v (ap (λ m. Threads-get m.threads 0) hMach ∙ hTh')
+                (ap (λ m. memSeen m.mem) hMach ∙ hM' ∙ hMem)))
+      ])
+MidInstr_step_nonRunning {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {mem = mem} {tr = tr} qw s hs hK hW hTr
+      (MidInstr.atPageFault v e info hTh0 hMem) _ =
+    let (k, hEntEq, hKx) =
+      KernelOk_pageFault_retry u info.la info.cause e info.kind info.isAbort info.paging hs.kernelOk
+        info.mapped in
+    let hTh0' = hTh0 ∙ ap (Thread.inKernel Pins-empty v) hEntEq in
+    let (hMod, hNb) = Sees_closedModelled_get qw hs hTh0' in
+    let hFull : DemoInterp f _ x₀ w₀ (DemoStage.ready u mem tr) s =
+      (hs, hK, hW, hTr, MidInstr.atPageFault v e info hTh0 hMem) in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_inKernel_step_cases qw hs hTh0' st) [
+        | inl (hBg, _, _, _, _, _, _) ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (ev, p, hProg, ks, hMach, hWt) ↦
+            let (hENone, hs', hTh', hK', hM') = Sees_kernel_get hs hTh0' ks in
+            let (hW', hTr') = hWt hENone in
+            let hS' = Closed_ext hMach hW' hTr' in
+            inl (λ hC. cc (sym hProg ∙ hC), (rw hS' hs', ap (λ m. m.kernel) hMach ∙ hK' ∙ hK,
+              hW' ∙ hW, hTr' ∙ hTr,
+              MidInstr.atInterrupt v
+                (ap (λ m. Threads-get m.threads 0) hMach
+                  ∙ hTh'
+                  ∙ ap (Thread.inKernel Pins-empty v) hKx)
+                (ap (λ m. memSeen m.mem) hMach ∙ hM' ∙ hMem)))
+      ])
+MidInstr_step_nonRunning {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {mem = mem} {tr = tr} qw s hs hK hW hTr
+      (MidInstr.atDelayedFault r e hRu info hTh0 hMem) _ =
+    let (hMod, hNb) = Sees_closedModelled_running qw hs hTh0 tt in
+    let hFull : DemoInterp f _ x₀ w₀ (DemoStage.ready u mem tr) s =
+      (hs, hK, hW, hTr, MidInstr.atDelayedFault r e hRu info hTh0 hMem) in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh0 (λ _ _ _. cc) st) [
+        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+            let hNotSvc : AArch64User.Machine.Entry.isSvc e ≡ false =
+              unfold AArch64User.Machine.Entry.isSvc in
+              elim info.isAbort [ inl (hE, _) ↦ rw hE refl | inr (_, hE, _) ↦ rw hE refl ] in
+            let (hProm, hL, hNew, hM1) = userStep_inv_delayedFault hNotSvc uStep in
+            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+            let newT =
+              Thread.inKernel Pins-empty r.views (linux.enter 0 r.user (KernelEntry.fault e)) in
+            let hM' : s'.machine ≡ record (setThread s.machine 0 newT) {
+              mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread 0);
+            } =
+              hMach
+              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew
+              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+            let hS' = Closed_ext hM' hW' hTr' in
+            let hV : RegViews-Bounded r.views (length s.mem.log) = rw hTh0 at hs.thread0Views in
+            let (hs', hSeen, hTh', _) =
+              Sees_enterKernel hs hProm r.views hV (linux.enter 0 r.user (KernelEntry.fault e)) in
+            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+              MidInstr.atPageFault r.views e info
+                (ap (λ m. Threads-get m.threads 0) hM'
+                  ∙ hTh'
+                  ∙ ap
+                      (λ u'.
+                        Thread.inKernel Pins-empty r.views (linux.enter 0 u' (KernelEntry.fault e)))
+                      hRu)
+                (ap (λ m. memSeen m.mem) hM' ∙ hSeen ∙ hMem)))
+      ])
+MidInstr_step_nonRunning _ _ _ _ _ _ (MidInstr.atRunning j r rest hRu hMode hHid hRv hTh0 hTrace)
+      onRunning =
+    onRunning j r rest hRu hMode hHid hRv hTh0 hTrace
+
+-- ## 6. Universal fetch-decode reduction & fetch-prefix handler
+
+mod4_bit_and3 : (n : ℕ) → n % 4 ≡ 0 → nat_eqb (bit_and n 3) 0 ≡ true
+mod4_bit_and3 n hMod = grind (bit_laws, hMod)
+
+-- Universal EL0 fetch-decode reduction for any `InstrAt f off instr` and any `UserConfig-Valid h`!
+pub cycleWithin_decode_step :
+    {h : UserConfig} {f : Footprint} {off : ℕ} {instr : Instr} {cInit : Contents}
+    (hValid : UserConfig-Valid h) (hInstr : InstrAt f off instr) (j : Idx (suc h.lastCore))
+    (r : Regs)
+    → r.user.pc ≡ ofNat64 (f.codeStart + off)
+    → CodeLoaded f cInit
+    → let pc = ofNat64 (f.codeStart + off) in
+      let codeLoc = Footprint-codeLoc f off 4 hInstr.1 in
+      (k1 : Translation → Prog Regs) × (k2 : Option (Loc-Value codeLoc) → Prog Regs) × (aarch64Isa
+          (h.cfg.cpu j)
+          r epInstruction
+        ≡ Prog.step (Req.translate pc 4 (Access-fetch el0)) k1)
+      × ((cause : AbortCause)
+          → k1 (fault cause) ≡ Prog.exit (Exit.raise (Exception.instAbort pc cause)))
+      × (k1 (ok codeLoc normal) ≡ Prog.step (Req.fetch codeLoc) k2)
+      × (k2 (some (Contents-read cInit codeLoc))
+          ≡ Prog-map
+              (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r))
+unfolding aarch64Isa aarch64IsaWithin cycleWithin allInstrs
+cycleWithin_decode_step {f = f} {off = off} {instr = instr} {cInit = cInit} hValid hInstr j r hPc
+      hLoaded =
+    let pc = ofNat64 (f.codeStart + off) in
+    let hToNat : pc.val ≡ f.codeStart + off =
+      unfold toNat in toNat_ofNat64_lt (f.codeStart + off) (omega (f.codeEnd_lt, hInstr.1)) in
+    let hAlign : nat_eqb (bit_and pc.val 3) 0 ≡ true =
+      rw hToNat (mod4_bit_and3 (f.codeStart + off) hInstr.0) in
+    let hWord = codeLoc4_ofNat32 f cInit off hInstr.1 hLoaded in
+    let hDec = InstrAt_decode {f = f} {off = off} hValid hInstr j in
+    simp (hPc, hAlign) (_, _, refl, λ _. simp hPc refl, refl, simp (hWord, hDec, hPc) refl)
+
+-- Helper: `Prog-WriteSafe` inversion on `step` constructors.
+ws_after_translate :
+    {sp : AddressSpace} {la : U64} {sz : ℕ} {acc : Access} {k : Translation → Prog Regs}
+    {tr : Translation}
+    → Prog-WriteSafe sp (λ _. Unit {0}) (Prog.step (Req.translate la sz acc) k)
+    → tr ≡ spaceTranslate sp la sz acc
+    → Prog-WriteSafe sp (λ _. Unit {0}) (k tr)
+ws_after_translate (Prog-WriteSafe.translate hk) hEq = hk _ hEq
+ws_after_translate (Prog-WriteSafe.other hN _) _ = absurd hN
+
+ws_after_other : {sp : AddressSpace} {q : Req} {k : Resp q → Prog Regs}
+    → AArch64Demo.ProofInfra.WriteSafe.NotStoreOrTranslate q
+    → Prog-WriteSafe sp (λ _. Unit {0}) (Prog.step q k)
+    → (resp : Resp q) → Prog-WriteSafe sp (λ _. Unit {0}) (k resp)
+ws_after_other _ (Prog-WriteSafe.other _ hk) resp = hk resp
+ws_after_other hN (Prog-WriteSafe.translate _) _ = absurd hN
+ws_after_other hN (Prog-WriteSafe.store _ _) _ = absurd hN
+ws_after_other hN (Prog-WriteSafe.storeExcl _ _) _ = absurd hN
+ws_after_other hN (Prog-WriteSafe.rmw _ _) _ = absurd hN
+
+ws_after_store :
+    {sp : AddressSpace} {bs : Bytes} {ord : MemOrder} {av dv cv : View} {k : Unit {0} → Prog Regs}
+    → Prog-WriteSafe sp (λ _. Unit {0}) (Prog.step (Req.store bs ord av dv cv) k)
+    → Permits sp write (Bytes-loc bs) × Prog-WriteSafe sp (λ _. Unit {0}) (k tt)
+ws_after_store (Prog-WriteSafe.store hP hk) = (hP, hk tt)
+ws_after_store (Prog-WriteSafe.other hN _) = absurd hN
+
+-- Common wrapper for `stepPure`, `stepBranch`, `stepLoad`, `stepStore`, `stepSvc`:
+-- handles ALL 5 non-running `MidInstr` states AND the 2 fetch steps (`translate(fetch)`, `fetch`),
+-- passing the decoded body trace `hTraceBody` to `onBody`!
+stepFromDecoded :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off : ℕ} {instr : Instr} {u : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    {target : DemoStage} (hValid : UserConfig-Valid h) (qw : QuietWorld W)
+    (hInstr : InstrAt f off instr) (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    (onBody : (s : Closed interface State ω) (hs : Sees f s) (hK : s.kernel ≡ x₀)
+        (hW : s.world ≡ w₀) (hTr : s.trace ≡ tr)
+        (hFull : DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s) (j : Idx (suc h.lastCore))
+        (r : Regs) (rest : Prog Regs)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views (length s.mem.log)
+      → Threads-get s.threads 0 ≡ running r false rest
+      → (prefixTrace : ReachInsn f s.mem.initial
+          (length s.mem.log)
+          (aarch64Isa (h.cfg.cpu j) r epInstruction)
+          mem
+          (Prog-map
+            (λ p. advancePc (ofNat64 (f.codeStart + off)) p.0 p.1)
+            (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r))
+          mem)
+      → ReachInsn f s.mem.initial
+          (length s.mem.log)
+          (Prog-map
+            (λ p. advancePc (ofNat64 (f.codeStart + off)) p.0 p.1)
+            (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r))
+          mem rest
+          (memSeen s.mem)
+      → Closed-Modelled linux W s
+        × (s.status ≡ none)
+        × (Closed-blocked linux W s 0 ≡ false)
+        × ((lbl : Label) (s' : Closed interface State ω)
+            → ClosedStep aarch64Isa h linux W s lbl s'
+            → ((lbl.activity ≢ Activity.commit 0)
+                × DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s')
+              ⊎ DemoInterp f h x₀ w₀ target s'))
+    → Ends h W (DemoInterp f h x₀ w₀) (λ st. st ≡ target) (DemoStage.ready u mem tr)
+unfolding setThread Access-fetch El-eqb AArch64.State.Translation.El-toNat optIsSome
+    AArch64User.Machine.UserMachine.space
+stepFromDecoded {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {instr = instr} {u = u} {mem = mem}
+      {tr = tr} {target = target} hValid qw hInstr hPc onBody =
+    Ends-single target λ s (hs, hK, hW, hTr, mid).
+      MidInstr_step_nonRunning qw s hs hK hW hTr mid λ j r rest hRu hMode hHid hRv hTh0 hTrace.
+        let pc = ofNat64 (f.codeStart + off) in
+        let codeLoc = Footprint-codeLoc f off 4 hInstr.1 in
+        let hTrCode = Footprint-translate_code f off 4 hInstr.1 (Access-fetch el0) refl in
+        let (k1, k2, hIsa, hK1Fault, hK1Ok, hK2Ok) =
+          cycleWithin_decode_step {f = f} {off = off} hValid hInstr j r (ap (λ x. x.pc) hRu ∙ hPc)
+            hs.memSees.codeLoaded in
+        let hFull : DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s =
+          (hs, hK, hW, hTr, MidInstr.atRunning j r rest hRu hMode hHid hRv hTh0 hTrace) in
+        let hTrace0 = rw hIsa at hTrace in
+        elim (ReachInsn_inv_tr hTrCode hTrace0) [
+          | inl (hRest, hMemEq) ↦
+              let hTh1 : Threads-get s.threads 0
+                  ≡ running r false (Prog.step (Req.translate pc 4 (Access-fetch el0)) k1) =
+                hTh0 ∙ ap (running r false) hRest in
+              let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel (length s.mem.log) 0
+                  (running r false (Prog.step (Req.translate pc 4 (Access-fetch el0)) k1)) =
+                unfold Access-fetch El-eqb in refl in
+              let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+              (hMod, hs.runningStatus, hNb,
+                λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                  | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                  | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+                      elim (userStep_inv_translate uStep) [
+                        | inl (hL, hNew, hM1) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hSp : AArch64User.Machine.UserMachine.space linux s.machine
+                                ≡ f.space =
+                              unfold AArch64User.Machine.UserMachine.space in
+                              KernelOk_linuxSpace hs.kernelOk in
+                            let hTrEq : spaceTranslate
+                                  (AArch64User.Machine.UserMachine.space linux s.machine) pc 4
+                                  (Access-fetch el0)
+                                ≡ ok codeLoc normal =
+                              ap (λ sp. spaceTranslate sp pc 4 (Access-fetch el0)) hSp ∙ hTrCode in
+                            let newT = running r false (k1 (ok codeLoc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ t. running r false (k1 t)) hTrEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrCode) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hStep1 : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem
+                                (k1 (ok codeLoc normal)) (memSeen s.mem) =
+                              rw (hIsa, hMemEq) (ReachInsn.stepTr hTrCode ReachInsn.nil) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k1 (ok codeLoc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hStep1)))
+                        | inr (inl (loc', strays, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hEq =
+                              MayReachLoc_code hs.kernelOk off 4 hInstr.1 (Access-fetch el0) loc'
+                                refl strays in
+                            let newT = running r false (k1 (ok codeLoc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ loc0. running r false (k1 (ok loc0 normal))) hEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrCode) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hStep1 : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem
+                                (k1 (ok codeLoc normal)) (memSeen s.mem) =
+                              rw (hIsa, hMemEq) (ReachInsn.stepTr hTrCode ReachInsn.nil) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k1 (ok codeLoc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hStep1)))
+                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hEx = hK1Fault cause in
+                            let newT =
+                              running r true
+                                (Prog.exit (Exit.raise (Exception.instAbort pc cause))) in
+                            let hNewT : new ≡ newT = hNew ∙ ap (running r true) hEx in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
+                            let hMap : optIsSome (lookup f.space execute (toNat pc)) ≡ true =
+                              let hToNat =
+                                toNat_ofNat64_lt (f.codeStart + off)
+                                  (omega (f.codeEnd_lt, hInstr.1)) in
+                              let hLk = Footprint-codePa_lookup f off omega in
+                              rw (hToNat, hLk) refl in
+                            let info : PagingAbortInfo f (Exception.instAbort pc cause) = record {
+                              la = pc;
+                              cause = cause;
+                              kind = execute;
+                              isAbort = inl (refl, refl);
+                              paging = hPaging;
+                              mapped = hMap;
+                            } in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atDelayedFault r (Exception.instAbort pc cause) hRu info
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (ap (λ m. memSeen m.mem) hM' ∙ hMemEq)))
+                      ]
+                ])
+          | inr hTrace1 ↦
+              let hTrace1' = rw hK1Ok at hTrace1 in
+              elim (ReachInsn_inv_fetch hTrace1') [
+                | inl (hRest, hMemEq) ↦
+                    let hTh1 : Threads-get s.threads 0
+                        ≡ running r false (Prog.step (Req.fetch codeLoc) k2) =
+                      hTh0 ∙ ap (running r false) hRest in
+                    let hSp : linux.space (seenBy linux s.machine 0).kernel ≡ f.space =
+                      KernelOk_seenSpace {m = s.machine} hs.kernelOk in
+                    let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel
+                        (length s.mem.log) 0 (running r false (Prog.step (Req.fetch codeLoc) k2)) =
+                      rw hSp (Footprint-codeLoc_permits f off 4 hInstr.1) in
+                    let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+                    (hMod, hs.runningStatus, hNb,
+                      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                        | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+                            let (b, hServe, hL, hNew) = userStep_inv_fetch uStep in
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let (hResEq, hMEq) =
+                              MemSees_fetch_unwritable h.cfg.profile hs.memSees codeLoc b
+                                (Footprint-codeLoc_unwritable f off 4 hInstr.1) hServe in
+                            let newT =
+                              running r false (k2 (some (Contents-read s.mem.initial codeLoc))) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ bb. running r false (k2 bb)) hResEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hMEq in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' =
+                              ws_after_other tt hWs0 (some (Contents-read s.mem.initial codeLoc)) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hStep2 : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem
+                                (k2 (some (Contents-read s.mem.initial codeLoc))) (memSeen s.mem) =
+                              rw (hIsa, hMemEq)
+                                (ReachInsn.stepTr hTrCode (
+                                  rw hK1Ok (
+                                    ReachInsn.stepFetch
+                                      (Footprint-codeLoc_unwritable f off 4 hInstr.1)
+                                      ReachInsn.nil))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r
+                                (k2 (some (Contents-read s.mem.initial codeLoc))) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hStep2)))
+                      ])
+                | inr hTrace2 ↦
+                    let hPrefix : ReachInsn f s.mem.initial (length s.mem.log)
+                        (aarch64Isa (h.cfg.cpu j) r epInstruction) mem
+                        (Prog-map (λ p. advancePc pc p.0 p.1)
+                          (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r))
+                        mem =
+                      rw hIsa (
+                        ReachInsn.stepTr hTrCode (
+                          rw hK1Ok (
+                            ReachInsn.stepFetch (Footprint-codeLoc_unwritable f off 4 hInstr.1)
+                              (rw hK2Ok ReachInsn.nil)))) in
+                    onBody s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 hPrefix
+                      (rw hK2Ok at hTrace2)
+              ]
+        ]
+
+-- ## 7. The 5 Universal Instruction Stepping Engines (`stepPure`, `stepBranch`, `stepLoad`,
+--       `stepStore`, `stepSvc`)
+
+Prog_map_done : {A B : Type 0} (g : A → B) (a : A) → Prog-map g (Prog.done a) ≡ Prog.done (g a)
+unfolding Prog-map AArch64.Machine.Prog.Prog-bind
+Prog_map_done _ _ = refl
+
+Prog_map_exit : {A B : Type 0} (g : A → B) (e : Exit) → Prog-map g (Prog.exit e) ≡ Prog.exit e
+unfolding Prog-map AArch64.Machine.Prog.Prog-bind
+Prog_map_exit _ _ = refl
+
+Prog_map_step : {A B : Type 0} (g : A → B) (q : Req) (k : Resp q → Prog A)
+    → Prog-map g (Prog.step q k) ≡ Prog.step q λ resp. Prog-map g (k resp)
+unfolding Prog-map AArch64.Machine.Prog.Prog-bind
+Prog_map_step _ _ _ = refl
+
+-- Reusable `UserStep.commit` finisher when `rest ≡ Prog.done rAdv`.
+stepDoneCommit :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {u u' : UserRegs} {mem mem' : Contents} {tr : List (Event interface)} (qw : QuietWorld W)
+    (s : Closed interface State ω) (hs : Sees f s) (hK : s.kernel ≡ x₀) (hW : s.world ≡ w₀)
+    (hTr : s.trace ≡ tr) (hFull : DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s) {r rAdv : Regs}
+    (hTh1 : Threads-get s.threads 0 ≡ running r false (Prog.done rAdv))
+    (hMemEq : memSeen s.mem ≡ mem') (hU' : rAdv.user ≡ u') (hSys' : rAdv.sys ≡ r.sys)
+    (hHid' : NothingPending rAdv.hidden) (hRv' : RegViews-Bounded rAdv.views (length s.mem.log))
+    → Closed-Modelled linux W s
+      × (s.status ≡ none)
+      × (Closed-blocked linux W s 0 ≡ false)
+      × ((lbl : Label) (s' : Closed interface State ω)
+          → ClosedStep aarch64Isa h linux W s lbl s'
+          → ((lbl.activity ≢ Activity.commit 0)
+              × DemoInterp f h x₀ w₀ (DemoStage.ready u mem tr) s')
+            ⊎ DemoInterp f h x₀ w₀ (DemoStage.ready u' mem' tr) s')
+unfolding setThread
+stepDoneCommit {f = f} {x₀ = x₀} {w₀ = w₀} {u = u} {u' = u'} {mem = mem} {mem' = mem'} {tr = tr} qw
+      s hs hK hW hTr hFull {r = r} {rAdv = rAdv} hTh1 hMemEq hU' hSys' hHid' hRv' =
+    let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel (length s.mem.log) 0
+        (running r false (Prog.done rAdv)) =
+      record { sys = hSys'; hidden = hHid' } in
+    let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+    (hMod, hs.runningStatus, hNb,
+      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+        | inr (l, new, m', _, _, uStep, _, hMach, hWt) ↦
+            let (hL, hNew, hM1) = userStep_inv_done uStep in
+            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+            let newT = Thread.ready rAdv.user rAdv.views in
+            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+              hMach
+              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew
+              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+            let hS' = Closed_ext hM' hW' hTr' in
+            let hs' = Sees_setThread0 hs newT tt hRv' tt in
+            inr (rw hS' hs', ap (λ m. m.kernel) hM' ∙ hK, hW' ∙ hW, hTr' ∙ hTr,
+              MidInstr.atReady rAdv.views
+                (ap (λ m. Threads-get m.threads 0) hM'
+                  ∙ get_set0_same s.threads newT
+                  ∙ ap (λ uu. Thread.ready uu rAdv.views) hU')
+                (ap (λ m. memSeen m.mem) hM' ∙ hMemEq))
+      ])
+
+-- 7a. Pure ALU / Immediate / Flag-setting instructions (`translate -> fetch -> done`).
+pub stepPure :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off : ℕ} {instr : Instr} {u u' : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    (hValid : UserConfig-Valid h) (qw : QuietWorld W) (hInstr : InstrAt f off instr)
+    (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    (hExec : (j : Idx (suc h.lastCore)) (r : Regs) (n : ℕ)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views n
+      → (r' : Regs) × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r ≡ Prog.done (false, r'))
+        × ((advancePc (ofNat64 (f.codeStart + off)) false r').user ≡ u')
+        × (r'.sys ≡ r.sys)
+        × (r'.hidden ≡ r.hidden)
+        × RegViews-Bounded (advancePc (ofNat64 (f.codeStart + off)) false r').views n)
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st. st ≡ DemoStage.ready u' mem tr)
+        (DemoStage.ready u mem tr)
+unfolding advancePc
+stepPure {h = h} {f = f} {off = off} {instr = instr} hValid qw hInstr hPc hExec =
+    stepFromDecoded hValid qw hInstr hPc
+      λ s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 _ hTraceBody.
+        let pc = ofNat64 (f.codeStart + off) in
+        let (r', hEx, hU', hSys', hHid', hRv') = hExec j r (length s.mem.log) hRu hMode hHid hRv in
+        let rAdv = advancePc pc false r' in
+        let hMapEq : Prog-map (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r)
+            ≡ Prog.done rAdv =
+          ap (Prog-map λ p. advancePc pc p.0 p.1) hEx ∙ Prog_map_done _ (false, r') in
+        let (hRest, hMemEq) = ReachInsn_inv_done (rw hMapEq at hTraceBody) in
+        let hTh1 = hTh0 ∙ ap (running r false) hRest in
+        stepDoneCommit qw s hs hK hW hTr hFull hTh1 hMemEq hU' hSys'
+          (subst NothingPending (sym hHid') hHid) hRv'
+
+stepBranch_eq : {m m1 : Memory ℕ} {cv : View}
+    → AArch64.Machine.Memory.stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread 0) cv ≡ some m1
+    → record m {
+      local =
+          AArch64.Base.Table.set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄
+            m.local
+            (Agent-thread 0)
+            (record (get m.local (Agent-thread 0)) {
+              vcap = Prim.Native.Nat.max (get m.local (Agent-thread 0)).vcap cv;
+            });
+    }
+      ≡ m1
+unfolding AArch64.Machine.Memory.stepBranch
+stepBranch_eq hStep = goCond hStep
+  where
+    goCond : {A : Type 0} {b : Bool} {x y : A} → cond b (some x) none ≡ some y → x ≡ y
+    goCond {b = true} e = cc e
+    goCond {b = false} e = absurd (cc e)
+
+stepLoad_eq :
+    {m m1 : Memory ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv tread pv : View}
+    {raw : Loc-Value loc}
+    → AArch64.Machine.Memory.stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread 0) loc ord excl av cv tread
+      ≡ some (raw, pv, m1)
+    → (AArch64.Machine.Memory.read_from m.initial m.log
+          (get m.local (Agent-thread 0)).fwdb
+          (get m.local (Agent-thread 0)).coh
+          ord loc tread).0
+        ≡ raw
+      × m.initial ≡ m1.initial
+unfolding AArch64.Machine.Memory.stepLoad
+stepLoad_eq hStep = let hTup = goCond hStep in (ap (λ t. t.0) hTup, ap (λ t. t.2.initial) hTup)
+  where
+    goCond : {A : Type 0} {b : Bool} {x y : A} → cond b (some x) none ≡ some y → x ≡ y
+    goCond {b = true} e = cc e
+    goCond {b = false} e = absurd (cc e)
+
+stepStore_initial :
+    {m m1 : Memory ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    {mode : AArch64.Machine.Memory.WriteMode}
+    → AArch64.Machine.Memory.stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread 0) bs ord av dv cv mode
+      ≡ some m1
+    → m.initial ≡ m1.initial
+unfolding AArch64.Machine.Memory.stepStore
+stepStore_initial {mode = AArch64.Machine.Memory.WriteMode.immediate} hStep =
+    let h1 = goCond hStep in let h2 = goCond h1 in ap (λ (x : Memory ℕ). x.initial) (goSome h2)
+  where
+    goCond : {A : Type 0} {b : Bool} {x : Option A} {y : A} → cond b x none ≡ some y → x ≡ some y
+    goCond {b = true} e = e
+    goCond {b = false} e = absurd (cc e)
+
+    goSome : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+    goSome e = cc e
+stepStore_initial {m = m} {bs = bs} {mode = AArch64.Machine.Memory.WriteMode.fulfillAt tw} hStep =
+    let h1 = goCond hStep in
+    let h2 = goCond h1 in
+    let (prom', h3) =
+      goOpt
+        (fulfill ⦃d = ℕ_discrete⦄ (Agent-thread 0) bs tw (get m.local (Agent-thread 0)).prom m.log)
+        h2 in
+    ap (λ (x : Memory ℕ). x.initial) (goSome h3)
+  where
+    goCond : {A : Type 0} {b : Bool} {x : Option A} {y : A} → cond b x none ≡ some y → x ≡ some y
+    goCond {b = true} e = e
+    goCond {b = false} e = absurd (cc e)
+
+    goSome : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+    goSome e = cc e
+
+    goOpt : {A B : Type 0} {f0 : A → Option B} {y : B} (o : Option A)
+        → elim o [ none ↦ none | some a ↦ f0 a ] ≡ some y
+        → (a : A) × (f0 a ≡ some y)
+    goOpt none hf = absurd (cc hf)
+    goOpt (some a) h = (a, h)
+
+-- 7b. Conditional / compare branch instructions (`translate -> fetch -> branch -> done`).
+pub stepBranch :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off : ℕ} {instr : Instr} {u u' : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    (hValid : UserConfig-Valid h) (qw : QuietWorld W) (hInstr : InstrAt f off instr)
+    (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    (hExec : (j : Idx (suc h.lastCore)) (r : Regs) (n : ℕ)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views n
+      → (cv : View) × (taken : Bool) × (r' : Regs) × (cv ≤ n)
+        × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r
+            ≡ Prog.step (Req.branch cv) λ _. Prog.done (taken, r'))
+        × ((advancePc (ofNat64 (f.codeStart + off)) taken r').user ≡ u')
+        × ((advancePc (ofNat64 (f.codeStart + off)) taken r').sys ≡ r.sys)
+        × ((advancePc (ofNat64 (f.codeStart + off)) taken r').hidden ≡ r.hidden)
+        × RegViews-Bounded (advancePc (ofNat64 (f.codeStart + off)) taken r').views n)
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st. st ≡ DemoStage.ready u' mem tr)
+        (DemoStage.ready u mem tr)
+stepBranch {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {instr = instr} {u = u} {u' = u'}
+      {mem = mem} {tr = tr} hValid qw hInstr hPc hExec =
+    stepFromDecoded hValid qw hInstr hPc
+      λ s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 hPrefix hTraceBody.
+        let pc = ofNat64 (f.codeStart + off) in
+        let (cv, taken, r', hCv, hEx, hU', hSys', hHid', hRv') =
+          hExec j r (length s.mem.log) hRu hMode hHid hRv in
+        let rAdv = advancePc pc taken r' in
+        let hMapEq : Prog-map (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r)
+            ≡ Prog.step (Req.branch cv) λ _. Prog.done rAdv =
+          ap (Prog-map λ p. advancePc pc p.0 p.1) hEx
+          ∙ Prog_map_step _ (Req.branch cv) (λ _. Prog.done (taken, r'))
+          ∙ ap (Prog.step (Req.branch cv)) (std.Path.fun_ext λ _. Prog_map_done _ (taken, r')) in
+        elim (ReachInsn_inv_branch (rw hMapEq at hTraceBody)) [
+          | inl (hRest, hMemEq) ↦
+              let hTh1 = hTh0 ∙ ap (running r false) hRest in
+              let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hCv in
+              (hMod, hs.runningStatus, hNb,
+                λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                  | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                  | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+                      let (hStep, hL, hNew) = userStep_inv_branch uStep in
+                      let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                      let (hm', hSeen, hLog) = MemSees_stepBranch hs.memSees hCv hStep in
+                      let newT = running r false (Prog.done rAdv) in
+                      let hM' : s'.machine ≡ record (setThread s.machine 0 newT) { mem = m' } =
+                        hMach ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew in
+                      let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                      let hWs' = ws_after_other tt hWs0 tt in
+                      let hRv1 : RegViews-Bounded r.views (length m'.log) =
+                        rw (ap length hLog) hRv in
+                      let hs' = Sees_setThread0_mem hs newT m' hm' hWs' hRv1 tt in
+                      let hS' = Closed_ext hM' hW' hTr' in
+                      let hInit : m'.initial ≡ s.mem.initial =
+                        sym (ap (λ m. m.initial) (stepBranch_eq hStep)) in
+                      let hTraceNew : ReachInsn f m'.initial (length m'.log)
+                          (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (Prog.done rAdv)
+                          (memSeen m') =
+                        simp (hInit, ap length hLog, hSeen ∙ hMemEq)
+                          (ReachInsn_trans hPrefix (rw hMapEq (ReachInsn.rBranch ReachInsn.nil))) in
+                      inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+                        ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                        MidInstr.atRunning j r (Prog.done rAdv) hRu hMode hHid
+                          (rw (ap (λ m. length m.mem.log) hM') hRv1)
+                          (ap (λ m. Threads-get m.threads 0) hM'
+                            ∙ unfold setThread in get_set0_same s.threads newT)
+                          (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                              ap (λ m. memSeen m.mem) hM')
+                            hTraceNew)))
+                ])
+          | inr hTraceDone ↦
+              let (hRest, hMemEq) = ReachInsn_inv_done hTraceDone in
+              let hTh1 = hTh0 ∙ ap (running r false) hRest in
+              stepDoneCommit qw s hs hK hW hTr hFull hTh1 hMemEq hU' hSys'
+                (subst NothingPending (sym hHid') hHid) hRv'
+        ]
+
+-- 7c. Aligned 8-byte stack load (`translate -> fetch -> translate(read) -> load -> done`).
+pub stepLoad :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off va : ℕ} (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop) {instr : Instr} {u : UserRegs}
+    (u' : Bits 64 → UserRegs) {mem : Contents} {tr : List (Event interface)}
+    (hValid : UserConfig-Valid h) (qw : QuietWorld W) (hInstr : InstrAt f off instr)
+    (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    (hExec : (j : Idx (suc h.lastCore)) (r : Regs) (n : ℕ)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views n
+      → let loc = Footprint-stackLoc f va 8 hLo hHi in
+        (acc : Access) × (ord : MemOrder) × (av cv : View) × (k3 : Translation → Prog (Bool × Regs))
+        × (k4 : Loc-Value loc × View → Regs) × (acc.el ≡ el0)
+        × (acc.kind ≡ read)
+        × (av ≤ n)
+        × (cv ≤ n)
+        × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r
+            ≡ Prog.step (Req.translate (ofNat64 va) 8 acc) k3)
+        × ((cause : AbortCause)
+            → k3 (fault cause)
+              ≡ Prog.exit (Exit.raise (Exception.dataAbort (ofNat64 va) cause false)))
+        × (k3 (ok loc normal)
+            ≡ Prog.step (Req.load loc ord false av cv) λ res. Prog.done (false, k4 res))
+        × ((raw : Loc-Value loc) (pv : View)
+            → let v64 = subst (λ k. Bits (8 * k)) (Footprint-stackLoc_length f va 8 hLo hHi) raw in
+              let rAdv = advancePc (ofNat64 (f.codeStart + off)) false (k4 (raw, pv)) in
+              (rAdv.user ≡ u' v64)
+              × (rAdv.sys ≡ r.sys)
+              × (rAdv.hidden ≡ r.hidden)
+              × ((m : ℕ) → n ≤ m → pv ≤ m → RegViews-Bounded rAdv.views m)))
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st. st ≡ DemoStage.ready (u' (Footprint-read64 f mem va hLo hHi)) mem tr)
+        (DemoStage.ready u mem tr)
+unfolding setThread El-eqb AArch64.State.Translation.El-toNat optIsSome
+stepLoad {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo hHi {instr = instr} {u = u}
+      u' {mem = mem} {tr = tr} hValid qw hInstr hPc hExec =
+    stepFromDecoded hValid qw hInstr hPc
+      λ s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 hPrefix hTraceBody.
+        let pc = ofNat64 (f.codeStart + off) in
+        let ea = ofNat64 va in
+        let loc = Footprint-stackLoc f va 8 hLo hHi in
+        let (acc, ord, av, cv, k3, k4, hEl, hKind, hAv, hCv, hEx, hK3Fault, hK3Ok, hK4Spec) =
+          hExec j r (length s.mem.log) hRu hMode hHid hRv in
+        let hTrStack = Footprint-translate_stack_read f va 8 hLo hHi acc hKind in
+        let k3' : Translation → Prog Regs = λ t. Prog-map (λ p. advancePc pc p.0 p.1) (k3 t) in
+        let hMapEq : Prog-map (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r)
+            ≡ Prog.step (Req.translate ea 8 acc) k3' =
+          ap (Prog-map λ p. advancePc pc p.0 p.1) hEx
+          ∙ Prog_map_step _ (Req.translate ea 8 acc) k3 in
+        elim (ReachInsn_inv_tr hTrStack (rw hMapEq at hTraceBody)) [
+          | inl (hRest, hMemEq) ↦
+              let hTh1 = hTh0 ∙ ap (running r false) hRest in
+              let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel (length s.mem.log) 0
+                  (running r false (Prog.step (Req.translate ea 8 acc) k3')) =
+                rw hEl unfold El-eqb in refl in
+              let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+              (hMod, hs.runningStatus, hNb,
+                λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                  | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                  | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+                      elim (userStep_inv_translate uStep) [
+                        | inl (hL, hNew, hM1) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hSp : AArch64User.Machine.UserMachine.space linux s.machine
+                                ≡ f.space =
+                              unfold AArch64User.Machine.UserMachine.space in
+                              KernelOk_linuxSpace hs.kernelOk in
+                            let hTrEq : spaceTranslate
+                                  (AArch64User.Machine.UserMachine.space linux s.machine) ea 8 acc
+                                ≡ ok loc normal =
+                              ap (λ sp. spaceTranslate sp ea 8 acc) hSp ∙ hTrStack in
+                            let newT = running r false (k3' (ok loc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ t. running r false (k3' t)) hTrEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrStack) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hTraceNew : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (k3' (ok loc normal))
+                                (memSeen s.mem) =
+                              rw hMemEq (
+                                ReachInsn_trans hPrefix
+                                  (rw hMapEq (ReachInsn.stepTr hTrStack ReachInsn.nil))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k3' (ok loc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                        | inr (inl (loc', strays, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hEq =
+                              MayReachLoc_stack_read hs.kernelOk va 8 hLo hHi acc loc' hKind
+                                strays in
+                            let newT = running r false (k3' (ok loc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ loc0. running r false (k3' (ok loc0 normal))) hEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrStack) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hTraceNew : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (k3' (ok loc normal))
+                                (memSeen s.mem) =
+                              rw hMemEq (
+                                ReachInsn_trans hPrefix
+                                  (rw hMapEq (ReachInsn.stepTr hTrStack ReachInsn.nil))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k3' (ok loc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hExF : k3' (fault cause)
+                                ≡ Prog.exit (Exit.raise (Exception.dataAbort ea cause false)) =
+                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault cause)
+                              ∙ Prog_map_exit _ _ in
+                            let newT =
+                              running r true
+                                (Prog.exit (Exit.raise (Exception.dataAbort ea cause false))) in
+                            let hNewT : new ≡ newT = hNew ∙ ap (running r true) hExF in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
+                            let hMap : optIsSome (lookup f.space read (toNat ea)) ≡ true =
+                              let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+                              let hLk = Footprint-stackPa_read f va hLo omega in
+                              rw (hToNat, hLk) refl in
+                            let info : PagingAbortInfo f (Exception.dataAbort ea cause false) =
+                              record {
+                                la = ea;
+                                cause = cause;
+                                kind = read;
+                                isAbort = inr (false, refl, refl);
+                                paging = hPaging;
+                                mapped = hMap;
+                              } in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atDelayedFault r (Exception.dataAbort ea cause false) hRu
+                                info
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (ap (λ m. memSeen m.mem) hM' ∙ hMemEq)))
+                      ]
+                ])
+          | inr hTrace1 ↦
+              let k4' : Loc-Value loc × View → Prog Regs =
+                λ res. Prog.done (advancePc pc false (k4 res)) in
+              let hK3'Ok : k3' (ok loc normal) ≡ Prog.step (Req.load loc ord false av cv) k4' =
+                ap (Prog-map λ p. advancePc pc p.0 p.1) hK3Ok
+                ∙ Prog_map_step _ (Req.load loc ord false av cv) (λ res. Prog.done (false, k4 res))
+                ∙ ap (Prog.step (Req.load loc ord false av cv))
+                    (std.Path.fun_ext λ res. Prog_map_done _ (false, k4 res)) in
+              elim (ReachInsn_inv_load (rw hK3'Ok at hTrace1)) [
+                | inl (hRest, hMemEq) ↦
+                    let hTh1 = hTh0 ∙ ap (running r false) hRest in
+                    let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 (hAv, hCv) in
+                    (hMod, hs.runningStatus, hNb,
+                      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                        | inr (l, new, m', cert, hAct, uStep, hCert, hMach, hWt) ↦
+                            let (free, anyFree, raw, vVal, pv, tread, hStep, agrees, hL, hNew) =
+                              userStep_inv_load uStep in
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_other tt hWs0 (vVal, pv) in
+                            let (hm', hRawEq, hSeen, hPvLe, hLog) =
+                              MemSees_stepLoad hs.memSees hAv hCv hStep hWs' (rw hNew at hCert) in
+                            let hNoFree : (a : PAddr)
+                                → Memᴰ a loc
+                                → contains ⦃d = ℕ_discrete⦄ free a ≡ false =
+                              λ a ma.
+                                split_bool (contains ⦃d = ℕ_discrete⦄ free a)
+                                  (λ ht.
+                                    let mFree = (contains_iff ⦃d = ℕ_discrete⦄ free a).0 ht in
+                                    let (k, _, hLoK, hHiK, hPa) =
+                                      Footprint-stackLoc_mem f va 8 hLo hHi a ma in
+                                    let hLk : lookup f.space read (va + k) ≡ some a =
+                                      Footprint-stackPa_read f (va + k) hLoK hHiK ∙ ap some hPa in
+                                    let hPin0 : AArch64User.Machine.Pins.Thread-pinned
+                                          (Threads-get s.threads 0)
+                                        ≡ [] =
+                                      unfold AArch64User.Machine.Pins.Thread-pinned in
+                                      rw hTh1 refl in
+                                    absurd (
+                                      Sees_not_unknown_of_mapped hs hPin0 a read (va + k) hLk
+                                        (anyFree a mFree)))
+                                  λ hf. hf in
+                            let hValEq : vVal ≡ Contents-read (memSeen s.mem) loc =
+                              sym (bytesAgreeOutside_place_eq free loc raw vVal agrees hNoFree)
+                              ∙ hRawEq in
+                            let hValMem : vVal ≡ Contents-read mem loc =
+                              hValEq ∙ ap (λ c. Contents-read c loc) hMemEq in
+                            let rDone = advancePc pc false (k4 (Contents-read mem loc, pv)) in
+                            let newT = running r false (Prog.done rDone) in
+                            let hNewEq : running r false (k4' (vVal, pv)) ≡ newT =
+                              ap (λ v0. running r false (k4' (v0, pv))) hValMem in
+                            let hNewT : new ≡ newT = hNew ∙ hNewEq in
+                            let hM' : s'.machine ≡ record (setThread s.machine 0 newT) {
+                              mem = m';
+                            } =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT in
+                            let hS' = Closed_ext hM' hW' hTr' in
+                            let hRv1 : RegViews-Bounded r.views (length m'.log) =
+                              rw (ap length hLog) hRv in
+                            let hs' =
+                              Sees_setThread0_mem hs newT m' hm' (Prog-WriteSafe.done tt) hRv1 tt in
+                            let hInit : m'.initial ≡ s.mem.initial = sym (stepLoad_eq hStep).1 in
+                            let hTraceNew : ReachInsn f m'.initial (length m'.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (Prog.done rDone)
+                                (memSeen m') =
+                              simp (hInit, hSeen ∙ hMemEq)
+                                (ReachInsn_trans
+                                  (ReachInsn_mono (rw (ap length hLog) omega) hPrefix)
+                                  (rw hMapEq (
+                                    ReachInsn.stepTr hTrStack
+                                      (rw hK3'Ok (ReachInsn.rLoad hPvLe ReachInsn.nil))))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (Prog.done rDone) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv1)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                      ])
+                | inr (pv, hPvLe, hTraceDone) ↦
+                    let (hRest, hMemEq) = ReachInsn_inv_done hTraceDone in
+                    let hTh1 = hTh0 ∙ ap (running r false) hRest in
+                    let (hU', hSys', hHid', hRvFn) = hK4Spec (Contents-read mem loc) pv in
+                    stepDoneCommit qw s hs hK hW hTr hFull hTh1 hMemEq
+                      (hU' ∙ ap u' (sym (Footprint-read64_def f mem va hLo hHi))) hSys'
+                      (subst NothingPending (sym hHid') hHid) (hRvFn (length s.mem.log) omega hPvLe)
+              ]
+        ]
+
+-- 7d. Aligned 8-byte stack store (`translate -> fetch -> translate(write) -> store -> done`).
+pub stepStore :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off va : ℕ} (hLo : f.stackLow ≤ va) (hHi : va + 8 ≤ f.stackTop) {instr : Instr}
+    {u u' : UserRegs} (val : Bits 64) {mem : Contents} {tr : List (Event interface)}
+    (hValid : UserConfig-Valid h) (qw : QuietWorld W) (hInstr : InstrAt f off instr)
+    (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    (hExec : (j : Idx (suc h.lastCore)) (r : Regs) (n : ℕ)
+      → r.user ≡ u
+      → UserMode h r.sys
+      → NothingPending r.hidden
+      → RegViews-Bounded r.views n
+      → let loc = Footprint-stackLoc f va 8 hLo hHi in
+        let vLoc : Loc-Value loc =
+          subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) val in
+        let bs = Loc-place loc vLoc in
+        (acc : Access) × (ord : MemOrder) × (av dv cv : View) × (k3 : Translation
+          → Prog (Bool × Regs))
+        × (r' : Regs) × (acc.el ≡ el0)
+        × (acc.kind ≡ write)
+        × (av ≤ n)
+        × (dv ≤ n)
+        × (cv ≤ n)
+        × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r
+            ≡ Prog.step (Req.translate (ofNat64 va) 8 acc) k3)
+        × ((cause : AbortCause)
+            → k3 (fault cause)
+              ≡ Prog.exit (Exit.raise (Exception.dataAbort (ofNat64 va) cause true)))
+        × (k3 (ok loc normal) ≡ Prog.step (Req.store bs ord av dv cv) λ _. Prog.done (false, r'))
+        × ((advancePc (ofNat64 (f.codeStart + off)) false r').user ≡ u')
+        × ((advancePc (ofNat64 (f.codeStart + off)) false r').sys ≡ r.sys)
+        × ((advancePc (ofNat64 (f.codeStart + off)) false r').hidden ≡ r.hidden)
+        × ((m : ℕ)
+            → n ≤ m
+            → RegViews-Bounded (advancePc (ofNat64 (f.codeStart + off)) false r').views m))
+    → Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st. st ≡ DemoStage.ready u' (Footprint-write64 f mem va hLo hHi val) tr)
+        (DemoStage.ready u mem tr)
+unfolding setThread El-eqb AArch64.State.Translation.El-toNat optIsSome
+    AArch64User.Machine.UserMachine.space
+stepStore {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo hHi {instr = instr} {u = u}
+      {u' = u'} val {mem = mem} {tr = tr} hValid qw hInstr hPc hExec =
+    stepFromDecoded hValid qw hInstr hPc
+      λ s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 hPrefix hTraceBody.
+        let pc = ofNat64 (f.codeStart + off) in
+        let ea = ofNat64 va in
+        let loc = Footprint-stackLoc f va 8 hLo hHi in
+        let vLoc : Loc-Value loc =
+          subst (λ k. Bits (8 * k)) (sym (Footprint-stackLoc_length f va 8 hLo hHi)) val in
+        let bs = Loc-place loc vLoc in
+        let mem' = Footprint-write64 f mem va hLo hHi val in
+        let (acc, ord, av, dv, cv, k3, r', hEl, hKind, hAv, hDv, hCv, hEx, hK3Fault, hK3Ok, hU',
+            hSys', hHid', hRvFn) =
+          hExec j r (length s.mem.log) hRu hMode hHid hRv in
+        let hTrStack = Footprint-translate_stack_write f va 8 hLo hHi acc hKind in
+        let k3' : Translation → Prog Regs = λ t. Prog-map (λ p. advancePc pc p.0 p.1) (k3 t) in
+        let hMapEq : Prog-map (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r)
+            ≡ Prog.step (Req.translate ea 8 acc) k3' =
+          ap (Prog-map λ p. advancePc pc p.0 p.1) hEx
+          ∙ Prog_map_step _ (Req.translate ea 8 acc) k3 in
+        elim (ReachInsn_inv_tr hTrStack (rw hMapEq at hTraceBody)) [
+          | inl (hRest, hMemEq) ↦
+              let hTh1 = hTh0 ∙ ap (running r false) hRest in
+              let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel (length s.mem.log) 0
+                  (running r false (Prog.step (Req.translate ea 8 acc) k3')) =
+                rw hEl unfold El-eqb in refl in
+              let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+              (hMod, hs.runningStatus, hNb,
+                λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                  | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                  | inr (l, new, m', _, hAct, uStep, _, hMach, hWt) ↦
+                      elim (userStep_inv_translate uStep) [
+                        | inl (hL, hNew, hM1) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hSp : AArch64User.Machine.UserMachine.space linux s.machine
+                                ≡ f.space =
+                              unfold AArch64User.Machine.UserMachine.space in
+                              KernelOk_linuxSpace hs.kernelOk in
+                            let hTrEq : spaceTranslate
+                                  (AArch64User.Machine.UserMachine.space linux s.machine) ea 8 acc
+                                ≡ ok loc normal =
+                              ap (λ sp. spaceTranslate sp ea 8 acc) hSp ∙ hTrStack in
+                            let newT = running r false (k3' (ok loc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ t. running r false (k3' t)) hTrEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrStack) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hTraceNew : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (k3' (ok loc normal))
+                                (memSeen s.mem) =
+                              rw hMemEq (
+                                ReachInsn_trans hPrefix
+                                  (rw hMapEq (ReachInsn.stepTr hTrStack ReachInsn.nil))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k3' (ok loc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                        | inr (inl (loc', strays, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hEq =
+                              MayReachLoc_stack_write hs.kernelOk va 8 hLo hHi acc loc' hKind
+                                strays in
+                            let newT = running r false (k3' (ok loc normal)) in
+                            let hNewT : new ≡ newT =
+                              hNew ∙ ap (λ loc0. running r false (k3' (ok loc0 normal))) hEq in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let hWs' = ws_after_translate hWs0 (sym hTrStack) in
+                            let hs' = Sees_setThread0 hs newT hWs' hRv tt in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hTraceNew : ReachInsn f s.mem.initial (length s.mem.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (k3' (ok loc normal))
+                                (memSeen s.mem) =
+                              rw hMemEq (
+                                ReachInsn_trans hPrefix
+                                  (rw hMapEq (ReachInsn.stepTr hTrStack ReachInsn.nil))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (k3' (ok loc normal)) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hExF : k3' (fault cause)
+                                ≡ Prog.exit (Exit.raise (Exception.dataAbort ea cause true)) =
+                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault cause)
+                              ∙ Prog_map_exit _ _ in
+                            let newT =
+                              running r true
+                                (Prog.exit (Exit.raise (Exception.dataAbort ea cause true))) in
+                            let hNewT : new ≡ newT = hNew ∙ ap (running r true) hExF in
+                            let hM' : s'.machine ≡ setThread s.machine 0 newT =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNewT
+                              ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                            let hS'' = Closed_ext hM' hW' hTr' in
+                            let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
+                            let hMap : optIsSome (lookup f.space write (toNat ea)) ≡ true =
+                              let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
+                              let hLk = Footprint-stackPa_write f va hLo omega in
+                              rw (hToNat, hLk) refl in
+                            let info : PagingAbortInfo f (Exception.dataAbort ea cause true) =
+                              record {
+                                la = ea;
+                                cause = cause;
+                                kind = write;
+                                isAbort = inr (true, refl, refl);
+                                paging = hPaging;
+                                mapped = hMap;
+                              } in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atDelayedFault r (Exception.dataAbort ea cause true) hRu info
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (ap (λ m. memSeen m.mem) hM' ∙ hMemEq)))
+                      ]
+                ])
+          | inr hTrace1 ↦
+              let rAdv = advancePc pc false r' in
+              let hK3'Ok : k3' (ok loc normal)
+                  ≡ Prog.step (Req.store bs ord av dv cv) λ _. Prog.done rAdv =
+                ap (Prog-map λ p. advancePc pc p.0 p.1) hK3Ok
+                ∙ Prog_map_step _ (Req.store bs ord av dv cv) (λ _. Prog.done (false, r'))
+                ∙ ap (Prog.step (Req.store bs ord av dv cv))
+                    (std.Path.fun_ext λ _. Prog_map_done _ (false, r')) in
+              elim (ReachInsn_inv_store (rw hK3'Ok at hTrace1)) [
+                | inl (hRest, hMemEq) ↦
+                    let hTh1 = hTh0 ∙ ap (running r false) hRest in
+                    let hSp : linux.space (seenBy linux s.machine 0).kernel ≡ f.space =
+                      KernelOk_seenSpace {m = s.machine} hs.kernelOk in
+                    let hPermBs : Permits f.space write (Bytes-loc bs) =
+                      rw (AArch64.Proofs.Bytes.Loc-place_loc loc vLoc)
+                        (Footprint-stackLoc_permits_write f va 8 hLo hHi) in
+                    let hTm : Thread-Modelled linux (seenBy linux s.machine 0).kernel
+                        (length s.mem.log) 0
+                        (running r false
+                          (Prog.step (Req.store bs ord av dv cv) λ _. Prog.done rAdv)) =
+                      (rw hSp hPermBs, (hAv, hDv, hCv)) in
+                    let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 hTm in
+                    (hMod, hs.runningStatus, hNb,
+                      λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+                        | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+                        | inr (l, new, m', cert, hAct, uStep, hCert, hMach, hWt) ↦
+                            let (mode, hStep, hL, hNew) = userStep_inv_store uStep in
+                            let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                            let hWs0 = rw hTh1 at hs.thread0WriteSafe in
+                            let (_, hWs') = ws_after_store hWs0 in
+                            let (hm', hSeen, hLenLe) =
+                              MemSees_stepStore hs.memSees hPermBs hAv hDv hCv hStep hWs'
+                                (rw hNew at hCert) in
+                            let newT = running r false (Prog.done rAdv) in
+                            let hM' : s'.machine ≡ record (setThread s.machine 0 newT) {
+                              mem = m';
+                            } =
+                              hMach
+                              ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew in
+                            let hRv1 = RegViews-Bounded_mono hLenLe hRv in
+                            let hs' = Sees_setThread0_mem hs newT m' hm' hWs' hRv1 tt in
+                            let hS' = Closed_ext hM' hW' hTr' in
+                            let hInit : m'.initial ≡ s.mem.initial =
+                              sym (stepStore_initial hStep) in
+                            let hSeenMem' : memSeen m' ≡ Contents-write mem bs =
+                              hSeen ∙ ap (λ c. Contents-write c bs) hMemEq in
+                            let hTraceNew : ReachInsn f m'.initial (length m'.log)
+                                (aarch64Isa (h.cfg.cpu j) r epInstruction) mem (Prog.done rAdv)
+                                (memSeen m') =
+                              simp (hInit, hSeenMem')
+                                (ReachInsn_trans (ReachInsn_mono hLenLe hPrefix) (
+                                  rw hMapEq (
+                                    ReachInsn.stepTr hTrStack
+                                      (rw hK3'Ok (ReachInsn.rStore ReachInsn.nil))))) in
+                            inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS' hs',
+                              ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
+                              MidInstr.atRunning j r (Prog.done rAdv) hRu hMode hHid
+                                (rw (ap (λ m. length m.mem.log) hM') hRv1)
+                                (ap (λ m. Threads-get m.threads 0) hM'
+                                  ∙ unfold setThread in get_set0_same s.threads newT)
+                                (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
+                                    ap (λ m. memSeen m.mem) hM')
+                                  hTraceNew)))
+                      ])
+                | inr hTraceDone ↦
+                    let (hRest, hMemEq) = ReachInsn_inv_done hTraceDone in
+                    let hTh1 = hTh0 ∙ ap (running r false) hRest in
+                    stepDoneCommit qw s hs hK hW hTr hFull hTh1
+                      (hMemEq ∙ sym (Footprint-write64_def f mem va hLo hHi val)) hU' hSys'
+                      (subst NothingPending (sym hHid') hHid) (hRvFn (length s.mem.log) omega)
+              ]
+        ]
+
+-- 7e. `SVC #0` instruction (`translate -> fetch -> exit (raise (svc 0)) -> UserStep.svc`).
+pub stepSvc :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint} {x₀ : State} {w₀ : ω}
+    {off : ℕ} {u : UserRegs} {mem : Contents} {tr : List (Event interface)}
+    (hValid : UserConfig-Valid h) (qw : QuietWorld W)
+    (hInstr : InstrAt f off (AArch64.Syntax.Alias.svc (0 # 16)))
+    (hPc : u.pc ≡ ofNat64 (f.codeStart + off))
+    → let uNext : UserRegs = record u { pc = ofNat64 (u.pc.val + 4) } in
+      Ends h W
+        (DemoInterp f h x₀ w₀)
+        (λ st. st ≡ DemoStage.inKernel Pins-empty (linux.enter 0 uNext KernelEntry.syscall) mem tr)
+        (DemoStage.ready u mem tr)
+unfolding AArch64.Syntax.Alias.svc execInstr AArch64.Insn.System.execSystem AArch64.Insn.Sem.raise
+    AArch64.Insn.Sem.◌>>◌ AArch64.Insn.Sem.bind AArch64.Machine.Prog.Prog-bind
+stepSvc {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {u = u} {mem = mem} {tr = tr} hValid qw
+      hInstr hPc =
+    let uNext : UserRegs = record u { pc = ofNat64 (u.pc.val + 4) } in
+    let target = DemoStage.inKernel Pins-empty (linux.enter 0 uNext KernelEntry.syscall) mem tr in
+    stepFromDecoded hValid qw hInstr hPc
+      λ s hs hK hW hTr hFull j r rest hRu hMode hHid hRv hTh0 _ hTraceBody.
+        let pc = ofNat64 (f.codeStart + off) in
+        let hMapEq : Prog-map (λ p. advancePc pc p.0 p.1)
+              (execInstr (h.cfg.cpu j) (InstrAt_word f off) (AArch64.Syntax.Alias.svc (0 # 16)) r)
+            ≡ Prog.exit (Exit.raise (Exception.svc (0 # 16))) =
+          Prog_map_exit _ (Exit.raise (Exception.svc (0 # 16))) in
+        let (hRest, hMemEq) = ReachInsn_inv_exit (rw hMapEq at hTraceBody) in
+        let hTh1 = hTh0 ∙ ap (running r false) hRest in
+        let (hMod, hNb) = Sees_closedModelled_running qw hs hTh1 tt in
+        (hMod, hs.runningStatus, hNb,
+          λ lbl s' st. elim (Sees_user_step_cases qw hs hTh1 (λ _ _ _. cc) st) [
+            | inl hBg ↦ inl (MidInstr_background qw hFull st hBg)
+            | inr (l, new, m', _, _, uStep, _, hMach, hWt) ↦
+                let (hProm, hL, hNew, hM1) = userStep_inv_svc uStep in
+                let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
+                let newT =
+                  Thread.inKernel Pins-empty (svcViews r.views)
+                    (linux.enter 0 (svcContext r) KernelEntry.syscall) in
+                let hM' : s'.machine ≡ record (setThread s.machine 0 newT) {
+                  mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread 0);
+                } =
+                  hMach
+                  ∙ ap (λ t. record (setThread s.machine 0 t) { mem = m' }) hNew
+                  ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
+                let hS' = Closed_ext hM' hW' hTr' in
+                let hV' = RegViews-Bounded_svcViews hRv in
+                let hSvcCtx : svcContext r ≡ uNext =
+                  unfold svcContext in ap (λ uu. record uu { pc = ofNat64 (uu.pc.val + 4) }) hRu in
+                let (hs', hSeen, hTh', hProm') =
+                  Sees_enterKernel hs hProm (svcViews r.views) hV'
+                    (linux.enter 0 (svcContext r) KernelEntry.syscall) in
+                inr (rw hS' hs', ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW,
+                  hTr' ∙ hTr, ap (λ m. memSeen m.mem) hM' ∙ hSeen ∙ hMemEq,
+                  ap (λ m. (get m.mem.local (Agent-thread 0)).prom) hM' ∙ hProm', (svcViews r.views,
+                  ap (λ m. Threads-get m.threads 0) hM'
+                    ∙ hTh'
+                    ∙ ap
+                        (λ uu.
+                          Thread.inKernel Pins-empty (svcViews r.views)
+                            (linux.enter 0 uu KernelEntry.syscall))
+                        hSvcCtx))
+          ])

@@ -4,24 +4,36 @@
 -- non-vacuity of `Ready` before `CompilerCorrect` is proved in subsequent tickets.
 
 from AArch64.Base.Address use Contents
-from AArch64.Base.Bits use Byte, eqb as bits_eqb, neg as bits_neg, ofNat64, sign64, ◌#◌
+from AArch64.Base.Bits use
+    Bits, Byte, eqb as bits_eqb, neg as bits_neg, ofNat, ofNat64, sign64, sub as bits_sub, ◌#◌
 from AArch64.Config.DecodeConfig use DecodeConfig-baseline
 from AArch64.Decode use DecodeResult, decodeBytes
 from AArch64.Encode use encodeBytes
 from AArch64.Isa use aarch64Isa
 pub from AArch64.Proofs.Proved use allProved as aarch64Proved
+from AArch64.State.RegFile use
+    GprMap-get, GprMap-get_set_other, GprMap-get_set_same, GprMap-set, x0, x2, x3
 from AArch64.State.Regs use RegViews, UserRegs
+from AArch64.Syntax.Alias use neg as asm_neg, subReg
+from AArch64.Syntax.Operand use gprZr
 from AArch64Demo.Compiler use
-    BinOp, Expr, Ready, UnOp, base, compile, encodeInstr, eval, executable, fits, headerSize,
-    programCode, signedDecimal, stackSize, stackTop
+    BinOp, Expr, Ready, UnOp, base, compile, encodeInstr, eval, executable, exitWith, fits,
+    headerSize, ifNegative, movImm64, programCode, push, repeatUntilZero, signedDecimal, stackSize,
+    stackTop, writeOne
 from AArch64Demo.Output use
     Prints, SeccompFilter-Passes, World-reliableOutput, bytesWritten, isTransfer, movedNothing,
     output, raisedSignal, writeCalls
-from AArch64Demo.ProofInfra.Footprint use Footprint
+from AArch64Demo.ProofInfra.Footprint use Footprint, Footprint-readByte_write64_low
+from AArch64Demo.ProofInfra.Instrs use
+    AllEncode, AllEncode_append, InstrsAt_single_enc, InstrsAt_split_enc, allEncode_ifNegative,
+    allEncode_movImm64, allEncode_writeOne, encode_neg, encode_push, encode_subReg, ends_ifNegative,
+    ends_movImm64, ends_neg, ends_push, ends_repeatUntilZero, ends_subReg
 from AArch64Demo.ProofInfra.Plan use
     Ends, Ends-loop, Ends-repeat, Ends-seq, Ends-thenPlan, ExitToUserInterp, ExitToUserStage, Halts,
     Plan-terminated, Terminated, exitToUser_Ends, plan_total
-from AArch64Demo.ProofInfra.Sees use QuietWorld_reliableOutput
+from AArch64Demo.ProofInfra.Sees use KernelOk, QuietWorld_reliableOutput
+from AArch64Demo.ProofInfra.Step use DemoInterp, DemoStage, InstrsAt
+from AArch64Demo.ProofInfra.Syscall use ends_writeOne, plan_exitWith0
 pub from AArch64Demo.Proofs.Load use
     StartSees, compile_loadable, compile_parse, compile_size, compile_start_exists, compiledCodeSeg,
     compiledElf, compiledElf_fitsWith, compiledStackSeg, start_sees
@@ -29,6 +41,7 @@ from AArch64Demo.Proofs.Unfold use all
 use AArch64User.Abi.Elf as Elf
 from AArch64User.Abi.ElfNumbers use STK_LIM
 from AArch64User.Abi.Errno use EIO, EPERM
+from AArch64User.Abi.Limits use taskSize
 from AArch64User.Abi.Signal use SIGPIPE
 from AArch64User.Abi.Sysno use Sysno
 from AArch64User.Exec.PlainHost use plainHost
@@ -42,18 +55,18 @@ from AArch64User.Linux.State use SeccompFilter-allowAll, State
 from AArch64User.Machine.Closed use Closed
 from AArch64User.Machine.Interface use Event
 from AArch64User.Machine.Properties use Total
-from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserConfig use UserConfig, Valid as UserConfig-Valid
 from AArch64User.Proofs.Plain use plainHost_valid
 from AArch64User.Proofs.Proved use sampleConfig52, user_config_valid_52
 pub from AArch64User.Proofs.Proved use allProved as aarch64UserProved
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use eqb as nat_eqb
 from native.List use drop, length, take
 from std.Bool use false, not, true, ◌&&◌
-from std.List use List, Memᴰ, [], all as list_all, map, ◌∷◌
+from std.List use List, Memᴰ, [], all as list_all, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- Canonical demo expression `1 2 add 7 mul neg` (`-((1 + 2) * 7) = -21`).
 pub sampleExpr : Expr
@@ -348,3 +361,137 @@ load_and_start_sees_check =
       start_sees sampleExpr sample_fits_check sampleHost52 sampleLaunch (World-reliableOutput 1)
         ready_witness_52_check s52 st52 in
     (hLoad, (s48, ss48), (s52, ss52))
+
+-- ## 8. Symbolic A64 instruction & Linux write/exit_group syscall composition checks (Ticket #103)
+
+-- Compositional universal `Total` check over ANY `UserConfig-Valid h` (48-bit or 52-bit `va52`,
+-- arbitrary Profile and core count), arbitrary `Footprint f`, and arbitrary `KernelOk f x₀`:
+-- sequences `movImm64 x0 v` → `push x0` → `writeOne` → `exitWith (0 # 16)` through `Ends-seq`,
+-- `Ends-thenPlan`, and `plan_total`, proving `Prints [ ofNat 8 v.val ]`.
+pub instr_and_syscall_total_check :
+    {h : UserConfig} {f : Footprint} {x₀ : State} {off spVal : ℕ} {v : Bits 64} {u : UserRegs}
+    {mem : Contents} {s : Closed interface State (Unit {0})}
+    → UserConfig-Valid h
+    → KernelOk f x₀
+    → f.stackLow ≤ spVal - 16
+    → spVal ≤ f.stackTop
+    → 16 ≤ spVal
+    → spVal % 16 ≡ 0
+    → spVal - 16 ≤ taskSize
+    → InstrsAt f off ((movImm64 x0 v ++ [ push x0 ]) ++ (writeOne ++ exitWith (0 # 16)))
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → u.sp ≡ ofNat64 spVal
+    → DemoInterp f h x₀ tt (DemoStage.ready u mem []) s
+    → Total aarch64Isa h linux (World-reliableOutput 1) s λ _ tr st. Prints [ ofNat 8 v.val ] tr st
+instr_and_syscall_total_check {h = h} {f = f} {x₀ = x₀} {off = off} {spVal = spVal} {v = v} {u = u}
+      {mem = mem} {s = s} hValid hk hLo hTop hGe16 hAlign hTask hIns hPc hSp hInit =
+    let qw = QuietWorld_reliableOutput 1 in
+    let hEncLeft : AllEncode (movImm64 x0 v ++ [ push x0 ]) =
+      AllEncode_append (allEncode_movImm64 x0 v) (encode_push x0, tt) in
+    let (hLeft, hRight) = InstrsAt_split_enc {f = f} hIns hEncLeft in
+    let (hMov, hPushL) = InstrsAt_split_enc {f = f} hLeft (allEncode_movImm64 x0 v) in
+    let hPush = InstrsAt_single_enc {f = f} hPushL (encode_push x0) in
+    let (hWrite, hExit) = InstrsAt_split_enc {f = f} hRight allEncode_writeOne in
+    let hPlan = Ends-thenPlan (ends_movImm64 x0 v hValid qw hMov hPc) λ _ hS1. rw hS1 (
+      Ends-thenPlan
+        (ends_push x0 hLo omega hGe16 hAlign hTop hValid qw hPush
+          (ap (λ k. ofNat64 (f.codeStart + k)) unfold movImm64 in omega) hSp)
+        λ _ hS2. rw hS2 (
+          Ends-thenPlan
+            (ends_writeOne hLo omega hTask hValid hk hWrite
+              (ap (λ k. ofNat64 (f.codeStart + k)) unfold movImm64 in omega) refl)
+            λ _ (u', tr', hS3, hPc3, _, _, _, _, hOut3).
+              rw hS3
+                let hOut : output 1 tr' ≡ [ ofNat 8 v.val ] =
+                    hOut3
+                    ∙ unfold output std.List.flat_map in
+                      ap (λ b. [ b ])
+                        (Footprint-readByte_write64_low f mem (spVal - 16) hLo omega _ _
+                          ∙ ap (λ (b : Bits 64). ofNat 8 b.val) (GprMap-get_set_same u.gpr x0 v)) in
+                  plan_exitWith0 hValid qw hk hExit
+                    (hPc3 ∙ ap (λ k. ofNat64 (f.codeStart + k)) unfold movImm64 in omega) hOut)) in
+    plan_total hPlan s hInit
+
+-- Compositional universal `Ends` check exercising `ifNegative` (`ANDS` + `B.PL` + `NEG`) and
+-- `repeatUntilZero` (`SUB` + `CBNZ` loop termination) over arbitrary `UserConfig-Valid h`.
+pub alu_and_loop_check :
+    {h : UserConfig} {f : Footprint} {x₀ : State} {off : ℕ} {u : UserRegs} {mem : Contents}
+    {tr : List (Event interface)}
+    → UserConfig-Valid h
+    → InstrsAt f off (
+        ifNegative x0 [ asm_neg AArch64.Base.Size.w64 (gprZr x0) (gprZr x0) ]
+        ++ repeatUntilZero x3 [ subReg AArch64.Base.Size.w64 (gprZr x3) (gprZr x3) (gprZr x2) ])
+    → u.pc ≡ ofNat64 (f.codeStart + off)
+    → GprMap-get u.gpr x2 ≡ 1 # 64
+    → 0 < (GprMap-get u.gpr x3).val
+    → Ends h
+        (World-reliableOutput 1)
+        (DemoInterp f h x₀ tt)
+        (λ st.
+          (u' : UserRegs) × (st ≡ DemoStage.ready u' mem tr) × ((GprMap-get u'.gpr x3).val ≡ 0))
+        (DemoStage.ready u mem tr)
+alu_and_loop_check {f = f} {off = off} {u = u} {mem = mem} {tr = tr1} hValid hIns hPc hX2 hX3Pos =
+    let qw = QuietWorld_reliableOutput 1 in
+    let negBody = [ asm_neg AArch64.Base.Size.w64 (gprZr x0) (gprZr x0) ] in
+    let loopBody = [ subReg AArch64.Base.Size.w64 (gprZr x3) (gprZr x3) (gprZr x2) ] in
+    let hEncNeg : AllEncode negBody = (encode_neg (gprZr x0) (gprZr x0), tt) in
+    let hEncLoop : AllEncode loopBody = (encode_subReg (gprZr x3) (gprZr x3) (gprZr x2), tt) in
+    let (hIfIns, hLoopIns) =
+      InstrsAt_split_enc {f = f} hIns (allEncode_ifNegative x0 negBody hEncNeg) in
+    let offLoop = off + 4 * length (ifNegative x0 negBody) in
+    let Inv : UserRegs → Contents → List (Event interface) → Type 0 = λ ur mm tt'.
+      (mm ≡ mem)
+      × (tt' ≡ tr1)
+      × (GprMap-get ur.gpr x2 ≡ 1 # 64)
+      × (0 < (GprMap-get ur.gpr x3).val) in
+    let AfterIf : DemoStage → Type 0 = λ st.
+      (u1 : UserRegs) × (st ≡ DemoStage.ready u1 mem tr1)
+      × (u1.pc ≡ ofNat64 (f.codeStart + offLoop))
+      × (GprMap-get u1.gpr x2 ≡ 1 # 64)
+      × (0 < (GprMap-get u1.gpr x3).val) in
+    Ends-seq {Q = AfterIf}
+      (ends_ifNegative x0 negBody hEncNeg omega hValid qw hIfIns hPc
+        (λ _ hBodyIns.
+          let hNeg = InstrsAt_single_enc {f = f} hBodyIns (encode_neg (gprZr x0) (gprZr x0)) in
+          Ends-seq (ends_neg x0 x0 hValid qw hNeg refl) λ _ hS. Ends.done (_, hS,
+            ap (λ k. ofNat64 (f.codeStart + k)) unfold ifNegative in omega,
+            GprMap-get_set_other u.gpr _ cc ∙ hX2, rw (GprMap-get_set_other u.gpr _ cc) hX3Pos))
+        λ _. (_, refl, ap (λ k. ofNat64 (f.codeStart + k)) unfold ifNegative in omega, hX2, hX3Pos))
+      λ _ (u1, hS1, hPc1, hX2_1, hX3_1). rw hS1 (
+        Ends-seq
+          (ends_repeatUntilZero x3 loopBody hEncLoop omega omega Inv
+            (λ ur _ _. (GprMap-get ur.gpr x3).val)
+            (λ ur mm tt'. (mm ≡ mem) × (tt' ≡ tr1) × ((GprMap-get ur.gpr x3).val ≡ 0)) hValid qw
+            hLoopIns
+            (λ ur mm tt' (hMm, hTt, hUrX2, hUrPos) hUrPc hBodyIns.
+              let hSub =
+                InstrsAt_single_enc {f = f} hBodyIns
+                  (encode_subReg (gprZr x3) (gprZr x3) (gprZr x2)) in
+              Ends-seq (ends_subReg x3 x3 x2 hValid qw hSub hUrPc) λ _ hSt.
+                let ur' = record ur {
+                  gpr =
+                      GprMap-set ur.gpr x3 (bits_sub (GprMap-get ur.gpr x3) (GprMap-get ur.gpr x2));
+                  pc = ofNat64 (f.codeStart + (offLoop + 4));
+                } in
+                let hX2' : GprMap-get ur'.gpr x2 ≡ 1 # 64 =
+                  GprMap-get_set_other ur.gpr _ cc ∙ hUrX2 in
+                let hX3Val : (GprMap-get ur'.gpr x3).val ≡ (GprMap-get ur.gpr x3).val - 1 =
+                  ap (λ (b : Bits 64). b.val)
+                    (GprMap-get_set_same ur.gpr x3 _ ∙ ap (bits_sub (GprMap-get ur.gpr x3)) hUrX2)
+                  ∙ unfold bits_sub ◌#◌ ofNat AArch64.Base.Bits.toNat in
+                    let hLt : (GprMap-get ur.gpr x3).val < 2 ^ 64 =
+                      AArch64.Base.Bits.toNat_lt (GprMap-get ur.gpr x3) in
+                    let hSubEq : (GprMap-get ur.gpr x3).val + (2 ^ 64 - 1)
+                        ≡ (GprMap-get ur.gpr x3).val - 1 + 2 ^ 64 =
+                      omega hUrPos in
+                    rw hSubEq (
+                      native.Nat.add-mod_right ((GprMap-get ur.gpr x3).val - 1) (2 ^ 64)
+                      ∙ native.Nat.mod-eq_of_lt (omega (hUrPos, hLt))) in
+                Ends.done (ur', mm, tt', hSt, ap (λ k. ofNat64 (f.codeStart + k)) omega,
+                  elim (native.Decide.ℕ_discrete (GprMap-get ur'.gpr x3).val 0) [
+                    | Prim.yes hZ ↦ inl (hZ, (hMm, hTt, hZ))
+                    | Prim.no hNz ↦
+                        inr (grind hNz, (hMm, hTt, hX2', omega hNz), omega (hUrPos, hX3Val))
+                  ]))
+            (refl, refl, hX2_1, hX3_1) hPc1)
+          λ _ (u2, m2, t2, hS2, (hM2, hT2, hZ2)). Ends.done (u2, hS2 ∙ rw (hM2, hT2) refl, hZ2))
