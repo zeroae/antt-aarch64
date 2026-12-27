@@ -22,12 +22,17 @@ warnings_and_axioms() {
 check_fmt_dir() {
   local dir="$1"
   local target="$2"
+  if [ ! -d "$dir/$target" ]; then
+    echo "FAIL: missing directory $dir/$target" >&2
+    return 1
+  fi
   local files=()
   while IFS= read -r f; do
     files+=("$f")
   done < <(cd "$dir" && find "$target" -name '*.antt' | sort)
   if [ "${#files[@]}" -eq 0 ]; then
-    return 0
+    echo "FAIL: no .antt files found under $dir/$target" >&2
+    return 1
   fi
   (cd "$dir" && $ANTT fmt --check "${files[@]}")
 }
@@ -70,17 +75,79 @@ check_project() {
 
 check_negative_controls() {
   local nc_dir="negative-control"
-  local fixtures=()
-  while IFS= read -r f; do
-    fixtures+=("$f")
-  done < <(find "$nc_dir/src" -maxdepth 1 -name '*.antt' ! -name 'Lib.antt' | sort)
-
-  if [ "${#fixtures[@]}" -eq 0 ]; then
-    echo "FAIL: no negative-control/src/*.antt fixtures found" >&2
+  local lib_file="$nc_dir/src/Lib.antt"
+  if [ ! -f "$lib_file" ]; then
+    echo "FAIL: missing $lib_file" >&2
     return 1
   fi
 
-  local fixture base header kind decl out status err_lines line matched
+  local fixtures=()
+  local fixture_mods=()
+  while IFS= read -r f; do
+    fixtures+=("$f")
+    local base_name
+    base_name="$(basename "$f" .antt)"
+    if [[ "$base_name" != False* ]]; then
+      echo "FAIL: unexpected non-False fixture in $nc_dir/src: $f" >&2
+      return 1
+    fi
+    fixture_mods+=("$base_name")
+  done < <(find "$nc_dir/src" -maxdepth 1 -name '*.antt' ! -name 'Lib.antt' | sort)
+
+  if [ "${#fixtures[@]}" -eq 0 ]; then
+    echo "FAIL: no negative-control/src/False*.antt fixtures found" >&2
+    return 1
+  fi
+
+  # Verify exact 1:1 registration between negative-control/src/False*.antt and Lib.antt `pub mod`.
+  local lib_mods_raw lib_mods_sorted lib_mods_uniq file_mods_sorted
+  lib_mods_raw="$(sed -nE 's/^pub mod ([A-Za-z0-9_]+)[[:space:]]*$/\1/p' "$lib_file")"
+  if [ -z "$lib_mods_raw" ]; then
+    echo "FAIL: $lib_file declares no 'pub mod' fixtures" >&2
+    return 1
+  fi
+  lib_mods_sorted="$(printf '%s\n' "$lib_mods_raw" | sort)"
+  lib_mods_uniq="$(printf '%s\n' "$lib_mods_sorted" | uniq)"
+  if [ "$lib_mods_sorted" != "$lib_mods_uniq" ]; then
+    echo "FAIL: duplicate 'pub mod' declarations in $lib_file" >&2
+    return 1
+  fi
+  file_mods_sorted="$(printf '%s\n' "${fixture_mods[@]}" | sort)"
+  if [ "$lib_mods_sorted" != "$file_mods_sorted" ]; then
+    echo "FAIL: mismatch between negative-control/src/False*.antt files and $lib_file declarations:" >&2
+    diff -u <(printf '%s\n' "$lib_mods_sorted") <(printf '%s\n' "$file_mods_sorted") >&2 || true
+    return 1
+  fi
+
+  # Enforce mandatory 5-subsystem + AxiomNotAccepted fixture matrix (ADR 0001-012):
+  #   - AxiomNotAccepted: FalseAxiomLem
+  #   - Decode/Encode:    FalseDecodeFp16Baseline, FalseEncodeNonCanonical
+  #   - UMPromising Mem:  FalseMemCoRR, FalseMemUncertifiedPromise
+  #   - FP/NaN/Trap:      FalseFpArmNanAndFz, FalseFpTrapOnPlainHost
+  #   - AArch64User:      FalseUserDirtyPromiseKernel, FalseUserUnmodelledPrctl
+  #   - AArch64Demo:      FalseDemoWrongOutput
+  local mandatory_fixtures=(
+    FalseAxiomLem
+    FalseDecodeFp16Baseline
+    FalseEncodeNonCanonical
+    FalseMemCoRR
+    FalseMemUncertifiedPromise
+    FalseFpArmNanAndFz
+    FalseFpTrapOnPlainHost
+    FalseUserDirtyPromiseKernel
+    FalseUserUnmodelledPrctl
+    FalseDemoWrongOutput
+  )
+  local req_mod
+  for req_mod in "${mandatory_fixtures[@]}"; do
+    if [ ! -f "$nc_dir/src/${req_mod}.antt" ]; then
+      echo "FAIL: missing mandatory negative-control fixture $nc_dir/src/${req_mod}.antt" >&2
+      return 1
+    fi
+  done
+  echo "OK: negative-control/src/Lib.antt matches all ${#fixtures[@]} False*.antt fixtures (5 subsystems + AxiomNotAccepted covered)"
+
+  local fixture base header kind decl out status err_lines line matched axiom_checked=0
   for fixture in "${fixtures[@]}"; do
     base="$(basename "$fixture")"
     header="$(head -n 1 "$fixture")"
@@ -115,6 +182,7 @@ check_negative_controls() {
         echo "FAIL: $fixture verdict line did not match AxiomNotAccepted contract" >&2
         return 1
       fi
+      axiom_checked=$((axiom_checked + 1))
     else
       if axioms_only "$out" >&2; then
         printf '%s\n' "$out" >&2
@@ -170,6 +238,11 @@ check_negative_controls() {
     fi
     echo "PASS: negative-control/src/$base rejected with [$kind] ($decl)"
   done
+
+  if [ "$axiom_checked" -eq 0 ]; then
+    echo "FAIL: no AxiomNotAccepted negative-control fixture was verified" >&2
+    return 1
+  fi
 }
 
 echo "=== Stage 1: Hygiene, formatting, unfold drift, and repo guards ==="
@@ -181,11 +254,9 @@ for legal in LICENSE NOTICE; do
 done
 
 check_fmt_dir "aarch64" "AArch64"
-check_fmt_dir "negative-control" "src"
-if [ -d "aarch64-user/AArch64User" ]; then
-  check_fmt_dir "aarch64-user" "AArch64User"
-fi
+check_fmt_dir "aarch64-user" "AArch64User"
 check_fmt_dir "aarch64-demo" "AArch64Demo"
+check_fmt_dir "negative-control" "src"
 echo "OK: all .antt files match antt fmt"
 
 python3 tools/gen-unfold.py --check
@@ -193,18 +264,19 @@ python3 tools/gen-unfold.py --check
 step_limit_flag="--step""-limit"
 scan_files=()
 while IFS= read -r f; do
+  [ -f "$f" ] || continue
   case "$f" in
     *.md) continue ;;
     check.sh|package.json|tools/*|scripts/*|.github/*)
       scan_files+=("$f")
       ;;
   esac
-done < <(git ls-files)
-if [ "${#scan_files[@]}" -gt 0 ] && grep -rnF -- "$step_limit_flag" "${scan_files[@]}" >&2; then
+done < <(git ls-files --cached --others --exclude-standard)
+if [ "${#scan_files[@]}" -gt 0 ] && grep -rnIF -- "$step_limit_flag" "${scan_files[@]}" >&2; then
   echo "FAIL: forbidden ${step_limit_flag} override found in scripts or workflows" >&2
   exit 1
 fi
-echo "OK: zero ${step_limit_flag} overrides"
+echo "OK: zero ${step_limit_flag} overrides (scanned ${#scan_files[@]} files)"
 
 tracked_xml="$(git ls-files '*.xml' '**/*.xml')"
 if [ -n "$tracked_xml" ]; then
@@ -217,12 +289,16 @@ echo "OK: zero tracked .xml files"
 echo "=== Stage 2: Checking AArch64 (full kernel check, --no-cache, zero axioms, zero warnings) ==="
 check_project "aarch64" "AArch64" "AArch64.Proofs.Proved"
 
-if [ -f "aarch64-user/AArch64User/Lib.antt" ]; then
-  echo "=== Stage 3: Checking AArch64User (full kernel check, --no-cache) ==="
-  check_project "aarch64-user" "AArch64User" "AArch64User.Proofs.Proved"
-fi
+echo "=== Stage 3: Checking AArch64User (full kernel check, --no-cache) ==="
+check_project "aarch64-user" "AArch64User" "AArch64User.Proofs.Proved"
 
 echo "=== Stage 4: Checking AArch64Demo (full kernel check, --no-cache) ==="
+for req_import in "AArch64.Proofs.Proved" "AArch64User.Proofs.Proved" "AArch64Demo.Proofs.Correct"; do
+  if ! grep -Eq "^(pub )?(from ${req_import} use\b|use ${req_import}\b)" "aarch64-demo/AArch64Demo/Proofs/Proved.antt"; then
+    echo "FAIL: aarch64-demo/AArch64Demo/Proofs/Proved.antt does not import ${req_import}" >&2
+    exit 1
+  fi
+done
 check_project "aarch64-demo" "AArch64Demo" "AArch64Demo.Proofs.Proved"
 
 echo "=== Stage 5: Checking unified root negative-control suite ==="
