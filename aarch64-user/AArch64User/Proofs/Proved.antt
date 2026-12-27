@@ -45,7 +45,15 @@ from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 use AArch64User.Linux.Attr as Attr
 use AArch64User.Linux.Descriptors as Desc
+use AArch64User.Linux.Exit as LinuxExit
+use AArch64User.Linux.External.AttrUses as ExtAttrUses
+use AArch64User.Linux.External.Checks as ExtChecks
+use AArch64User.Linux.External.FdPromises as ExtFdPromises
 use AArch64User.Linux.External.Marshal as ExtMarshal
+use AArch64User.Linux.External.OpenFiles as ExtOpenFiles
+use AArch64User.Linux.External.Replies as ExtReplies
+use AArch64User.Linux.External.SignalRecords as ExtSignalRecords
+use AArch64User.Linux.External.Signature as ExtSig
 use AArch64User.Linux.Host as Host
 use AArch64User.Linux.Interface as LinuxIface
 use AArch64User.Linux.Kernel as LinuxKernel
@@ -65,6 +73,7 @@ use AArch64User.Linux.Signal.Frame as SigFrame
 use AArch64User.Linux.Signal.Pending as SigPending
 use AArch64User.Linux.State as LinuxState
 use AArch64User.Linux.Syscalls as Syscalls
+use AArch64User.Linux.WorldActions as WorldActions
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate, translateByte
 from AArch64User.Machine.Entry use svcContext, svcViews
@@ -3830,6 +3839,1156 @@ pub signal_syscalls_dispatch_check :
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
     readSliceOrZero defaultChoiceAnswer
 signal_syscalls_dispatch_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #83: External.{Checks,AttrUses,FdPromises,SignalRecords,OpenFiles,Replies},
+-- Marshal integration, and WorldActions.take
+-- ---------------------------------------------------------------------------
+
+-- `External.Checks` (`rusage` = 144B, `timespec`, `EP_MAX_EVENTS`, `randomFlags`) and
+-- `External.AttrUses` (UID/GID/groupCount credential tracking + `CLONE_NEWUSER` clearing).
+pub external_checks_and_attr_uses_check :
+    -- 1. `Checks`: `outUsage` = 144B with valid `tv_usec < 10^6` at offsets 8 and 24.
+    let zero112 = native.List.replicate 112 (0 # 8) in
+    let goodUsage =
+      toBytes (5 # 64)
+      ++ toBytes (999999 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (500000 # 64)
+      ++ zero112 in
+    let badUsage1 =
+      toBytes (5 # 64)
+      ++ toBytes (1000000 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (500000 # 64)
+      ++ zero112 in
+    let badUsage2 =
+      toBytes (5 # 64)
+      ++ toBytes (500000 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (1000000 # 64)
+      ++ zero112 in
+    let usageCheckOk : Bool = elim ExtChecks.outUsage [
+      | ExtSig.Param.outChecked sz chk ↦
+          eqb sz 144
+          && ExtMarshal.Check-passes goodUsage chk
+          && not (ExtMarshal.Check-passes badUsage1 chk)
+          && not (ExtMarshal.Check-passes badUsage2 chk)
+      | _ ↦ false
+    ] in
+    let goodTs = toBytes (42 # 64) ++ toBytes (999999999 # 64) in
+    let badTs = toBytes (42 # 64) ++ toBytes (1000000000 # 64) in
+    let checksOk : Bool =
+      usageCheckOk
+      && ExtMarshal.Check-passes goodTs ExtChecks.timespec
+      && not (ExtMarshal.Check-passes badTs ExtChecks.timespec)
+      && ExtMarshal.Check-passes (toBytes (5 # 64)) ExtChecks.randomFlags
+      && not (ExtMarshal.Check-passes (toBytes (6 # 64)) ExtChecks.randomFlags)
+      && elim ExtChecks.eventCount [
+        | ExtSig.Param.checked chk ExtSig.Param.int ↦
+            ExtMarshal.Check-passes (toBytes (1 # 64)) chk
+            && ExtMarshal.Check-passes (toBytes (0x7FFFFFF # 64)) chk
+            && not (ExtMarshal.Check-passes (toBytes (0 # 64)) chk)
+            && not (ExtMarshal.Check-passes (toBytes (0x8000000 # 64)) chk)
+        | _ ↦ false
+      ] in
+    -- 2. `AttrUses`: `getuid` -> learn 1000 -> reject conflicting 1001 -> `setresuid` -> `setgroups`
+    --    -> `unshare(CLONE_NEWUSER)` forgets creds while keeping `groupCount`.
+    let st0 = sampleKernelState in
+    let mkView : (ℕ → ℕ) → Option Attr.AttrValue → LinuxState.State → ExtAttrUses.CallView =
+      λ arg res st. record {
+        arg = arg;
+        result = res;
+        output = λ _. none;
+        old = ExtAttrUses.State-attr st 0;
+      } in
+    let attrOk : Bool =
+      elim (ExtAttrUses.applyAll 0
+        (ExtAttrUses.CallView-uses (mkView (λ _. 0) (some [ 1000 ]) st0) Sysno.Sysno.getuid)
+        st0) [
+          | none ↦ false
+          | some st1 ↦
+              -- Conflicting `getuid = 1001` is rejected.
+              (elim (ExtAttrUses.applyAll 0
+                (ExtAttrUses.CallView-uses (mkView (λ _. 0) (some [ 1001 ]) st1) Sysno.Sysno.getuid)
+                st1) [ none ↦ true | some _ ↦ false ])
+              -- `setresuid(1000, 2000, -1)` sets real=1000, eff=2000, fs=2000.
+              && let argRes : ℕ → ℕ = λ k. cond (eqb k 0) 1000 (cond (eqb k 1) 2000 0xFFFFFFFF) in
+                elim (ExtAttrUses.applyAll 0
+                  (ExtAttrUses.CallView-uses (mkView argRes (some [ 0 ]) st1) Sysno.Sysno.setresuid)
+                  st1) [
+                    | none ↦ false
+                    | some st2 ↦
+                        ExtAttrUses.optAttrValueEqb
+                          (ExtAttrUses.State-attr st2 0 (Attr.Attr.effectiveId Attr.IdKind.user))
+                          (some [ 2000 ])
+                        && ExtAttrUses.optAttrValueEqb
+                            (ExtAttrUses.State-attr st2 0 (Attr.Attr.fileId Attr.IdKind.user))
+                            (some [ 2000 ])
+                        -- `setgroups(3)` then `unshare(CLONE_NEWUSER)` clears creds, keeps `groupCount`.
+                        && elim (ExtAttrUses.applyAll 0
+                            (ExtAttrUses.CallView-uses
+                              (mkView (λ _. 3) (some [ 0 ]) st2)
+                              Sysno.Sysno.setgroups)
+                            st2) [
+                              | none ↦ false
+                              | some st3 ↦
+                                  elim (ExtAttrUses.applyAll 0
+                                    (ExtAttrUses.CallView-uses
+                                      (mkView (λ _. toNat Flags.CLONE_NEWUSER) (some [ 0 ]) st3)
+                                      Sysno.Sysno.unshare)
+                                    st3) [
+                                      | none ↦ false
+                                      | some st4 ↦
+                                          ExtAttrUses.optAttrValueEqb
+                                            (ExtAttrUses.State-attr st4 0
+                                              (Attr.Attr.effectiveId Attr.IdKind.user))
+                                            none
+                                          && ExtAttrUses.optAttrValueEqb
+                                              (ExtAttrUses.State-attr st4 0 Attr.Attr.groupCount)
+                                              (some [ 3 ])
+                                    ]
+                            ]
+                  ]
+        ] in
+    (checksOk && attrOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_checks_and_attr_uses_check = refl
+
+-- AArch64 16-byte unpacked `struct epoll_event` (`events` @ 0, 4B pad @ 4..7, `data` @ 8..15)
+-- across `Replies` and `OpenFiles`, plus `pselect6` synthetic probe and `replyRule` surface.
+pub external_epoll_16byte_and_replies_check :
+    -- Build two 16-byte unpacked `struct epoll_event` entries with non-zero padding at offsets 4..7
+    -- and 20..23 so any x86 12-byte packed / offset-4 decoding would immediately disagree!
+    let data0 : AArch64.Base.Bits.Bits 64 = 0x1122334455667788 # 64 in
+    let data1 : AArch64.Base.Bits.Bits 64 = 0xAABBCCDDEEFF0011 # 64 in
+    let ev0Bytes = toBytes (1 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes data0 in
+    let ev1Bytes = toBytes (4 # 32) ++ toBytes (0xCAFEBABE # 32) ++ toBytes data1 in
+    let twoEv16 = ev0Bytes ++ ev1Bytes in
+    -- Buffer whose offset 12..15 is non-zero (0x11223344) while offset 16..19 (`events` of entry 1)
+    -- is 0: proves `Answered-eventsFound` uses 16-byte stride (not x86's 12-byte stride)!
+    let badStride16 = ev0Bytes ++ toBytes (0 # 32) ++ toBytes (0 # 32) ++ toBytes data1 in
+    let epAns : List Byte → ExtReplies.Answered = λ outBuf. record {
+      before = sampleKernelState;
+      words = [ 3 # 64, 0x200000 # 64, 4 # 64, 100 # 64 ];
+      inputs = [ [], [], [], [] ];
+      outputs = [ [], outBuf, [], [] ];
+      result = 2 # 64;
+    } in
+    let repliesEpollOk : Bool =
+      elim (ExtReplies.replyRule Sysno.Sysno.epoll_pwait) [
+        | some rule ↦ rule (epAns twoEv16) && not (rule (epAns badStride16))
+        | none ↦ false
+      ]
+      && elim (ExtReplies.replyRule Sysno.Sysno.epoll_pwait2) [
+        | some rule ↦
+            let ans2 : ExtReplies.Answered = record (epAns twoEv16) {
+              words = [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64 ];
+            } in
+            rule ans2 && not (rule (record ans2 { result = 0 # 64 }))
+        | none ↦ false
+      ]
+      && elim (ExtReplies.replyRule Sysno.Sysno.clock_gettime) [ none ↦ true | some _ ↦ false ] in
+    -- `OpenFiles.FileUse-controls`: registers `ev0Bytes`, verifying `Watch.«data»` is extracted
+    -- from offset 8 (`0x1122334455667788`), NOT offset 4 (`0x55667788DEADBEEF`).
+    let epOpen0 =
+      ExtOpenFiles.OpenFile-new (some 0) (ExtOpenFiles.FileKind-body 0 0 Cmd.FileKind.epoll) in
+    let ctlUse = ExtOpenFiles.FileUse-controls 3 0 5 ev0Bytes in
+    let epAfterStart = ctlUse.starts epOpen0 in
+    let ctlDecodeOk : Bool = elim epAfterStart.body [
+      | LinuxState.FileBody.watches [ w ] _ _ ↦
+          eqb w.number 5 && eqb w.events 1 && eqb w.«data» (toNat data0)
+      | _ ↦ false
+    ] in
+    -- `OpenFiles.FileUse-awaits`: validates 2 unpacked 16-byte events against 2 watches, accepting
+    -- `twoEv16` (and `EPOLLERR`), and rejecting wrong `data` at offset 8 or disallowed event bit 2.
+    let w0 : LinuxState.Watch = record {
+      number = 5;
+      turn = some 0;
+      file = none;
+      events = 1;
+      «data» = toNat data0;
+      adder = none;
+      gone = false;
+    } in
+    let w1 : LinuxState.Watch = record {
+      number = 6;
+      turn = some 0;
+      file = none;
+      events = 4;
+      «data» = toNat data1;
+      adder = none;
+      gone = false;
+    } in
+    let epWithWatches = ExtOpenFiles.OpenFile-new (some 0) (
+      LinuxState.FileBody.watches
+        [ w0, w1 ]
+        (const LinuxState.CallCount-none)
+        LinuxState.CallCount-none) in
+    let awaitUse = ExtOpenFiles.FileUse-awaits 3 true in
+    let epWaiting = awaitUse.starts epWithWatches in
+    let evWithErr = toBytes (9 # 32) ++ toBytes (0x12345678 # 32) ++ toBytes data0 ++ ev1Bytes in
+    let evBadData =
+      toBytes (1 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes (0x9999 # 64) ++ ev1Bytes in
+    let evBadMask = toBytes (2 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes data0 ++ ev1Bytes in
+    let awaitsOk : Bool =
+      (elim (awaitUse.ends (epAns twoEv16) epWithWatches.body epWaiting) [
+        | some _ ↦ true
+        | none ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evWithErr) epWithWatches.body epWaiting) [
+        | some _ ↦ true
+        | none ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evBadData) epWithWatches.body epWaiting) [
+        | none ↦ true
+        | some _ ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evBadMask) epWithWatches.body epWaiting) [
+        | none ↦ true
+        | some _ ↦ false
+      ]) in
+    -- `pselect6`: normal call validates bitset count & timespec; synthetic count probe (`arg 5 = 1`)
+    -- is exempted even with empty outputs.
+    let goodTs = toBytes (1 # 64) ++ toBytes (500 # 64) in
+    let psNormalOk : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 8 # 64, 0x200000 # 64, 0 # 64, 0 # 64, 0x200020 # 64, 0 # 64 ];
+      inputs = [ [], [ 0x05 # 8 ], [], [], goodTs, [] ];
+      outputs = [ [], [ 0x05 # 8 ], [], [], goodTs, [] ];
+      result = 2 # 64;
+    } in
+    let psNormalBad : ExtReplies.Answered = record psNormalOk { result = 3 # 64 } in
+    let psProbe : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 1 # 64 ];
+      inputs = [ [], [], [], [], [], [] ];
+      outputs = [ [], [], [], [], [], [] ];
+      result = 64 # 64;
+    } in
+    let pselectOk : Bool = elim (ExtReplies.replyRule Sysno.Sysno.pselect6) [
+      | some rule ↦ rule psNormalOk && not (rule psNormalBad) && rule psProbe
+      | none ↦ false
+    ] in
+    -- `getcwd` starts with `/`; `getcpu` checks `≤ maxCpu`.
+    let cwdAns : List Byte → ExtReplies.Answered = λ bs. record {
+      before = sampleKernelState;
+      words = [ 0x200000 # 64, 16 # 64 ];
+      inputs = [ [], [] ];
+      outputs = [ bs, [] ];
+      result = 2 # 64;
+    } in
+    let miscRepliesOk : Bool = elim (ExtReplies.replyRule Sysno.Sysno.getcwd) [
+      | some rule ↦ rule (cwdAns [ 0x2F # 8, 0 # 8 ]) && not (rule (cwdAns [ 0x61 # 8, 0 # 8 ]))
+      | none ↦ false
+    ] in
+    (repliesEpollOk && ctlDecodeOk && awaitsOk && pselectOk && miscRepliesOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_epoll_16byte_and_replies_check = refl
+
+-- `External.FdPromises` and `External.OpenFiles` checks: AArch64 `O_DIRECT = 0x10000` /
+-- `SETFL_MASK = 0x50C00`, descriptor kind/access refusals, `inotify` events, `eventfd`, `memfd`.
+pub external_fd_promises_and_open_files_check :
+    -- 1. `O_DIRECT = 0x10000` and `SETFL_MASK = 0x50C00` in `OpenFiles`:
+    --    `pipe2` with `O_NONBLOCK | O_DIRECT` (`0x10800`) gives read end `0x800`, write end `0x10800`;
+    --    passing x86's `0x4000` (`O_DIRECTORY` on AArch64) gives `0`, not `0x4000`.
+    let pipeRead =
+      ExtOpenFiles.NewFile-fresh
+        (λ _. 0 # 64)
+        (Cmd.O_NONBLOCK + Cmd.O_DIRECT)
+        0 ExtSig.NewFile.pipeEnds in
+    let pipeWrite =
+      ExtOpenFiles.NewFile-fresh
+        (λ _. 0 # 64)
+        (Cmd.O_NONBLOCK + Cmd.O_DIRECT)
+        1 ExtSig.NewFile.pipeEnds in
+    let pipeX86Dir = ExtOpenFiles.NewFile-fresh (λ _. 0 # 64) 0x4000 1 ExtSig.NewFile.pipeEnds in
+    let pipeFlagsOk : Bool =
+      (elim pipeRead [ some f ↦ Desc.optNatEqb f.flags (some 0x800) | none ↦ false ])
+      && (elim pipeWrite [ some f ↦ Desc.optNatEqb f.flags (some 0x10800) | none ↦ false ])
+      && (elim pipeX86Dir [ some f ↦ Desc.optNatEqb f.flags (some 0) | none ↦ false ]) in
+    -- `fcntl(F_SETFL, 0x54C00)` strips `0x4000` (`O_DIRECTORY`), keeping `SETFL_MASK = 0x50C00`;
+    -- `ioctl(FIONBIO, 0)` clears `O_NONBLOCK` (`0x800`) while keeping `O_DIRECT` (`0x10000`) etc.
+    let setflAns : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 3 # 64, ofNat64 Cmd.F_SETFL, 0x54C00 # 64 ];
+      inputs = [ [], [], [] ];
+      outputs = [ [], [], [] ];
+      result = 0 # 64;
+    } in
+    let getflAns : ℕ → ExtReplies.Answered = λ res. record {
+      before = sampleKernelState;
+      words = [ 3 # 64, ofNat64 Cmd.F_GETFL ];
+      inputs = [ [], [] ];
+      outputs = [ [], [] ];
+      result = ofNat64 res;
+    } in
+    let baseOpen = ExtOpenFiles.OpenFile-new (some 0) LinuxState.FileBody.stream in
+    let setflOk : Bool = elim (ExtOpenFiles.fileUses 0 setflAns true true Sysno.Sysno.fcntl) [
+      | [ u ] ↦ elim (u.ends setflAns baseOpen.body baseOpen) [
+        | some f1 ↦
+            Desc.optNatEqb f1.flags (some 0x50C00)
+            && (elim ((ExtOpenFiles.FileUse-getsFlags 3).ends (getflAns 0x50C02) f1.body f1) [
+              | some _ ↦ true
+              | none ↦ false
+            ])
+            && (elim ((ExtOpenFiles.FileUse-getsFlags 3).ends (getflAns 0x44C02) f1.body f1) [
+              | none ↦ true
+              | some _ ↦ false
+            ])
+            && (elim ((ExtOpenFiles.FileUse-setsBlocking 3 true).ends setflAns f1.body f1) [
+              | some f2 ↦ Desc.optNatEqb f2.flags (some 0x50400)
+              | none ↦ false
+            ])
+        | none ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    -- 2. `FdPromises`: `accessOf`, `newFd`, descriptor refusals (`EBADF`/`ESPIPE`/`ENOTSOCK`),
+    --    `FileKind-reads`/`FileKind-writes`, and `areEvents` (inotify).
+    let pipeWrInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.pipe;
+      access = some Cmd.O_WRONLY;
+      cloexec = some true;
+    } in
+    let pathInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.named;
+      access = some Cmd.O_PATH;
+      cloexec = some false;
+    } in
+    let evfdInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.eventfd;
+      access = some Cmd.O_RDWR;
+      cloexec = some true;
+    } in
+    let slots1 =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdState.free) 3 LinuxState.FdState.live)
+          4 LinuxState.FdState.live)
+        5 LinuxState.FdState.live in
+    let infos1 =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdInfo-unknown) 3 pipeWrInfo)
+          4 pathInfo)
+        5 evfdInfo in
+    let stFds : LinuxState.State = record sampleKernelState {
+      current = record sampleKernelState.current {
+        group = record sampleKernelState.current.group {
+          fds = some (LinuxState.FdTable-of slots1 (LinuxState.FdFiles-of infos1 6));
+          lowestFds = true;
+        };
+      };
+    } in
+    let readRow =
+      ExtSig.onFds
+        (ExtSig.locking Sysno.Sysno.read ExtSig.Result.wide
+          [ ExtSig.fd ExtSig.FdNeed.readable, ExtSig.Param.outReceived 2, ExtSig.Param.long ])
+        ExtSig.FdUse.reads in
+    let seekRow =
+      ExtSig.locking Sysno.Sysno.lseek ExtSig.Result.wide
+        [ ExtSig.fd ExtSig.FdNeed.seekable, ExtSig.Param.long, ExtSig.Param.int ] in
+    let sockRow =
+      ExtSig.locking Sysno.Sysno.listen ExtSig.Result.zero [ ExtSig.socketFd, ExtSig.Param.int ] in
+    let checkPromises : List (AArch64.Base.Bits.Bits 64 → Bool) → AArch64.Base.Bits.Bits 64 → Bool =
+      λ ps res. list_all ps λ p. p res in
+    -- Reading `O_WRONLY` pipe fd 3 -> must fail with `EBADF`; `O_PATH` fd 4 -> must fail with `EBADF`;
+    -- `lseek` on pipe fd 3 -> must fail with `ESPIPE`; `listen` on pipe fd 3 -> must fail with `ENOTSOCK`;
+    -- reading `eventfd` fd 5 -> non-error result must be 8.
+    let psReadWr =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 3 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psReadPath =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 4 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psSeekPipe =
+      ExtFdPromises.Signature-fdPromises stFds seekRow
+        [ 3 # 64, 0 # 64, 0 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psSockPipe =
+      ExtFdPromises.Signature-fdPromises stFds sockRow [ 3 # 64, 1 # 64 ] [ [], [] ] λ _. false in
+    let psReadEvfd =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 5 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let inotifyGood =
+      toBytes (1 # 32)
+      ++ toBytes (2 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes (16 # 32)
+      ++ [ 0x61 # 8 ]
+      ++ native.List.replicate 15 (0 # 8) in
+    let inotifyBad =
+      toBytes (1 # 32)
+      ++ toBytes (2 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes (12 # 32)
+      ++ native.List.replicate 12 (0 # 8) in
+    let promisesOk : Bool =
+      eqb (ExtFdPromises.accessOf (ofNat64 (Cmd.O_PATH + Cmd.O_RDWR))) Cmd.O_PATH
+      && eqb (ExtFdPromises.accessOf (ofNat64 (Cmd.O_NONBLOCK + Cmd.O_RDWR))) Cmd.O_RDWR
+      && checkPromises psReadWr (Monad.negErrno Errno.EBADF)
+      && not (checkPromises psReadWr (8 # 64))
+      && checkPromises psReadPath (Monad.negErrno Errno.EBADF)
+      && not (checkPromises psReadPath (0 # 64))
+      && checkPromises psSeekPipe (Monad.negErrno Errno.ESPIPE)
+      && not (checkPromises psSeekPipe (0 # 64))
+      && checkPromises psSockPipe (Monad.negErrno Errno.ENOTSOCK)
+      && not (checkPromises psSockPipe (0 # 64))
+      && checkPromises psReadEvfd (8 # 64)
+      && not (checkPromises psReadEvfd (4 # 64))
+      && ExtFdPromises.areEvents inotifyGood 32
+      && not (ExtFdPromises.areEvents inotifyBad 28) in
+    -- 3. `OpenFiles`: `eventfd` counter write (5) -> read (5 -> 0) and `memfd` `lseek` (`SEEK_SET`).
+    let evOpen0 =
+      ExtOpenFiles.OpenFile-new
+        (some Cmd.O_NONBLOCK)
+        (ExtOpenFiles.FileKind-body 0 0 Cmd.FileKind.eventfd) in
+    let wrEvAns : ExtReplies.Answered = record {
+      before = stFds;
+      words = [ 5 # 64, 0x200000 # 64, 8 # 64 ];
+      inputs = [ [], toBytes (5 # 64), [] ];
+      outputs = [ [], [], [] ];
+      result = 8 # 64;
+    } in
+    let rdEvAns : ExtReplies.Answered = record {
+      before = stFds;
+      words = [ 5 # 64, 0x200000 # 64, 8 # 64 ];
+      inputs = [ [], [], [] ];
+      outputs = [ [], toBytes (5 # 64), [] ];
+      result = 8 # 64;
+    } in
+    let evfdCycleOk : Bool =
+      elim ((ExtOpenFiles.FileUse-writes 5 true).ends wrEvAns evOpen0.body evOpen0) [
+        | some evOpen1 ↦ elim ((ExtOpenFiles.FileUse-reads 5).ends rdEvAns evOpen1.body evOpen1) [
+          | some evOpen2 ↦ elim evOpen2.body [
+            | LinuxState.FileBody.count (some zero) false ↦ true
+            | _ ↦ false
+          ]
+          | none ↦ false
+        ]
+        | none ↦ false
+      ] in
+    (pipeFlagsOk && setflOk && promisesOk && evfdCycleOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_fd_promises_and_open_files_check = refl
+
+-- `External.SignalRecords` (128-byte `signalfd_siginfo`), `WorldActions.take` (peek & dequeue),
+-- and parameterized `External.Marshal.Signature-findIn` check.
+pub external_signal_records_and_world_take_check :
+    -- 1. Build a pending `SIGUSR1 (10)` with `SI_USER`, `pid = 100`, `uid = 1000` in `fields[0..8]`.
+    let sigUsr1 : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = AArch64.Base.Bits.zext 256 (AArch64.Base.Bits.splice 32 (100 # 64) (1000 # 32));
+      queued = none;
+    } in
+    -- 128-byte `signalfd_siginfo`: bytes 0..11 = `siginfoBytes[0..12]`, bytes 12..19 = pid/uid.
+    let recGood =
+      native.List.take 12 (SigPending.siginfoBytes sigUsr1)
+      ++ toBytes (100 # 32)
+      ++ toBytes (1000 # 32)
+      ++ native.List.replicate 108 (0 # 8) in
+    let recBadUid =
+      native.List.take 12 (SigPending.siginfoBytes sigUsr1)
+      ++ toBytes (100 # 32)
+      ++ toBytes (1001 # 32)
+      ++ native.List.replicate 108 (0 # 8) in
+    let recShort = native.List.take 127 recGood in
+    let recordLayoutOk : Bool =
+      eqb (length recGood) 128
+      && ExtSignalRecords.isRecord sigUsr1 recGood
+      && not (ExtSignalRecords.isRecord sigUsr1 recBadUid)
+      && not (ExtSignalRecords.isRecord sigUsr1 recShort)
+      && ExtSignalRecords.reports recGood [ sigUsr1 ]
+      && not (ExtSignalRecords.reports [] [ sigUsr1 ]) in
+    -- 2. `WorldActions.take`: thread 0 reading a live `FileKind.signalfd` fd 3 with room for 1 record.
+    let sfdInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.signalfd;
+      access = some Cmd.O_RDWR;
+      cloexec = some true;
+    } in
+    let fdTbl =
+      LinuxState.FdTable-of
+        (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdState.free) 3 LinuxState.FdState.live)
+        (LinuxState.FdFiles-of
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdInfo-unknown) 3 sfdInfo)
+          4) in
+    let reading0 : LinuxState.Reading = record {
+      thread = 0;
+      fd = 3;
+      table = some fdTbl;
+      room = some 1;
+      taken = [];
+    } in
+    let stNoRead : LinuxState.State = record sampleKernelState {
+      current = record sampleKernelState.current {
+        signals = record sampleKernelState.current.signals { pending = [ sigUsr1 ] };
+        group = record sampleKernelState.current.group {
+          fds = some fdTbl;
+          lowestFds = true;
+          readings = [];
+        };
+      };
+    } in
+    let stReading : LinuxState.State = record stNoRead {
+      current = record stNoRead.current {
+        group = record stNoRead.current.group { readings = [ reading0 ] };
+      };
+    } in
+    let askedMask = SigPending.sigset [ 10 ] in
+    let viewPeek = WorldActions.State-view stReading 0 askedMask 0 in
+    let viewTake = WorldActions.State-view stReading 0 askedMask 10 in
+    let viewWrong : LinuxIface.TaskView = record viewPeek { blocked = 1 # 64 } in
+    let actPeek = LinuxIface.WorldAction.take 0 (some viewPeek) 0 in
+    let actPeekWrong = LinuxIface.WorldAction.take 0 (some viewWrong) 0 in
+    let actTake = LinuxIface.WorldAction.take 0 (some viewTake) 10 in
+    let goodReply : LinuxIface.SyscallReply = record {
+      result = 128 # 64;
+      outputs = [ recGood ];
+      signal = none;
+    } in
+    let badReply : LinuxIface.SyscallReply = record {
+      result = 0 # 64;
+      outputs = [ [] ];
+      signal = none;
+    } in
+    let worldTakeOk : Bool =
+      ExtSignalRecords.State-mayTake stReading 0
+      && not (ExtSignalRecords.State-mayTake stNoRead 0)
+      && WorldActions.actionFinds actPeek stNoRead
+      && not (WorldActions.actionFinds actPeekWrong stNoRead)
+      && not (WorldActions.actionFinds actTake stNoRead)
+      && WorldActions.actionFinds actTake stReading
+      && elim (WorldActions.actionNext actTake stReading) [
+        | [ stAfter ] ↦
+            eqb (length stAfter.pending) 0
+            && not (ExtSignalRecords.State-mayTake stAfter 0)
+            && elim stAfter.readings [
+              | [ rAfter ] ↦
+                  eqb (length rAfter.taken) 1
+                  && ExtSignalRecords.Reading-fits rAfter stAfter goodReply
+                  && not (ExtSignalRecords.Reading-fits rAfter stAfter badReply)
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- 3. `Marshal.Signature-findIn` stays parameterized over arbitrary row tables (e.g. `epoll_pwait`).
+    let customRows : List ExtSig.Signature =
+      [ ExtSig.lockless Sysno.Sysno.epoll_pwait ExtSig.Result.small
+          [ ExtSig.fd (ExtSig.FdNeed.ofKind Cmd.FileKind.epoll), ExtSig.Param.outCounted 2 16,
+            ExtChecks.eventCount, ExtSig.Param.int, ExtSig.Param.optional (ExtSig.Param.inStruct 8),
+            ExtSig.Param.const 8 ] ] in
+    let findInOk : Bool =
+      elim (ExtMarshal.Signature-findIn customRows Sysno.Sysno.epoll_pwait
+        [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64, 0 # 64, 8 # 64 ]) [
+          | some row ↦ Sysno.eqb row.call Sysno.Sysno.epoll_pwait
+          | none ↦ false
+        ]
+      && elim (ExtMarshal.Signature-findIn customRows Sysno.Sysno.epoll_pwait
+          [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64, 0 # 64, 16 # 64 ]) [
+            | none ↦ true
+            | some _ ↦ false
+          ] in
+    (recordLayoutOk && worldTakeOk && findInOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_signal_records_and_world_take_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #81: Multi-thread synchronization (`Futex`, `Robust`, `Rseq`, `Membarrier`, `sched_yield`)
+-- and complete `Exit.releaseThreadMemory`
+-- ---------------------------------------------------------------------------
+
+-- Execution outcome for multi-thread synchronization `KernelProg` checks: tracks kernel state,
+-- slice-backed byte memory (for `store`/`pinRead`/`peek`/`load`/`rmw`), `drain` count,
+-- `drainOther` targets, `flushCode` count (plus whether thread 1 was flushed), and emitted notices.
+pub data SyncOutcome (α : Type 0) : Type 0 where
+  syncOk :
+      (val : α) (st : LinuxState.State) (bufs : List (ℕ × List Byte)) (drains : ℕ)
+      (drainedOthers : List ℕ) (flushes : ℕ) (flushedT1 : Bool) (notices : List LinuxIface.Notice)
+      → SyncOutcome α
+  syncBlocked : (st : LinuxState.State) (bufs : List (ℕ × List Byte)) (drains : ℕ) → SyncOutcome α
+  syncUnmod : SyncOutcome α
+  syncStuck : SyncOutcome α
+
+pub runSyncProg : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → List (ℕ × List Byte)
+    → ℕ
+    → List ℕ
+    → ℕ
+    → Bool
+    → List LinuxIface.Notice
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SyncOutcome α
+runSyncProg zero _ _ _ _ _ _ _ _ = SyncOutcome.syncStuck
+runSyncProg (suc _) st bufs d others fl fl1 ns (ret a) =
+    SyncOutcome.syncOk a st bufs d others fl fl1 ns
+runSyncProg (suc _) _ _ _ _ _ _ _ (kProgExit KernelExit.unmodelled) = SyncOutcome.syncUnmod
+runSyncProg (suc _) _ _ _ _ _ _ _ (kProgExit _) = SyncOutcome.syncStuck
+runSyncProg {α = α} (suc fuel) st bufs d others fl fl1 ns (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SyncOutcome α) [
+            | KernelReq.choose c ↦
+                λ cont. runSyncProg fuel st bufs d others fl fl1 ns (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦
+                λ cont. runSyncProg fuel (g st) bufs d others fl fl1 ns (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runSyncProg fuel st bufs d others fl fl1 ns
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runSyncProg fuel st bufs d others fl fl1 ns (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runSyncProg fuel st bufs d others fl fl1 ns (cont tt)
+            | KernelReq.peek buf ↦ λ cont.
+                let res =
+                  cond (MmPages.MmState-bufferMustFault st.mm buf) none
+                    (some (readSliceOrZero bufs (toNat buf.start) buf.size)) in
+                runSyncProg fuel st bufs d others fl fl1 ns (cont (res, st))
+            | KernelReq.load addr f ↦ λ cont.
+                let w = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs (toNat addr) 4) in
+                runSyncProg fuel (f w st) bufs d others fl fl1 ns (cont w)
+            | KernelReq.rmw addr f ↦ λ cont.
+                let old = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs (toNat addr) 4) in
+                let next = f (old, st) in
+                runSyncProg fuel next.1 ((toNat addr, toBytes next.0) ∷ bufs) d others fl fl1 ns
+                  (cont (old, st))
+            | KernelReq.store addr bs ↦
+                λ cont. runSyncProg fuel st ((toNat addr, bs) ∷ bufs) d others fl fl1 ns (cont tt)
+            | KernelReq.drain ↦ λ cont. runSyncProg fuel st bufs (suc d) others fl fl1 ns (cont tt)
+            | KernelReq.drainOther j ↦
+                λ cont. runSyncProg fuel st bufs d (j ∷ others) fl fl1 ns (cont tt)
+            | KernelReq.flushCode drops ↦ λ cont.
+                runSyncProg fuel st bufs d others (suc fl) (fl1 || drops st 1 512) ns (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runSyncProg fuel st bufs d others fl fl1 ns (cont tt)
+            | KernelReq.notify n ↦
+                λ cont. runSyncProg fuel st bufs d others fl fl1 (n ∷ ns) (cont tt)
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runSyncProg fuel st bufs d others fl fl1 ns (cont tt))
+                  (SyncOutcome.syncBlocked st bufs d)
+            | _ ↦ λ _. SyncOutcome.syncStuck
+          ]
+      k
+
+-- Two-thread sample state (thread 0 tid=100, thread 1 tid=101) with RW pages `0x200000..0x202FFF`.
+pub sampleSyncState : LinuxState.State
+sampleSyncState =
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    record sampleSigState {
+      current = record sampleSigState.current {
+        group = record sampleSigState.current.group {
+          threads = [ 0, 1 ];
+          tasks = sampleSigState.current.group.tasks ++ [ t1 ];
+        };
+      };
+    }
+
+-- Concrete `refl` check for `futex` (`FUTEX_WAIT`, `FUTEX_WAKE`, bitsets, `FUTEX_REQUEUE`,
+-- `FUTEX_CMP_REQUEUE`, `FUTEX_WAKE_OP`, `FUTEX_LOCK_PI`/`TRYLOCK_PI`/`UNLOCK_PI`, `REQUEUE_PI`
+-- unmodelled, unknown op `ENOSYS`), `futex_waitv`, and `sched_yield`.
+pub futex_wait_wake_pi_requeue_check :
+    let st0 = sampleSyncState in
+    let uaddr1 = 0x200100 # 64 in
+    let uaddr2 = 0x200104 # 64 in
+    let runCall : ℕ
+        → LinuxState.State
+        → List (ℕ × List Byte)
+        → UserRegs
+        → SyncOutcome (AArch64.Base.Bits.Bits 64) =
+      λ tid st bufs u. runSyncProg 80 st bufs 0 [] 0 false [] (
+        Monad.toWord (elim (Sysno.decode (Monad.callNumber u)) [
+          | some call ↦ Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone tid u call
+          | none ↦ Monad.unmodelled
+        ])) in
+    let priv : ℕ → AArch64.Base.Bits.Bits 64 =
+      λ op. AArch64.Base.Bits.◌|||◌ (ofNat64 op) Flags.FUTEX_PRIVATE_FLAG in
+    let bufs0 = [ (0x200100, toBytes (42 # 32)), (0x200104, toBytes (10 # 32)) ] in
+    -- 1. `FUTEX_WAIT` mismatch -> `-EAGAIN`; match -> drains & blocks with thread 0 queued;
+    --    `FUTEX_WAKE` by thread 1 wakes 1 waiter and empties `futexQueue`.
+    let uWaitMismatch =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAIT, 99 # 64, 0 # 64 ] in
+    let uWaitMatch =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAIT, 42 # 64, 0 # 64 ] in
+    let uWake1 =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr1, priv Flags.FUTEX_WAKE, 1 # 64 ] in
+    let waitWakeOk : Bool =
+      (elim (runCall 0 st0 bufs0 uWaitMismatch) [
+        | SyncOutcome.syncOk r _ _ d _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EAGAIN) && ltb 0 d
+        | _ ↦ false
+      ])
+      && elim (runCall 0 st0 bufs0 uWaitMatch) [
+        | SyncOutcome.syncBlocked stQ _ d ↦
+            ltb 0 d && eqb (length stQ.futexQueue) 1 && elim (runCall 1 stQ bufs0 uWake1) [
+              | SyncOutcome.syncOk woken stW _ dW _ _ _ _ ↦
+                  bits_eqb woken (1 # 64) && eqb (length stW.futexQueue) 0 && ltb 0 dW
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- 2. `FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`: mask 0 -> `EINVAL`, unaligned -> `EINVAL`,
+    --    disjoint mask wakes 0, overlapping mask wakes 1.
+    let uWaitBit =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAIT_BITSET, 42 # 64, 0 # 64, 0 # 64, 0x3 # 64 ] in
+    let uWakeBitMiss =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAKE_BITSET, 1 # 64, 0 # 64, 0 # 64, 0x4 # 64 ] in
+    let uWakeBitHit =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAKE_BITSET, 1 # 64, 0 # 64, 0 # 64, 0x2 # 64 ] in
+    let uBadMask =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAKE_BITSET, 1 # 64, 0 # 64, 0 # 64, 0 # 64 ] in
+    let uUnaligned =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ 0x200101 # 64, priv Flags.FUTEX_WAKE, 1 # 64 ] in
+    let bitsetOk : Bool =
+      (elim (runCall 0 st0 bufs0 uBadMask) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && (elim (runCall 0 st0 bufs0 uUnaligned) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && elim (runCall 0 st0 bufs0 uWaitBit) [
+        | SyncOutcome.syncBlocked stB _ _ ↦ elim (runCall 1 stB bufs0 uWakeBitMiss) [
+          | SyncOutcome.syncOk w0 stB2 _ _ _ _ _ _ ↦
+              bits_eqb w0 (0 # 64)
+              && eqb (length stB2.futexQueue) 1
+              && elim (runCall 1 stB2 bufs0 uWakeBitHit) [
+                | SyncOutcome.syncOk w1 stB3 _ _ _ _ _ _ ↦
+                    bits_eqb w1 (1 # 64) && eqb (length stB3.futexQueue) 0
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ]
+        | _ ↦ false
+      ] in
+    -- 3. `FUTEX_REQUEUE` & `FUTEX_CMP_REQUEUE`: move waiter from `uaddr1` to `uaddr2`, then wake at `uaddr2`.
+    let uRequeue =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_REQUEUE, 0 # 64, 1 # 64, uaddr2 ] in
+    let uCmpRequeueBad =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_CMP_REQUEUE, 0 # 64, 1 # 64, uaddr2, 7 # 64 ] in
+    let uWake2 =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr2, priv Flags.FUTEX_WAKE, 1 # 64 ] in
+    let requeueOk : Bool = elim (runCall 0 st0 bufs0 uWaitMatch) [
+      | SyncOutcome.syncBlocked stQ _ _ ↦
+          (elim (runCall 1 stQ bufs0 uCmpRequeueBad) [
+            | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EAGAIN)
+            | _ ↦ false
+          ])
+          && elim (runCall 1 stQ bufs0 uRequeue) [
+            | SyncOutcome.syncOk moved stMoved _ _ _ _ _ _ ↦
+                bits_eqb moved (1 # 64)
+                && eqb (length stMoved.futexQueue) 1
+                && elim (runCall 1 stMoved bufs0 uWake2) [
+                  | SyncOutcome.syncOk woken stEmpty _ _ _ _ _ _ ↦
+                      bits_eqb woken (1 # 64) && eqb (length stEmpty.futexQueue) 0
+                  | _ ↦ false
+                ]
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    -- 4. `FUTEX_WAKE_OP`: `op = ADD(5)` on `uaddr2` (old=10 -> new=15), `cmp = EQ(10)` -> wakes `uaddr1` + `uaddr2`.
+    let opCode =
+      ofNat64 (Flags.FUTEX_OP_ADD * 2 ^ 28 + Flags.FUTEX_OP_CMP_EQ * 2 ^ 24 + 5 * 2 ^ 12 + 10) in
+    let uWakeOp =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_WAKE_OP, 1 # 64, 1 # 64, uaddr2, opCode ] in
+    let wakeOpOk : Bool = elim (runCall 0 st0 bufs0 uWaitMatch) [
+      | SyncOutcome.syncBlocked stQ _ _ ↦ elim (runCall 1 stQ bufs0 uWakeOp) [
+        | SyncOutcome.syncOk woken stDone bufsDone _ _ _ _ _ ↦
+            let newWord2 = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufsDone 0x200104 4) in
+            bits_eqb woken (1 # 64)
+            && eqb (length stDone.futexQueue) 0
+            && bits_eqb newWord2 (15 # 32)
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    -- 5. PI locks: `FUTEX_LOCK_PI` takes free lock (word := 100), self-relock -> `EDEADLK`,
+    --    thread 1 `FUTEX_TRYLOCK_PI` -> `EAGAIN`, thread 1 `FUTEX_UNLOCK_PI` -> `EPERM`,
+    --    thread 0 `FUTEX_UNLOCK_PI` clears word to 0.
+    let piBufs0 = [ (0x200100, toBytes (0 # 32)) ] in
+    let uLockPi =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex)
+        [ uaddr1, priv Flags.FUTEX_LOCK_PI, 0 # 64, 0 # 64 ] in
+    let uTrylockPi =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr1, priv Flags.FUTEX_TRYLOCK_PI ] in
+    let uUnlockPi =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr1, priv Flags.FUTEX_UNLOCK_PI ] in
+    let piOk : Bool = elim (runCall 0 st0 piBufs0 uLockPi) [
+      | SyncOutcome.syncOk r0 stL bufsL _ _ _ _ _ ↦
+          let wL = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufsL 0x200100 4) in
+          bits_eqb r0 (0 # 64)
+          && bits_eqb wL (100 # 32)
+          && (elim (runCall 0 stL bufsL uLockPi) [
+            | SyncOutcome.syncOk rDead _ _ _ _ _ _ _ ↦ bits_eqb rDead (Monad.negErrno Errno.EDEADLK)
+            | _ ↦ false
+          ])
+          && (elim (runCall 1 stL bufsL uTrylockPi) [
+            | SyncOutcome.syncOk rTry _ _ _ _ _ _ _ ↦ bits_eqb rTry (Monad.negErrno Errno.EAGAIN)
+            | _ ↦ false
+          ])
+          && (elim (runCall 1 stL bufsL uUnlockPi) [
+            | SyncOutcome.syncOk rPerm _ _ _ _ _ _ _ ↦ bits_eqb rPerm (Monad.negErrno Errno.EPERM)
+            | _ ↦ false
+          ])
+          && elim (runCall 0 stL bufsL uUnlockPi) [
+            | SyncOutcome.syncOk rUnl _ bufsU _ _ _ _ _ ↦
+                let wU = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufsU 0x200100 4) in
+                bits_eqb rUnl (0 # 64) && bits_eqb wU (0 # 32)
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    -- 6. `FUTEX_WAIT_REQUEUE_PI` -> `unmodelled`, unknown op 99 -> `ENOSYS`,
+    --    `futex_waitv` invalid flags -> `EINVAL` and value mismatch -> `EAGAIN`,
+    --    `sched_yield` -> returns 0 with `Notice.answered`.
+    let uRequeuePi =
+      mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr1, priv Flags.FUTEX_WAIT_REQUEUE_PI ] in
+    let uUnknownOp = mkSvcRegs (Sysno.number Sysno.Sysno.futex) [ uaddr1, 99 # 64 ] in
+    let uWaitvBad =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex_waitv)
+        [ 0x200200 # 64, 1 # 64, 1 # 64, 0 # 64, 1 # 64 ] in
+    let waitvEntry =
+      toBytes (99 # 64)
+      ++ toBytes uaddr1
+      ++ toBytes (AArch64.Base.Bits.◌|||◌ Flags.FUTEX2_SIZE_U32 Flags.FUTEX_PRIVATE_FLAG) in
+    let waitvBufs = (0x200200, waitvEntry) ∷ bufs0 in
+    let uWaitvMismatch =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex_waitv)
+        [ 0x200200 # 64, 1 # 64, 0 # 64, 0 # 64, 1 # 64 ] in
+    let uYield = mkSvcRegs (Sysno.number Sysno.Sysno.sched_yield) [] in
+    let miscOk : Bool =
+      (elim (runCall 0 st0 bufs0 uRequeuePi) [ SyncOutcome.syncUnmod ↦ true | _ ↦ false ])
+      && (elim (runCall 0 st0 bufs0 uUnknownOp) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.ENOSYS)
+        | _ ↦ false
+      ])
+      && (elim (runCall 0 st0 waitvBufs uWaitvBad) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && (elim (runCall 0 st0 waitvBufs uWaitvMismatch) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EAGAIN)
+        | _ ↦ false
+      ])
+      && elim (runCall 0 st0 bufs0 uYield) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ ns ↦ bits_eqb r (0 # 64) && eqb (length ns) 1
+        | _ ↦ false
+      ] in
+    (waitWakeOk && bitsetOk && requeueOk && wakeOpOk && piOk && miscOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+futex_wait_wake_pi_requeue_check = refl
+
+-- Concrete `refl` check for `set_robust_list`, `get_robust_list`, and complete
+-- `Exit.releaseThreadMemory` (robust list walk + `FUTEX_OWNER_DIED` + waiter wake, PI lock disown,
+-- `clearChildTid` zeroing + waiter wake).
+pub robust_list_and_exit_cleanup_check :
+    let st0 = sampleSyncState in
+    let runCall : ℕ
+        → LinuxState.State
+        → List (ℕ × List Byte)
+        → UserRegs
+        → SyncOutcome (AArch64.Base.Bits.Bits 64) =
+      λ tid st bufs u. runSyncProg 100 st bufs 0 [] 0 false [] (
+        Monad.toWord (elim (Sysno.decode (Monad.callNumber u)) [
+          | some call ↦ Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone tid u call
+          | none ↦ Monad.unmodelled
+        ])) in
+    -- 1. `set_robust_list` rejects size != 24 (`EINVAL`), accepts size = 24, and `get_robust_list`
+    --    writes saved head pointer and size = 24.
+    let headAddr = 0x200300 # 64 in
+    let uSetBad = mkSvcRegs (Sysno.number Sysno.Sysno.set_robust_list) [ headAddr, 16 # 64 ] in
+    let uSetOk = mkSvcRegs (Sysno.number Sysno.Sysno.set_robust_list) [ headAddr, 24 # 64 ] in
+    let uGetOk =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.get_robust_list)
+        [ 0 # 64, 0x200340 # 64, 0x200348 # 64 ] in
+    let regOk : Bool =
+      (elim (runCall 0 st0 [] uSetBad) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && elim (runCall 0 st0 [] uSetOk) [
+        | SyncOutcome.syncOk r1 st1 _ _ _ _ _ _ ↦
+            bits_eqb r1 (0 # 64)
+            && bits_eqb (LinuxState.task st1 0).robustList headAddr
+            && elim (runCall 0 st1 [] uGetOk) [
+              | SyncOutcome.syncOk r2 _ bufs2 _ _ _ _ _ ↦
+                  bits_eqb r2 (0 # 64)
+                  && bits_eqb (Monad.u64At (readSliceOrZero bufs2 0x200340 8) 0) headAddr
+                  && bits_eqb (Monad.u64At (readSliceOrZero bufs2 0x200348 8) 0) (24 # 64)
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- 2. `Exit.releaseThreadMemory`: walk robust list, mark owner died (`0xC0000000`), wake robust
+    --    waiter, disown owned `PiLock` and clear `ending`, zero `clearChildTid`, and wake `clearChildTid` waiter.
+    let entryAddr = 0x200400 # 64 in
+    let lockAddr = 0x200408 # 64 in
+    let ctidAddr = 0x200500 # 64 in
+    let piAddr = 0x200600 # 64 in
+    let sharedKey : AArch64.Base.Bits.Bits 64 → LinuxState.FutexKey =
+      λ a. record { address = a; isPrivate = false; mask = Flags.FUTEX_BITSET_MATCH_ANY } in
+    let t0Exit : LinuxState.KernelTask = record (LinuxState.task st0 0) {
+      robustList = headAddr;
+      clearChildTid = ctidAddr;
+    } in
+    let piEntry : LinuxState.PiLock = record {
+      key = sharedKey piAddr;
+      owner = some 0;
+      waiting = [ 1 ];
+      leaving = [];
+    } in
+    let stExit : LinuxState.State = record st0 {
+      mm = record st0.mm {
+        vm = record st0.mm.vm {
+          futexQueue = [ (1, sharedKey lockAddr), (1, sharedKey ctidAddr) ];
+          piLocks = [ piEntry ];
+        };
+      };
+      current = record st0.current { group = record st0.current.group { ending = [ t0Exit ] } };
+    } in
+    -- Robust list head @ 0x200300: { next = 0x200400, offset = 8, pending = 0 }
+    -- Entry @ 0x200400: { next = 0x200300 }, lock word @ 0x200408: tid 100 | FUTEX_WAITERS (0x80000064)
+    -- clearChildTid @ 0x200500: 100
+    let exitBufs = [
+      (0x200300, toBytes entryAddr),
+      (0x200308, toBytes (8 # 64)),
+      (0x200310, toBytes (0 # 64)),
+      (0x200400, toBytes headAddr),
+      (0x200408, toBytes (0x80000064 # 32)),
+      (0x200500, toBytes (100 # 32)),
+    ] in
+    let exitOk : Bool =
+      elim (runSyncProg 120 stExit exitBufs 0 [] 0 false []
+        (LinuxExit.releaseThreadMemory t0Exit false)) [
+          | SyncOutcome.syncOk _ stDone bufsDone _ _ _ _ _ ↦
+              let lockWordAfter =
+                AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufsDone 0x200408 4) in
+              let ctidAfter = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufsDone 0x200500 4) in
+              let piDisowned : Bool = elim stDone.piLocks [
+                | [ l ] ↦ elim l.owner [ none ↦ true | some _ ↦ false ]
+                | _ ↦ false
+              ] in
+              bits_eqb lockWordAfter (0xC0000000 # 32)
+              && bits_eqb ctidAfter (0 # 32)
+              && eqb (length stDone.futexQueue) 0
+              && piDisowned
+              && eqb (length stDone.ending) 0
+          | _ ↦ false
+        ] in
+    (regOk && exitOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+robust_list_and_exit_cleanup_check = refl
+
+-- Concrete `refl` check for `rseq` registration, `rseqReturn` CPU-ID/area update, `EBUSY`/`EPERM`/
+-- `EINVAL` error paths, and `RSEQ_FLAG_UNREGISTER` teardown.
+pub rseq_registration_and_update_check :
+    let st0 = sampleSyncState in
+    let area = 0x200700 # 64 in
+    let sig = 0x53053053 # 64 in
+    let runCall : LinuxState.State
+        → List (ℕ × List Byte)
+        → UserRegs
+        → SyncOutcome (AArch64.Base.Bits.Bits 64) =
+      λ st bufs u. runSyncProg 100 st bufs 0 [] 0 false [] (
+        Monad.toWord (elim (Sysno.decode (Monad.callNumber u)) [
+          | some call ↦ Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 u call
+          | none ↦ Monad.unmodelled
+        ])) in
+    let uMisaligned =
+      mkSvcRegs (Sysno.number Sysno.Sysno.rseq) [ 0x200704 # 64, 32 # 64, 0 # 64, sig ] in
+    let uTooShort = mkSvcRegs (Sysno.number Sysno.Sysno.rseq) [ area, 16 # 64, 0 # 64, sig ] in
+    let uUnregEarly =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rseq)
+        [ area, 32 # 64, Flags.RSEQ_FLAG_UNREGISTER, sig ] in
+    let uReg = mkSvcRegs (Sysno.number Sysno.Sysno.rseq) [ area, 32 # 64, 0 # 64, sig ] in
+    let uWrongSig =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.rseq)
+        [ area, 32 # 64, Flags.RSEQ_FLAG_UNREGISTER, 0x11111111 # 64 ] in
+    let errsOk : Bool =
+      (elim (runCall st0 [] uMisaligned) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && (elim (runCall st0 [] uTooShort) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && elim (runCall st0 [] uUnregEarly) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ] in
+    -- Register via full `LinuxKernel.dispatch` so `rseqReturn` runs `updateRseqCpu` and populates
+    -- `cpu_id_start` / `cpu_id` = 0 (overwriting `RSEQ_CPU_ID_UNINITIALIZED`).
+    let regUnregOk : Bool =
+      elim (runSyncProg 120 st0 [] 0 [] 0 false []
+        (LinuxKernel.dispatch MmAlloc.any LinuxState.Scope-alone 0 uReg)) [
+          | SyncOutcome.syncOk uRet st1 bufs1 _ _ _ _ _ ↦
+              let t1 = LinuxState.task st1 0 in
+              let cpuIdStart = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs1 0x200700 4) in
+              let cpuId = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs1 0x200704 4) in
+              bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+              && bits_eqb t1.rseq area
+              && bits_eqb t1.rseqLen (32 # 32)
+              && bits_eqb t1.rseqSig (0x53053053 # 32)
+              && bits_eqb cpuIdStart (0 # 32)
+              && bits_eqb cpuId (0 # 32)
+              -- Duplicate registration -> `EBUSY`
+              && (elim (runCall st1 bufs1 uReg) [
+                | SyncOutcome.syncOk rBusy _ _ _ _ _ _ _ ↦
+                    bits_eqb rBusy (Monad.negErrno Errno.EBUSY)
+                | _ ↦ false
+              ])
+              -- Wrong signature on unregister -> `EPERM`
+              && (elim (runCall st1 bufs1 uWrongSig) [
+                | SyncOutcome.syncOk rPerm _ _ _ _ _ _ _ ↦
+                    bits_eqb rPerm (Monad.negErrno Errno.EPERM)
+                | _ ↦ false
+              ])
+              -- Valid unregister -> clears `rseq`, writes `RSEQ_CPU_ID_UNINITIALIZED` at offset 4
+              && elim (runCall st1 bufs1 uUnregEarly) [
+                | SyncOutcome.syncOk rUn st2 bufs2 _ _ _ _ _ ↦
+                    let uninitId =
+                      AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs2 0x200704 4) in
+                    bits_eqb rUn (0 # 64)
+                    && bits_eqb (LinuxState.task st2 0).rseq (0 # 64)
+                    && bits_eqb uninitId
+                        (AArch64.Base.Bits.ofNat 32 Flags.RSEQ_CPU_ID_UNINITIALIZED)
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ] in
+    (errsOk && regUnregOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+rseq_registration_and_update_check = refl
+
+-- Concrete `refl` check for `membarrier`: `QUERY` (normal & `nohzFull`), `EPERM` before
+-- registration, registration tracking, `PRIVATE_EXPEDITED_SYNC_CORE` via `KernelReq.flushCode` +
+-- `drainOther`, `PRIVATE_EXPEDITED_RSEQ` with `FLAG_CPU`, `GLOBAL` + `Notice.barrier`,
+-- `GET_REGISTRATIONS` / `GLOBAL_EXPEDITED` (`unmodelled`), and `EINVAL` on bad flags/commands.
+pub membarrier_query_and_sync_core_check :
+    let st0 = sampleSyncState in
+    let stNohz : LinuxState.State = record st0 {
+      mm = record st0.mm {
+        vm = record st0.mm.vm {
+          boot = record st0.mm.vm.boot {
+            settings = record st0.mm.vm.boot.settings { nohzFull = true };
+          };
+        };
+      };
+    } in
+    let runMb : LinuxState.State → ℕ → ℕ → SyncOutcome (AArch64.Base.Bits.Bits 64) = λ st cmd flags.
+      let u = mkSvcRegs (Sysno.number Sysno.Sysno.membarrier) [ ofNat64 cmd, ofNat64 flags ] in
+      runSyncProg 100 st [] 0 [] 0 false [] (
+        Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 u Sysno.Sysno.membarrier)) in
+    let queryOk : Bool =
+      (elim (runMb st0 Flags.MEMBARRIER_CMD_QUERY 0) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (0x3FF # 64)
+        | _ ↦ false
+      ])
+      && (elim (runMb stNohz Flags.MEMBARRIER_CMD_QUERY 0) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (0x3FE # 64)
+        | _ ↦ false
+      ])
+      && elim (runMb st0 Flags.MEMBARRIER_CMD_QUERY 1) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ] in
+    -- `PRIVATE_EXPEDITED_SYNC_CORE`: EPERM before registration, then register (`2 * 32 = 64`),
+    -- then call (`32`) -> issues `flushCode` (hitting thread 1) and `drainOther` on both threads.
+    let syncCoreOk : Bool =
+      (elim (runMb st0 Flags.MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE 0) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EPERM)
+        | _ ↦ false
+      ])
+      && elim (runMb st0 (2 * Flags.MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) 0) [
+        | SyncOutcome.syncOk rReg stReg _ _ _ _ _ _ ↦
+            bits_eqb rReg (0 # 64)
+            && eqb (length stReg.barriers) 1
+            && elim (runMb stReg Flags.MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE 0) [
+              | SyncOutcome.syncOk rRun _ _ d others fl fl1 _ ↦
+                  bits_eqb rRun (0 # 64) && ltb 0 d && eqb (length others) 2 && eqb fl 2 && fl1
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- `PRIVATE_EXPEDITED_RSEQ` with `MEMBARRIER_CMD_FLAG_CPU` after registration.
+    let rseqMbOk : Bool = elim (runMb st0 (2 * Flags.MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ) 0) [
+      | SyncOutcome.syncOk rReg stReg _ _ _ _ _ _ ↦
+          bits_eqb rReg (0 # 64)
+          && elim (runMb stReg Flags.MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ
+              Flags.MEMBARRIER_CMD_FLAG_CPU) [
+                | SyncOutcome.syncOk rRun _ _ d others fl _ _ ↦
+                    bits_eqb rRun (0 # 64) && ltb 0 d && eqb (length others) 0 && eqb fl 0
+                | _ ↦ false
+              ]
+      | _ ↦ false
+    ] in
+    -- `GLOBAL`, `GET_REGISTRATIONS`, `GLOBAL_EXPEDITED`, and unknown command.
+    let globalAndEdgesOk : Bool =
+      (elim (runMb st0 Flags.MEMBARRIER_CMD_GLOBAL 0) [
+        | SyncOutcome.syncOk r _ _ d others fl _ ns ↦
+            bits_eqb r (0 # 64) && ltb 0 d && eqb (length others) 2 && eqb fl 0 && eqb (length ns) 1
+        | _ ↦ false
+      ])
+      && (elim (runMb stNohz Flags.MEMBARRIER_CMD_GLOBAL 0) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ])
+      && (elim (runMb st0 Flags.MEMBARRIER_CMD_GET_REGISTRATIONS 0) [
+        | SyncOutcome.syncUnmod ↦ true
+        | _ ↦ false
+      ])
+      && (elim (runMb st0 Flags.MEMBARRIER_CMD_GLOBAL_EXPEDITED 0) [
+        | SyncOutcome.syncUnmod ↦ true
+        | _ ↦ false
+      ])
+      && elim (runMb st0 999 0) [
+        | SyncOutcome.syncOk r _ _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+        | _ ↦ false
+      ] in
+    (queryOk && syncCoreOk && rseqMbOk && globalAndEdgesOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+membarrier_query_and_sync_core_check = refl
 
 -- Ticket #80: EL0 synchronous fault-to-signal dispatch check via `LinuxKernel.fault`.
 pub fault_to_signal_check :

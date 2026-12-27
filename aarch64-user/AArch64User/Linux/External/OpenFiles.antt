@@ -1,0 +1,523 @@
+-- Flags, offsets, counts and `epoll` lists of files that only the process holds. A part is
+-- checked or learnt only if no other call changed it meanwhile.
+-- AArch64 adaptations: unpacked 16-byte `struct epoll_event` (`events` at offset 0, `data` at
+-- offset 8); `O_DIRECT = 0x10000` / `SETFL_MASK = 0x50C00`; drops absent `epoll_wait` while
+-- keeping `epoll_pwait` and `epoll_pwait2`.
+
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, slice, toNat
+from AArch64.Base.List use filterBool, zipIdx
+from AArch64.Base.Table use const, get as tableGet, set as tableSet
+from AArch64User.Abi.Commands use
+    EFD_SEMAPHORE, EPOLLERR, EPOLLHUP, EPOLL_CTL_ADD, FIONBIO, F_GETFL, F_SETFL, FileKind, O_APPEND,
+    O_DIRECT, O_NONBLOCK, SEEK_CUR, SEEK_SET, SETFL_MASK
+from AArch64User.Abi.Commands.FileKind use epoll, eventfd, memfd, named, pidfd, socket
+from AArch64User.Abi.Elf use optAll, optAny, optFilter
+from AArch64User.Abi.Errno use EAGAIN, EEXIST, EFAULT, ENOENT, ERESTARTSYS
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Abi.Sysno.Sysno use
+    close, copy_file_range, epoll_ctl, epoll_pwait, epoll_pwait2, fcntl, fsconfig, ioctl, lseek,
+    mq_getsetattr, preadv2, pwritev2, read, readv, sendfile, sendmmsg, sendmsg, splice, write,
+    writev
+from AArch64User.Linux.Descriptors use
+    FdTable-contested, FdTable-displaced, FdTable-finish, State-fdInfo, State-fdState,
+    State-refuses, State-since, atRequest, boolToNat, fdsInControl, loseFiles, onReply, optNatEqb
+from AArch64User.Linux.External.Replies use
+    Answered, Answered-count, Answered-failed, Answered-input, Answered-int, Answered-number,
+    Answered-output, Answered-pieces
+from AArch64User.Linux.External.SignalRecords use FileKind-eqb
+from AArch64User.Linux.External.Signature use Mark, NewFile, zipList
+from AArch64User.Linux.External.Signature.NewFile use copy, made, opened, pipeEnds, taken
+from AArch64User.Linux.Interface use SyscallReply
+from AArch64User.Linux.Monad use M, negErrno, u64At
+from AArch64User.Linux.State use
+    CallCount, CallCount-begin, CallCount-calmUntil, CallCount-finish, CallCount-none, FdState,
+    FdState-eqb, FdTable, FileBody, OpenFile, OpenFiles, OpenFiles-lose, State, Watch, listIsEmpty
+from AArch64User.Linux.State.FileBody use count, offset, stream, watches
+from AArch64User.Machine.AddressSpace use optIsSome, optOr
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf, getModifyState
+from AArch64User.Machine.KernelProg use interpret, ◌>>=◌
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, length, take
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Option-to_list, [], all, any, foldr, map, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, map as optMap, none, some
+
+unfoldable pub Watch-eqb : Watch → Watch → Bool
+Watch-eqb a b =
+    nat_eqb a.number b.number
+    && optNatEqb a.turn b.turn
+    && optNatEqb a.file b.file
+    && nat_eqb a.events b.events
+    && nat_eqb a.«data» b.«data»
+    && optNatEqb a.adder b.adder
+    && beq a.gone b.gone
+
+-- How often the live number has been given.
+unfoldable pub State-turn : (x : State) (n : ℕ) → Option ℕ
+State-turn x n =
+    optFilter (λ _. FdState-eqb (State-fdState x n) FdState.live)
+      (optMap (λ (t : FdTable). tableGet t.files.gives n) x.fds)
+
+unfoldable pub State-holdsFile : (x : State) (name : ℕ) → Bool
+State-holdsFile x name = optIsSome (tableGet x.openFiles.files name)
+
+-- The offset or count is no longer known.
+unfoldable pub FileBody-blur : FileBody → FileBody
+FileBody-blur (offset _) = offset none
+FileBody-blur (count _ semaphore) = count none semaphore
+FileBody-blur other = other
+
+unfoldable pub FileBody-isList : FileBody → Bool
+FileBody-isList (watches _ _ _) = true
+FileBody-isList _ = false
+
+-- What a call does to the file at a number. `ends` gets the reply, the body before the call and
+-- what is sure of the file now. It gives the file after the call, or refuses the reply.
+pub record FileUse : Type 0 where
+  pub number : ℕ
+  pub setsFlags : Bool
+  pub moves : Bool
+  pub releases : Bool
+  pub starts : OpenFile → OpenFile
+  pub ends : Answered → FileBody → OpenFile → Option OpenFile
+
+unfoldable pub FileUse-atStart : (n : ℕ) (f : OpenFile → OpenFile) → FileUse
+FileUse-atStart n f = record {
+  number = n;
+  setsFlags = false;
+  moves = false;
+  releases = false;
+  starts = f;
+  ends = λ _ _. some;
+}
+
+-- Others get hold of the file.
+unfoldable pub FileUse-shares : (n : ℕ) → FileUse
+FileUse-shares n = FileUse-atStart n λ f. record f { shared = true }
+
+-- The file gets a second number.
+unfoldable pub FileUse-copies : (n : ℕ) → FileUse
+FileUse-copies n = FileUse-atStart n λ f. record f { copied = true }
+
+-- Whoever polls a list holds its files meanwhile.
+unfoldable pub FileUse-lends : (n : ℕ) → FileUse
+FileUse-lends n =
+    FileUse-atStart n λ f. record f { copied = true; shared = f.shared || FileBody-isList f.body }
+
+unfoldable pub FileUse-closes : (n : ℕ) → FileUse
+FileUse-closes n = record (FileUse-atStart n λ f. f) { releases = true }
+
+unfoldable pub FileUse-onBody :
+    (n : ℕ) (starts : FileBody → FileBody) (ends : Answered → FileBody → OpenFile → Option FileBody)
+    → FileUse
+FileUse-onBody n starts ends = record (FileUse-atStart n λ f. record f { body = starts f.body }) {
+  ends = λ r old f. optMap (λ b. record f { body = b }) (ends r old f);
+}
+
+unfoldable pub FileUse-moving : (n : ℕ) (ends : Answered → OpenFile → Option FileBody) → FileUse
+FileUse-moving n ends = record (FileUse-onBody n (λ b. b) λ r _. ends r) { moves = true }
+
+-- ## Flags
+
+unfoldable pub FileUse-onFlags : (n : ℕ) (new : Option ℕ → Option ℕ) → FileUse
+FileUse-onFlags n new = record (FileUse-atStart n λ f. f) {
+  setsFlags = true;
+  ends = λ r _ f. some (record f { flags = cond (Answered-failed r) f.flags (new f.flags) });
+}
+
+unfoldable pub FileUse-setsBlocking : (n : ℕ) (blocks : Bool) → FileUse
+FileUse-setsBlocking n blocks =
+    FileUse-onFlags n
+      (optMap λ old. bit_and old (SETFL_MASK - O_NONBLOCK) + cond blocks 0 O_NONBLOCK)
+
+unfoldable pub FileUse-getsFlags : (n : ℕ) → FileUse
+FileUse-getsFlags n = record (FileUse-atStart n λ f. f) {
+  ends = λ r _ f.
+      let shown = bit_and (Answered-count r) SETFL_MASK in
+      cond (Answered-failed r) (some f)
+        (admitIf (optAll λ y. nat_eqb y shown) f.flags (record f { flags = some shown }));
+}
+
+-- Other than for files and sockets, only nonblocking calls give EAGAIN, and only blocking
+-- ones are interrupted.
+unfoldable pub FileUse-waitsRightly : (n : ℕ) (r : Answered) (f : OpenFile) → Bool
+FileUse-waitsRightly n r f =
+    optAll (λ k. any [ named, socket, memfd ] (FileKind-eqb k)) (State-fdInfo r.before n).kind
+    || optAll
+        (λ flags. not (
+          bits_eqb r.result
+            (negErrno (cond (nat_eqb (bit_and flags O_NONBLOCK) 0) EAGAIN ERESTARTSYS))))
+        f.flags
+
+-- ## Offsets and counts
+
+unfoldable pub FileUse-advanced : (writes : Bool) (r : Answered) (f : OpenFile) → FileBody
+FileUse-advanced writes r f = elim f.body [
+  | offset position ↦
+      let appends = writes && optAll (λ y. not (nat_eqb (bit_and y O_APPEND) 0)) f.flags in
+      offset (optMap (λ y. y + Answered-count r) (optFilter (λ _. not appends) position))
+  | other ↦ FileBody-blur other
+]
+
+unfoldable pub FileUse-transfers : (n : ℕ) (writes : Bool) → FileUse
+FileUse-transfers n writes =
+    FileUse-moving n λ r f. admitIf (FileUse-waitsRightly n r) f (FileUse-advanced writes r f)
+
+unfoldable pub FileUse-blurs : (n : ℕ) → FileUse
+FileUse-blurs n = FileUse-moving n λ _ f. some (FileBody-blur f.body)
+
+unfoldable pub FileUse-seeks : (n : ℕ) → FileUse
+FileUse-seeks n = FileUse-moving n λ r f. elim f.body [
+  | offset position ↦
+      let start =
+        cond (nat_eqb (Answered-number r 2) SEEK_SET) (some 0)
+          (optFilter (λ _. nat_eqb (Answered-number r 2) SEEK_CUR) position) in
+      let lands : ℕ → Bool = λ k. nat_eqb ((k + Answered-number r 1) % 2 ^ 64) (Answered-count r) in
+      cond (Answered-failed r) (some f.body)
+        (admitIf (optAll lands) start (offset (some (Answered-count r))))
+  | other ↦ some other
+]
+
+unfoldable pub FileUse-isWait : (r : Answered) → Bool
+FileUse-isWait r = bits_eqb r.result (negErrno EAGAIN) || bits_eqb r.result (negErrno ERESTARTSYS)
+
+unfoldable pub FileUse-reads : (n : ℕ) → FileUse
+FileUse-reads n = FileUse-moving n λ r f. elim f.body [
+  | count value semaphore ↦
+      let got = toNat (u64At (Answered-output r 1) 0) in
+      cond (FileUse-isWait r)
+        (admitIf (λ v. FileUse-waitsRightly n r f && optAll (λ y. nat_eqb y 0) v) value f.body)
+        (cond (Answered-failed r)
+          (some (cond (bits_eqb r.result (negErrno EFAULT)) (FileBody-blur f.body) f.body))
+          (cond semaphore
+            (admitIf (λ v. nat_eqb got 1 && not (optNatEqb v (some 0))) value
+              (count (optMap (λ y. y - 1) value) true))
+            (admitIf (λ v. not (nat_eqb got 0) && optAll (λ y. nat_eqb y got) v) value
+              (count (some 0) false))))
+  | _ ↦ admitIf (FileUse-waitsRightly n r) f (FileUse-advanced false r f)
+]
+
+unfoldable pub FileUse-writes : (n : ℕ) (fixed : Bool) → FileUse
+FileUse-writes n fixed = FileUse-moving n λ r f. elim f.body [
+  | count value semaphore ↦
+      let sum =
+        optMap (λ y. y + toNat (u64At (take 8 (Answered-input r 1)) 0))
+          (optFilter (λ _. fixed) value) in
+      cond (FileUse-isWait r)
+        (admitIf (λ v. FileUse-waitsRightly n r f && optAll (λ y. leb (2 ^ 64 - 1) y) v) sum f.body)
+        (cond (Answered-failed r) (some f.body)
+          (admitIf (optAll λ y. ltb y (2 ^ 64 - 1)) sum (count sum semaphore)))
+  | _ ↦ admitIf (FileUse-waitsRightly n r) f (FileUse-advanced true r f)
+]
+
+-- ## Lists of `epoll`
+
+-- Entries that are gone stay while a wait is under way.
+unfoldable pub FileUse-prune : (waits : CallCount) (list : List Watch) → List Watch
+FileUse-prune waits list = filterBool (λ w. not w.gone || not (nat_eqb waits.begun waits.done)) list
+
+-- The entries for the number that thread `i` names, which no other call changed if `calm`. The file
+-- is surely `listed`, surely `unlisted`, or neither. A changed entry that equals a later one is
+-- dropped.
+unfoldable pub FileUse-settle :
+    (i : ℕ) (r : Answered) (calm : Bool) (entries : List Watch) → Option (List Watch)
+FileUse-settle i r calm entries =
+    let turn = optFilter (λ _. calm) (State-turn r.before (Answered-number r 2)) in
+    let name = optBind turn λ _. tableGet r.before.openFiles.names (Answered-number r 2) in
+    let others = filterBool (λ w. not (optNatEqb w.adder (some i))) entries in
+    let listed = optIsSome turn && any others λ w. not w.gone && optNatEqb w.turn turn in
+    let unlisted = calm && all others λ w. w.gone in
+    let fits =
+      cond (Answered-failed r)
+        (not (listed && bits_eqb r.result (negErrno ENOENT))
+          && not (unlisted && bits_eqb r.result (negErrno EEXIST)))
+        (not (cond (nat_eqb (Answered-number r 1) EPOLL_CTL_ADD) listed unlisted)) in
+    let after : Watch → Watch = λ w.
+      cond (optNatEqb w.adder (some i))
+        (record w {
+          turn = turn;
+          file = optFilter (State-holdsFile r.before) name;
+          adder = none;
+          gone = Answered-failed r;
+        })
+        (cond (Answered-failed r) w
+          (record w { turn = none; gone = w.gone || (listed && optNatEqb w.turn turn) })) in
+    let once : Watch → List Watch → List Watch = λ w rest.
+      cond (not (Watch-eqb (after w) w) && any rest (Watch-eqb (after w))) rest (after w ∷ rest) in
+    cond (fits || State-refuses r.before r.result) (some (foldr once [] entries)) none
+
+-- AArch64 `struct epoll_event` is 16 bytes unpacked (`u32 events` @ 0, 4B pad, `u64 data` @ 8).
+unfoldable pub FileUse-controls : (n i target : ℕ) (event : List Byte) → FileUse
+FileUse-controls n i target event =
+    let new : Watch = record {
+      number = target;
+      turn = none;
+      file = none;
+      events = toNat (slice 0 32 (u64At event 0));
+      «data» = toNat (u64At event 8);
+      adder = some i;
+      gone = false;
+    } in
+    FileUse-onBody n
+      (λ b. elim b [
+        | watches list changes waits ↦
+            watches (cond (listIsEmpty event) list (new ∷ list))
+              (tableSet ⦃d = ℕ_discrete⦄ changes target
+                (CallCount-begin (tableGet changes target) 1))
+              waits
+        | other ↦ other
+      ])
+      λ r old f. elim old [
+        | watches _ before _ ↦ elim f.body [
+          | watches list changes waits ↦
+              let kept = filterBool (λ w. optAll (State-holdsFile r.before) w.file) list in
+              let calm = CallCount-calmUntil (tableGet before target) (tableGet changes target) 1 in
+              optMap
+                (λ entries.
+                  watches
+                    (FileUse-prune waits
+                      (entries ++ filterBool (λ w. not (nat_eqb w.number target)) kept))
+                    (tableSet ⦃d = ℕ_discrete⦄ changes target
+                      (CallCount-finish (tableGet changes target) 1))
+                    waits)
+                (FileUse-settle i r calm (filterBool (λ w. nat_eqb w.number target) kept))
+          | other ↦ some other
+        ]
+        | _ ↦ some f.body
+      ]
+
+-- The event has the data of the entry, and only what it asked for, errors and hang-ups.
+unfoldable pub FileUse-reports : (x : State) (event : U64 × U64) (w : Watch) → Bool
+FileUse-reports x event w =
+    let allowed = bit_or (bit_or w.events EPOLLERR) EPOLLHUP in
+    nat_eqb w.«data» (toNat event.1)
+    && nat_eqb (bit_or (toNat (slice 0 32 event.0)) allowed) allowed
+    && optAll (State-holdsFile x) w.file
+
+-- AArch64 `struct epoll_event` is 16 bytes unpacked (`events` @ 0, `data` @ 8).
+unfoldable pub FileUse-awaits : (n : ℕ) (apart : Bool) → FileUse
+FileUse-awaits n apart =
+    FileUse-onBody n
+      (λ b. elim b [
+        | watches list changes waits ↦
+            watches (FileUse-prune waits list) changes (CallCount-begin waits 1)
+        | other ↦ other
+      ])
+      λ r _ f. elim f.body [
+        | watches list changes waits ↦
+            let part : ℕ → List U64 =
+              λ skip. Answered-pieces 16 (drop skip (Answered-output r 1)) (Answered-count r) in
+            admitIf (λ l. not apart || all l λ y. any list (FileUse-reports r.before y))
+              (zipList (part 0) (part 8)) (watches list changes (CallCount-finish waits 1))
+        | other ↦ some other
+      ]
+
+-- `asked` has no reply. No one else can change the data at argument 1 if it is `fixed`, nor the
+-- output there if it is `apart`.
+unfoldable pub fileUses : (i : ℕ) (asked : Answered) (fixed apart : Bool) → Sysno → List FileUse
+fileUses i asked fixed apart =
+    let arg = Answered-number asked in
+    λ call. elim call [
+      | read ↦ [ FileUse-reads (arg 0) ]
+      | write ↦ [ FileUse-writes (arg 0) fixed ]
+      | readv ↦ [ FileUse-transfers (arg 0) false ]
+      | writev ↦ [ FileUse-transfers (arg 0) true ]
+      | preadv2 ↦ [ FileUse-blurs (arg 0) ]
+      | pwritev2 ↦ [ FileUse-blurs (arg 0) ]
+      | sendfile ↦ [ FileUse-blurs (arg 0), FileUse-blurs (arg 1) ]
+      | splice ↦ [ FileUse-blurs (arg 0), FileUse-blurs (arg 2) ]
+      | copy_file_range ↦ [ FileUse-blurs (arg 0), FileUse-blurs (arg 2) ]
+      | lseek ↦ [ FileUse-seeks (arg 0) ]
+      | fcntl ↦ cond (nat_eqb (arg 1) F_GETFL) [ FileUse-getsFlags (arg 0) ] (
+          cond (not (nat_eqb (arg 1) F_SETFL)) []
+            [ FileUse-onFlags (arg 0) λ _. some (bit_and (arg 2) SETFL_MASK) ])
+      | ioctl ↦
+          cond (nat_eqb (arg 1) FIONBIO)
+            [ FileUse-setsBlocking (arg 0) (nat_eqb (Answered-int asked 2 0) 0) ] []
+      | mq_getsetattr ↦ [ FileUse-shares (arg 0) ]
+      | fsconfig ↦ [ FileUse-shares (arg 4) ]
+      | close ↦ cond (nat_eqb (length asked.before.tasks) 1) [ FileUse-closes (arg 0) ] []
+      | epoll_ctl ↦
+          let ours =
+            optAny (State-holdsFile asked.before) (tableGet asked.before.openFiles.names (arg 0)) in
+          [ FileUse-controls (arg 0) i (arg 2) (Answered-input asked 3),
+            cond ours (FileUse-atStart (arg 2) λ f. f) (FileUse-lends (arg 2)) ]
+      | epoll_pwait ↦ [ FileUse-awaits (arg 0) apart ]
+      | epoll_pwait2 ↦ [ FileUse-awaits (arg 0) apart ]
+      | sendmsg ↦
+          map FileUse-shares
+            (fdsInControl (Answered-input asked 6) (length (Answered-input asked 6)))
+      | sendmmsg ↦
+          map FileUse-shares
+            (fdsInControl (Answered-input asked 6) (length (Answered-input asked 6)))
+      | _ ↦ []
+    ]
+
+-- ## New files
+
+unfoldable pub Mark-flags : (word : ℕ → U64) → Mark → ℕ
+Mark-flags word (Mark.ifFlag arg _) = toNat (word arg)
+Mark-flags _ _ = 0
+
+unfoldable pub OpenFile-new : (flags : Option ℕ) (body : FileBody) → OpenFile
+OpenFile-new flags body = record {
+  flags = flags;
+  body = body;
+  flagSets = CallCount-none;
+  moves = CallCount-none;
+  copied = false;
+  shared = false;
+}
+
+unfoldable pub FileKind-body : (first asked : ℕ) → FileKind → FileBody
+FileKind-body _ _ memfd = offset (some 0)
+FileKind-body first asked eventfd =
+    count (some first) (not (nat_eqb (bit_and asked EFD_SEMAPHORE) 0))
+FileKind-body _ _ epoll = watches [] (const CallCount-none) CallCount-none
+FileKind-body _ _ _ = stream
+
+-- `asked` has the flags of the call.
+unfoldable pub NewFile-fresh : (word : ℕ → U64) (asked place : ℕ) → NewFile → Option OpenFile
+NewFile-fresh _ _ _ NewFile.other = none
+NewFile-fresh _ _ _ copy = none
+NewFile-fresh _ _ _ taken = none
+NewFile-fresh _ _ _ (opened _) = some (record (OpenFile-new none stream) { copied = true })
+NewFile-fresh _ _ _ (made named _) = some (record (OpenFile-new none stream) { copied = true })
+NewFile-fresh _ _ _ (made pidfd _) = some (record (OpenFile-new none stream) { copied = true })
+NewFile-fresh word asked _ (made kind _) =
+    some
+      (OpenFile-new (some (bit_and asked O_NONBLOCK)) (FileKind-body (toNat (word 0)) asked kind))
+NewFile-fresh _ asked place pipeEnds =
+    some (OpenFile-new (some (bit_and asked (O_NONBLOCK + place * O_DIRECT))) stream)
+
+-- ## Around a call
+
+-- The call puts files at the numbers `shown`: new ones, or that of `source`. If `shown` is `none`
+-- it may be any file at any number. `target` is a number that the call replaces.
+pub record Placing : Type 0 where
+  pub source : Option ℕ
+  pub target : Option ℕ
+  pub fresh : (place : ℕ) → Option OpenFile
+  pub shown : SyscallReply → Option (List ℕ)
+
+unfoldable pub Placing-nothing : Placing
+Placing-nothing = record { source = none; target = none; fresh = λ _. none; shown = λ _. some [] }
+
+unfoldable pub change :
+    (name : Option ℕ) (f : Option OpenFile → Option OpenFile) (o : OpenFiles) → OpenFiles
+change name f o = record o {
+  files =
+      foldr (λ k t. tableSet ⦃d = ℕ_discrete⦄ t k (f (tableGet t k))) o.files (Option-to_list name);
+}
+
+unfoldable pub loseIf : (raced : Bool) (o : OpenFiles) → OpenFiles
+loseIf raced o = cond raced (OpenFiles-lose o) o
+
+unfoldable pub inUse : (o : OpenFiles) (n : ℕ) → Bool
+inUse o n = any o.users λ y. nat_eqb y.1 n
+
+-- All is lost if another file may be at the number, or a list is shared.
+unfoldable pub start : (i : ℕ) (t : FdTable) («use» : FileUse) (o : OpenFiles) → OpenFiles
+start i t «use» o =
+    let count : OpenFile → OpenFile = λ f. «use».starts (record f {
+      shared = f.shared || FdState-eqb (tableGet t.slots «use».number) FdState.unknown;
+      flagSets = CallCount-begin f.flagSets (boolToNat «use».setsFlags);
+      moves = CallCount-begin f.moves (boolToNat «use».moves);
+    }) in
+    let name = tableGet o.names «use».number in
+    let listGoes =
+      optAny (λ (f : OpenFile). FileBody-isList f.body && (count f).shared)
+        (optBind name (tableGet o.files)) in
+    record (loseIf (FdTable-contested t «use».number || listGoes) (change name (optMap count) o)) {
+      users = (i, «use».number) ∷ o.users;
+    }
+
+-- The call began in `old`.
+unfoldable pub stop :
+    (old : OpenFiles) (r : Answered) («use» : FileUse) (o : OpenFiles) → Option OpenFiles
+stop old r «use» o =
+    let name = tableGet old.names «use».number in
+    elim (optBind name (tableGet old.files)) [
+      | some e ↦ elim (optFilter (λ f. not f.shared) (optBind name (tableGet o.files))) [
+        | some f ↦
+            let flagsHeld = CallCount-calmUntil e.flagSets f.flagSets (boolToNat «use».setsFlags) in
+            let calm = not «use».moves || CallCount-calmUntil e.moves f.moves 1 in
+            let blur : FileBody → FileBody = λ b. cond calm b (FileBody-blur b) in
+            let sure = record f {
+              flags = optFilter (λ _. flagsHeld) f.flags;
+              body = blur f.body;
+            } in
+            optMap
+              (λ (g : OpenFile).
+                change name
+                  (λ _. cond («use».releases && not f.copied && not (Answered-failed r)) none (
+                    some (record g {
+                      flags = cond flagsHeld g.flags (optFilter (λ _. not «use».setsFlags) f.flags);
+                      body = blur g.body;
+                      flagSets = CallCount-finish f.flagSets (boolToNat «use».setsFlags);
+                      moves = CallCount-finish f.moves (boolToNat «use».moves);
+                    })))
+                  o)
+              (optOr («use».ends r e.body sure) (admitIf (State-refuses r.before) r.result sure))
+        | none ↦ some o
+      ]
+      | none ↦ some o
+    ]
+
+unfoldable pub stopAll :
+    (old : OpenFiles) (r : Answered) → List FileUse → OpenFiles → Option OpenFiles
+stopAll _ _ [] o = some o
+stopAll old r («use» ∷ rest) o = optBind (stop old r «use» o) (stopAll old r rest)
+
+-- `y` is the number and its place in the reply. A new file counts if nothing was lost meanwhile.
+unfoldable pub put : (old : OpenFiles) (p : Placing) (y : ℕ × ℕ) (o : OpenFiles) → OpenFiles
+put old p y o = elim (optFilter (λ _. nat_eqb old.losses o.losses) (p.fresh y.1)) [
+  | none ↦ record o {
+    names = tableSet ⦃d = ℕ_discrete⦄ o.names y.0 (optBind p.source (tableGet old.names));
+  }
+  | some f ↦ record o {
+    names = tableSet ⦃d = ℕ_discrete⦄ o.names y.0 (some o.made);
+    made = o.made + 1;
+    files = tableSet ⦃d = ℕ_discrete⦄ o.files o.made (some f);
+  }
+]
+
+-- It runs in `FdUse.around`, so the table does not show the reply yet. Linux may look numbers up
+-- from `first` on. All is lost if a number that the call looks up or fills changes hands meanwhile:
+-- before this step (`late`), at the request (`aim`) or by the reply (`raced`).
+unfoldable pub followingFiles :
+    (i : ℕ) (first : Option FdTable) (uses : List FileUse) (p : Placing)
+    (view : State → SyscallReply → Answered) (c : M SyscallReply)
+    → M SyscallReply
+followingFiles i first uses p view c =
+    let allUses = map FileUse-copies (Option-to_list p.source) ++ uses in
+    getModifyState (λ x.
+      let begun : FdTable → OpenFiles = λ t. foldr (start i t) x.openFiles allUses in
+      let late = any allUses λ «use». not (
+        optNatEqb (State-turn (record x { fds = first }) «use».number)
+          (State-turn x «use».number)) in
+      record x { openFiles = loseIf late (optGetOr (optMap begun x.fds) x.openFiles) })
+    >>= λ x.
+        let old = x.openFiles in
+        let aim : State → State = λ y. cond (optAny (inUse y.openFiles) p.target) (loseFiles y) y in
+        interpret
+          (onReply λ a y.
+            let others = record y.openFiles {
+              users = filterBool (λ z. not (nat_eqb z.0 i)) y.openFiles.users;
+            } in
+            let shown = optGetOr (p.shown a) [] in
+            let raced =
+              not (optIsSome (p.shown a))
+              || any shown (inUse others)
+              || optAll
+                  (λ t.
+                    any allUses (λ z. FdTable-contested (FdTable-finish i t) z.number)
+                    || optAll (λ u. any shown λ n. FdTable-displaced i n u t) first)
+                  y.fds in
+            let placed = loseIf raced (foldr (put old p) others (zipIdx shown)) in
+            let r = view (State-since (record y { openFiles = placed }) i first) a in
+            optMap (λ o. record y { openFiles = o }) (stopAll old r allUses placed))
+          (atRequest aim c)

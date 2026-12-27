@@ -4,11 +4,13 @@ from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ◌#◌
 from AArch64.Base.List use filterBool
 from AArch64.State.Translation use AccessKind
 from AArch64User.Abi.Elf use optIsNone
+from AArch64User.Linux.Futex use FutexKey-shared, State-isInternalFutex, State-validKey
 from AArch64User.Linux.Interface use Chance, ExitStatus, Notice, Request, interface
 from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, pruneCache
 from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-sharedAt
 from AArch64User.Linux.Mm.Stack use growToRefused
-from AArch64User.Linux.Monad use M, askEvenIfDying, chance, demand, drain, notify, store32, when
+from AArch64User.Linux.Monad use M, askEvenIfDying, chance, drain, notify, store32, when
+from AArch64User.Linux.Robust use exitRobustList, releasePiLocks, wakeOne
 from AArch64User.Linux.State use
     Family, KernelTask, State, ThreadGroup-dying, alone, focus, listIsEmpty, setGroupExit,
     spacesLeft, task, updateTask
@@ -63,25 +65,22 @@ unpinAndDrain = request (KernelReq.unpin λ _. false) >> drain
 -- no other thread and no shared mapping no one can see the store, so a bad word is passed over.
 unfoldable pub leavesWord : (x : State) (t : KernelTask) → M Bool
 leavesWord x t =
+    let key = FutexKey-shared t.clearChildTid in
     let last = all (x.current ∷ x.sharers) λ y. ThreadGroup-dying y.group || listIsEmpty y.tasks in
     let prompt = ThreadGroup-dying x.group && not x.endsLate && not x.inVfork in
     let unseen =
       listIsEmpty x.sharers
       && all x.tasks (λ y. nat_eqb y.thread t.thread)
       && not (any x.files λ v. v.shared) in
-    let sharedWord = MmState-sharedAt x.mm (toNat t.clearChildTid) 4 in
-    let validAddr =
-      nat_eqb (toNat (slice 0 2 t.clearChildTid)) 0
-      && not (MmState-mustFault x.mm AccessKind.write t.clearChildTid) in
-    cond (last && sharedWord) (chance Chance.lastUser)
-      (pure ((prompt && not sharedWord) || (unseen && not validAddr)))
+    cond (last && MmState-sharedAt x.mm (toNat key.address) 4) (chance Chance.lastUser)
+      (pure ((prompt && State-isInternalFutex x key) || (unseen && not (State-validKey x key))))
 
--- What Linux does to memory at the end of a thread. It ignores a fault on the word to clear.
--- Non-empty robust lists / PI locks / futex waiters are left `unmodelled` until Spec #22 adds
--- `Linux.Robust` and `Linux.Futex`.
+-- What Linux does to memory at the end of a thread. It ignores a fault on the word to clear. In a
+-- `dying` process no waiter returns with a lock.
 unfoldable pub releaseThreadMemory : (t : KernelTask) (dying : Bool) → M (Unit {0})
-releaseThreadMemory t dying = demand (bits_eqb t.robustList (0 # 64)) >> get >>= λ x0.
-    demand (dying || listIsEmpty x0.piLocks)
+releaseThreadMemory t dying =
+    exitRobustList t
+    >> when (not dying) (releasePiLocks t.thread)
     >> when (not (bits_eqb t.clearChildTid (0 # 64))) (
         get >>= λ x. leavesWord x t >>= λ skip. when (not skip) (
           growToRefused x.mm [ Buffer-word32 t.clearChildTid AccessKind.write ]
@@ -89,8 +88,7 @@ releaseThreadMemory t dying = demand (bits_eqb t.robustList (0 # 64)) >> get >>=
               (not (MmState-mustFault x.mm AccessKind.write t.clearChildTid)
                 || not (nat_eqb (toNat (slice 0 2 t.clearChildTid)) 0))
               (store32 t.clearChildTid (0 # 32))
-          >> get
-          >>= λ y. demand (listIsEmpty y.futexQueue)))
+          >> wakeOne (FutexKey-shared t.clearChildTid)))
 
 -- The state without the current process, unless it is the last.
 unfoldable pub dropProcess : (x : State) → State

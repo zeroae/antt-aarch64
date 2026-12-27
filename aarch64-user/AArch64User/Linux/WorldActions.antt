@@ -1,14 +1,15 @@
 -- What acts of the world do to the Linux 6.18 AArch64 Kernel state.
 
 from AArch64.Base.Address use Bytes, pageBytes
-from AArch64.Base.Bits use eqb as bits_eqb, ◌#◌
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ◌#◌, ◌&&&◌
 from AArch64.Base.List use contains, countP, filterBool
 from AArch64.Base.Table use get as tableGet
 from AArch64.State.Translation use AccessKind
-from AArch64User.Abi.Elf use optAll, optIsNone
+from AArch64User.Abi.Elf use optAll, optFilter, optIsNone
 from AArch64User.Abi.Flags use hasFlags
 from AArch64User.Abi.Signal use SIGBUS, SIGSEGV, Signo, validSigno
-from AArch64User.Linux.Interface use WorldAction
+from AArch64User.Linux.External.SignalRecords use State-mayTake, bytesEqb, noteTaken
+from AArch64User.Linux.Interface use SigInfo, TaskView, WorldAction
 from AArch64User.Linux.Interface.WorldAction use
     dropPick, dropWakes, expire, fileAccess, findPages, forgetFds, growStack, lateEnd, pagingError,
     setTimer as actSetTimer, signal, spuriousWake, take, truncate, unmodelled, wakeOrder
@@ -21,10 +22,11 @@ from AArch64User.Linux.Mm.Pages use
     UserPage-rights, mappingOf
 from AArch64User.Linux.Mm.Stack use extendStack, ofOption
 from AArch64User.Linux.Signal.Pending use
-    State-signalPending, forceSignal, postExternal, setSigpending, setTimer, unpick
+    State-nextSignal, State-signalPending, blockable, dequeueSignal, forceSignal, isFor,
+    postExternal, setSigpending, setTimer, siginfoBytes, sigset, unpick
 from AArch64User.Linux.State use
-    KernelTask, MainStack-whole, MmState, OpenFiles-lose, PageRange, State, focus, onEachVm, onMm,
-    onPid, onProcessOf, spaces
+    KernelTask, MainStack-whole, MmState, OpenFiles-lose, PageRange, State, ThreadGroup-dying,
+    focus, onEachVm, onMm, onPid, onProcessOf, spaces, switchTo, task
 from AArch64User.Linux.State.PageState use lost, normal, pastEnd
 from AArch64User.Machine.Interface use U64
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
@@ -32,7 +34,7 @@ from native.Bool use eqb as nat_eqb, leb
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], all, any, filter_map, flat_map, map, ◌++◌, ◌∷◌
-from std.Option use Option, none, some
+from std.Option use Option, map as optMap, none, some
 
 -- Bytes of a file, in the frames of their pages.
 unfoldable pub inFrames : (frames : (source : ℕ) → List ℕ) (bytes : Bytes) → Bytes
@@ -45,6 +47,44 @@ unfoldable pub actionReads : WorldAction → State → Bytes
 actionReads (fileAccess file old _) x =
     inFrames (λ source. ofOption (Frames-pageCacheFrame x.frames file source)) old
 actionReads _ _ = []
+
+unfoldable pub optBytesEqb : Option (List Byte) → Option (List Byte) → Bool
+optBytesEqb none none = true
+optBytesEqb (some a) (some b) = bytesEqb a b
+optBytesEqb _ _ = false
+
+unfoldable pub TaskView-eqb : TaskView → TaskView → Bool
+TaskView-eqb a b =
+    bits_eqb a.blocked b.blocked
+    && bits_eqb a.asked b.asked
+    && bits_eqb a.own b.own
+    && bits_eqb a.shared b.shared
+    && optBytesEqb a.taken b.taken
+
+unfoldable pub State-view : (x : State) (i : ℕ) (asked : U64) (signo : Signo) → TaskView
+State-view x i asked signo =
+    let queue = λ (shared : Bool). blockable (
+      asked
+      &&& sigset (
+          map (λ (g : SigInfo). g.signo)
+            (filterBool (λ g. isFor (task x i).tid g && beq g.processDirected shared)
+              x.pending))) in
+    record {
+      blocked = (task x i).blocked;
+      asked = asked;
+      own = queue false;
+      shared = queue true;
+      taken = optMap siginfoBytes (
+          optFilter (λ (g : SigInfo). nat_eqb g.signo signo)
+            (State-nextSignal x i (blockable (sigset [ signo ]))));
+    }
+
+-- In a dying process only the mask counts.
+unfoldable pub State-shows : (x : State) (i : ℕ) (signo : Signo) (found : TaskView) → Bool
+State-shows x i signo found =
+    any x.tasks (λ (t : KernelTask). nat_eqb t.thread i)
+    && bits_eqb found.blocked (task x i).blocked
+    && (ThreadGroup-dying x.group || TaskView-eqb found (State-view x i found.asked signo))
 
 -- Linux may have the page mapped with these rights, or free.
 unfoldable pub MmState-mayHave : (x : MmState) (prot : Option U64) (page : ℕ) → Bool
@@ -80,7 +120,9 @@ actionFinds (dropWakes id calm) x =
       (λ (y : State).
         not (beq calm (any y.tasks λ (t : KernelTask). State-signalPending y t.thread)))
       (focus x (spaces x) λ y. bits_eqb y.pid id)
-actionFinds (take _ _ _) _ = false
+actionFinds (take i found signo) x =
+    optAll (State-shows (switchTo i x) i signo) found
+    && (nat_eqb signo 0 || State-mayTake (switchTo i x) i)
 actionFinds (pagingError _ signo _ _) _ = contains ⦃d = ℕ_discrete⦄ [ SIGBUS, SIGSEGV ] signo
 actionFinds (findPages i a size prot) x =
     optAll (λ (y : State). MmState-mayShow y.mm (PR.of a size) prot)
@@ -107,7 +149,10 @@ applyAction (expire id timer state g) atOnce =
 applyAction (dropPick id) _ = onPid id unpick
 applyAction (dropWakes id calm) _ =
     onPid id λ x. record x { spuriouslyWoken = cond calm [] x.spuriouslyWoken }
-applyAction (take _ _ _) _ = λ x. x
+applyAction (take i _ signo) _ =
+    let set = blockable (sigset [ signo ]) in
+    onProcessOf i
+      (ifSignal signo λ x. noteTaken i (State-nextSignal x i set) (dequeueSignal i set x))
 applyAction (spuriousWake i) atOnce = onProcessOf i λ x.
     let woken = record x { spuriouslyWoken = i ∷ x.spuriouslyWoken } in
     cond atOnce woken (setSigpending i woken)
