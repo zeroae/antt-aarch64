@@ -1,0 +1,1174 @@
+-- Constructive `Type 0` single-thread program logic (`Plan` / `Halts`, `Ends`, sequential
+-- composition, well-founded/bounded loop combinators, `plan_total`, `Terminated`, and reusable
+-- kernel `exitToUser` / `pageFault` retry lemmas) for `AArch64Demo.ProofInfra`.
+--
+-- Zero axioms, zero `Classical.choice`, zero TSO store-buffer assumptions.
+
+from AArch64.Base.Bits use eqb as bits_eqb, ofNat, toNat, ◌#◌
+from AArch64.Base.Lts use Steps
+from AArch64.Base.Table use get, get_set_same
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use Agent-discrete, Memory-clearExcl, stepPromise
+from AArch64.State.Exception use Exception
+from AArch64.State.Regs use RegViews, UserRegs
+from AArch64.State.Translation use AbortCause, AccessKind, execute, read, write
+from AArch64Demo.ProofInfra.Footprint use Footprint
+from AArch64Demo.ProofInfra.Sees use
+    KernelOk, KernelOk_seenKernel, KernelOk_task0, MemSees_clearExcl, MemSees_drainMem, QuietWorld,
+    RegViews-Bounded, Sees, Sees_background_step, Sees_closedModelled, Sees_disturbed_none,
+    Sees_no_contest, Thread-Uncontested, Thread-ViewsBounded, memSeen
+from AArch64Demo.ProofInfra.WriteSafe use Thread-WriteSafe, UserCertify_absent_empty
+from AArch64User.Linux.Interface use ExitStatus, interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.Mm.Allocator use any as allocAny
+from AArch64User.Linux.Mm.Stack use growingStack
+from AArch64User.Linux.Mm.Touch use touchingBuffers
+from AArch64User.Linux.Return use exitToUser, returnLive, unlessGroupExit
+from AArch64User.Linux.Rseq use refreshRseq
+from AArch64User.Linux.Signal.Fault use fault as linuxFault, pageFault as linuxPageFault
+from AArch64User.Linux.State use State
+from AArch64User.Machine.AddressSpace use lookup, optIsSome
+from AArch64User.Machine.Closed use Closed, Label, Step as ClosedStep
+from AArch64User.Machine.Interface use Event, U64
+from AArch64User.Machine.Kernel use KernelEntry
+from AArch64User.Machine.KernelOps use get as kernelGet, getModifyState, request
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask, bind, pure, ret, ◌>>=◌, ◌>>◌
+from AArch64User.Machine.Modelled use Closed-Modelled
+from AArch64User.Machine.Pins use
+    KernelReq-pinsAfter, KernelReq-viewsAfter, Thread-pinned, UserMachine-disturbed,
+    UserMachine-racesWith
+from AArch64User.Machine.Properties use
+    Closed-blocked, Defined, Partial, Run, Run-Fair, Total, closedLts
+from AArch64User.Machine.Step use
+    Activity, KernelAnswer, KernelStep, Step as MachineStep, UserStep, drainMem, isPagingAbort
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pins, Pins-empty, Thread, Threads-get, Threads-set, UserMachine, absent, inKernel,
+    ready, seenBy, setThread
+from AArch64User.Machine.World use Step as WorldStep, World
+from AArch64User.Proofs.Plain use isPagingAbort_not_alignment
+from Prim use no, yes
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], any as listAny, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Constructive `Type 0` Program Logic (`Plan` / `Halts` and `Ends`)
+
+-- `Plan h W Interp post a` witnesses that starting from any closed machine state `s` satisfying
+-- `Interp a s`:
+--   - every reachable state stays `Closed-Modelled linux W`;
+--   - any reachable terminated state satisfies `post`;
+--   - every `Run-Fair` infinite run reaches a state with `optIsSome s.status ≡ true`.
+--
+-- Constructors avoid nested recursion so `Plan` lives strictly in `Type 0`:
+--   - `done`: terminal stage (`optIsSome s.status ≡ true`, satisfies `post`, closed under steps);
+--   - `step`: deterministic next stage `target : α` (covers instructions & kernel steps cleanly);
+--   - `stepNat`: `ℕ`-indexed branching `target : ℕ → α` (covers `write` partial-transfer replies);
+--   - `branch`: general `α`-branching for arbitrary nondeterministic transitions.
+-- In every non-terminal constructor, staying at stage `a` requires `lbl.activity ≢ Activity.commit 0`
+-- while `Closed-blocked linux W s 0 ≡ false`, so `Closed-Fair.runs 0` forces eventual advance.
+pub data Plan {ω : Type 0} (h : UserConfig) (W : World interface ω) {α : Type 0}
+    (Interp : α → Closed interface State ω → Type 0)
+    (post : ω → List (Event interface) → ExitStatus → Type 0) : α → Type 0 where
+  done : {a : α}
+      → ((s : Closed interface State ω)
+          → Interp a s
+          → Closed-Modelled linux W s
+            × (optIsSome s.status ≡ true)
+            × ((st : ExitStatus) → s.status ≡ some st → post s.world s.trace st)
+            × ((lbl : Label) (s' : Closed interface State ω)
+                → ClosedStep aarch64Isa h linux W s lbl s'
+                → Interp a s'))
+      → Plan h W Interp post a
+  step : {a : α} (target : α)
+      → ((s : Closed interface State ω)
+          → Interp a s
+          → Closed-Modelled linux W s
+            × (s.status ≡ none)
+            × (Closed-blocked linux W s 0 ≡ false)
+            × ((lbl : Label) (s' : Closed interface State ω)
+                → ClosedStep aarch64Isa h linux W s lbl s'
+                → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ Interp target s'))
+      → Plan h W Interp post target
+      → Plan h W Interp post a
+  stepNat : {a : α} (target : ℕ → α)
+      → ((s : Closed interface State ω)
+          → Interp a s
+          → Closed-Modelled linux W s
+            × (s.status ≡ none)
+            × (Closed-blocked linux W s 0 ≡ false)
+            × ((lbl : Label) (s' : Closed interface State ω)
+                → ClosedStep aarch64Isa h linux W s lbl s'
+                → ((lbl.activity ≢ Activity.commit 0) × Interp a s')
+                  ⊎ ((k : ℕ) × Interp (target k) s')))
+      → ((k : ℕ) → Plan h W Interp post (target k))
+      → Plan h W Interp post a
+  branch :
+      {a : α}
+      (stepFn : (s : Closed interface State ω)
+        → Interp a s
+        → Closed-Modelled linux W s
+          × (s.status ≡ none)
+          × (Closed-blocked linux W s 0 ≡ false)
+          × ((lbl : Label) (s' : Closed interface State ω)
+              → ClosedStep aarch64Isa h linux W s lbl s'
+              → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ ((b : α) × Interp b s')))
+      → ((s : Closed interface State ω) (hs : Interp a s) (lbl : Label)
+            (s' : Closed interface State ω) (st : ClosedStep aarch64Isa h linux W s lbl s') (b : α)
+            (hb : Interp b s')
+          → (stepFn s hs).3 lbl s' st ≡ inr (b, hb)
+          → Plan h W Interp post b)
+      → Plan h W Interp post a
+
+-- `Halts := Plan : Type 0` (zero `Classical.choice`, zero axioms).
+abbrev pub Halts :
+    {ω : Type 0} (h : UserConfig) (W : World interface ω) {α : Type 0}
+    (Interp : α → Closed interface State ω → Type 0)
+    (post : ω → List (Event interface) → ExitStatus → Type 0)
+    → α
+    → Type 0
+Halts = Plan
+
+-- Constructive terminating program segment (`Ends`): reaches a stage `b : α` satisfying `Q b`
+-- without terminating prematurely (`s.status ≡ none`), staying `Closed-Modelled` at every step.
+pub data Ends {ω : Type 0} (h : UserConfig) (W : World interface ω) {α : Type 0}
+    (Interp : α → Closed interface State ω → Type 0) (Q : α → Type 0) : α → Type 0 where
+  done : {a : α} → Q a → Ends h W Interp Q a
+  step : {a : α} (target : α)
+      → ((s : Closed interface State ω)
+          → Interp a s
+          → Closed-Modelled linux W s
+            × (s.status ≡ none)
+            × (Closed-blocked linux W s 0 ≡ false)
+            × ((lbl : Label) (s' : Closed interface State ω)
+                → ClosedStep aarch64Isa h linux W s lbl s'
+                → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ Interp target s'))
+      → Ends h W Interp Q target
+      → Ends h W Interp Q a
+  stepNat : {a : α} (target : ℕ → α)
+      → ((s : Closed interface State ω)
+          → Interp a s
+          → Closed-Modelled linux W s
+            × (s.status ≡ none)
+            × (Closed-blocked linux W s 0 ≡ false)
+            × ((lbl : Label) (s' : Closed interface State ω)
+                → ClosedStep aarch64Isa h linux W s lbl s'
+                → ((lbl.activity ≢ Activity.commit 0) × Interp a s')
+                  ⊎ ((k : ℕ) × Interp (target k) s')))
+      → ((k : ℕ) → Ends h W Interp Q (target k))
+      → Ends h W Interp Q a
+  branch :
+      {a : α}
+      (stepFn : (s : Closed interface State ω)
+        → Interp a s
+        → Closed-Modelled linux W s
+          × (s.status ≡ none)
+          × (Closed-blocked linux W s 0 ≡ false)
+          × ((lbl : Label) (s' : Closed interface State ω)
+              → ClosedStep aarch64Isa h linux W s lbl s'
+              → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ ((b : α) × Interp b s')))
+      → ((s : Closed interface State ω) (hs : Interp a s) (lbl : Label)
+            (s' : Closed interface State ω) (st : ClosedStep aarch64Isa h linux W s lbl s') (b : α)
+            (hb : Interp b s')
+          → (stepFn s hs).3 lbl s' st ≡ inr (b, hb)
+          → Ends h W Interp Q b)
+      → Ends h W Interp Q a
+
+-- ## 2. Structural Combinators (`conseq`, `seq`, `thenPlan`, `loop`, `repeat`)
+
+pub Plan-conseq :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {P Q : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → ((w : ω) (tr : List (Event interface)) (st : ExitStatus) → P w tr st → Q w tr st)
+    → Plan h W Interp P a
+    → Plan h W Interp Q a
+Plan-conseq imp (Plan.done f) = Plan.done λ s hs.
+    let (hMod, hOpt, hPost, hPres) = f s hs in
+    (hMod, hOpt, λ st hSt. imp s.world s.trace st (hPost st hSt), hPres)
+Plan-conseq imp (Plan.step target stepFn pNext) = Plan.step target stepFn (Plan-conseq imp pNext)
+Plan-conseq imp (Plan.stepNat target stepFn pNext) =
+    Plan.stepNat target stepFn λ k. Plan-conseq imp (pNext k)
+Plan-conseq imp (Plan.branch stepFn next) =
+    Plan.branch stepFn λ s hs lbl s' st b hb hEq. Plan-conseq imp (next s hs lbl s' st b hb hEq)
+
+pub Ends-conseq :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Q R : α → Type 0} {a : α}
+    → ((b : α) → Q b → R b)
+    → Ends h W Interp Q a
+    → Ends h W Interp R a
+Ends-conseq imp (Ends.done {a = a} q) = Ends.done (imp a q)
+Ends-conseq imp (Ends.step target stepFn eNext) = Ends.step target stepFn (Ends-conseq imp eNext)
+Ends-conseq imp (Ends.stepNat target stepFn eNext) =
+    Ends.stepNat target stepFn λ k. Ends-conseq imp (eNext k)
+Ends-conseq imp (Ends.branch stepFn next) =
+    Ends.branch stepFn λ s hs lbl s' st b hb hEq. Ends-conseq imp (next s hs lbl s' st b hb hEq)
+
+pub Ends-seq :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Q R : α → Type 0} {a : α}
+    → Ends h W Interp Q a
+    → ((b : α) → Q b → Ends h W Interp R b)
+    → Ends h W Interp R a
+Ends-seq (Ends.done {a = a} q) k = k a q
+Ends-seq (Ends.step target stepFn eNext) k = Ends.step target stepFn (Ends-seq eNext k)
+Ends-seq (Ends.stepNat target stepFn eNext) k = Ends.stepNat target stepFn λ n. Ends-seq (eNext n) k
+Ends-seq (Ends.branch stepFn next) k =
+    Ends.branch stepFn λ s hs lbl s' st b hb hEq. Ends-seq (next s hs lbl s' st b hb hEq) k
+
+pub Ends-thenPlan :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Q : α → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → Ends h W Interp Q a
+    → ((b : α) → Q b → Plan h W Interp post b)
+    → Plan h W Interp post a
+Ends-thenPlan (Ends.done {a = a} q) k = k a q
+Ends-thenPlan (Ends.step target stepFn eNext) k = Plan.step target stepFn (Ends-thenPlan eNext k)
+Ends-thenPlan (Ends.stepNat target stepFn eNext) k =
+    Plan.stepNat target stepFn λ n. Ends-thenPlan (eNext n) k
+Ends-thenPlan (Ends.branch stepFn next) k =
+    Plan.branch stepFn λ s hs lbl s' st b hb hEq. Ends-thenPlan (next s hs lbl s' st b hb hEq) k
+
+-- Single deterministic step `Ends` helper (reaches `target` in one logical step).
+pub Ends-single :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {a : α} (target : α)
+    → ((s : Closed interface State ω)
+        → Interp a s
+        → Closed-Modelled linux W s
+          × (s.status ≡ none)
+          × (Closed-blocked linux W s 0 ≡ false)
+          × ((lbl : Label) (s' : Closed interface State ω)
+              → ClosedStep aarch64Isa h linux W s lbl s'
+              → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ Interp target s'))
+    → Ends h W Interp (λ b. b ≡ target) a
+Ends-single target stepFn = Ends.step target stepFn (Ends.done refl)
+
+-- Bounded `n`-iteration loop combinator (`repeatUntilZero` / bounded retry loops).
+pub Ends-repeat :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Inv : ℕ → α → Type 0} {Done : α → Type 0}
+    → ((k : ℕ) (a : α) → Inv (suc k) a → Ends h W Interp (λ b. Done b ⊎ Inv k b) a)
+    → ((a : α) → Inv zero a → Done a)
+    → {n : ℕ} {a : α} → Inv n a
+    → Ends h W Interp Done a
+Ends-repeat _ finish {n = zero} {a = a} hInv = Ends.done (finish a hInv)
+Ends-repeat body finish {n = suc k} {a = a} hInv =
+    Ends-seq (body k a hInv)
+      λ _ res. elim res [ inl hDone ↦ Ends.done hDone | inr hNext ↦ Ends-repeat body finish hNext ]
+
+-- Well-founded loop combinator on a `ℕ`-valued decreasing measure (`formatDecimal` digit loop and
+-- `write` partial-transfer retry loop).
+Ends-loopAux :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Inv Done : α → Type 0} (measure : α → ℕ)
+    → ((a : α) → Inv a → Ends h W Interp (λ b. Done b ⊎ (Inv b × (measure b < measure a))) a)
+    → (fuel : ℕ) {a : α} → measure a ≤ fuel
+    → Inv a
+    → Ends h W Interp Done a
+Ends-loopAux measure body zero {a = a} hLe hInv =
+    Ends-seq (body a hInv)
+      λ _ res. elim res [ inl hDone ↦ Ends.done hDone | inr (_, hLt) ↦ absurd (omega (hLe, hLt)) ]
+Ends-loopAux measure body (suc fuel) {a = a} hLe hInv = Ends-seq (body a hInv) λ _ res. elim res [
+  | inl hDone ↦ Ends.done hDone
+  | inr (hInv', hLt) ↦ Ends-loopAux measure body fuel (omega (hLe, hLt)) hInv'
+]
+
+pub Ends-loop :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {Inv Done : α → Type 0} (measure : α → ℕ)
+    → ((a : α) → Inv a → Ends h W Interp (λ b. Done b ⊎ (Inv b × (measure b < measure a))) a)
+    → {a : α} → Inv a
+    → Ends h W Interp Done a
+Ends-loop measure body {a = a} hInv = Ends-loopAux measure body (measure a) omega hInv
+
+-- ## 3. Soundness: `plan_total` (`Plan` → `Total` constructively in `Type 0`)
+
+plan_steps :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {s₀ s t : Closed interface State ω}
+    {ls : List Label} {a : α}
+    → Steps (closedLts aarch64Isa h linux W s₀) s ls t
+    → Interp a s
+    → Plan h W Interp post a
+    → Closed-Modelled linux W t × ((st : ExitStatus) → t.status ≡ some st → post t.world t.trace st)
+unfolding closedLts
+plan_steps Steps.nil hI (Plan.done f) = let (hMod, _, hPost, _) = f _ hI in (hMod, hPost)
+plan_steps Steps.nil hI (Plan.step _ f _) =
+    let (hMod, hNone, _, _) = f _ hI in (hMod, λ _ hSome. absurd (cc (sym hNone ∙ hSome)))
+plan_steps Steps.nil hI (Plan.stepNat _ f _) =
+    let (hMod, hNone, _, _) = f _ hI in (hMod, λ _ hSome. absurd (cc (sym hNone ∙ hSome)))
+plan_steps Steps.nil hI (Plan.branch f _) =
+    let (hMod, hNone, _, _) = f _ hI in (hMod, λ _ hSome. absurd (cc (sym hNone ∙ hSome)))
+plan_steps {α = α} {Interp = Interp} {a = a} (Steps.cons st rest) hI (Plan.done f) =
+    let (_, _, _, hPres) = f _ hI in
+    plan_steps {α = α} {Interp = Interp} {a = a} rest (hPres _ _ st) (Plan.done f)
+plan_steps {α = α} {Interp = Interp} {a = a} (Steps.cons st rest) hI (Plan.step target f pNext) =
+    let (_, _, _, hNext) = f _ hI in
+    elim (hNext _ _ st) [
+      | inl (_, hStay) ↦
+          plan_steps {α = α} {Interp = Interp} {a = a} rest hStay (Plan.step target f pNext)
+      | inr hTarget ↦ plan_steps {α = α} {Interp = Interp} {a = target} rest hTarget pNext
+    ]
+plan_steps {α = α} {Interp = Interp} {a = a} (Steps.cons st rest) hI (Plan.stepNat target f pNext) =
+    let (_, _, _, hNext) = f _ hI in
+    elim (hNext _ _ st) [
+      | inl (_, hStay) ↦
+          plan_steps {α = α} {Interp = Interp} {a = a} rest hStay (Plan.stepNat target f pNext)
+      | inr (k, hTarget) ↦
+          plan_steps {α = α} {Interp = Interp} {a = target k} rest hTarget (pNext k)
+    ]
+plan_steps {W = W} {α = α} {Interp = Interp} {post = post} {s = s} {t = t} {a = a}
+      (Steps.cons {s₂ = s'} {l = lbl} st rest) hI (Plan.branch f next) =
+    go (λ hStay. plan_steps {α = α} {Interp = Interp} {a = a} rest hStay (Plan.branch f next))
+      (λ b hB hEq.
+        plan_steps {α = α} {Interp = Interp} {a = b} rest hB (next s hI lbl s' st b hB hEq))
+      ((f s hI).3 lbl s' st) refl
+  where
+    go :
+        (Interp a s'
+          → Closed-Modelled linux W t
+            × ((st' : ExitStatus) → t.status ≡ some st' → post t.world t.trace st'))
+        → ((b : α) (hB : Interp b s')
+            → (f s hI).3 lbl s' st ≡ inr (b, hB)
+            → Closed-Modelled linux W t
+              × ((st' : ExitStatus) → t.status ≡ some st' → post t.world t.trace st'))
+        → (res : ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ ((b : α) × Interp b s'))
+        → (f s hI).3 lbl s' st ≡ res
+        → Closed-Modelled linux W t
+          × ((st' : ExitStatus) → t.status ≡ some st' → post t.world t.trace st')
+    go onStay _ (inl (_, hStay)) _ = onStay hStay
+    go _ onAdv (inr (b, hB)) hEq = onAdv b hB hEq
+
+pub plan_partial :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → Plan h W Interp post a
+    → (s : Closed interface State ω) → Interp a s
+    → Partial aarch64Isa h linux W s post
+unfolding closedLts
+plan_partial p s hI = (λ _ (_, _, hEq, st). (plan_steps (rw hEq at st) hI p).0,
+    λ _ status (_, _, hEq, st) hSt. (plan_steps (rw hEq at st) hI p).1 status hSt)
+
+pub plan_defined :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → Plan h W Interp post a
+    → (s : Closed interface State ω) → Interp a s
+    → Defined aarch64Isa h linux W s
+plan_defined p s hI = (plan_partial p s hI).0
+
+-- Constructive fair-run scanning helpers: scan from `j = t` up to the fairness witness `u ≥ t`
+-- given by `fair.runs 0 t`. At `j = u`, staying is impossible (`hNotCommit` contradicts `commit 0`
+-- and `hNotBlocked` contradicts `Closed-blocked ≡ true`), so an advance step MUST occur at `j ≤ u`.
+plan_scan_step :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {s₀ : Closed interface State ω} {a target : α}
+    (r : Run aarch64Isa h linux W s₀)
+    (stepFn : (s : Closed interface State ω)
+      → Interp a s
+      → Closed-Modelled linux W s
+        × (s.status ≡ none)
+        × (Closed-blocked linux W s 0 ≡ false)
+        × ((lbl : Label) (s' : Closed interface State ω)
+            → ClosedStep aarch64Isa h linux W s lbl s'
+            → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ Interp target s'))
+    (u : ℕ)
+    (hAtU : ((r.label u).activity ≡ Activity.commit 0)
+      ⊎ (Closed-blocked linux W (r.state u) 0 ≡ true))
+    (k j : ℕ) (hAdd : j + k ≡ u) (hI : Interp a (r.state j))
+    → (j' : ℕ) × Interp target (r.state j')
+unfolding closedLts
+plan_scan_step r stepFn u hAtU zero j hAdd hI =
+    let (_, _, hNb, hNext) = stepFn (r.state j) hI in
+    elim (hNext (r.label j) (r.state (suc j)) (r.step j)) [
+      | inl (hNotCommit, _) ↦
+          let hEq : j ≡ u = omega hAdd in
+          elim (rw (← hEq) at hAtU) [
+            | inl hCommit ↦ absurd (hNotCommit hCommit)
+            | inr hBlocked ↦ absurd (cc (sym hNb ∙ hBlocked))
+          ]
+      | inr hTarget ↦ (suc j, hTarget)
+    ]
+plan_scan_step {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU (suc k) j hAdd
+      hI =
+    let (_, _, _, hNext) = stepFn (r.state j) hI in
+    elim (hNext (r.label j) (r.state (suc j)) (r.step j)) [
+      | inl (_, hStay) ↦
+          plan_scan_step {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU k
+            (suc j) omega hStay
+      | inr hTarget ↦ (suc j, hTarget)
+    ]
+
+plan_scan_stepNat :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {s₀ : Closed interface State ω} {a : α}
+    {target : ℕ → α} (r : Run aarch64Isa h linux W s₀)
+    (stepFn : (s : Closed interface State ω)
+      → Interp a s
+      → Closed-Modelled linux W s
+        × (s.status ≡ none)
+        × (Closed-blocked linux W s 0 ≡ false)
+        × ((lbl : Label) (s' : Closed interface State ω)
+            → ClosedStep aarch64Isa h linux W s lbl s'
+            → ((lbl.activity ≢ Activity.commit 0) × Interp a s')
+              ⊎ ((n : ℕ) × Interp (target n) s')))
+    (u : ℕ)
+    (hAtU : ((r.label u).activity ≡ Activity.commit 0)
+      ⊎ (Closed-blocked linux W (r.state u) 0 ≡ true))
+    (k j : ℕ) (hAdd : j + k ≡ u) (hI : Interp a (r.state j))
+    → (j' : ℕ) × (n : ℕ) × Interp (target n) (r.state j')
+unfolding closedLts
+plan_scan_stepNat r stepFn u hAtU zero j hAdd hI =
+    let (_, _, hNb, hNext) = stepFn (r.state j) hI in
+    elim (hNext (r.label j) (r.state (suc j)) (r.step j)) [
+      | inl (hNotCommit, _) ↦
+          let hEq : j ≡ u = omega hAdd in
+          elim (rw (← hEq) at hAtU) [
+            | inl hCommit ↦ absurd (hNotCommit hCommit)
+            | inr hBlocked ↦ absurd (cc (sym hNb ∙ hBlocked))
+          ]
+      | inr (n, hTarget) ↦ (suc j, n, hTarget)
+    ]
+plan_scan_stepNat {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU (suc k) j hAdd
+      hI =
+    let (_, _, _, hNext) = stepFn (r.state j) hI in
+    elim (hNext (r.label j) (r.state (suc j)) (r.step j)) [
+      | inl (_, hStay) ↦
+          plan_scan_stepNat {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU k
+            (suc j) omega hStay
+      | inr (n, hTarget) ↦ (suc j, n, hTarget)
+    ]
+
+run_step :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {s₀ : Closed interface State ω}
+    (r : Run aarch64Isa h linux W s₀) (t : ℕ)
+    → ClosedStep aarch64Isa h linux W (r.state t) (r.label t) (r.state (suc t))
+unfolding closedLts
+run_step r t = r.step t
+
+plan_scan_branch :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0} {s₀ : Closed interface State ω} {a : α}
+    (r : Run aarch64Isa h linux W s₀)
+    (stepFn : (s : Closed interface State ω)
+      → Interp a s
+      → Closed-Modelled linux W s
+        × (s.status ≡ none)
+        × (Closed-blocked linux W s 0 ≡ false)
+        × ((lbl : Label) (s' : Closed interface State ω)
+            → ClosedStep aarch64Isa h linux W s lbl s'
+            → ((lbl.activity ≢ Activity.commit 0) × Interp a s') ⊎ ((b : α) × Interp b s')))
+    (u : ℕ)
+    (hAtU : ((r.label u).activity ≡ Activity.commit 0)
+      ⊎ (Closed-blocked linux W (r.state u) 0 ≡ true))
+    (k j : ℕ) (hAdd : j + k ≡ u) (hI : Interp a (r.state j))
+    → (j' : ℕ) × (hI' : Interp a (r.state j')) × (b : α) × (hB : Interp b (r.state (suc j')))
+      × ((stepFn (r.state j') hI').3 (r.label j') (r.state (suc j')) (run_step r j') ≡ inr (b, hB))
+plan_scan_branch {α = α} {Interp = Interp} {a = a} r stepFn u hAtU zero j hAdd hI =
+    go ((stepFn (r.state j) hI).3 (r.label j) (r.state (suc j)) (run_step r j)) refl
+  where
+    go :
+        (res : (((r.label j).activity ≢ Activity.commit 0) × Interp a (r.state (suc j)))
+          ⊎ ((b : α) × Interp b (r.state (suc j))))
+        → (stepFn (r.state j) hI).3 (r.label j) (r.state (suc j)) (run_step r j) ≡ res
+        → (j' : ℕ) × (hI' : Interp a (r.state j')) × (b : α) × (hB : Interp b (r.state (suc j')))
+          × ((stepFn (r.state j') hI').3 (r.label j') (r.state (suc j')) (run_step r j')
+              ≡ inr (b, hB))
+    go (inl (hNotCommit, _)) _ =
+        let hNb = (stepFn (r.state j) hI).2 in
+        let hEq : j ≡ u = omega hAdd in
+        elim (rw (← hEq) at hAtU) [
+          | inl hCommit ↦ absurd (hNotCommit hCommit)
+          | inr hBlocked ↦ absurd (cc (sym hNb ∙ hBlocked))
+        ]
+    go (inr (b, hB)) hEq = (j, hI, b, hB, hEq)
+plan_scan_branch {α = α} {Interp = Interp} {a = a} r stepFn u hAtU (suc k) j hAdd hI =
+    go
+      (λ hStay.
+        plan_scan_branch {α = α} {Interp = Interp} {a = a} r stepFn u hAtU k (suc j) omega hStay)
+      ((stepFn (r.state j) hI).3 (r.label j) (r.state (suc j)) (run_step r j)) refl
+  where
+    go :
+        (Interp a (r.state (suc j))
+          → (j' : ℕ) × (hI' : Interp a (r.state j')) × (b : α) × (hB : Interp b (r.state (suc j')))
+            × ((stepFn (r.state j') hI').3 (r.label j') (r.state (suc j')) (run_step r j')
+                ≡ inr (b, hB)))
+        → (res : (((r.label j).activity ≢ Activity.commit 0) × Interp a (r.state (suc j)))
+            ⊎ ((b : α) × Interp b (r.state (suc j))))
+        → (stepFn (r.state j) hI).3 (r.label j) (r.state (suc j)) (run_step r j) ≡ res
+        → (j' : ℕ) × (hI' : Interp a (r.state j')) × (b : α) × (hB : Interp b (r.state (suc j')))
+          × ((stepFn (r.state j') hI').3 (r.label j') (r.state (suc j')) (run_step r j')
+              ≡ inr (b, hB))
+    go onStay (inl (_, hStay)) _ = onStay hStay
+    go _ (inr (b, hB)) hEq = (j, hI, b, hB, hEq)
+
+pub plan_terminates :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {s₀ : Closed interface State ω}
+    (r : Run aarch64Isa h linux W s₀)
+    → Run-Fair r
+    → {a : α} → Plan h W Interp post a
+    → (t : ℕ) → Interp a (r.state t)
+    → (v : ℕ) × (optIsSome (r.state v).status ≡ true)
+unfolding closedLts
+plan_terminates _ _ (Plan.done f) t hI = let (_, hOpt, _, _) = f _ hI in (t, hOpt)
+plan_terminates {α = α} {Interp = Interp} r fair {a = a} (Plan.step target stepFn pNext) t hI =
+    let (u, hLe, hAtU) = fair.runs 0 t in
+    let (j', hTarget) =
+      plan_scan_step {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU (u - t) t
+        (omega hLe) hI in
+    plan_terminates r fair pNext j' hTarget
+plan_terminates {α = α} {Interp = Interp} r fair {a = a} (Plan.stepNat target stepFn pNext) t hI =
+    let (u, hLe, hAtU) = fair.runs 0 t in
+    let (j', n, hTarget) =
+      plan_scan_stepNat {α = α} {Interp = Interp} {a = a} {target = target} r stepFn u hAtU (u - t)
+        t (omega hLe) hI in
+    plan_terminates r fair (pNext n) j' hTarget
+plan_terminates {α = α} {Interp = Interp} r fair {a = a} (Plan.branch stepFn next) t hI =
+    let (u, hLe, hAtU) = fair.runs 0 t in
+    let (j', hI', b, hB, hEq) =
+      plan_scan_branch {α = α} {Interp = Interp} {a = a} r stepFn u hAtU (u - t) t (omega hLe) hI in
+    plan_terminates r fair
+      (next (r.state j') hI' (r.label j') (r.state (suc j')) (run_step r j') b hB hEq) (suc j') hB
+
+-- Master soundness theorem: constructive `Plan` (`Halts`) proves `AArch64User.Machine.Properties.Total`.
+pub plan_total :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → Plan h W Interp post a
+    → (s : Closed interface State ω) → Interp a s
+    → Total aarch64Isa h linux W s post
+unfolding closedLts
+plan_total p s hI = (plan_partial p s hI, λ r fair. plan_terminates r fair p 0 (rw r.start hI))
+
+-- ## 4. Reusable `Terminated` Stage and `Plan-terminated` (for `exit_group` & checks)
+
+pub record Terminated {ω : Type 0} (post : ω → List (Event interface) → ExitStatus → Type 0)
+    (s : Closed interface State ω) : Type 0 where
+  pub threadsNil : s.threads ≡ []
+  pub exitStatus : ExitStatus
+  pub statusEq : s.status ≡ some exitStatus
+  pub postOk : post s.world s.trace exitStatus
+
+Threads-get_nil : {I : AArch64User.Machine.Interface.Interface} {κ : Type 0} (i : ℕ)
+    → Threads-get {I = I} {κ = κ} [] i ≡ absent
+unfolding Threads-get
+Threads-get_nil zero = refl
+Threads-get_nil (suc _) = refl
+
+userStep_not_absent :
+    {h : UserConfig} {s : UserMachine interface State} {i : ℕ}
+    {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+    {m : AArch64.Machine.Memory.Memory ℕ}
+    → UserStep aarch64Isa h linux s i absent l new m
+    → ⊥
+userStep_not_absent st = elim st [ ]
+
+pub Terminated_modelled :
+    {ω : Type 0} {W : World interface ω} {post : ω → List (Event interface) → ExitStatus → Type 0}
+    {s : Closed interface State ω}
+    → QuietWorld W
+    → Terminated post s
+    → Closed-Modelled linux W s
+unfolding UserMachine-racesWith UserMachine-disturbed Thread-pinned listAny
+Terminated_modelled {s = s} qw ht = record {
+  machine = record {
+    threads = λ i. rw (ht.threadsNil, Threads-get_nil i) tt;
+    raceFree = λ i _ _ _. rw (ht.threadsNil, Threads-get_nil i) refl;
+  };
+  worldRaceFree = λ _ task a w hMov _. absurd (qw.noMoves s.world task (some a) w hMov);
+  defined = λ task a w _ hMov. absurd (qw.noMoves s.world task (some a) w hMov);
+  describes = λ i _ _ q _ _ _ _. qw.describesAll s.world i q;
+  describesChange = λ i _ _ hDist. absurd (cc (rw (ht.threadsNil, Threads-get_nil i) at hDist));
+  promises = record {
+    replies = λ i _ _ _ _ _ _ hTh _ _. absurd (cc (rw (ht.threadsNil, Threads-get_nil i) at hTh));
+    samples = λ i _ _ x _ _. qw.samplesAny s.world i x;
+    acts = λ task _ hWill. absurd (cc (sym (qw.noWillMove s.world task) ∙ hWill));
+  };
+}
+
+pub Terminated_step :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {s s' : Closed interface State ω}
+    {lbl : Label}
+    → QuietWorld W
+    → Terminated post s
+    → ClosedStep aarch64Isa h linux W s lbl s'
+    → Terminated post s'
+unfolding Thread-pinned listAny UserMachine-disturbed stepPromise
+Terminated_step _ ht (ClosedStep.ofWorld hRun _) = absurd (cc (sym hRun ∙ ht.statusEq))
+Terminated_step _ ht (ClosedStep.ofMachine (MachineStep.user {i = i} {old = old} hNow st _ _ _)) =
+    let hNil : Threads-get _ i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
+    let hAbs : old ≡ absent = sym hNow ∙ hNil in absurd (userStep_not_absent (rw hAbs at st))
+Terminated_step _ ht (ClosedStep.ofMachine (MachineStep.kernel {i = i} hNow _ _)) =
+    let hNil : Threads-get _ i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
+    absurd (cc (sym hNow ∙ hNil))
+Terminated_step _ ht (ClosedStep.ofMachine (MachineStep.contest _ _ hRace)) =
+    absurd (cc (rw (ht.threadsNil, Threads-get_nil _) at hRace))
+Terminated_step {s = s} _ ht (ClosedStep.ofMachine (MachineStep.promise i bs _ hCert _)) =
+    let hAbs : Threads-get s.threads i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
+    let hEmpty = UserCertify_absent_empty (rw hAbs at hCert) in
+    let hCons : (get (stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bs).local
+          (Agent-thread i)).prom
+        ≡ suc (length s.mem.log) ∷ (get s.mem.local (Agent-thread i)).prom =
+      ap (λ tv. tv.prom)
+        (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s.mem.local (Agent-thread i) _) in
+    absurd (cc (sym hCons ∙ hEmpty))
+Terminated_step _ ht (ClosedStep.ofMachine (MachineStep.prefetch _ _ _ _ _ _)) = record {
+  threadsNil = ht.threadsNil;
+  exitStatus = ht.exitStatus;
+  statusEq = ht.statusEq;
+  postOk = ht.postOk;
+}
+Terminated_step _ ht (ClosedStep.ofMachine (MachineStep.forget _ _)) = record {
+  threadsNil = ht.threadsNil;
+  exitStatus = ht.exitStatus;
+  statusEq = ht.statusEq;
+  postOk = ht.postOk;
+}
+Terminated_step _ ht (ClosedStep.ofMachine MachineStep.stutter) = ht
+Terminated_step _ ht (ClosedStep.sync (MachineStep.user {i = i} {old = old} hNow st _ _ _) _) =
+    let hNil : Threads-get _ i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
+    let hAbs : old ≡ absent = sym hNow ∙ hNil in absurd (userStep_not_absent (rw hAbs at st))
+Terminated_step _ ht (ClosedStep.sync (MachineStep.kernel {i = i} hNow _ _) _) =
+    let hNil : Threads-get _ i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
+    absurd (cc (sym hNow ∙ hNil))
+Terminated_step qw _ (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov)) =
+    absurd (qw.noMoves _ _ (some _) _ hMov)
+Terminated_step _ ht (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) =
+    absurd (cc (rw (ht.threadsNil, Threads-get_nil i) at hDist))
+
+pub Plan-terminated :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} {α : Type 0}
+    {Interp : α → Closed interface State ω → Type 0}
+    {post : ω → List (Event interface) → ExitStatus → Type 0} {a : α}
+    → QuietWorld W
+    → ((s : Closed interface State ω) → Interp a s → Terminated post s)
+    → ((s : Closed interface State ω) → Terminated post s → Interp a s)
+    → Plan h W Interp post a
+Plan-terminated qw toTerm fromTerm = Plan.done λ s hs.
+    let ht = toTerm s hs in
+    (Terminated_modelled qw ht, unfold optIsSome in rw ht.statusEq refl,
+      λ st hSt. let hEq : ht.exitStatus ≡ st = cc (sym hSt ∙ ht.statusEq) in rw hEq at ht.postOk,
+      λ _ _ step. fromTerm _ (Terminated_step qw ht step))
+
+-- ## 5. Single-Thread Kernel Helpers (`setThread0`, `exitToUser`, `pageFault` Retry)
+
+Threads-get_set_same :
+    {I : AArch64User.Machine.Interface.Interface} {κ : Type 0} (ts : List (Thread I κ)) (i : ℕ)
+    (t : Thread I κ)
+    → Threads-get (Threads-set ts i t) i ≡ t
+unfolding Threads-get Threads-set
+Threads-get_set_same [] zero _ = refl
+Threads-get_set_same (_ ∷ _) zero _ = refl
+Threads-get_set_same [] (suc i) t = Threads-get_set_same [] i t
+Threads-get_set_same (_ ∷ rest) (suc i) t = Threads-get_set_same rest i t
+
+Threads-get_set_other :
+    {I : AArch64User.Machine.Interface.Interface} {κ : Type 0} (ts : List (Thread I κ)) {i j : ℕ}
+    (t : Thread I κ)
+    → j ≢ i
+    → Threads-get (Threads-set ts i t) j ≡ Threads-get ts j
+unfolding Threads-get Threads-set
+Threads-get_set_other [] {i = zero} {j = zero} _ hNe = absurd (hNe refl)
+Threads-get_set_other [] {i = zero} {j = suc j} _ _ = Threads-get_nil j
+Threads-get_set_other [] {i = suc _} {j = zero} _ _ = refl
+Threads-get_set_other [] {i = suc i} {j = suc j} t hNe =
+    Threads-get_set_other [] {i = i} {j = j} t (λ e. hNe (ap suc e)) ∙ sym (Threads-get_nil j)
+Threads-get_set_other (_ ∷ _) {i = zero} {j = zero} _ hNe = absurd (hNe refl)
+Threads-get_set_other (_ ∷ _) {i = zero} {j = suc _} _ _ = refl
+Threads-get_set_other (_ ∷ _) {i = suc _} {j = zero} _ _ = refl
+Threads-get_set_other (_ ∷ rest) {i = suc i} {j = suc j} t hNe =
+    Threads-get_set_other rest {i = i} {j = j} t λ e. hNe (ap suc e)
+
+pub Sees_setThread0 :
+    {ω : Type 0} {f : Footprint} {s : Closed interface State ω} (hs : Sees f s)
+    (t' : Thread interface State)
+    → Thread-WriteSafe f.space t'
+    → Thread-ViewsBounded (length s.mem.log) t'
+    → Thread-Uncontested t'
+    → Sees f (record s { machine = setThread s.machine 0 t' })
+unfolding setThread
+Sees_setThread0 {s = s} hs t' hWs hVb hUnc = record {
+  runningStatus = hs.runningStatus;
+  otherAbsent = λ i hNe. Threads-get_set_other s.threads t' hNe ∙ hs.otherAbsent i hNe;
+  kernelOk = hs.kernelOk;
+  memSees = hs.memSees;
+  thread0WriteSafe = rw (Threads-get_set_same s.threads 0 t') hWs;
+  thread0Views = rw (Threads-get_set_same s.threads 0 t') hVb;
+  thread0Uncontested = rw (Threads-get_set_same s.threads 0 t') hUnc;
+}
+
+-- `refreshRseq 0 x` is a no-op (`pure tt`) under `KernelOk` since `task0.rseq ≡ 0 # 64`.
+pub KernelOk_refreshRseq_pure :
+    {f : Footprint} {x : State} → KernelOk f x → refreshRseq 0 x ≡ pure tt
+unfolding refreshRseq AArch64User.Linux.Monad.when bits_eqb pure ◌#◌ ofNat
+KernelOk_refreshRseq_pure hk = rw (KernelOk_task0 hk, hk.task0Rseq) refl
+
+-- `exitToUser 0 u` reduces after reading `x` under `KernelOk` directly to `ret u`.
+pub KernelOk_exitToUser_afterGet : {f : Footprint} {x : State} (u : UserRegs)
+    → KernelOk f x
+    → growingStack [] (
+        (elim x.groupExit [
+          | none ↦ pure x
+          | some status ↦ AArch64User.Linux.Exit.exitThread 0 status
+        ])
+        >>= returnLive 0 u)
+      ≡ ret u
+unfolding returnLive growingStack pure bind ◌>>=◌ ◌>>◌
+KernelOk_exitToUser_afterGet u hk = simp hk.groupExitNone (rw (KernelOk_refreshRseq_pure hk) refl)
+
+-- `linux.enter 0 u KernelEntry.interrupt` is `ask (getModify (λ x. x)) ...`.
+pub linux_enter_interrupt_eq : (u : UserRegs)
+    → linux.enter 0 u KernelEntry.interrupt
+      ≡ ask (KernelReq.getModify λ x. x) λ x. growingStack [] (
+          (elim x.groupExit [
+            | none ↦ pure x
+            | some status ↦ AArch64User.Linux.Exit.exitThread 0 status
+          ])
+          >>= returnLive 0 u)
+unfolding linux AArch64User.Linux.Kernel.kernel AArch64User.Linux.Kernel.enter touchingBuffers
+    allocAny exitToUser unlessGroupExit kernelGet growingStack
+    AArch64User.Linux.Mm.Stack.unreachedBuffers AArch64User.Linux.Mm.Stack.stillHeld
+    AArch64User.Linux.Mm.Stack.firstChanged AArch64User.Machine.KernelProg.KernelReq-ranges
+    AArch64User.Linux.Monad.when request pure bind getModifyState ◌>>=◌ ◌>>◌
+    AArch64User.Linux.State.listIsEmpty
+linux_enter_interrupt_eq _ = refl
+
+-- `linux.enter 0 u (KernelEntry.fault e)` on any paging abort (`instAbort` or `dataAbort`) for a
+-- mapped address in `f.space` reduces to `ask (getModify (λ st. st)) k` whose continuation at `x`
+-- is `linux.enter 0 u KernelEntry.interrupt` (using `Plain.isPagingAbort_not_alignment`).
+pub KernelOk_pageFault_retry :
+    {f : Footprint} {x : State} (u : UserRegs) (la : U64) (cause : AbortCause) (e : Exception)
+    (kind : AccessKind)
+    → ((e ≡ Exception.instAbort la cause × kind ≡ execute)
+        ⊎ ((isWrite : Bool) × (e ≡ Exception.dataAbort la cause isWrite)
+            × (kind ≡ cond isWrite write read)))
+    → isPagingAbort cause ≡ true
+    → KernelOk f x
+    → optIsSome (lookup f.space kind (toNat la)) ≡ true
+    → (k : State → KernelProg interface State UserRegs) × (linux.enter 0 u (KernelEntry.fault e)
+        ≡ ask (KernelReq.getModify λ st. st) k)
+      × (k x ≡ linux.enter 0 u KernelEntry.interrupt)
+unfolding linux AArch64User.Linux.Kernel.kernel AArch64User.Linux.Kernel.enter
+    AArch64User.Linux.Kernel.fault linuxFault linuxPageFault touchingBuffers allocAny
+    AArch64User.Linux.Mm.Touch.faultIn kernelGet growingStack
+    AArch64User.Linux.Mm.Stack.unreachedBuffers AArch64User.Linux.Mm.Stack.stillHeld
+    AArch64User.Linux.Mm.Stack.firstChanged AArch64User.Machine.KernelProg.KernelReq-ranges
+    AArch64User.Linux.Monad.when request pure bind getModifyState ◌>>=◌ ◌>>◌
+    AArch64User.Linux.State.listIsEmpty
+KernelOk_pageFault_retry {f = f} {x = x} u la cause _ _ (inl (hE, hKind)) hPaging hk hMapped =
+    let hNotAln = isPagingAbort_not_alignment cause hPaging in
+    let hSp = hk.spaceEq in let hMap = rw hKind at hMapped in rw hE (goInst hNotAln hSp hMap)
+  where
+    goInst :
+        AArch64User.Linux.Signal.Fault.isAlignmentAbort cause ≡ false
+        → AArch64User.Linux.State.space x ≡ f.space
+        → optIsSome (lookup f.space execute (toNat la)) ≡ true
+        → (k : State → KernelProg interface State UserRegs) × (linux.enter 0 u
+              (KernelEntry.fault (Exception.instAbort la cause))
+            ≡ ask (KernelReq.getModify λ st. st) k)
+          × (k x ≡ linux.enter 0 u KernelEntry.interrupt)
+    goInst hna hsp hmp = rw hna (_, refl, simp (hsp, hmp) refl)
+KernelOk_pageFault_retry {f = f} {x = x} u la cause _ _ (inr (isWrite, hE, hKind)) hPaging hk
+      hMapped =
+    let hNotAln = isPagingAbort_not_alignment cause hPaging in
+    let hSp = hk.spaceEq in let hMap = rw hKind at hMapped in rw hE (goData hNotAln hSp hMap)
+  where
+    goData :
+        AArch64User.Linux.Signal.Fault.isAlignmentAbort cause ≡ false
+        → AArch64User.Linux.State.space x ≡ f.space
+        → optIsSome (lookup f.space (cond isWrite write read) (toNat la)) ≡ true
+        → (k : State → KernelProg interface State UserRegs) × (linux.enter 0 u
+              (KernelEntry.fault (Exception.dataAbort la cause isWrite))
+            ≡ ask (KernelReq.getModify λ st. st) k)
+          × (k x ≡ linux.enter 0 u KernelEntry.interrupt)
+    goData hna hsp hmp = rw hna (_, refl, simp (hsp, hmp) refl)
+
+KernelOk_seenMachine :
+    {f : Footprint} {m : UserMachine interface State} → KernelOk f m.kernel → seenBy linux m 0 ≡ m
+unfolding seenBy
+KernelOk_seenMachine {m = m} hk = ap (λ x. record m { kernel = x }) (KernelOk_seenKernel {m = m} hk)
+
+-- Helper: any single `ClosedStep` from `inKernel pins v prog` with `Sees f s` either is a
+-- background step (preserving `Sees f`, `threads`, `kernel`, `memSeen`, `world`, `trace`) OR is a
+-- `KernelStep` of thread 0 with `activity ≡ Activity.progress 0`.
+pub Sees_inKernel_step_cases :
+    {ω : Type 0} {W : World interface ω} {h : UserConfig} {f : Footprint}
+    {s s' : Closed interface State ω} {lbl : Label} {pins : Pins} {v : RegViews}
+    {prog : KernelProg interface State UserRegs}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ inKernel pins v prog
+    → ClosedStep aarch64Isa h linux W s lbl s'
+    → ((lbl.activity ≡ Activity.background)
+        × Sees f s'
+        × (s'.threads ≡ s.threads)
+        × (s'.kernel ≡ s.kernel)
+        × (memSeen s'.mem ≡ memSeen s.mem)
+        × (s'.world ≡ s.world)
+        × (s'.trace ≡ s.trace))
+      ⊎ ((e : Option (Event interface)) × (p : UserMachine interface State) × (lbl.activity
+            ≡ Activity.progress 0)
+          × KernelStep h linux s.machine 0 pins v prog e p
+          × (s'.machine ≡ p)
+          × (e ≡ none → (s'.world ≡ s.world) × (s'.trace ≡ s.trace)))
+Sees_inKernel_step_cases {h = h} qw hs _ (ClosedStep.ofWorld hRun wSt) =
+    let (a, b, c, d, e, g) =
+      Sees_background_step {h = h} qw hs (ClosedStep.ofWorld hRun wSt) refl in
+    inl (refl, a, b, c, d, e, g)
+Sees_inKernel_step_cases {s = s} _ hs hTh0
+      (ClosedStep.ofMachine (MachineStep.user {i = i} {old = old} hNow st _ _ _)) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq : old ≡ inKernel _ _ _ = sym (rw h0 at hNow) ∙ hTh0 in
+          absurd (userStep_not_inKernel (rw hEq at st))
+      | no hNe ↦
+          let hAbs : old ≡ absent = sym hNow ∙ hs.otherAbsent i hNe in
+          absurd (userStep_not_absent (rw hAbs at st))
+    ]
+  where
+    userStep_not_inKernel :
+        {h' : UserConfig} {m0 : UserMachine interface State} {i' : ℕ} {p' : Pins} {v' : RegViews}
+        {k' : KernelProg interface State UserRegs}
+        {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+        {m : AArch64.Machine.Memory.Memory ℕ}
+        → UserStep aarch64Isa h' linux m0 i' (inKernel p' v' k') l new m
+        → ⊥
+    userStep_not_inKernel st' = elim st' [ ]
+Sees_inKernel_step_cases {h = h} {s = s} _ hs hTh0
+      (ClosedStep.ofMachine (MachineStep.kernel {i = i} {t = p} hNow ks _)) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq = sym (rw h0 at hNow) ∙ hTh0 in
+          let ks0 = rw (KernelOk_seenMachine {m = s.machine} hs.kernelOk) at (rw h0 at ks) in
+          inr (none, p, ap Activity.progress h0,
+            subst
+              (λ t. elim t as (λ _. Type 0) [
+                | inKernel p' v' k' ↦ KernelStep h linux s.machine 0 p' v' k' none p
+                | _ ↦ Unit {0}
+              ])
+              hEq ks0,
+            refl, λ _. (refl, refl))
+      | no hNe ↦ absurd (cc (sym hNow ∙ hs.otherAbsent i hNe))
+    ]
+Sees_inKernel_step_cases _ hs _ (ClosedStep.ofMachine (MachineStep.contest a hNe hRace)) =
+    absurd (Sees_no_contest hs _ _ a hNe hRace)
+Sees_inKernel_step_cases qw hs _ (ClosedStep.ofMachine (MachineStep.promise i bs cert hCert hP)) =
+    let (a, b, c, d, e, g) =
+      Sees_background_step qw hs (ClosedStep.ofMachine (MachineStep.promise i bs cert hCert hP))
+        refl in
+    inl (refl, a, b, c, d, e, g)
+Sees_inKernel_step_cases qw hs _
+      (ClosedStep.ofMachine (MachineStep.prefetch i loc tread h1 h2 h3)) =
+    let (a, b, c, d, e, g) =
+      Sees_background_step qw hs (ClosedStep.ofMachine (MachineStep.prefetch i loc tread h1 h2 h3))
+        refl in
+    inl (refl, a, b, c, d, e, g)
+Sees_inKernel_step_cases qw hs _ (ClosedStep.ofMachine (MachineStep.forget i hF)) =
+    let (a, b, c, d, e, g) =
+      Sees_background_step qw hs (ClosedStep.ofMachine (MachineStep.forget i hF)) refl in
+    inl (refl, a, b, c, d, e, g)
+Sees_inKernel_step_cases {h = h} qw hs _ (ClosedStep.ofMachine MachineStep.stutter) =
+    let (a, b, c, d, e, g) =
+      Sees_background_step {h = h} qw hs (ClosedStep.ofMachine MachineStep.stutter) refl in
+    inl (refl, a, b, c, d, e, g)
+Sees_inKernel_step_cases {s = s} _ hs hTh0
+      (ClosedStep.sync (MachineStep.user {i = i} {old = old} hNow st _ _ _) _) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq : old ≡ inKernel _ _ _ = sym (rw h0 at hNow) ∙ hTh0 in
+          absurd (userStep_not_inKernel (rw hEq at st))
+      | no hNe ↦
+          let hAbs : old ≡ absent = sym hNow ∙ hs.otherAbsent i hNe in
+          absurd (userStep_not_absent (rw hAbs at st))
+    ]
+  where
+    userStep_not_inKernel :
+        {h' : UserConfig} {m0 : UserMachine interface State} {i' : ℕ} {p' : Pins} {v' : RegViews}
+        {k' : KernelProg interface State UserRegs}
+        {l : AArch64User.Machine.Step.StepLabel interface} {new : Thread interface State}
+        {m : AArch64.Machine.Memory.Memory ℕ}
+        → UserStep aarch64Isa h' linux m0 i' (inKernel p' v' k') l new m
+        → ⊥
+    userStep_not_inKernel st' = elim st' [ ]
+Sees_inKernel_step_cases {h = h} {s = s} _ hs hTh0
+      (ClosedStep.sync (MachineStep.kernel {i = i} {e = e} {t = p} hNow ks _) _) =
+    elim (ℕ_discrete i 0) [
+      | yes h0 ↦
+          let hEq = sym (rw h0 at hNow) ∙ hTh0 in
+          let ks0 = rw (KernelOk_seenMachine {m = s.machine} hs.kernelOk) at (rw h0 at ks) in
+          inr (e, p, ap Activity.progress h0,
+            subst
+              (λ t. elim t as (λ _. Type 0) [
+                | inKernel p' v' k' ↦ KernelStep h linux s.machine 0 p' v' k' e p
+                | _ ↦ Unit {0}
+              ])
+              hEq ks0,
+            refl, λ hNone. absurd (cc hNone))
+      | no hNe ↦ absurd (cc (sym hNow ∙ hs.otherAbsent i hNe))
+    ]
+Sees_inKernel_step_cases qw _ _
+      (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov)) =
+    absurd (qw.noMoves _ _ (some _) _ hMov)
+Sees_inKernel_step_cases _ hs _ (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) =
+    absurd (cc (sym (Sees_disturbed_none hs i) ∙ hDist))
+
+-- Stepping through `inKernel Pins-empty v (ret u)` returns to `ready u v` with `Sees` preserved!
+pub KernelStep_ret_resumes :
+    {h : UserConfig} {s : UserMachine interface State} {v : RegViews} {u : UserRegs}
+    {e : Option (Event interface)} {p : UserMachine interface State}
+    → KernelStep h linux s 0 Pins-empty v (ret u) e p
+    → (e ≡ none) × (p ≡ setThread s 0 (ready u v))
+KernelStep_ret_resumes KernelStep.resume = (refl, refl)
+
+-- Stepping through `inKernel Pins-empty v (ask (getModify (λ x. x)) k)` yields `k s.kernel` with
+-- unchanged `s.kernel`, `s.mem`, and `Pins-empty`!
+pub KernelStep_get_advances :
+    {h : UserConfig} {s : UserMachine interface State} {v : RegViews}
+    {k : State → KernelProg interface State UserRegs} {e : Option (Event interface)}
+    {p : UserMachine interface State}
+    → KernelStep h linux s 0 Pins-empty v (ask (KernelReq.getModify λ x. x) k) e p
+    → (e ≡ none) × (p ≡ setThread s 0 (inKernel Pins-empty v (k s.kernel)))
+unfolding KernelReq-pinsAfter KernelReq-viewsAfter Pins-empty
+    AArch64User.Machine.Pins.KernelReq-pinnedAfter AArch64User.Machine.Pins.KernelReq-contestedAfter
+KernelStep_get_advances (KernelStep.answer (KernelAnswer.getModify _)) = (refl, refl)
+
+-- ## 6. `Sees` Preservation Across Kernel Entry and Kernel Transitions
+
+-- Entering the kernel (via `UserStep.interrupt`, `UserStep.delayedFault`, or `UserStep.svc`)
+-- enforces empty `(local 0).prom`, clears `xclb`, and preserves `Sees f` and `memSeen`!
+pub Sees_enterKernel : {ω : Type 0} {f : Footprint} {s : Closed interface State ω} (hs : Sees f s)
+    → (get s.mem.local (Agent-thread 0)).prom ≡ []
+    → (v' : RegViews) → RegViews-Bounded v' (length s.mem.log)
+    → (prog : KernelProg interface State UserRegs)
+    → let m' = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread 0) in
+      let s' : Closed interface State ω = record s {
+        machine = record (setThread s.machine 0 (inKernel Pins-empty v' prog)) { mem = m' };
+      } in
+      Sees f s'
+      × (memSeen m' ≡ memSeen s.mem)
+      × (Threads-get s'.threads 0 ≡ inKernel Pins-empty v' prog)
+      × ((get m'.local (Agent-thread 0)).prom ≡ [])
+unfolding setThread Pins-empty Memory-clearExcl
+Sees_enterKernel {s = s} hs hProm v' hV' prog =
+    let (hm', hSeen) = MemSees_clearExcl hs.memSees in
+    let hProm' : (get (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread 0)).local
+          (Agent-thread 0)).prom
+        ≡ [] =
+      ap (λ tv. tv.prom)
+        (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ s.mem.local (Agent-thread 0) _)
+      ∙ hProm in
+    let t' = inKernel Pins-empty v' prog in
+    (record {
+      runningStatus = hs.runningStatus;
+      otherAbsent = λ i hNe. Threads-get_set_other s.threads t' hNe ∙ hs.otherAbsent i hNe;
+      kernelOk = hs.kernelOk;
+      memSees = hm';
+      thread0WriteSafe = rw (Threads-get_set_same s.threads 0 t') tt;
+      thread0Views = rw (Threads-get_set_same s.threads 0 t') hV';
+      thread0Uncontested = rw (Threads-get_set_same s.threads 0 t') refl;
+    },
+      hSeen, Threads-get_set_same s.threads 0 t', hProm')
+
+-- Stepping a read-only `getModify (λ x. x)` kernel request preserves `Sees f` and `memSeen`.
+pub Sees_kernel_get :
+    {ω : Type 0} {h : UserConfig} {f : Footprint} {s : Closed interface State ω} {v : RegViews}
+    {k : State → KernelProg interface State UserRegs} {e : Option (Event interface)}
+    {p : UserMachine interface State} (hs : Sees f s)
+    → Threads-get s.threads 0 ≡ inKernel Pins-empty v (ask (KernelReq.getModify λ x. x) k)
+    → KernelStep h linux s.machine 0 Pins-empty v (ask (KernelReq.getModify λ x. x) k) e p
+    → (e ≡ none)
+      × Sees f (record s { machine = p })
+      × (Threads-get p.threads 0 ≡ inKernel Pins-empty v (k s.kernel))
+      × (p.kernel ≡ s.kernel)
+      × (memSeen p.mem ≡ memSeen s.mem)
+Sees_kernel_get {s = s} {v = v} {k = k} hs hTh0 ks =
+    let (hE, hP) = KernelStep_get_advances ks in
+    let hV : RegViews-Bounded v (length s.mem.log) = rw hTh0 at hs.thread0Views in
+    let hs' =
+      Sees_setThread0 hs (inKernel Pins-empty v (k s.kernel)) tt hV unfold Pins-empty in refl in
+    (hE, rw hP hs', rw hP unfold setThread in Threads-get_set_same s.threads 0 _,
+      rw hP unfold setThread in refl, rw hP unfold setThread in refl)
+
+-- Stepping `KernelStep.resume` from `inKernel Pins-empty v (ret u)` preserves `Sees f` and `memSeen`.
+pub Sees_kernel_ret :
+    {ω : Type 0} {h : UserConfig} {f : Footprint} {s : Closed interface State ω} {v : RegViews}
+    {u : UserRegs} {e : Option (Event interface)} {p : UserMachine interface State} (hs : Sees f s)
+    → Threads-get s.threads 0 ≡ inKernel Pins-empty v (ret u)
+    → KernelStep h linux s.machine 0 Pins-empty v (ret u) e p
+    → (e ≡ none)
+      × Sees f (record s { machine = p })
+      × (Threads-get p.threads 0 ≡ ready u v)
+      × (p.kernel ≡ s.kernel)
+      × (memSeen p.mem ≡ memSeen s.mem)
+Sees_kernel_ret {s = s} {v = v} {u = u} hs hTh0 ks =
+    let (hE, hP) = KernelStep_ret_resumes ks in
+    let hV : RegViews-Bounded v (length s.mem.log) = rw hTh0 at hs.thread0Views in
+    let hs' = Sees_setThread0 hs (ready u v) tt hV tt in
+    (hE, rw hP hs', rw hP unfold setThread in Threads-get_set_same s.threads 0 _,
+      rw hP unfold setThread in refl, rw hP unfold setThread in refl)
+
+-- Stepping `drain` in kernel mode (requiring empty `(local 0).prom`) preserves `Sees f` and `memSeen`.
+pub Sees_kernel_drain :
+    {ω : Type 0} {f : Footprint} {s : Closed interface State ω} {pins : Pins} {v : RegViews}
+    {prog' : KernelProg interface State UserRegs} (hs : Sees f s)
+    → (get s.mem.local (Agent-thread 0)).prom ≡ []
+    → RegViews-Bounded v (length s.mem.log)
+    → pins.contested ≡ []
+    → let m' = drainMem s.mem 0 in
+      let s' : Closed interface State ω = record s {
+        machine = setThread (record s.machine { mem = m' }) 0 (inKernel pins v prog');
+      } in
+      Sees f s' × (memSeen m' ≡ memSeen s.mem) × (Threads-get s'.threads 0 ≡ inKernel pins v prog')
+unfolding setThread drainMem
+Sees_kernel_drain {s = s} {pins = pins} {v = v} {prog' = prog'} hs hProm hV hUnc =
+    let (hm', hSeen) = MemSees_drainMem hs.memSees hProm in
+    let t' = inKernel pins v prog' in
+    (record {
+      runningStatus = hs.runningStatus;
+      otherAbsent = λ i hNe. Threads-get_set_other s.threads t' hNe ∙ hs.otherAbsent i hNe;
+      kernelOk = hs.kernelOk;
+      memSees = hm';
+      thread0WriteSafe = rw (Threads-get_set_same s.threads 0 t') tt;
+      thread0Views = rw (Threads-get_set_same s.threads 0 t') hV;
+      thread0Uncontested = rw (Threads-get_set_same s.threads 0 t') hUnc;
+    },
+      hSeen, Threads-get_set_same s.threads 0 t')
+
+-- `Closed-Modelled` and `Closed-blocked ≡ false` helpers for `inKernel Pins-empty v (ret u)` and
+-- `inKernel Pins-empty v (ask (getModify f) k)`.
+pub Sees_closedModelled_get :
+    {ω : Type 0} {W : World interface ω} {f : Footprint} {s : Closed interface State ω}
+    {v : RegViews} {g : State → State} {k : State → KernelProg interface State UserRegs}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ inKernel Pins-empty v (ask (KernelReq.getModify g) k)
+    → Closed-Modelled linux W s × (Closed-blocked linux W s 0 ≡ false)
+unfolding Closed-blocked Pins-empty AArch64User.Machine.KernelProg.ranges
+    AArch64User.Machine.KernelProg.KernelReq-ranges AArch64User.Machine.Pins.intact std.List.all
+Sees_closedModelled_get qw hs hTh0 =
+    (Sees_closedModelled qw hs (rw hTh0 refl) λ _ _ _ _ _ _ hEq _ _. absurd (cc (sym hTh0 ∙ hEq)),
+      rw hTh0 refl)
+
+pub Sees_closedModelled_ret :
+    {ω : Type 0} {W : World interface ω} {f : Footprint} {s : Closed interface State ω}
+    {v : RegViews} {u : UserRegs}
+    → QuietWorld W
+    → Sees f s
+    → Threads-get s.threads 0 ≡ inKernel Pins-empty v (ret u)
+    → Closed-Modelled linux W s × (Closed-blocked linux W s 0 ≡ false)
+unfolding Closed-blocked Pins-empty AArch64User.Machine.KernelProg.ranges
+    AArch64User.Machine.Pins.intact std.List.all
+Sees_closedModelled_ret qw hs hTh0 =
+    (Sees_closedModelled qw hs (rw hTh0 refl) λ _ _ _ _ _ _ hEq _ _. absurd (cc (sym hTh0 ∙ hEq)),
+      rw hTh0 refl)
+
+-- Concrete 2-step `Ends` proof for `exitToUser 0 u`: starting from
+-- `inKernel Pins-empty v (linux.enter 0 u KernelEntry.interrupt)` with `Sees f s`, every fair run
+-- returns to `ready u v` with `Sees f`, `kernel`, `memSeen`, `world`, and `trace` unchanged!
+pub data ExitToUserStage : Type 0 where
+  atGet : ExitToUserStage
+  atRet : ExitToUserStage
+  atReady : ExitToUserStage
+
+abbrev pub ExitToUserInterp :
+    {ω : Type 0} (f : Footprint) (u : UserRegs) (v : RegViews) (x₀ : State)
+    (mem₀ : AArch64.Base.Address.Contents) (w₀ : ω) (tr₀ : List (Event interface))
+    → ExitToUserStage
+    → Closed interface State ω
+    → Type 0
+ExitToUserInterp f u v x₀ mem₀ w₀ tr₀ ExitToUserStage.atGet s =
+    Sees f s
+    × (Threads-get s.threads 0 ≡ inKernel Pins-empty v (linux.enter 0 u KernelEntry.interrupt))
+    × (s.kernel ≡ x₀)
+    × (memSeen s.mem ≡ mem₀)
+    × (s.world ≡ w₀)
+    × (s.trace ≡ tr₀)
+ExitToUserInterp f u v x₀ mem₀ w₀ tr₀ ExitToUserStage.atRet s =
+    Sees f s
+    × (Threads-get s.threads 0 ≡ inKernel Pins-empty v (ret u))
+    × (s.kernel ≡ x₀)
+    × (memSeen s.mem ≡ mem₀)
+    × (s.world ≡ w₀)
+    × (s.trace ≡ tr₀)
+ExitToUserInterp f u v x₀ mem₀ w₀ tr₀ ExitToUserStage.atReady s =
+    Sees f s
+    × (Threads-get s.threads 0 ≡ ready u v)
+    × (s.kernel ≡ x₀)
+    × (memSeen s.mem ≡ mem₀)
+    × (s.world ≡ w₀)
+    × (s.trace ≡ tr₀)
+
+pub exitToUser_Ends :
+    {ω : Type 0} {h : UserConfig} {W : World interface ω} (qw : QuietWorld W) (f : Footprint)
+    (u : UserRegs) (v : RegViews) (x₀ : State) (mem₀ : AArch64.Base.Address.Contents) (w₀ : ω)
+    (tr₀ : List (Event interface))
+    → Ends h W
+        (ExitToUserInterp f u v x₀ mem₀ w₀ tr₀)
+        (λ st. st ≡ ExitToUserStage.atReady)
+        ExitToUserStage.atGet
+exitToUser_Ends {ω = ω} {h = h} {W = W} qw f u v x₀ mem₀ w₀ tr₀ =
+    let stepGet : Ends h W (ExitToUserInterp f u v x₀ mem₀ w₀ tr₀)
+        (λ st. st ≡ ExitToUserStage.atRet) ExitToUserStage.atGet =
+      Ends-single ExitToUserStage.atRet λ s (hs, hTh0, hX, hM, hW, hTr).
+        let hTh0' = hTh0 ∙ ap (inKernel Pins-empty v) (linux_enter_interrupt_eq u) in
+        let (hMod, hNb) = Sees_closedModelled_get qw hs hTh0' in
+        (hMod, hs.runningStatus, hNb,
+          λ lbl s' step. elim (Sees_inKernel_step_cases qw hs hTh0' step) [
+            | inl (hBg, hs', hT', hK', hM', hW', hTr') ↦ inl (λ hC. cc (sym hBg ∙ hC), (hs',
+                ap (λ ts. Threads-get ts 0) hT' ∙ hTh0, hK' ∙ hX, hM' ∙ hM, hW' ∙ hW, hTr' ∙ hTr))
+            | inr (e, p, _, ks, hMach, hWt) ↦
+                let (hENone, hs', hTh', hK', hM') = Sees_kernel_get hs hTh0' ks in
+                let hAfter = KernelOk_exitToUser_afterGet u hs.kernelOk in
+                let hWorldTrace = hWt hENone in
+                let hSEq : s' ≡ record s { machine = p } =
+                  Closed_ext hMach hWorldTrace.0 hWorldTrace.1 in
+                inr (rw hSEq hs',
+                  ap (λ m. Threads-get m.threads 0) hMach
+                    ∙ hTh'
+                    ∙ ap (inKernel Pins-empty v) hAfter,
+                  ap (λ m. m.kernel) hMach ∙ hK' ∙ hX, ap (λ m. memSeen m.mem) hMach ∙ hM' ∙ hM,
+                  hWorldTrace.0 ∙ hW, hWorldTrace.1 ∙ hTr)
+          ]) in
+    let stepRet : Ends h W (ExitToUserInterp f u v x₀ mem₀ w₀ tr₀)
+        (λ st. st ≡ ExitToUserStage.atReady) ExitToUserStage.atRet =
+      Ends-single ExitToUserStage.atReady λ s (hs, hTh0, hX, hM, hW, hTr).
+        let (hMod, hNb) = Sees_closedModelled_ret qw hs hTh0 in
+        (hMod, hs.runningStatus, hNb,
+          λ lbl s' step. elim (Sees_inKernel_step_cases qw hs hTh0 step) [
+            | inl (hBg, hs', hT', hK', hM', hW', hTr') ↦ inl (λ hC. cc (sym hBg ∙ hC), (hs',
+                ap (λ ts. Threads-get ts 0) hT' ∙ hTh0, hK' ∙ hX, hM' ∙ hM, hW' ∙ hW, hTr' ∙ hTr))
+            | inr (e, p, _, ks, hMach, hWt) ↦
+                let (hENone, hs', hTh', hK', hM') = Sees_kernel_ret hs hTh0 ks in
+                let hWorldTrace = hWt hENone in
+                let hSEq : s' ≡ record s { machine = p } =
+                  Closed_ext hMach hWorldTrace.0 hWorldTrace.1 in
+                inr (rw hSEq hs', ap (λ m. Threads-get m.threads 0) hMach ∙ hTh',
+                  ap (λ m. m.kernel) hMach ∙ hK' ∙ hX, ap (λ m. memSeen m.mem) hMach ∙ hM' ∙ hM,
+                  hWorldTrace.0 ∙ hW, hWorldTrace.1 ∙ hTr)
+          ]) in
+    Ends-seq stepGet λ _ hEq. rw hEq stepRet
+  where
+    Closed_ext : {a b : Closed interface State ω}
+        → a.machine ≡ b.machine
+        → a.world ≡ b.world
+        → a.trace ≡ b.trace
+        → a ≡ b
+    Closed_ext {a = a} {b = b} hm hw ht =
+        ap (λ m. record { machine = m; world = a.world; trace = a.trace }) hm
+        ∙ ap (λ w. record { machine = b.machine; world = w; trace = a.trace }) hw
+        ∙ ap (λ t. record { machine = b.machine; world = b.world; trace = t }) ht

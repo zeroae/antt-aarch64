@@ -1,0 +1,3502 @@
+-- Write-permission safety (`Prog-WriteSafe`) across all of `aarch64Isa` and constructive
+-- `UserCertify` promise-soundness (`UserCertify_prom_valid`).
+--
+-- Proves two foundational UMPromising theorems with zero axioms:
+-- 1. `aarch64Isa_writeSafe`: every `reqStore`, `reqStoreExcl`, and `reqRmw` emitted by
+--    `aarch64Isa` targets only physical addresses permitted for `write` in `space`.
+-- 2. `UserCertify_prom_valid`: every pending Promise `tw` certified by `UserCertify aarch64Isa`
+--    points to a write log message owned by thread `i`, permitted for `write` in `space`
+--    (hence disjoint from unwritable RX code!), and strictly above thread `i`'s current `coh`
+--    at every written byte (`get tv.coh a < tw`).
+
+from AArch64.Arith.Ieee use FloatFormat, double, half, single
+from AArch64.Base.Address use Bytes, Bytes-loc, Loc, Loc-Value, PAddr, placeAux
+from AArch64.Base.Bits use Bits
+from AArch64.Base.Size use Width, w32, w64
+from AArch64.Base.Table use get, get_set_same
+from AArch64.Config.Choice use Choice
+from AArch64.Config.CpuModel use
+    CpuModel, EntryPoint, exception, instruction as epInstruction, interrupt
+from AArch64.Decode use DecodeResult, ok as decOk, undefined, unmodelled
+from AArch64.Insn.Atomic use
+    execAtomicMem, execCas, execCasp, execLdar, execLdxp, execLdxr, execLse, execStlr, execStxp,
+    execStxr, readAtomicVal, translateAtomicAligned, translateStrictAligned, writeAtomicVal
+from AArch64.Insn.Branch use
+    execBranch, execBranchCond, execBranchImm, execBranchReg, execCompBranch, execTestBranch
+from AArch64.Insn.Crc32 use execCrc32
+from AArch64.Insn.DataProcImm use
+    execAddSubImm, execAddSubImmS, execBitfield, execDataProcImm, execExtract, execLogImm,
+    execLogImmS, execMoveWide, execPcRelAddr
+from AArch64.Insn.DataProcReg use
+    execAddSubCarry, execAddSubExt, execAddSubExtS, execAddSubShift, execCondCmpImm, execCondCmpReg,
+    execCondSel, execDataProcReg, execDp1Src, execDp2Src, execDp3Src, execLogShift
+from AArch64.Insn.FpSimd.FloatEnv use
+    accumulateFpsr, accumulateQc, checkFpEnabled, commitSatQc, commitScalarFp, commitVectorFp,
+    raiseFpTrap, readFpcrUnpacked, withFpEnabled, withFpEnv, writeVec64WithQc, writeVecWithQc
+from AArch64.Insn.FpSimd.LdSt use
+    buildMultStoreSlices, buildSingleStoreSlices, concatTaggedBytes, execFpLoadLit, execFpPair,
+    execFpSimdLdSt, execFpSingleAccess, execSimdMult, execSimdPostWb, execSimdSingle,
+    loadElemListFwd, loadElemListOrdered, loadElemListRev, loadFpPairSca, loadFpSingleSca, loadQSca,
+    loadSimdElemsSca, pickChipResultVec, readVecRegsAux, splitTaggedToBytes, storeElemSlicesFwd,
+    storeElemSlicesOrdered, storeElemSlicesRev, storeFpPairSca, storeFpSingleSca, storeQSca,
+    storeSimdElemsSca, tagBytesWithView, writeSimdMultRegs, writeSimdRepRegs,
+    writeSimdSingleLaneRegs
+from AArch64.Insn.FpSimd.ScalarFp use
+    execFloatCcmp, execFloatCmp, execFloatCvt, execFloatDp1, execFloatDp2, execFloatDp3,
+    execFloatImm, execFloatSel, execFloatToInt, execFloatToIntFix, execFmovFtoI, execFmovItoF,
+    execFmovTopFtoI, execFmovTopItoF, execIntToFloat, execIntToFloatFix, execScalarFp,
+    readScalarFloat, writeScalarFloat
+from AArch64.Insn.FpSimd.ScalarSimd use
+    execScDiff, execScElem, execScElemFp, execScMisc, execScMiscFp, execScMiscFp16, execScOne,
+    execScPair, execScPairFp, execScSame, execScSame2Rdm, execScSameFp, execScSameFp16, execScShf,
+    execScalarSimd, readIndexedFpFmt, readScalarBits, readScalarFpFmt, readScalarFpPair,
+    writeScalarSat
+from AArch64.Insn.FpSimd.VecArith use
+    commitVecFpFmt, execVecAll, execVecAllFp, execVecAllInt, execVecArith, execVecMisc,
+    execVecMiscFp, execVecMiscFp16, execVecMiscInt, execVecMiscNarrowWiden, execVecSame,
+    execVecSame2Rdm, execVecSameFp, execVecSameFp16, execVecSameInt, readVecHi64, readVecLo64,
+    writeScalarFpFmt, writeVecPart64
+from AArch64.Insn.FpSimd.VecLane use
+    execVecDiff, execVecElem, execVecElemFp, execVecElemIntSame, execVecElemIntWiden, execVecExt,
+    execVecImm, execVecIns, execVecLane, execVecPerm, execVecShf, execVecShfFixedFp,
+    execVecShfNarrow, execVecShfReg, execVecTbl, readTblRegsAux, readVecPart64
+from AArch64.Insn.Mem use
+    checkSpAlign, execLoadLit, execLoadStore, execPair, execSingleAccess, loadMemorySca,
+    loadPairElement, loadPairSca, loadPairSplit, loadPairWhole, loadSlicesFwd, loadSlicesOrdered,
+    loadSlicesRev, pickChipResult, readPairStoreData, readSingleStoreData, splitChunksBytes,
+    splitChunksBytesAux, splitChunksLoc, splitChunksLocAux, splitToBytes, storeMemorySca,
+    storePairElement, storePairSca, storePairSplit, storeSlicesFwd, storeSlicesOrdered,
+    storeSlicesRev, translateAligned, writeLoadedPairElem, writeLoadedSingle,
+    writeOverlapPairLoadReg
+from AArch64.Insn.Sem use
+    SVal, Sem, bind, branchTo, checkCond, commitBranch, condBranch, getHidden, getRegs, getSys,
+    getUser, liftReq, mapSem, raise, readFlags, readFpcr, readFpsr, readGpr32, readGpr64, readPc,
+    readRegSp, readRegZr, readSp, readSp32, readTpidrEl0, readVec, readWSp, readWZr, readXSp,
+    readXZr, reqAny, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqFetch, reqLoad,
+    reqPlatform, reqRmw, reqStore, reqStoreExcl, reqTranslate, ret, setHidden, stop, stuck,
+    updateVecLane, writeFlags, writeFpcr, writeFpsr, writeGpr32, writeGpr64, writePc, writeRegSp,
+    writeRegZr, writeSp, writeSp32, writeTpidrEl0, writeVec, writeVecScalar, writeWSp, writeWZr,
+    writeXSp, writeXZr, ◌>>=◌, ◌>>◌
+from AArch64.Insn.System use
+    execBarrier, execCacheMaint, execHint, execMrs, execMrsEl1Id, execMsrReg, execPrivileged,
+    execSys, execSystem
+from AArch64.Isa use InstrSet, aarch64Isa, aarch64IsaWithin, advancePc, cycleWithin, execInstr
+from AArch64.Machine.Memory use
+    Agent-discrete, Memory, Memory-clearExcl, Msg, WriteMode, cohMax, fulfill, msgAt, readBytesFrom,
+    read_from, removeFirstNat, stepBarrier, stepBranch, stepCacheOp, stepLoad, stepRmwReadOnly,
+    stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk
+from AArch64.Machine.Prog use Prog, Prog-bind, Prog-map, done, exit, step
+from AArch64.Machine.Request use Exit, MemOrder, Req, Resp
+from AArch64.Machine.Step use CertAction, ReqAction
+from AArch64.Proofs.Bytes use
+    Loc-place_loc, cohMax_ge_of_inLoc, fulfill_some_msgAt, get_updateCoh_ge, msgAt_cons_prev,
+    readBytesFrom_coh_ge
+from AArch64.State.RegFile use View
+from AArch64.State.Regs use Regs
+from AArch64.State.Translation use
+    AbortCause, Access, AccessKind, MemAttr, Translation, atomic, device, fault, normal, ok, write
+from AArch64.Syntax.Instr use
+    Branch, BranchRegOp, DataProcImm, DataProcReg, Dp3SrcOp, FpSimdLdSt, Instr, LoadStore,
+    LogShiftOp, Lse, Privileged, ScalarFp, ScalarSimd, System, VecArith, VecLane
+from AArch64Demo.ProofInfra.Footprint use inLoc_of_mem
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Mapping, Mapping-allows, Permits, lookup, translate as spaceTranslate,
+    translateByte, translateBytes
+from AArch64User.Machine.Interface use Interface, U64
+from AArch64User.Machine.Modelled use PromList-Bounded
+from AArch64User.Machine.Step use UserCertify, userStepAnswer, userStepCert
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use Agent-thread, Thread, absent, inKernel, ready, running
+from AArch64User.Proofs.Basics use
+    all_mono, all_of_mem, mem_append, optFilter_some_iff, optMap_some_iff, split_bool
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb as nat_eqb, leb-eq-true_iff, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Memᴰ, [], all, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. `Prog-WriteSafe` and `spaceTranslate_permits_write`
+
+abbrev pub NotStoreOrTranslate : Req → Type 0
+NotStoreOrTranslate (Req.translate _ _ _) = ⊥
+NotStoreOrTranslate (Req.store _ _ _ _ _) = ⊥
+NotStoreOrTranslate (Req.storeExcl _ _ _ _ _) = ⊥
+NotStoreOrTranslate (Req.rmw _ _ _ _ _ _ _) = ⊥
+NotStoreOrTranslate _ = Unit {0}
+
+-- Every `store`, `storeExcl`, and `rmw` in `p : Prog A` targets addresses with `Permits sp write`
+-- whenever `translate` requests are answered by `spaceTranslate sp`.
+pub data Prog-WriteSafe {A : Type 0} (sp : AddressSpace) (Post : A → Type 0) : Prog A → Type 0 where
+  done : {a : A} → Post a → Prog-WriteSafe sp Post (Prog.done a)
+  exit : {e : Exit} → Prog-WriteSafe sp Post (Prog.exit e)
+  translate : {la : U64} {sz : ℕ} {acc : Access} {k : Translation → Prog A}
+      → ((tr : Translation) → tr ≡ spaceTranslate sp la sz acc → Prog-WriteSafe sp Post (k tr))
+      → Prog-WriteSafe sp Post (Prog.step (Req.translate la sz acc) k)
+  store : {bs : Bytes} {ord : MemOrder} {av dv cv : View} {k : Unit {0} → Prog A}
+      → Permits sp write (Bytes-loc bs)
+      → ((u : Unit {0}) → Prog-WriteSafe sp Post (k u))
+      → Prog-WriteSafe sp Post (Prog.step (Req.store bs ord av dv cv) k)
+  storeExcl : {bs : Bytes} {ord : MemOrder} {av dv cv : View} {k : Bool × View → Prog A}
+      → Permits sp write (Bytes-loc bs)
+      → ((res : Bool × View) → Prog-WriteSafe sp Post (k res))
+      → Prog-WriteSafe sp Post (Prog.step (Req.storeExcl bs ord av dv cv) k)
+  rmw :
+      {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+      {upd : Loc-Value loc → Option (Loc-Value loc)} {k : Loc-Value loc × View → Prog A}
+      → Permits sp write loc
+      → ((res : Loc-Value loc × View) → Prog-WriteSafe sp Post (k res))
+      → Prog-WriteSafe sp Post (Prog.step (Req.rmw loc ord rdd av dv cv upd) k)
+  other : {q : Req} {k : Resp q → Prog A}
+      → NotStoreOrTranslate q
+      → ((resp : Resp q) → Prog-WriteSafe sp Post (k resp))
+      → Prog-WriteSafe sp Post (Prog.step q k)
+
+abbrev pub Thread-WriteSafe : {I : Interface} {κ : Type 0} → AddressSpace → Thread I κ → Type 0
+Thread-WriteSafe _ absent = Unit {0}
+Thread-WriteSafe _ (ready _ _) = Unit {0}
+Thread-WriteSafe sp (running _ _ rest) = Prog-WriteSafe sp (λ _. Unit {0}) rest
+Thread-WriteSafe _ (inKernel _ _ _) = Unit {0}
+
+-- `spaceTranslate sp la sz acc ≡ ok loc normal` with `write` or `atomic` yields `Permits sp write loc`.
+lookup_write_of_atomic : (sp : AddressSpace) (va : ℕ) (a : PAddr)
+    → lookup sp atomic va ≡ some a
+    → lookup sp write va ≡ some a
+unfolding lookup Mapping-allows
+lookup_write_of_atomic sp va a h =
+    let (m, hFilt, hPa) =
+      (optMap_some_iff
+          (λ (x : Mapping).
+            x.frame * AArch64.Base.Address.pageBytes + va % AArch64.Base.Address.pageBytes)
+          _ a).0
+        h in
+    let (hGet, hAllows) =
+      (optFilter_some_iff (λ (x : Mapping). x.readable && x.writable)
+          (get sp (va / AArch64.Base.Address.pageBytes)) m).0
+        hFilt in
+    let hWr : m.writable ≡ true = grind_qf hAllows in
+    rw hGet unfold AArch64User.Machine.AddressSpace.optFilter in rw hWr (ap some hPa)
+
+translateByte_write_lookup : (sp : AddressSpace) (k : AccessKind) (va : ℕ) (a : PAddr)
+    → (k ≡ write ⊎ k ≡ atomic)
+    → translateByte sp k va ≡ some a
+    → lookup sp write va ≡ some a
+unfolding translateByte AArch64User.Machine.AddressSpace.isRead
+    AArch64User.Machine.AddressSpace.optFilter
+translateByte_write_lookup sp k va a hk h = elim hk [
+  | inl hW ↦ let h' = rw hW at h in goWrite (lookup sp write va) refl h'
+  | inr hA ↦
+      let h' = rw hA at h in lookup_write_of_atomic sp va a (goAtomic (lookup sp atomic va) refl h')
+]
+  where
+    goWrite : (o : Option PAddr)
+        → lookup sp write va ≡ o
+        → elim o [
+          | some p ↦ some p
+          | none ↦
+              elim (AArch64User.Machine.AddressSpace.optFilter
+                (λ x. AArch64User.Machine.AddressSpace.optIsSome x.lingers && false)
+                (get sp (va / AArch64.Base.Address.pageBytes))) [
+                  | some m ↦ some (
+                      m.frame * AArch64.Base.Address.pageBytes
+                      + va % AArch64.Base.Address.pageBytes)
+                  | none ↦ none
+                ]
+        ]
+          ≡ some a
+        → lookup sp write va ≡ some a
+    goWrite (some p) hL hEq = hL ∙ hEq
+    goWrite none _ hEq = goNone (get sp (va / AArch64.Base.Address.pageBytes)) refl hEq
+      where
+        goNone : (g : Option Mapping)
+            → get sp (va / AArch64.Base.Address.pageBytes) ≡ g
+            → elim (AArch64User.Machine.AddressSpace.optFilter
+                (λ x. AArch64User.Machine.AddressSpace.optIsSome x.lingers && false)
+                g) [
+                  | some m ↦ some (
+                      m.frame * AArch64.Base.Address.pageBytes
+                      + va % AArch64.Base.Address.pageBytes)
+                  | none ↦ none
+                ]
+              ≡ some a
+            → lookup sp write va ≡ some a
+        goNone none _ hf = absurd (cc hf)
+        goNone (some m) _ hf =
+            let hFalse : AArch64User.Machine.AddressSpace.optIsSome m.lingers && false ≡ false =
+              AArch64User.Proofs.Basics.and_false _ in
+            absurd (cc (rw hFalse at hf))
+
+    goAtomic : (o : Option PAddr)
+        → lookup sp atomic va ≡ o
+        → elim o [
+          | some p ↦ some p
+          | none ↦
+              elim (AArch64User.Machine.AddressSpace.optFilter
+                (λ x. AArch64User.Machine.AddressSpace.optIsSome x.lingers && false)
+                (get sp (va / AArch64.Base.Address.pageBytes))) [
+                  | some m ↦ some (
+                      m.frame * AArch64.Base.Address.pageBytes
+                      + va % AArch64.Base.Address.pageBytes)
+                  | none ↦ none
+                ]
+        ]
+          ≡ some a
+        → lookup sp atomic va ≡ some a
+    goAtomic (some p) hL hEq = hL ∙ hEq
+    goAtomic none _ hEq = goNone (get sp (va / AArch64.Base.Address.pageBytes)) refl hEq
+      where
+        goNone : (g : Option Mapping)
+            → get sp (va / AArch64.Base.Address.pageBytes) ≡ g
+            → elim (AArch64User.Machine.AddressSpace.optFilter
+                (λ x. AArch64User.Machine.AddressSpace.optIsSome x.lingers && false)
+                g) [
+                  | some m ↦ some (
+                      m.frame * AArch64.Base.Address.pageBytes
+                      + va % AArch64.Base.Address.pageBytes)
+                  | none ↦ none
+                ]
+              ≡ some a
+            → lookup sp atomic va ≡ some a
+        goNone none _ hf = absurd (cc hf)
+        goNone (some m) _ hf =
+            let hFalse : AArch64User.Machine.AddressSpace.optIsSome m.lingers && false ≡ false =
+              AArch64User.Proofs.Basics.and_false _ in
+            absurd (cc (rw hFalse at hf))
+
+translateBytes_permits_write : (sp : AddressSpace) (k : AccessKind) (vas : List ℕ) (loc : Loc)
+    → (k ≡ write ⊎ k ≡ atomic)
+    → translateBytes sp k vas ≡ some loc
+    → Permits sp write loc
+unfolding translateBytes
+translateBytes_permits_write _ _ [] loc _ h a m =
+    let hNil : [] ≡ loc = cc h in elim (rw (← hNil) at m) [ ]
+translateBytes_permits_write sp k (va ∷ rest) loc hk h a m =
+    go1 (translateByte sp k va) refl h
+      λ pas hTail. translateBytes_permits_write sp k rest pas hk hTail
+  where
+    go1 : (o : Option PAddr)
+        → translateByte sp k va ≡ o
+        → elim o [
+          | none ↦ none
+          | some pa ↦ elim (translateBytes sp k rest) [ none ↦ none | some pas ↦ some (pa ∷ pas) ]
+        ]
+          ≡ some loc
+        → ((pas : Loc) → translateBytes sp k rest ≡ some pas → Permits sp write pas)
+        → (la : ℕ) × (lookup sp write la ≡ some a)
+    go1 none _ hf _ = absurd (cc hf)
+    go1 (some pa) hHead hRest rec = go2 (translateBytes sp k rest) refl hRest
+      where
+        go2 : (os : Option Loc)
+            → translateBytes sp k rest ≡ os
+            → elim os [ none ↦ none | some pas ↦ some (pa ∷ pas) ] ≡ some loc
+            → (la : ℕ) × (lookup sp write la ≡ some a)
+        go2 none _ hf = absurd (cc hf)
+        go2 (some pas) hTail hEq =
+            let hLoc : pa ∷ pas ≡ loc = cc hEq in
+            elim (rw (← hLoc) at m) [
+              | Memᴰ.head hA ↦
+                  (va, translateByte_write_lookup sp k va pa hk hHead ∙ ap some (sym hA))
+              | Memᴰ.tail mTail ↦ rec pas hTail a mTail
+            ]
+
+pub spaceTranslate_permits_write :
+    (sp : AddressSpace) (la : U64) (sz : ℕ) (acc : Access) (loc : Loc) (attr : MemAttr)
+    → (acc.kind ≡ write ⊎ acc.kind ≡ atomic)
+    → spaceTranslate sp la sz acc ≡ ok loc attr
+    → Permits sp write loc
+unfolding spaceTranslate
+spaceTranslate_permits_write sp la sz acc loc attr hk h =
+    go (translateBytes sp acc.kind (AArch64.Base.List.rangeFrom (AArch64.Base.Bits.toNat la) sz))
+      refl h
+  where
+    go : (o : Option Loc)
+        → translateBytes sp acc.kind (AArch64.Base.List.rangeFrom (AArch64.Base.Bits.toNat la) sz)
+          ≡ o
+        → elim o [
+          | some l ↦ ok l normal
+          | none ↦
+              cond
+                (all (AArch64.Base.List.rangeFrom (AArch64.Base.Bits.toNat la) sz) λ va.
+                  AArch64User.Machine.AddressSpace.optIsSome
+                    (get sp (va / AArch64.Base.Address.pageBytes)))
+                (fault (AArch64.State.Translation.permission 3))
+                (fault (AArch64.State.Translation.translation 3))
+        ]
+          ≡ ok loc attr
+        → Permits sp write loc
+    go none _ hf =
+        split_bool
+          (all (AArch64.Base.List.rangeFrom (AArch64.Base.Bits.toNat la) sz) λ va.
+            AArch64User.Machine.AddressSpace.optIsSome
+              (get sp (va / AArch64.Base.Address.pageBytes)))
+          (λ ht. absurd (cc (rw ht at hf))) λ hf'. absurd (cc (rw hf' at hf))
+    go (some l) hTr hOk =
+        let hEq : l ≡ loc = cc hOk in
+        rw (← hEq) (translateBytes_permits_write sp acc.kind _ l hk hTr)
+
+-- ## 2. `Permits` list/slice helpers for `AArch64.Insn`
+
+permits_nil : {sp : AddressSpace} {k : AccessKind} → Permits sp k []
+permits_nil _ m = elim m [ ]
+
+permits_append : {sp : AddressSpace} {k : AccessKind} {l₁ l₂ : Loc}
+    → Permits sp k l₁
+    → Permits sp k l₂
+    → Permits sp k (l₁ ++ l₂)
+permits_append {l₁ = l₁} {l₂ = l₂} h₁ h₂ a m = elim ((mem_append l₁ l₂).0 m) [
+  | inl m₁ ↦ h₁ a m₁
+  | inr m₂ ↦ h₂ a m₂
+]
+
+mem_take : {A : Type 0} (n : ℕ) (xs : List A) {x : A} → Memᴰ x (take n xs) → Memᴰ x xs
+mem_take zero _ m = elim m [ ]
+mem_take (suc _) [] m = elim m [ ]
+mem_take (suc n) (_ ∷ xs) (Memᴰ.head eq) = Memᴰ.head eq
+mem_take (suc n) (_ ∷ xs) (Memᴰ.tail m) = Memᴰ.tail (mem_take n xs m)
+
+mem_drop : {A : Type 0} (n : ℕ) (xs : List A) {x : A} → Memᴰ x (drop n xs) → Memᴰ x xs
+mem_drop zero _ m = m
+mem_drop (suc _) [] m = elim m [ ]
+mem_drop (suc n) (_ ∷ xs) m = Memᴰ.tail (mem_drop n xs m)
+
+permits_take : {sp : AddressSpace} {k : AccessKind} (n : ℕ) {loc : Loc}
+    → Permits sp k loc
+    → Permits sp k (take n loc)
+permits_take n {loc = loc} h a m = h a (mem_take n loc m)
+
+permits_drop : {sp : AddressSpace} {k : AccessKind} (n : ℕ) {loc : Loc}
+    → Permits sp k loc
+    → Permits sp k (drop n loc)
+permits_drop n {loc = loc} h a m = h a (mem_drop n loc m)
+
+Bytes_loc_placeAux : (loc : Loc) (v : ℕ) → Bytes-loc (placeAux loc v) ≡ loc
+unfolding placeAux Bytes-loc
+Bytes_loc_placeAux [] _ = refl
+Bytes_loc_placeAux (a ∷ rest) v =
+    ap (λ r. a ∷ r) (Bytes_loc_placeAux rest (Prim.Native.Nat.shift_right v 8))
+
+Bytes_loc_append : (bs₁ bs₂ : Bytes) → Bytes-loc (bs₁ ++ bs₂) ≡ Bytes-loc bs₁ ++ Bytes-loc bs₂
+unfolding Bytes-loc
+Bytes_loc_append [] _ = refl
+Bytes_loc_append ((a, _) ∷ rest) bs₂ = ap (λ r. a ∷ r) (Bytes_loc_append rest bs₂)
+
+Bytes_loc_take : (n : ℕ) (bs : Bytes) → Bytes-loc (take n bs) ≡ take n (Bytes-loc bs)
+unfolding Bytes-loc
+Bytes_loc_take zero _ = refl
+Bytes_loc_take (suc _) [] = refl
+Bytes_loc_take (suc n) ((a, _) ∷ rest) = ap (λ r. a ∷ r) (Bytes_loc_take n rest)
+
+Bytes_loc_drop : (n : ℕ) (bs : Bytes) → Bytes-loc (drop n bs) ≡ drop n (Bytes-loc bs)
+unfolding Bytes-loc
+Bytes_loc_drop zero _ = refl
+Bytes_loc_drop (suc _) [] = refl
+Bytes_loc_drop (suc n) ((_, _) ∷ rest) = Bytes_loc_drop n rest
+
+permits_placeAux : {sp : AddressSpace} {k : AccessKind} {loc : Loc} (v : ℕ)
+    → Permits sp k loc
+    → Permits sp k (Bytes-loc (placeAux loc v))
+permits_placeAux {loc = loc} v h = rw (Bytes_loc_placeAux loc v) h
+
+permits_Loc_place : {sp : AddressSpace} {k : AccessKind} {loc : Loc} (v : Loc-Value loc)
+    → Permits sp k loc
+    → Permits sp k (Bytes-loc (AArch64.Base.Address.Loc-place loc v))
+permits_Loc_place {loc = loc} v h = rw (Loc-place_loc loc v) h
+
+abbrev AllPermitsBytes : AddressSpace → List Bytes → Type 0
+AllPermitsBytes sp sls = (sl : Bytes) → Memᴰ sl sls → Permits sp write (Bytes-loc sl)
+
+abbrev AllPermitsLoc : AddressSpace → List Loc → Type 0
+AllPermitsLoc sp sls = (sl : Loc) → Memᴰ sl sls → Permits sp write sl
+
+abbrev AllPermitsTagged : AddressSpace → List (Bytes × View) → Type 0
+AllPermitsTagged sp sls = (p : Bytes × View) → Memᴰ p sls → Permits sp write (Bytes-loc p.0)
+
+permits_splitToBytes : {sp : AddressSpace} (bs : Bytes)
+    → Permits sp write (Bytes-loc bs)
+    → AllPermitsBytes sp (splitToBytes bs)
+unfolding splitToBytes Bytes-loc
+permits_splitToBytes [] _ _ m = elim m [ ]
+permits_splitToBytes ((a, b) ∷ rest) h sl (Memᴰ.head hEq) = λ x mx.
+    let mx' : Memᴰ x [ a ] = rw (ap Bytes-loc hEq) at mx in
+    elim mx' [ Memᴰ.head hXa ↦ h x (Memᴰ.head hXa) | Memᴰ.tail mt ↦ elim mt [ ] ]
+permits_splitToBytes ((a, b) ∷ rest) h sl (Memᴰ.tail m) =
+    permits_splitToBytes rest (λ x mx. h x (Memᴰ.tail mx)) sl m
+
+permits_splitChunksBytesAux : {sp : AddressSpace} (fuel n : ℕ) (bs : Bytes)
+    → Permits sp write (Bytes-loc bs)
+    → AllPermitsBytes sp (splitChunksBytesAux fuel n bs)
+unfolding splitChunksBytesAux
+permits_splitChunksBytesAux zero _ _ _ _ m = elim m [ ]
+permits_splitChunksBytesAux (suc _) _ [] _ _ m = elim m [ ]
+permits_splitChunksBytesAux (suc fuel) n (b ∷ rest) h sl (Memᴰ.head hEq) =
+    rw hEq (rw (Bytes_loc_take n (b ∷ rest)) (permits_take n h))
+permits_splitChunksBytesAux (suc fuel) n (b ∷ rest) h sl (Memᴰ.tail m) =
+    permits_splitChunksBytesAux fuel n (drop n (b ∷ rest))
+      (rw (Bytes_loc_drop n (b ∷ rest)) (permits_drop n h)) sl m
+
+permits_splitChunksBytes : {sp : AddressSpace} (n : ℕ) (bs : Bytes)
+    → Permits sp write (Bytes-loc bs)
+    → AllPermitsBytes sp (splitChunksBytes n bs)
+unfolding splitChunksBytes
+permits_splitChunksBytes n bs h = permits_splitChunksBytesAux (length bs) n bs h
+
+permits_splitChunksLocAux : {sp : AddressSpace} (fuel n : ℕ) (loc : Loc)
+    → Permits sp write loc
+    → AllPermitsLoc sp (splitChunksLocAux fuel n loc)
+unfolding splitChunksLocAux
+permits_splitChunksLocAux zero _ _ _ _ m = elim m [ ]
+permits_splitChunksLocAux (suc _) _ [] _ _ m = elim m [ ]
+permits_splitChunksLocAux (suc fuel) n (a ∷ rest) h sl (Memᴰ.head hEq) = rw hEq (permits_take n h)
+permits_splitChunksLocAux (suc fuel) n (a ∷ rest) h sl (Memᴰ.tail m) =
+    permits_splitChunksLocAux fuel n (drop n (a ∷ rest)) (permits_drop n h) sl m
+
+permits_splitChunksLoc : {sp : AddressSpace} (n : ℕ) (loc : Loc)
+    → Permits sp write loc
+    → AllPermitsLoc sp (splitChunksLoc n loc)
+unfolding splitChunksLoc
+permits_splitChunksLoc n loc h = permits_splitChunksLocAux (length loc) n loc h
+
+permits_tagBytesWithView : {sp : AddressSpace} (sls : List Bytes) (dv : View)
+    → AllPermitsBytes sp sls
+    → AllPermitsTagged sp (tagBytesWithView sls dv)
+unfolding tagBytesWithView
+permits_tagBytesWithView [] _ _ _ m = elim m [ ]
+permits_tagBytesWithView (b ∷ rest) dv h p (Memᴰ.head hEq) = rw hEq (h b (Memᴰ.head refl))
+permits_tagBytesWithView (b ∷ rest) dv h p (Memᴰ.tail m) =
+    permits_tagBytesWithView rest dv (λ s ms. h s (Memᴰ.tail ms)) p m
+
+permits_splitTaggedToBytes : {sp : AddressSpace} (elems : List (Bytes × View))
+    → AllPermitsTagged sp elems
+    → AllPermitsTagged sp (splitTaggedToBytes elems)
+unfolding splitTaggedToBytes
+permits_splitTaggedToBytes [] _ _ m = elim m [ ]
+permits_splitTaggedToBytes ((bs, dv) ∷ rest) h p m =
+    elim ((mem_append (tagBytesWithView (splitToBytes bs) dv) (splitTaggedToBytes rest)).0 m) [
+      | inl m1 ↦
+          permits_tagBytesWithView (splitToBytes bs) dv
+            (permits_splitToBytes bs (h (bs, dv) (Memᴰ.head refl))) p m1
+      | inr m2 ↦ permits_splitTaggedToBytes rest (λ q mq. h q (Memᴰ.tail mq)) p m2
+    ]
+
+permits_concatTaggedBytes : {sp : AddressSpace} (elems : List (Bytes × View))
+    → AllPermitsTagged sp elems
+    → Permits sp write (Bytes-loc (concatTaggedBytes elems).0)
+unfolding concatTaggedBytes Bytes-loc
+permits_concatTaggedBytes [] _ = permits_nil
+permits_concatTaggedBytes ((bs, dv) ∷ rest) h =
+    rw (Bytes_loc_append bs (concatTaggedBytes rest).0) (
+      permits_append (h (bs, dv) (Memᴰ.head refl))
+        (permits_concatTaggedBytes rest λ q mq. h q (Memᴰ.tail mq)))
+
+permits_buildMultStoreSlices :
+    {sp : AddressSpace} (k selem elements ebytes : ℕ) (bigEnd : Bool)
+    (regs : List (SVal (Bits 128))) (sls : List Loc)
+    → AllPermitsLoc sp sls
+    → AllPermitsTagged sp (buildMultStoreSlices k selem elements ebytes bigEnd regs sls)
+unfolding buildMultStoreSlices
+permits_buildMultStoreSlices _ _ _ _ _ _ [] _ _ m = elim m [ ]
+permits_buildMultStoreSlices k selem elements ebytes bigEnd regs (sl ∷ rest) h p (Memᴰ.head hEq) =
+    rw hEq (permits_placeAux _ (h sl (Memᴰ.head refl)))
+permits_buildMultStoreSlices k selem elements ebytes bigEnd regs (sl ∷ rest) h p (Memᴰ.tail m) =
+    permits_buildMultStoreSlices (suc k) selem elements ebytes bigEnd regs rest
+      (λ s ms. h s (Memᴰ.tail ms)) p m
+
+permits_buildSingleStoreSlices :
+    {sp : AddressSpace} (laneIdx ebytes : ℕ) (bigEnd : Bool) (regs : List (SVal (Bits 128)))
+    (sls : List Loc)
+    → AllPermitsLoc sp sls
+    → AllPermitsTagged sp (buildSingleStoreSlices laneIdx ebytes bigEnd regs sls)
+unfolding buildSingleStoreSlices
+permits_buildSingleStoreSlices _ _ _ [] _ _ _ m = elim m [ ]
+permits_buildSingleStoreSlices _ _ _ (_ ∷ _) [] _ _ m = elim m [ ]
+permits_buildSingleStoreSlices laneIdx ebytes bigEnd (rv ∷ regs) (sl ∷ rest) h p (Memᴰ.head hEq) =
+    rw hEq (permits_placeAux _ (h sl (Memᴰ.head refl)))
+permits_buildSingleStoreSlices laneIdx ebytes bigEnd (rv ∷ regs) (sl ∷ rest) h p (Memᴰ.tail m) =
+    permits_buildSingleStoreSlices laneIdx ebytes bigEnd regs rest (λ s ms. h s (Memᴰ.tail ms)) p m
+
+-- ## 3. `Prog-WriteSafe` / `Sem-WriteSafe` combinators and `aarch64Isa_writeSafe`
+
+pub Prog-WriteSafe_mono : {A : Type 0} {sp : AddressSpace} {P Q : A → Type 0} {p : Prog A}
+    → ((a : A) → P a → Q a)
+    → Prog-WriteSafe sp P p
+    → Prog-WriteSafe sp Q p
+Prog-WriteSafe_mono f (Prog-WriteSafe.done pa) = Prog-WriteSafe.done (f _ pa)
+Prog-WriteSafe_mono _ Prog-WriteSafe.exit = Prog-WriteSafe.exit
+Prog-WriteSafe_mono f (Prog-WriteSafe.translate hk) =
+    Prog-WriteSafe.translate λ tr eq. Prog-WriteSafe_mono f (hk tr eq)
+Prog-WriteSafe_mono f (Prog-WriteSafe.store hP hk) =
+    Prog-WriteSafe.store hP λ u. Prog-WriteSafe_mono f (hk u)
+Prog-WriteSafe_mono f (Prog-WriteSafe.storeExcl hP hk) =
+    Prog-WriteSafe.storeExcl hP λ r. Prog-WriteSafe_mono f (hk r)
+Prog-WriteSafe_mono f (Prog-WriteSafe.rmw hP hk) =
+    Prog-WriteSafe.rmw hP λ r. Prog-WriteSafe_mono f (hk r)
+Prog-WriteSafe_mono f (Prog-WriteSafe.other hN hk) =
+    Prog-WriteSafe.other hN λ r. Prog-WriteSafe_mono f (hk r)
+
+pub Prog-WriteSafe_bind :
+    {A B : Type 0} {sp : AddressSpace} {P : A → Type 0} {Q : B → Type 0} {p : Prog A}
+    {f : A → Prog B}
+    → Prog-WriteSafe sp P p
+    → ((a : A) → P a → Prog-WriteSafe sp Q (f a))
+    → Prog-WriteSafe sp Q (Prog-bind p f)
+unfolding Prog-bind
+Prog-WriteSafe_bind (Prog-WriteSafe.done pa) hf = hf _ pa
+Prog-WriteSafe_bind Prog-WriteSafe.exit _ = Prog-WriteSafe.exit
+Prog-WriteSafe_bind (Prog-WriteSafe.translate hk) hf =
+    Prog-WriteSafe.translate λ tr eq. Prog-WriteSafe_bind (hk tr eq) hf
+Prog-WriteSafe_bind (Prog-WriteSafe.store hP hk) hf =
+    Prog-WriteSafe.store hP λ u. Prog-WriteSafe_bind (hk u) hf
+Prog-WriteSafe_bind (Prog-WriteSafe.storeExcl hP hk) hf =
+    Prog-WriteSafe.storeExcl hP λ r. Prog-WriteSafe_bind (hk r) hf
+Prog-WriteSafe_bind (Prog-WriteSafe.rmw hP hk) hf =
+    Prog-WriteSafe.rmw hP λ r. Prog-WriteSafe_bind (hk r) hf
+Prog-WriteSafe_bind (Prog-WriteSafe.other hN hk) hf =
+    Prog-WriteSafe.other hN λ r. Prog-WriteSafe_bind (hk r) hf
+
+pub Prog-WriteSafe_map :
+    {A B : Type 0} {sp : AddressSpace} {P : A → Type 0} {Q : B → Type 0} {p : Prog A} {f : A → B}
+    → Prog-WriteSafe sp P p
+    → ((a : A) → P a → Q (f a))
+    → Prog-WriteSafe sp Q (Prog-map f p)
+unfolding Prog-map
+Prog-WriteSafe_map hp hf = Prog-WriteSafe_bind hp λ a pa. Prog-WriteSafe.done (hf a pa)
+
+abbrev Sem-WriteSafePost : {A : Type 0} (sp : AddressSpace) (Post : A → Type 0) → Sem A → Type 0
+Sem-WriteSafePost sp Post m = (r : Regs) → Prog-WriteSafe sp (λ p. Post p.0) (m r)
+
+abbrev Sem-WriteSafe : {A : Type 0} (sp : AddressSpace) → Sem A → Type 0
+Sem-WriteSafe sp m = Sem-WriteSafePost sp (λ _. Unit {0}) m
+
+ws_ret : {A : Type 0} {sp : AddressSpace} {a : A} → Sem-WriteSafe sp (ret a)
+unfolding ret
+ws_ret _ = Prog-WriteSafe.done tt
+
+ws_bindPost :
+    {A B : Type 0} {sp : AddressSpace} {P : A → Type 0} {Q : B → Type 0} {m : Sem A} {f : A → Sem B}
+    → Sem-WriteSafePost sp P m
+    → ((a : A) → P a → Sem-WriteSafePost sp Q (f a))
+    → Sem-WriteSafePost sp Q (bind m f)
+unfolding bind
+ws_bindPost hm hf r = Prog-WriteSafe_bind (hm r) λ p hp. hf p.0 hp p.1
+
+ws_bind : {A B : Type 0} {sp : AddressSpace} {m : Sem A} {f : A → Sem B}
+    → Sem-WriteSafe sp m
+    → ((a : A) → Sem-WriteSafe sp (f a))
+    → Sem-WriteSafe sp (bind m f)
+ws_bind hm hf = ws_bindPost hm λ a _. hf a
+
+ws_bind_op : {A B : Type 0} {sp : AddressSpace} {m : Sem A} {f : A → Sem B}
+    → Sem-WriteSafe sp m
+    → ((a : A) → Sem-WriteSafe sp (f a))
+    → Sem-WriteSafe sp (m >>= f)
+unfolding ◌>>=◌
+ws_bind_op = ws_bind
+
+ws_seq_op : {A B : Type 0} {sp : AddressSpace} {m₁ : Sem A} {m₂ : Sem B}
+    → Sem-WriteSafe sp m₁
+    → Sem-WriteSafe sp m₂
+    → Sem-WriteSafe sp (m₁ >> m₂)
+unfolding ◌>>◌
+ws_seq_op h₁ h₂ = ws_bind h₁ λ _. h₂
+
+ws_mapSem : {A B : Type 0} {sp : AddressSpace} {f : A → B} {m : Sem A}
+    → Sem-WriteSafe sp m
+    → Sem-WriteSafe sp (mapSem f m)
+unfolding mapSem
+ws_mapSem hm = ws_bind hm λ _. ws_ret
+
+ws_cond : {A : Type 0} {sp : AddressSpace} (b : Bool) {t f : Sem A}
+    → Sem-WriteSafe sp t
+    → Sem-WriteSafe sp f
+    → Sem-WriteSafe sp (cond b t f)
+ws_cond true ht _ = ht
+ws_cond false _ hf = hf
+
+ws_elim_opt : {A B : Type 0} {sp : AddressSpace} (o : Option A) {n : Sem B} {s : A → Sem B}
+    → Sem-WriteSafe sp n
+    → ((a : A) → Sem-WriteSafe sp (s a))
+    → Sem-WriteSafe sp (elim o [ none ↦ n | some a ↦ s a ])
+ws_elim_opt none hn _ = hn
+ws_elim_opt (some a) _ hs = hs a
+
+ws_elim_tr :
+    {A : Type 0} {sp : AddressSpace} (tr : Translation) {f : AbortCause → Sem A}
+    {g : Loc → MemAttr → Sem A}
+    → ((c : AbortCause) → Sem-WriteSafe sp (f c))
+    → ((loc : Loc) (attr : MemAttr) → Sem-WriteSafe sp (g loc attr))
+    → Sem-WriteSafe sp (elim tr [ fault c ↦ f c | ok loc attr ↦ g loc attr ])
+ws_elim_tr (fault c) hf _ = hf c
+ws_elim_tr (ok loc attr) _ hg = hg loc attr
+
+ws_elim_attr : {A : Type 0} {sp : AddressSpace} (attr : MemAttr) {n d : Sem A}
+    → Sem-WriteSafe sp n
+    → Sem-WriteSafe sp d
+    → Sem-WriteSafe sp (elim attr [ normal ↦ n | device ↦ d ])
+ws_elim_attr normal hn _ = hn
+ws_elim_attr device _ hd = hd
+
+ws_elim_list : {A B : Type 0} {sp : AddressSpace} (xs : List A) {n : Sem B} {c : A → List A → Sem B}
+    → Sem-WriteSafe sp n
+    → ((x : A) (rest : List A) → Sem-WriteSafe sp (c x rest))
+    → Sem-WriteSafe sp (elim xs [ [] ↦ n | x ∷ rest ↦ c x rest ])
+ws_elim_list [] hn _ = hn
+ws_elim_list (x ∷ rest) _ hc = hc x rest
+
+ws_elim_width : {A : Type 0} {sp : AddressSpace} (w : Width) {f32 f64 : Sem A}
+    → Sem-WriteSafe sp f32
+    → Sem-WriteSafe sp f64
+    → Sem-WriteSafe sp (elim w [ w32 ↦ f32 | w64 ↦ f64 ])
+ws_elim_width w32 h32 _ = h32
+ws_elim_width w64 _ h64 = h64
+
+ws_raise : {A : Type 0} {sp : AddressSpace} {ex : AArch64.State.Exception.Exception}
+    → Sem-WriteSafe sp (raise {A = A} ex)
+unfolding raise
+ws_raise _ = Prog-WriteSafe.exit
+
+ws_stop : {A : Type 0} {sp : AddressSpace} {s : AArch64.Machine.Request.Stop}
+    → Sem-WriteSafe sp (stop {A = A} s)
+unfolding stop
+ws_stop _ = Prog-WriteSafe.exit
+
+ws_stuck : {A : Type 0} {sp : AddressSpace} {u : AArch64.Machine.Request.Unmodelled}
+    → Sem-WriteSafe sp (stuck {A = A} u)
+unfolding stuck
+ws_stuck _ = Prog-WriteSafe.exit
+
+ws_getRegs : {sp : AddressSpace} → Sem-WriteSafe sp getRegs
+unfolding getRegs
+ws_getRegs _ = Prog-WriteSafe.done tt
+
+ws_getUser : {sp : AddressSpace} → Sem-WriteSafe sp getUser
+unfolding getUser
+ws_getUser _ = Prog-WriteSafe.done tt
+
+ws_getSys : {sp : AddressSpace} → Sem-WriteSafe sp getSys
+unfolding getSys
+ws_getSys _ = Prog-WriteSafe.done tt
+
+ws_getHidden : {sp : AddressSpace} → Sem-WriteSafe sp getHidden
+unfolding getHidden
+ws_getHidden _ = Prog-WriteSafe.done tt
+
+ws_setHidden :
+    {sp : AddressSpace} {h : AArch64.State.SystemRegs.HiddenRegs} → Sem-WriteSafe sp (setHidden h)
+unfolding setHidden
+ws_setHidden _ = Prog-WriteSafe.done tt
+
+ws_readGpr64 : {sp : AddressSpace} {g : AArch64.State.RegFile.Gpr} → Sem-WriteSafe sp (readGpr64 g)
+unfolding readGpr64
+ws_readGpr64 _ = Prog-WriteSafe.done tt
+
+ws_readGpr32 : {sp : AddressSpace} {g : AArch64.State.RegFile.Gpr} → Sem-WriteSafe sp (readGpr32 g)
+unfolding readGpr32
+ws_readGpr32 _ = Prog-WriteSafe.done tt
+
+ws_writeGpr64 : {sp : AddressSpace} {g : AArch64.State.RegFile.Gpr} {sv : SVal (Bits 64)}
+    → Sem-WriteSafe sp (writeGpr64 g sv)
+unfolding writeGpr64
+ws_writeGpr64 _ = Prog-WriteSafe.done tt
+
+ws_writeGpr32 : {sp : AddressSpace} {g : AArch64.State.RegFile.Gpr} {sv : SVal (Bits 32)}
+    → Sem-WriteSafe sp (writeGpr32 g sv)
+unfolding writeGpr32
+ws_writeGpr32 _ = Prog-WriteSafe.done tt
+
+ws_readSp : {sp : AddressSpace} → Sem-WriteSafe sp readSp
+unfolding readSp
+ws_readSp _ = Prog-WriteSafe.done tt
+
+ws_readSp32 : {sp : AddressSpace} → Sem-WriteSafe sp readSp32
+unfolding readSp32
+ws_readSp32 _ = Prog-WriteSafe.done tt
+
+ws_writeSp : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeSp sv)
+unfolding writeSp
+ws_writeSp _ = Prog-WriteSafe.done tt
+
+ws_writeSp32 : {sp : AddressSpace} {sv : SVal (Bits 32)} → Sem-WriteSafe sp (writeSp32 sv)
+unfolding writeSp32
+ws_writeSp32 _ = Prog-WriteSafe.done tt
+
+ws_readPc : {sp : AddressSpace} → Sem-WriteSafe sp readPc
+unfolding readPc
+ws_readPc _ = Prog-WriteSafe.done tt
+
+ws_writePc : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writePc sv)
+unfolding writePc
+ws_writePc _ = Prog-WriteSafe.done tt
+
+ws_readXZr : {sp : AddressSpace} {idx : Bits 5} → Sem-WriteSafe sp (readXZr idx)
+unfolding readXZr
+ws_readXZr {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_ret λ _. ws_readGpr64
+
+ws_readWZr : {sp : AddressSpace} {idx : Bits 5} → Sem-WriteSafe sp (readWZr idx)
+unfolding readWZr
+ws_readWZr {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_ret λ _. ws_readGpr32
+
+ws_writeXZr :
+    {sp : AddressSpace} {idx : Bits 5} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeXZr idx sv)
+unfolding writeXZr
+ws_writeXZr {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_ret λ _. ws_writeGpr64
+
+ws_writeWZr :
+    {sp : AddressSpace} {idx : Bits 5} {sv : SVal (Bits 32)} → Sem-WriteSafe sp (writeWZr idx sv)
+unfolding writeWZr
+ws_writeWZr {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_ret λ _. ws_writeGpr32
+
+ws_readXSp : {sp : AddressSpace} {idx : Bits 5} → Sem-WriteSafe sp (readXSp idx)
+unfolding readXSp
+ws_readXSp {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_readSp λ _. ws_readGpr64
+
+ws_readWSp : {sp : AddressSpace} {idx : Bits 5} → Sem-WriteSafe sp (readWSp idx)
+unfolding readWSp
+ws_readWSp {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_readSp32 λ _. ws_readGpr32
+
+ws_writeXSp :
+    {sp : AddressSpace} {idx : Bits 5} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeXSp idx sv)
+unfolding writeXSp
+ws_writeXSp {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_writeSp λ _. ws_writeGpr64
+
+ws_writeWSp :
+    {sp : AddressSpace} {idx : Bits 5} {sv : SVal (Bits 32)} → Sem-WriteSafe sp (writeWSp idx sv)
+unfolding writeWSp
+ws_writeWSp {idx = idx} =
+    ws_elim_opt (AArch64.State.RegFile.Gpr-ofBits5 idx) ws_writeSp32 λ _. ws_writeGpr32
+
+ws_readRegZr : {sp : AddressSpace} {w : Width} {idx : Bits 5} → Sem-WriteSafe sp (readRegZr w idx)
+unfolding readRegZr
+ws_readRegZr {w = w64} = ws_readXZr
+ws_readRegZr {w = w32} = ws_mapSem ws_readWZr
+
+ws_writeRegZr : {sp : AddressSpace} {w : Width} {idx : Bits 5} {sv : SVal (Bits 64)}
+    → Sem-WriteSafe sp (writeRegZr w idx sv)
+unfolding writeRegZr
+ws_writeRegZr {w = w64} = ws_writeXZr
+ws_writeRegZr {w = w32} = ws_writeWZr
+
+ws_readRegSp : {sp : AddressSpace} {w : Width} {idx : Bits 5} → Sem-WriteSafe sp (readRegSp w idx)
+unfolding readRegSp
+ws_readRegSp {w = w64} = ws_readXSp
+ws_readRegSp {w = w32} = ws_mapSem ws_readWSp
+
+ws_writeRegSp : {sp : AddressSpace} {w : Width} {idx : Bits 5} {sv : SVal (Bits 64)}
+    → Sem-WriteSafe sp (writeRegSp w idx sv)
+unfolding writeRegSp
+ws_writeRegSp {w = w64} = ws_writeXSp
+ws_writeRegSp {w = w32} = ws_writeWSp
+
+ws_readFlags : {sp : AddressSpace} → Sem-WriteSafe sp readFlags
+unfolding readFlags
+ws_readFlags _ = Prog-WriteSafe.done tt
+
+ws_writeFlags :
+    {sp : AddressSpace} {sv : SVal AArch64.State.Flags.Flags} → Sem-WriteSafe sp (writeFlags sv)
+unfolding writeFlags
+ws_writeFlags _ = Prog-WriteSafe.done tt
+
+ws_checkCond : {sp : AddressSpace} {c : Bits 4} → Sem-WriteSafe sp (checkCond c)
+unfolding checkCond
+ws_checkCond = ws_mapSem ws_readFlags
+
+ws_readVec : {sp : AddressSpace} {v : AArch64.State.RegFile.VReg} → Sem-WriteSafe sp (readVec v)
+unfolding readVec
+ws_readVec _ = Prog-WriteSafe.done tt
+
+ws_writeVec : {sp : AddressSpace} {v : AArch64.State.RegFile.VReg} {sv : SVal (Bits 128)}
+    → Sem-WriteSafe sp (writeVec v sv)
+unfolding writeVec
+ws_writeVec _ = Prog-WriteSafe.done tt
+
+ws_writeVecScalar :
+    {sp : AddressSpace} {n : ℕ} {v : AArch64.State.RegFile.VReg} {sv : SVal (Bits n)}
+    → Sem-WriteSafe sp (writeVecScalar v sv)
+unfolding writeVecScalar
+ws_writeVecScalar = ws_writeVec
+
+ws_updateVecLane :
+    {sp : AddressSpace} {v : AArch64.State.RegFile.VReg} {f : Bits 128 → Bits 128} {vw : View}
+    → Sem-WriteSafe sp (updateVecLane v f vw)
+unfolding updateVecLane
+ws_updateVecLane _ = Prog-WriteSafe.done tt
+
+ws_readFpcr : {sp : AddressSpace} → Sem-WriteSafe sp readFpcr
+unfolding readFpcr
+ws_readFpcr _ = Prog-WriteSafe.done tt
+
+ws_writeFpcr : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeFpcr sv)
+unfolding writeFpcr
+ws_writeFpcr _ = Prog-WriteSafe.done tt
+
+ws_readFpsr : {sp : AddressSpace} → Sem-WriteSafe sp readFpsr
+unfolding readFpsr
+ws_readFpsr _ = Prog-WriteSafe.done tt
+
+ws_writeFpsr : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeFpsr sv)
+unfolding writeFpsr
+ws_writeFpsr _ = Prog-WriteSafe.done tt
+
+ws_readTpidrEl0 : {sp : AddressSpace} → Sem-WriteSafe sp readTpidrEl0
+unfolding readTpidrEl0
+ws_readTpidrEl0 _ = Prog-WriteSafe.done tt
+
+ws_writeTpidrEl0 : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (writeTpidrEl0 sv)
+unfolding writeTpidrEl0
+ws_writeTpidrEl0 _ = Prog-WriteSafe.done tt
+
+ws_commitBranch : {sp : AddressSpace} {v : View} → Sem-WriteSafe sp (commitBranch v)
+unfolding commitBranch liftReq
+ws_commitBranch _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_branchTo : {sp : AddressSpace} {sv : SVal (Bits 64)} → Sem-WriteSafe sp (branchTo sv)
+unfolding branchTo
+ws_branchTo = ws_bind ws_commitBranch λ _. ws_writePc
+
+ws_condBranch :
+    {sp : AddressSpace} {cv : SVal Bool} {t : Bits 64} → Sem-WriteSafe sp (condBranch cv t)
+unfolding condBranch
+ws_condBranch {cv = cv} = ws_bind ws_commitBranch λ _. ws_cond cv.0 ws_writePc ws_ret
+
+ws_reqAny : {sp : AddressSpace} {n : ℕ} → Sem-WriteSafe sp (reqAny n)
+unfolding reqAny liftReq
+ws_reqAny _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqChoice : {sp : AddressSpace} {c : Choice} → Sem-WriteSafe sp (reqChoice c)
+unfolding reqChoice liftReq
+ws_reqChoice _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqTranslate : {sp : AddressSpace} {va : Bits 64} {n : ℕ} {acc : Access}
+    → Sem-WriteSafe sp (reqTranslate va n acc)
+unfolding reqTranslate liftReq
+ws_reqTranslate _ = Prog-WriteSafe.translate λ _ _. Prog-WriteSafe.done tt
+
+ws_reqTranslate_eq : {sp : AddressSpace} {va : Bits 64} {n : ℕ} {acc : Access}
+    → Sem-WriteSafePost sp (λ tr. tr ≡ spaceTranslate sp va n acc) (reqTranslate va n acc)
+unfolding reqTranslate liftReq
+ws_reqTranslate_eq _ = Prog-WriteSafe.translate λ tr eq. Prog-WriteSafe.done eq
+
+ws_reqFetch : {sp : AddressSpace} {loc : Loc} → Sem-WriteSafe sp (reqFetch loc)
+unfolding reqFetch liftReq
+ws_reqFetch _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqLoad : {sp : AddressSpace} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View}
+    → Sem-WriteSafe sp (reqLoad loc ord excl av cv)
+unfolding reqLoad liftReq
+ws_reqLoad _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqStore : {sp : AddressSpace} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (reqStore bs ord av dv cv)
+unfolding reqStore liftReq
+ws_reqStore hP _ = Prog-WriteSafe.store hP λ _. Prog-WriteSafe.done tt
+
+ws_reqStoreExcl : {sp : AddressSpace} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (reqStoreExcl bs ord av dv cv)
+unfolding reqStoreExcl liftReq
+ws_reqStoreExcl hP _ = Prog-WriteSafe.storeExcl hP λ _. Prog-WriteSafe.done tt
+
+ws_reqClearExcl : {sp : AddressSpace} → Sem-WriteSafe sp reqClearExcl
+unfolding reqClearExcl liftReq
+ws_reqClearExcl _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqRmw :
+    {sp : AddressSpace} {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+    {upd : Loc-Value loc → Option (Loc-Value loc)}
+    → Permits sp write loc
+    → Sem-WriteSafe sp (reqRmw loc ord rdd av dv cv upd)
+unfolding reqRmw liftReq
+ws_reqRmw hP _ = Prog-WriteSafe.rmw hP λ _. Prog-WriteSafe.done tt
+
+ws_reqBarrier :
+    {sp : AddressSpace} {b : AArch64.Machine.Request.Barrier} → Sem-WriteSafe sp (reqBarrier b)
+unfolding reqBarrier liftReq
+ws_reqBarrier _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqCacheOp : {sp : AddressSpace} {op : AArch64.Machine.Request.CacheOp} {av : View}
+    → Sem-WriteSafe sp (reqCacheOp op av)
+unfolding reqCacheOp liftReq
+ws_reqCacheOp _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ws_reqPlatform :
+    {sp : AddressSpace} {q : AArch64.Machine.Request.PlatformReq} → Sem-WriteSafe sp (reqPlatform q)
+unfolding reqPlatform liftReq
+ws_reqPlatform _ = Prog-WriteSafe.other tt λ _. Prog-WriteSafe.done tt
+
+ruleset sem_ws = (ws_ret, ws_bind, ws_bind_op, ws_seq_op, ws_mapSem, ws_cond, ws_elim_opt,
+    ws_elim_tr, ws_elim_attr, ws_elim_list, ws_elim_width, ws_raise, ws_stop, ws_stuck, ws_getRegs,
+    ws_getUser, ws_getSys, ws_getHidden, ws_setHidden, ws_readGpr64, ws_readGpr32, ws_writeGpr64,
+    ws_writeGpr32, ws_readSp, ws_readSp32, ws_writeSp, ws_writeSp32, ws_readPc, ws_writePc,
+    ws_readXZr, ws_readWZr, ws_writeXZr, ws_writeWZr, ws_readXSp, ws_readWSp, ws_writeXSp,
+    ws_writeWSp, ws_readRegZr, ws_writeRegZr, ws_readRegSp, ws_writeRegSp, ws_readFlags,
+    ws_writeFlags, ws_checkCond, ws_readVec, ws_writeVec, ws_writeVecScalar, ws_updateVecLane,
+    ws_readFpcr, ws_writeFpcr, ws_readFpsr, ws_writeFpsr, ws_readTpidrEl0, ws_writeTpidrEl0,
+    ws_commitBranch, ws_branchTo, ws_condBranch, ws_reqAny, ws_reqChoice, ws_reqTranslate,
+    ws_reqFetch, ws_reqLoad, ws_reqClearExcl, ws_reqBarrier, ws_reqCacheOp, ws_reqPlatform)
+
+-- Pure non-store ISA groups (`Branch`, `DataProcImm`, `DataProcReg`, `Privileged`).
+execBranch_ws : (sp : AddressSpace) (b : Branch) → Sem-WriteSafe sp (execBranch b)
+unfolding execBranch execBranchImm execBranchReg execBranchCond execCompBranch execTestBranch
+execBranch_ws _ (AArch64.Syntax.Instr.branchImm _ _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.branchReg BranchRegOp.opBr _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.branchReg BranchRegOp.opRet _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.branchReg BranchRegOp.opBlr _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.branchCond _ _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.compBranch _ _ _ _) = search sem_ws depth 12
+execBranch_ws _ (AArch64.Syntax.Instr.testBranch _ _ _ _) = search sem_ws depth 12
+
+execDataProcImm_ws : (sp : AddressSpace) (d : DataProcImm) → Sem-WriteSafe sp (execDataProcImm d)
+unfolding execDataProcImm execAddSubImm execAddSubImmS execLogImm execLogImmS execMoveWide
+    execPcRelAddr execBitfield execExtract
+execDataProcImm_ws _ (AArch64.Syntax.Instr.addSubImm _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.addSubImmS _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.logImm _ _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.logImmS _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.moveWide _ AArch64.Syntax.Instr.opMovz _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.moveWide _ AArch64.Syntax.Instr.opMovn _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.moveWide _ AArch64.Syntax.Instr.opMovk _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.pcRelAddr AArch64.Syntax.Instr.opAdr _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.pcRelAddr AArch64.Syntax.Instr.opAdrp _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.bitfield _ AArch64.Syntax.Instr.opUbfm _ _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.bitfield _ AArch64.Syntax.Instr.opSbfm _ _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.bitfield _ AArch64.Syntax.Instr.opBfm _ _ _ _) =
+    search sem_ws depth 12
+execDataProcImm_ws _ (AArch64.Syntax.Instr.extract _ _ _ _ _) = search sem_ws depth 12
+
+execDataProcReg_ws : (sp : AddressSpace) (d : DataProcReg) → Sem-WriteSafe sp (execDataProcReg d)
+unfolding execDataProcReg execAddSubShift execAddSubExt execAddSubExtS execAddSubCarry execLogShift
+    execCondCmpImm execCondCmpReg execCondSel execDp1Src execDp2Src execCrc32 execDp3Src
+execDataProcReg_ws _ (AArch64.Syntax.Instr.addSubShift _ _ _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.addSubExt _ _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.addSubExtS _ _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.addSubCarry _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.logShift _ LogShiftOp.logSAnd _ _ _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.logShift _ LogShiftOp.logSOrr _ _ _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.logShift _ LogShiftOp.logSEor _ _ _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.logShift _ LogShiftOp.logSAnds _ _ _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.condCmpImm _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.condCmpReg _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.condSel _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp1Src _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp2Src _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.crc32 _ _ _ _ _ _) = search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opMadd _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opMsub _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opSmaddl _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opSmsubl _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opSmulh _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opUmaddl _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opUmsubl _ _ _ _) =
+    search sem_ws depth 12
+execDataProcReg_ws _ (AArch64.Syntax.Instr.dp3Src _ Dp3SrcOp.opUmulh _ _ _ _) =
+    search sem_ws depth 12
+
+execPrivileged_ws :
+    (sp : AddressSpace) (w : Bits 32) (p : Privileged) → Sem-WriteSafe sp (execPrivileged w p)
+unfolding execPrivileged
+execPrivileged_ws _ _ (AArch64.Syntax.Instr.msrImm _ _ _) = search sem_ws depth 12
+execPrivileged_ws _ _ AArch64.Syntax.Instr.eret = search sem_ws depth 12
+execPrivileged_ws _ _ (AArch64.Syntax.Instr.hvc _) = search sem_ws depth 12
+execPrivileged_ws _ _ (AArch64.Syntax.Instr.smc _) = search sem_ws depth 12
+execPrivileged_ws _ _ (AArch64.Syntax.Instr.hlt _) = search sem_ws depth 12
+execPrivileged_ws _ _ (AArch64.Syntax.Instr.dcps _ _) = search sem_ws depth 12
+execPrivileged_ws _ _ AArch64.Syntax.Instr.drps = search sem_ws depth 12
+
+-- `System` (handles `DC ZVA` `reqStore` via `spaceTranslate_permits_write`).
+ws_cond_post : {A : Type 0} {sp : AddressSpace} {P : A → Type 0} (b : Bool) {t f : Sem A}
+    → Sem-WriteSafePost sp P t
+    → Sem-WriteSafePost sp P f
+    → Sem-WriteSafePost sp P (cond b t f)
+ws_cond_post true ht _ = ht
+ws_cond_post false _ hf = hf
+
+ws_elim_tr_eq :
+    {A : Type 0} {sp : AddressSpace} {P : A → Type 0} {va : Bits 64} {sz : ℕ} {acc : Access}
+    (tr : Translation) {f : AbortCause → Sem A} {g : Loc → MemAttr → Sem A}
+    → tr ≡ spaceTranslate sp va sz acc
+    → ((c : AbortCause) → Sem-WriteSafePost sp P (f c))
+    → ((loc : Loc) (attr : MemAttr)
+        → spaceTranslate sp va sz acc ≡ ok loc attr
+        → Sem-WriteSafePost sp P (g loc attr))
+    → Sem-WriteSafePost sp P (elim tr [ fault c ↦ f c | ok loc attr ↦ g loc attr ])
+ws_elim_tr_eq (fault c) _ hf _ = hf c
+ws_elim_tr_eq (ok loc attr) hTr _ hg = hg loc attr (sym hTr)
+
+ws_elim_attr_post : {A : Type 0} {sp : AddressSpace} {P : A → Type 0} (attr : MemAttr) {n d : Sem A}
+    → (attr ≡ normal → Sem-WriteSafePost sp P n)
+    → (attr ≡ device → Sem-WriteSafePost sp P d)
+    → Sem-WriteSafePost sp P (elim attr [ normal ↦ n | device ↦ d ])
+ws_elim_attr_post normal hn _ = hn refl
+ws_elim_attr_post device _ hd = hd refl
+
+ws_execCacheMaint :
+    {sp : AddressSpace} {w : Bits 32} {rt : AArch64.Syntax.Operand.RegOrZr}
+    {mk : PAddr → AArch64.Machine.Request.CacheOp}
+    → Sem-WriteSafe sp (execCacheMaint w rt mk)
+unfolding execCacheMaint
+ws_execCacheMaint = search sem_ws depth 12
+
+ws_dcZva : {sp : AddressSpace} {va alignedVa : Bits 64} {blockBytes : ℕ} {av : View}
+    → Sem-WriteSafe sp (
+        reqTranslate alignedVa blockBytes
+          (AArch64.State.Translation.Access-store AArch64.State.Translation.el0 false false false)
+        >>= λ tr. elim tr [
+          | fault cause ↦ raise (AArch64.State.Exception.dataAbort va cause true)
+          | ok loc attr ↦ elim attr [
+            | normal ↦
+                reqStore
+                  (AArch64.Base.Address.Loc-place loc (AArch64.Base.Bits.zeroBits (8 * length loc)))
+                  AArch64.Machine.Request.plain av AArch64.State.RegFile.zeroView
+                  AArch64.State.RegFile.zeroView
+            | device ↦
+                raise
+                  (AArch64.State.Exception.dataAbort va AArch64.State.Translation.alignment true)
+          ]
+        ])
+unfolding ◌>>=◌ AArch64.State.Translation.Access-store
+ws_dcZva {sp = sp} = ws_bindPost ws_reqTranslate_eq λ tr hTr.
+    ws_elim_tr_eq tr hTr (λ _. ws_raise)
+      λ loc attr hOk.
+        ws_elim_attr_post attr
+          (λ _.
+            ws_reqStore
+              (permits_Loc_place _ (spaceTranslate_permits_write sp _ _ _ loc attr (inl refl) hOk)))
+          λ _. ws_raise
+
+execSys_ws :
+    (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (op1 : Bits 3) (crn crm : Bits 4)
+    (op2 : Bits 3) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-WriteSafe sp (execSys cpu w op1 crn crm op2 rt)
+unfolding execSys
+execSys_ws _ _ _ _ _ _ _ _ = search (sem_ws, ws_execCacheMaint, ws_dcZva) depth 16
+
+execSystem_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (s : System)
+    → Sem-WriteSafe sp (execSystem cpu w s)
+unfolding execSystem execHint execBarrier execMrs execMrsEl1Id execMsrReg
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.hint _) = search sem_ws depth 16
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.barrier AArch64.Syntax.Instr.opIsb _) =
+    search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.barrier AArch64.Syntax.Instr.opDmb _) =
+    search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.barrier AArch64.Syntax.Instr.opDsb _) =
+    search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.clrex _) = search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.svc _) = search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.brk _) = search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.udf _) = search sem_ws depth 12
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.mrs _ _) = search sem_ws depth 30 fits 4000
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.msrReg _ _) = search sem_ws depth 16
+execSystem_ws sp cpu w (AArch64.Syntax.Instr.sys op1 crn crm op2 rt) =
+    execSys_ws sp cpu w op1 crn crm op2 rt
+execSystem_ws _ _ _ (AArch64.Syntax.Instr.sysl _ _ _ _ _) = search sem_ws depth 12
+
+-- ## `FloatEnv`, `ScalarFp`, `ScalarSimd`, `VecArith`, `VecLane` (zero stores)
+
+ws_checkFpEnabled : {sp : AddressSpace} {w : Bits 32} → Sem-WriteSafe sp (checkFpEnabled w)
+unfolding checkFpEnabled
+ws_checkFpEnabled = search sem_ws depth 12
+
+ws_withFpEnabled : {A : Type 0} {sp : AddressSpace} {w : Bits 32} {body : Sem A}
+    → Sem-WriteSafe sp body
+    → Sem-WriteSafe sp (withFpEnabled w body)
+unfolding withFpEnabled
+ws_withFpEnabled hb = ws_seq_op ws_checkFpEnabled hb
+
+ws_readFpcrUnpacked : {sp : AddressSpace} {cpu : CpuModel} → Sem-WriteSafe sp (readFpcrUnpacked cpu)
+unfolding readFpcrUnpacked
+ws_readFpcrUnpacked = search sem_ws depth 12
+
+ws_withFpEnv :
+    {A : Type 0} {sp : AddressSpace} {cpu : CpuModel} {w : Bits 32}
+    {body : SVal AArch64.State.FpControl.Fpcr → Sem A}
+    → ((sv : SVal AArch64.State.FpControl.Fpcr) → Sem-WriteSafe sp (body sv))
+    → Sem-WriteSafe sp (withFpEnv cpu w body)
+unfolding withFpEnv
+ws_withFpEnv hb = ws_bind_op (ws_seq_op ws_checkFpEnabled ws_readFpcrUnpacked) hb
+
+ws_raiseFpTrap :
+    {A : Type 0} {sp : AddressSpace} {cpu : CpuModel} {fl : AArch64.State.FpControl.FpFlags}
+    → Sem-WriteSafe sp (raiseFpTrap {A = A} cpu fl)
+unfolding raiseFpTrap
+ws_raiseFpTrap = search sem_ws depth 16
+
+ws_accumulateFpsr :
+    {sp : AddressSpace} {fl : AArch64.State.FpControl.FpFlags} {qc : Bool} {vw : View}
+    → Sem-WriteSafe sp (accumulateFpsr fl qc vw)
+unfolding accumulateFpsr
+ws_accumulateFpsr = search sem_ws depth 12
+
+ws_accumulateQc :
+    {sp : AddressSpace} {qc : Bool} {vw : View} → Sem-WriteSafe sp (accumulateQc qc vw)
+unfolding accumulateQc
+ws_accumulateQc = ws_accumulateFpsr
+
+ws_commitScalarFp :
+    {A : Type 0} {sp : AddressSpace} {cpu : CpuModel} {fpcr : AArch64.State.FpControl.Fpcr}
+    {res : AArch64.Arith.Ieee.FloatResult A} {vw : View} {writeDst : A → Sem (Unit {0})}
+    → ((a : A) → Sem-WriteSafe sp (writeDst a))
+    → Sem-WriteSafe sp (commitScalarFp cpu fpcr res vw writeDst)
+unfolding commitScalarFp
+ws_commitScalarFp hw = search (sem_ws, ws_raiseFpTrap, ws_accumulateFpsr, hw) depth 12
+
+ws_commitVectorFp :
+    {totalW elemW : ℕ} {sp : AddressSpace} {cpu : CpuModel} {fpcr : AArch64.State.FpControl.Fpcr}
+    {oldDst : Bits totalW} {oldV : View}
+    {lanes : List (AArch64.Arith.Ieee.FloatResult (Bits elemW))} {dv : View}
+    {writeDst : Bits totalW → View → Sem (Unit {0})}
+    → ((b : Bits totalW) (v : View) → Sem-WriteSafe sp (writeDst b v))
+    → Sem-WriteSafe sp (commitVectorFp totalW elemW cpu fpcr oldDst oldV lanes dv writeDst)
+unfolding commitVectorFp
+ws_commitVectorFp hw = search (sem_ws, ws_raiseFpTrap, ws_accumulateFpsr, hw) depth 14
+
+ws_commitSatQc :
+    {A : Type 0} {sp : AddressSpace} {res : A × Bool} {vw : View} {writeDst : A → Sem (Unit {0})}
+    → ((a : A) → Sem-WriteSafe sp (writeDst a))
+    → Sem-WriteSafe sp (commitSatQc res vw writeDst)
+unfolding commitSatQc
+ws_commitSatQc hw = ws_seq_op (hw _) ws_accumulateQc
+
+ws_writeVecWithQc :
+    {sp : AddressSpace} {vd : AArch64.State.RegFile.VReg} {res : Bits 128 × Bool} {vw : View}
+    → Sem-WriteSafe sp (writeVecWithQc vd res vw)
+unfolding writeVecWithQc
+ws_writeVecWithQc = ws_seq_op ws_writeVec ws_accumulateQc
+
+ws_writeVec64WithQc :
+    {sp : AddressSpace} {vd : AArch64.State.RegFile.VReg} {res : Bits 64 × Bool} {vw : View}
+    → Sem-WriteSafe sp (writeVec64WithQc vd res vw)
+unfolding writeVec64WithQc
+ws_writeVec64WithQc = ws_seq_op ws_writeVec ws_accumulateQc
+
+ruleset fp_env_ws = (ws_checkFpEnabled, ws_withFpEnabled, ws_readFpcrUnpacked, ws_withFpEnv,
+    ws_raiseFpTrap, ws_accumulateFpsr, ws_accumulateQc, ws_commitScalarFp, ws_commitVectorFp,
+    ws_commitSatQc, ws_writeVecWithQc, ws_writeVec64WithQc)
+
+-- ## `Mem` and `Atomic` (`LoadStore` and `Lse`)
+
+ws_loadSlicesFwd : {sp : AddressSpace} (sls : List Loc) (ord : MemOrder) (av : View)
+    → Sem-WriteSafe sp (loadSlicesFwd sls ord av)
+unfolding loadSlicesFwd
+ws_loadSlicesFwd [] _ _ = ws_ret
+ws_loadSlicesFwd (sl ∷ rest) ord av =
+    ws_bind_op ws_reqLoad λ _. ws_bind_op (ws_loadSlicesFwd rest ord av) λ _. ws_ret
+
+ws_loadSlicesRev : {sp : AddressSpace} (sls : List Loc) (ord : MemOrder) (av : View)
+    → Sem-WriteSafe sp (loadSlicesRev sls ord av)
+unfolding loadSlicesRev
+ws_loadSlicesRev [] _ _ = ws_ret
+ws_loadSlicesRev (sl ∷ rest) ord av =
+    ws_bind_op (ws_loadSlicesRev rest ord av) λ _. ws_bind_op ws_reqLoad λ _. ws_ret
+
+ws_loadSlicesOrdered :
+    {sp : AddressSpace} (reord : Bool) (sls : List Loc) (ord : MemOrder) (av : View)
+    → Sem-WriteSafe sp (loadSlicesOrdered reord sls ord av)
+unfolding loadSlicesOrdered
+ws_loadSlicesOrdered false sls ord av = ws_loadSlicesFwd sls ord av
+ws_loadSlicesOrdered true sls ord av = ws_loadSlicesRev sls ord av
+
+ws_storeSlicesFwd : {sp : AddressSpace} (sls : List Bytes) (ord : MemOrder) (av dv : View)
+    → AllPermitsBytes sp sls
+    → Sem-WriteSafe sp (storeSlicesFwd sls ord av dv)
+unfolding storeSlicesFwd
+ws_storeSlicesFwd [] _ _ _ _ = ws_ret
+ws_storeSlicesFwd (sl ∷ rest) ord av dv h =
+    ws_seq_op (ws_reqStore (h sl (Memᴰ.head refl)))
+      (ws_storeSlicesFwd rest ord av dv λ s ms. h s (Memᴰ.tail ms))
+
+ws_storeSlicesRev : {sp : AddressSpace} (sls : List Bytes) (ord : MemOrder) (av dv : View)
+    → AllPermitsBytes sp sls
+    → Sem-WriteSafe sp (storeSlicesRev sls ord av dv)
+unfolding storeSlicesRev
+ws_storeSlicesRev [] _ _ _ _ = ws_ret
+ws_storeSlicesRev (sl ∷ rest) ord av dv h =
+    ws_seq_op (ws_storeSlicesRev rest ord av dv λ s ms. h s (Memᴰ.tail ms))
+      (ws_reqStore (h sl (Memᴰ.head refl)))
+
+ws_storeSlicesOrdered :
+    {sp : AddressSpace} (reord : Bool) (sls : List Bytes) (ord : MemOrder) (av dv : View)
+    → AllPermitsBytes sp sls
+    → Sem-WriteSafe sp (storeSlicesOrdered reord sls ord av dv)
+unfolding storeSlicesOrdered
+ws_storeSlicesOrdered false sls ord av dv h = ws_storeSlicesFwd sls ord av dv h
+ws_storeSlicesOrdered true sls ord av dv h = ws_storeSlicesRev sls ord av dv h
+
+ws_loadMemorySca : {sp : AddressSpace} {loc : Loc} {al : Bool} {ord : MemOrder} {av : View}
+    → Sem-WriteSafe sp (loadMemorySca loc al ord av)
+unfolding loadMemorySca
+ws_loadMemorySca = search (sem_ws, ws_loadSlicesOrdered) depth 14
+
+ws_storeMemorySca : {sp : AddressSpace} {bs : Bytes} {al : Bool} {ord : MemOrder} {av dv : View}
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (storeMemorySca bs al ord av dv)
+unfolding storeMemorySca
+ws_storeMemorySca {bs = bs} hP = ws_cond _ (ws_reqStore hP) (
+    ws_bind_op ws_reqChoice λ _.
+      ws_cond _
+        (ws_bind_op ws_reqChoice λ _. ws_storeSlicesOrdered _ _ _ _ _ (permits_splitToBytes bs hP))
+        (ws_reqStore hP))
+
+ws_pickChipResult : {sp : AddressSpace} {cpu : CpuModel} {cr : AArch64.Config.Choice.ChipResult}
+    → Sem-WriteSafe sp (pickChipResult cpu cr)
+unfolding pickChipResult
+ws_pickChipResult = search sem_ws depth 12
+
+ws_checkSpAlign : {sp : AddressSpace} {rn : AArch64.Syntax.Operand.RegOrSp} {va : Bits 64}
+    → Sem-WriteSafe sp (checkSpAlign rn va)
+unfolding checkSpAlign
+ws_checkSpAlign = search sem_ws depth 12
+
+ws_translateAligned : {sp : AddressSpace} {va : Bits 64} {sz al : ℕ} {acc : Access} {wnr : Bool}
+    → Sem-WriteSafe sp (translateAligned va sz al acc wnr)
+unfolding translateAligned
+ws_translateAligned = search sem_ws depth 16
+
+ws_translateAligned_write :
+    {sp : AddressSpace} {va : Bits 64} {sz al : ℕ} {acc : Access} {wnr : Bool}
+    → (acc.kind ≡ write ⊎ acc.kind ≡ atomic)
+    → Sem-WriteSafePost sp
+        (λ (tr : Loc × Bool × Bool). Permits sp write tr.0)
+        (translateAligned va sz al acc wnr)
+unfolding translateAligned ◌>>=◌ raise ret
+ws_translateAligned_write {sp = sp} {va = va} {sz = sz} {acc = acc} hk =
+    ws_bindPost ws_getSys λ sys _.
+      ws_cond_post _ (λ _. Prog-WriteSafe.exit)
+        (ws_bindPost ws_reqTranslate_eq λ tr hTr.
+          ws_elim_tr_eq tr hTr (λ _ _. Prog-WriteSafe.exit)
+            λ loc attr hOk.
+              ws_elim_attr_post attr
+                (λ _ _.
+                  Prog-WriteSafe.done (spaceTranslate_permits_write sp va sz acc loc attr hk hOk))
+                λ _.
+                  ws_cond_post _
+                    (λ _.
+                      Prog-WriteSafe.done
+                        (spaceTranslate_permits_write sp va sz acc loc attr hk hOk))
+                    λ _. Prog-WriteSafe.exit)
+
+ws_readSingleStoreData :
+    {sp : AddressSpace} (op : AArch64.Syntax.Instr.LdStOp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-WriteSafe sp (readSingleStoreData op rt)
+unfolding readSingleStoreData
+ws_readSingleStoreData AArch64.Syntax.Instr.lsStrB _ = search sem_ws depth 10
+ws_readSingleStoreData AArch64.Syntax.Instr.lsStrH _ = search sem_ws depth 10
+ws_readSingleStoreData AArch64.Syntax.Instr.lsStrW _ = search sem_ws depth 10
+ws_readSingleStoreData AArch64.Syntax.Instr.lsStrX _ = search sem_ws depth 10
+ws_readSingleStoreData _ _ = search sem_ws depth 10
+
+ws_writeLoadedSingle :
+    {sp : AddressSpace} (op : AArch64.Syntax.Instr.LdStOp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    (sv : SVal ℕ)
+    → Sem-WriteSafe sp (writeLoadedSingle op rt sv)
+unfolding writeLoadedSingle
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrB _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrH _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrW _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrX _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSB32 _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSB64 _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSH32 _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSH64 _ _ = search sem_ws depth 10
+ws_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSW _ _ = search sem_ws depth 10
+ws_writeLoadedSingle _ _ _ = search sem_ws depth 10
+
+ws_loadPairElement : {sp : AddressSpace} (loc : Loc) (tb reord : Bool) (av : View)
+    → Sem-WriteSafe sp (loadPairElement loc tb reord av)
+unfolding loadPairElement
+ws_loadPairElement _ false _ _ = search sem_ws depth 10
+ws_loadPairElement _ true _ _ = search (sem_ws, ws_loadSlicesOrdered) depth 10
+
+ws_loadPairSplit : {sp : AddressSpace} (loc1 loc2 : Loc) (tb reord : Bool) (av : View)
+    → Sem-WriteSafe sp (loadPairSplit loc1 loc2 tb reord av)
+unfolding loadPairSplit
+ws_loadPairSplit _ _ _ false _ = search (sem_ws, ws_loadPairElement) depth 10
+ws_loadPairSplit _ _ _ true _ = search (sem_ws, ws_loadPairElement) depth 10
+
+ws_loadPairSca : {sp : AddressSpace} {loc : Loc} {n : ℕ} {al : Bool} {av : View}
+    → Sem-WriteSafe sp (loadPairSca loc n al av)
+unfolding loadPairSca loadPairWhole
+ws_loadPairSca {sp = sp} = search (sem_ws, ws_loadPairSplit, ws_loadPairWhole) depth 16
+  where
+    ws_loadPairWhole :
+        {loc' : Loc} {n' : ℕ} {av' : View} → Sem-WriteSafe sp (loadPairWhole loc' n' av')
+    ws_loadPairWhole = search sem_ws depth 10
+
+ws_storePairElement : {sp : AddressSpace} (bs : Bytes) (tb reord : Bool) (av dv : View)
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (storePairElement bs tb reord av dv)
+unfolding storePairElement
+ws_storePairElement _ false _ _ _ hP = ws_reqStore hP
+ws_storePairElement bs true _ _ _ hP = ws_storeSlicesOrdered _ _ _ _ _ (permits_splitToBytes bs hP)
+
+ws_storePairSplit : {sp : AddressSpace} (bs1 bs2 : Bytes) (tb reord : Bool) (av dv1 dv2 : View)
+    → Permits sp write (Bytes-loc bs1)
+    → Permits sp write (Bytes-loc bs2)
+    → Sem-WriteSafe sp (storePairSplit bs1 bs2 tb reord av dv1 dv2)
+unfolding storePairSplit
+ws_storePairSplit bs1 bs2 tb false av dv1 dv2 h1 h2 =
+    ws_seq_op (ws_storePairElement bs1 tb false av dv1 h1)
+      (ws_storePairElement bs2 tb false av dv2 h2)
+ws_storePairSplit bs1 bs2 tb true av dv1 dv2 h1 h2 =
+    ws_seq_op (ws_storePairElement bs2 tb true av dv2 h2)
+      (ws_storePairElement bs1 tb true av dv1 h1)
+
+ws_storePairSca : {sp : AddressSpace} {loc : Loc} {n : ℕ} {al : Bool} {av : View} {d1 d2 : SVal ℕ}
+    → Permits sp write loc
+    → Sem-WriteSafe sp (storePairSca loc n al av d1 d2)
+unfolding storePairSca
+ws_storePairSca {loc = loc} {n = n} hP =
+    let h1 : Permits _ write (Bytes-loc (placeAux (take n loc) _)) =
+      permits_placeAux _ (permits_take n hP) in
+    let h2 : Permits _ write (Bytes-loc (placeAux (drop n loc) _)) =
+      permits_placeAux _ (permits_drop n hP) in
+    let hBoth : Permits _ write (Bytes-loc (placeAux (take n loc) _ ++ placeAux (drop n loc) _)) =
+      rw (Bytes_loc_append _ _) (permits_append h1 h2) in
+    let hTry = ws_bind_op ws_reqChoice λ _.
+      ws_cond _ (ws_bind_op ws_reqChoice λ _. ws_storePairSplit _ _ _ _ _ _ _ h1 h2)
+        (ws_reqStore hBoth) in
+    ws_cond _ hTry (
+      ws_bind_op ws_reqChoice
+        λ _. ws_cond _ (ws_bind_op ws_reqChoice λ _. ws_storePairSplit _ _ _ _ _ _ _ h1 h2) hTry)
+
+ws_readPairStoreData :
+    {sp : AddressSpace} (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-WriteSafe sp (readPairStoreData op rt)
+unfolding readPairStoreData
+ws_readPairStoreData AArch64.Syntax.Instr.pairStpW _ = search sem_ws depth 10
+ws_readPairStoreData AArch64.Syntax.Instr.pairStpX _ = search sem_ws depth 10
+ws_readPairStoreData _ _ = search sem_ws depth 10
+
+ws_writeLoadedPairElem :
+    {sp : AddressSpace} (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    (v : SVal ℕ)
+    → Sem-WriteSafe sp (writeLoadedPairElem op rt v)
+unfolding writeLoadedPairElem
+ws_writeLoadedPairElem AArch64.Syntax.Instr.pairLdpW _ _ = search sem_ws depth 10
+ws_writeLoadedPairElem AArch64.Syntax.Instr.pairLdpSW _ _ = search sem_ws depth 10
+ws_writeLoadedPairElem AArch64.Syntax.Instr.pairLdpX _ _ = search sem_ws depth 10
+ws_writeLoadedPairElem _ _ _ = search sem_ws depth 10
+
+ws_writeOverlapPairLoadReg :
+    {sp : AddressSpace} (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    (sv : SVal (Bits 64))
+    → Sem-WriteSafe sp (writeOverlapPairLoadReg op rt sv)
+unfolding writeOverlapPairLoadReg
+ws_writeOverlapPairLoadReg AArch64.Syntax.Instr.pairLdpW _ _ = search sem_ws depth 10
+ws_writeOverlapPairLoadReg AArch64.Syntax.Instr.pairLdpSW _ _ = search sem_ws depth 10
+ws_writeOverlapPairLoadReg AArch64.Syntax.Instr.pairLdpX _ _ = search sem_ws depth 10
+ws_writeOverlapPairLoadReg _ _ _ = search sem_ws depth 10
+
+ws_cond_choice_raise :
+    {A : Type 0} {sp : AddressSpace} (b : Bool) {ch : Choice}
+    {ex : AArch64.State.Exception.Exception} {body : Sem A}
+    → Sem-WriteSafe sp body
+    → Sem-WriteSafe sp (cond b (bind (reqChoice ch) λ c. cond c (raise ex) body) body)
+ws_cond_choice_raise true hb = ws_bind ws_reqChoice λ _. ws_cond _ ws_raise hb
+ws_cond_choice_raise false hb = hb
+
+ws_execSingleAccess :
+    (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (op : AArch64.Syntax.Instr.LdStOp)
+    (rn : AArch64.Syntax.Operand.RegOrSp) (rt : AArch64.Syntax.Operand.RegOrZr) (ea : Bits 64)
+    (av : View) (doWb : Bool) (wbAddr : Bits 64) (bv : View) (isUnpriv : Bool)
+    → Sem-WriteSafe sp (execSingleAccess cpu w op rn rt ea av doWb wbAddr bv isUnpriv)
+unfolding execSingleAccess ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-unprivStore
+    AArch64.State.Translation.Access-store
+ws_execSingleAccess sp cpu w op rn rt ea av doWb wbAddr bv isUnpriv =
+    split_bool (AArch64.Insn.Mem.ldStOpIsStore op)
+      (λ hSt. rw hSt (
+        ws_cond_choice_raise _ (
+          ws_bind (ws_cond _ (ws_bind ws_pickChipResult λ _. ws_ret) (ws_readSingleStoreData op rt))
+            λ d.
+              let hKind : (cond isUnpriv
+                    (AArch64.State.Translation.Access-unprivStore AArch64.State.Translation.el0)
+                    (AArch64.State.Translation.Access-store AArch64.State.Translation.el0 false
+                      false false)).kind
+                  ≡ write =
+                split_bool isUnpriv (λ ht. rw ht refl) λ hf. rw hf refl in
+              ws_bindPost (ws_translateAligned_write (inl hKind)) λ tr hP.
+                ws_bind (ws_storeMemorySca (permits_placeAux _ hP))
+                  λ _. ws_cond _ ws_writeXSp ws_ret)))
+      λ hLd. rw hLd (
+        ws_cond_choice_raise _ (
+          ws_bind ws_translateAligned λ tr. ws_bind ws_loadMemorySca λ raw.
+            ws_cond _ (ws_bind ws_pickChipResult λ _. ws_writeXSp)
+              (ws_bind (ws_writeLoadedSingle op rt _) λ _. ws_cond _ ws_writeXSp ws_ret)))
+
+ws_execPair :
+    (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (op : AArch64.Syntax.Instr.PairOp)
+    (mode : AArch64.Syntax.Instr.PairMode) (imm7 : Bits 7) (rt2 : AArch64.Syntax.Operand.RegOrZr)
+    (rn : AArch64.Syntax.Operand.RegOrSp) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-WriteSafe sp (execPair cpu w op mode imm7 rt2 rn rt)
+unfolding execPair ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+ws_execPair sp cpu w op mode imm7 rt2 rn rt = ws_cond_choice_raise _ (
+    ws_bind ws_readXSp λ base. ws_bind ws_checkSpAlign λ _.
+      split_bool (AArch64.Insn.Mem.pairOpIsStore op)
+        (λ hSt. rw hSt (
+          ws_bind (ws_cond _ (ws_bind ws_pickChipResult λ _. ws_ret) (ws_readPairStoreData op rt))
+            λ d1.
+              ws_bind
+                (ws_cond _ (ws_bind ws_pickChipResult λ _. ws_ret) (ws_readPairStoreData op rt2))
+                λ d2.
+                  ws_bindPost (ws_translateAligned_write (inl refl))
+                    λ tr hP. ws_bind (ws_storePairSca hP) λ _. ws_cond _ ws_writeXSp ws_ret))
+        λ hLd. rw hLd (
+          search (sem_ws, ws_translateAligned, ws_loadPairSca, ws_pickChipResult,
+              ws_writeOverlapPairLoadReg, ws_writeLoadedPairElem)
+            depth 16))
+
+execLoadStore_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (ls : LoadStore)
+    → Sem-WriteSafe sp (execLoadStore cpu w ls)
+unfolding execLoadStore execLoadLit
+execLoadStore_ws sp cpu w (AArch64.Syntax.Instr.ldStPos op imm12 rn rt) = ws_cond _ ws_ret (
+    ws_bind_op ws_readXSp
+      λ _. ws_seq_op ws_checkSpAlign (ws_execSingleAccess sp cpu w op rn rt _ _ _ _ _ _))
+execLoadStore_ws sp cpu w (AArch64.Syntax.Instr.ldStImm op mode imm9 rn rt) = ws_cond _ ws_ret (
+    ws_bind_op ws_readXSp
+      λ _. ws_seq_op ws_checkSpAlign (ws_execSingleAccess sp cpu w op rn rt _ _ _ _ _ _))
+execLoadStore_ws sp cpu w (AArch64.Syntax.Instr.ldStReg op rm ext sc rn rt) = ws_cond _ ws_ret (
+    ws_bind_op ws_readXSp λ _.
+      ws_bind_op (ws_seq_op ws_checkSpAlign ws_readXZr)
+        λ _. ws_execSingleAccess sp cpu w op rn rt _ _ _ _ _ _)
+execLoadStore_ws _ _ _ (AArch64.Syntax.Instr.loadLit AArch64.Syntax.Instr.litPrfm _ _) = ws_ret
+execLoadStore_ws _ _ _ (AArch64.Syntax.Instr.loadLit AArch64.Syntax.Instr.litLdrW _ _) =
+    search (sem_ws, ws_translateAligned, ws_loadMemorySca) depth 14
+execLoadStore_ws _ _ _ (AArch64.Syntax.Instr.loadLit AArch64.Syntax.Instr.litLdrX _ _) =
+    search (sem_ws, ws_translateAligned, ws_loadMemorySca) depth 14
+execLoadStore_ws _ _ _ (AArch64.Syntax.Instr.loadLit AArch64.Syntax.Instr.litLdrSW _ _) =
+    search (sem_ws, ws_translateAligned, ws_loadMemorySca) depth 14
+execLoadStore_ws sp cpu w (AArch64.Syntax.Instr.ldStPair op mode imm7 rt2 rn rt) =
+    ws_execPair sp cpu w op mode imm7 rt2 rn rt
+
+-- `Lse` (`Atomic`)
+ws_translateStrictAligned : {sp : AddressSpace} {va : Bits 64} {sz : ℕ} {acc : Access} {wnr : Bool}
+    → Sem-WriteSafe sp (translateStrictAligned va sz acc wnr)
+unfolding translateStrictAligned
+ws_translateStrictAligned = search sem_ws depth 14
+
+ws_translateStrictAligned_write :
+    {sp : AddressSpace} {va : Bits 64} {sz : ℕ} {acc : Access} {wnr : Bool}
+    → (acc.kind ≡ write ⊎ acc.kind ≡ atomic)
+    → Sem-WriteSafePost sp
+        (λ (tr : Loc × Bool). Permits sp write tr.0)
+        (translateStrictAligned va sz acc wnr)
+unfolding translateStrictAligned ◌>>=◌ bind raise ret
+ws_translateStrictAligned_write {sp = sp} {va = va} {sz = sz} {acc = acc} hk =
+    ws_cond_post _
+      (ws_bindPost ws_getSys λ sys _. ws_bindPost ws_reqTranslate_eq λ tr hTr.
+        ws_elim_tr_eq tr hTr (λ _ _. Prog-WriteSafe.exit)
+          λ loc attr hOk _.
+            Prog-WriteSafe.done (spaceTranslate_permits_write sp va sz acc loc attr hk hOk))
+      λ _. Prog-WriteSafe.exit
+
+ws_translateAtomicAligned_write : {sp : AddressSpace} {va : Bits 64} {sz : ℕ} {acc : Access}
+    → (acc.kind ≡ write ⊎ acc.kind ≡ atomic)
+    → Sem-WriteSafePost sp
+        (λ (tr : Loc × Bool). Permits sp write tr.0)
+        (translateAtomicAligned va sz acc)
+unfolding translateAtomicAligned ◌>>=◌ raise ret
+ws_translateAtomicAligned_write {sp = sp} {va = va} {sz = sz} {acc = acc} hk =
+    ws_cond_post _
+      (ws_bindPost ws_getSys λ sys _. ws_bindPost ws_reqTranslate_eq λ tr hTr.
+        ws_elim_tr_eq tr hTr (λ _ _. Prog-WriteSafe.exit)
+          λ loc attr hOk _.
+            Prog-WriteSafe.done (spaceTranslate_permits_write sp va sz acc loc attr hk hOk))
+      λ _. Prog-WriteSafe.exit
+
+ws_readAtomicVal :
+    {sp : AddressSpace} (sz : AArch64.Syntax.Instr.AtomicSize) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-WriteSafe sp (readAtomicVal sz rt)
+unfolding readAtomicVal
+ws_readAtomicVal AArch64.Syntax.Instr.as8 _ = search sem_ws depth 10
+ws_readAtomicVal AArch64.Syntax.Instr.as16 _ = search sem_ws depth 10
+ws_readAtomicVal AArch64.Syntax.Instr.as32 _ = search sem_ws depth 10
+ws_readAtomicVal AArch64.Syntax.Instr.as64 _ = search sem_ws depth 10
+
+ws_writeAtomicVal :
+    {sp : AddressSpace} (sz : AArch64.Syntax.Instr.AtomicSize) (rt : AArch64.Syntax.Operand.RegOrZr)
+    (v : SVal ℕ)
+    → Sem-WriteSafe sp (writeAtomicVal sz rt v)
+unfolding writeAtomicVal
+ws_writeAtomicVal AArch64.Syntax.Instr.as8 _ _ = search sem_ws depth 10
+ws_writeAtomicVal AArch64.Syntax.Instr.as16 _ _ = search sem_ws depth 10
+ws_writeAtomicVal AArch64.Syntax.Instr.as32 _ _ = search sem_ws depth 10
+ws_writeAtomicVal AArch64.Syntax.Instr.as64 _ _ = search sem_ws depth 10
+
+execLse_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (a : Lse)
+    → Sem-WriteSafe sp (execLse cpu w a)
+unfolding execLse execLdxr execStxr execLdxp execStxp execLdar execStlr execCas execCasp
+    execAtomicMem ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+    AArch64.State.Translation.Access-atomic
+execLse_ws _ _ _ (AArch64.Syntax.Instr.ldxr _ _ _ _) =
+    search (sem_ws, ws_checkSpAlign, ws_translateStrictAligned, ws_writeAtomicVal) depth 14
+execLse_ws sp _ _ (AArch64.Syntax.Instr.stxr sz _ _ _ rt) = ws_cond_choice_raise _ (
+    ws_bind ws_readXSp λ _.
+      ws_bind
+        (ws_bind ws_checkSpAlign λ _.
+          ws_cond _ (ws_bind ws_pickChipResult λ _. ws_bind (ws_readAtomicVal sz rt) λ _. ws_ret)
+            (ws_readAtomicVal sz rt))
+        λ _. ws_bindPost (ws_translateStrictAligned_write (inl refl)) λ tr hP.
+          ws_bind (ws_reqStoreExcl (permits_placeAux _ hP))
+            λ _. ws_cond _ (ws_bind ws_pickChipResult λ _. ws_writeWZr) ws_writeWZr)
+execLse_ws _ _ _ (AArch64.Syntax.Instr.ldxp w32 _ _ _ _) = ws_cond_choice_raise _ (
+    ws_bind ws_readXSp λ _. ws_bind (ws_bind ws_checkSpAlign λ _. ws_translateStrictAligned) λ _.
+      ws_bind (ws_bind ws_reqLoad λ _. ws_ret) λ _.
+        ws_cond _ (ws_bind ws_pickChipResult λ _. ws_writeRegZr)
+          (ws_bind ws_writeRegZr λ _. ws_writeRegZr))
+execLse_ws _ _ _ (AArch64.Syntax.Instr.ldxp w64 _ _ _ _) = ws_cond_choice_raise _ (
+    ws_bind ws_readXSp λ _. ws_bind (ws_bind ws_checkSpAlign λ _. ws_translateStrictAligned) λ _.
+      ws_bind
+        (ws_bind ws_reqChoice λ _.
+          ws_cond _
+            (ws_bind ws_reqChoice λ _.
+              ws_cond _
+                (ws_bind ws_reqLoad
+                  λ _. ws_bind ws_reqLoad λ _. ws_bind ws_reqClearExcl λ _. ws_ret)
+                (ws_bind ws_reqLoad
+                  λ _. ws_bind ws_reqLoad λ _. ws_bind ws_reqClearExcl λ _. ws_ret))
+            (ws_bind ws_reqLoad λ _. ws_ret))
+        λ _.
+          ws_cond _ (ws_bind ws_pickChipResult λ _. ws_writeRegZr)
+            (ws_bind ws_writeRegZr λ _. ws_writeRegZr))
+execLse_ws sp _ _ (AArch64.Syntax.Instr.stxp width _ _ _ _ _) = ws_cond_choice_raise _ (
+    ws_bind ws_readXSp λ _.
+      ws_bind
+        (ws_bind ws_checkSpAlign λ _.
+          ws_cond _ (ws_bind ws_pickChipResult λ _. ws_bind ws_readRegZr λ _. ws_ret) ws_readRegZr)
+        λ _.
+          ws_bind
+            (ws_cond _ (ws_bind ws_pickChipResult λ _. ws_bind ws_readRegZr λ _. ws_ret)
+              ws_readRegZr)
+            λ _. ws_bindPost (ws_translateStrictAligned_write (inl refl)) λ tr hP.
+              let eb : ℕ = elim width [ w32 ↦ 4 | w64 ↦ 8 ] in
+              let hBs : Permits sp write
+                  (Bytes-loc (placeAux (take eb tr.0) _ ++ placeAux (drop eb tr.0) _)) =
+                rw (Bytes_loc_append _ _) (
+                  permits_append (permits_placeAux _ (permits_take eb hP))
+                    (permits_placeAux _ (permits_drop eb hP))) in
+              ws_bind (ws_reqStoreExcl hBs)
+                λ _. ws_cond _ (ws_bind ws_pickChipResult λ _. ws_writeWZr) ws_writeWZr)
+execLse_ws _ _ _ (AArch64.Syntax.Instr.ldar _ _ _) =
+    search (sem_ws, ws_checkSpAlign, ws_translateStrictAligned, ws_writeAtomicVal) depth 14
+execLse_ws _ _ _ (AArch64.Syntax.Instr.stlr sz _ rt) = ws_bind ws_readXSp λ _.
+    ws_bind (ws_bind ws_checkSpAlign λ _. ws_readAtomicVal sz rt) λ _.
+      ws_bindPost (ws_translateStrictAligned_write (inl refl))
+        λ tr hP. ws_reqStore (permits_placeAux _ hP)
+execLse_ws _ _ _ (AArch64.Syntax.Instr.cas sz _ _ rs _ rt) = ws_bind ws_readXSp λ _.
+    ws_bind (ws_bind ws_checkSpAlign λ _. ws_readAtomicVal sz rs) λ _.
+      ws_bind (ws_readAtomicVal sz rt) λ _.
+        ws_bindPost (ws_translateAtomicAligned_write (inr refl))
+          λ tr hP. ws_bind (ws_reqRmw hP) λ _. ws_writeAtomicVal sz rs _
+execLse_ws _ _ _ (AArch64.Syntax.Instr.casp _ _ _ _ _ _) = ws_bind ws_readXSp λ _.
+    ws_bind (ws_bind ws_checkSpAlign λ _. ws_readRegZr) λ _. ws_bind ws_readRegZr λ _.
+      ws_bind ws_readRegZr λ _. ws_bind ws_readRegZr λ _.
+        ws_bindPost (ws_translateAtomicAligned_write (inr refl))
+          λ tr hP. ws_bind (ws_reqRmw hP) λ _. ws_bind ws_writeRegZr λ _. ws_writeRegZr
+execLse_ws _ _ _ (AArch64.Syntax.Instr.atomicMem sz _ _ _ rs _ rt) = ws_bind ws_readXSp λ _.
+    ws_bind (ws_bind ws_checkSpAlign λ _. ws_readAtomicVal sz rs) λ _.
+      ws_bindPost (ws_translateAtomicAligned_write (inr refl))
+        λ tr hP. ws_bind (ws_reqRmw hP) λ _. ws_writeAtomicVal sz rt _
+
+-- ## `FpSimd.LdSt`
+
+ws_pickChipResultVec :
+    {sp : AddressSpace} {cpu : CpuModel} {cr : AArch64.Config.Choice.ChipResult} {n : ℕ}
+    → Sem-WriteSafe sp (pickChipResultVec cpu cr n)
+unfolding pickChipResultVec
+ws_pickChipResultVec = search sem_ws depth 12
+
+ws_loadQSca : {sp : AddressSpace} {loc : Loc} {al : Bool} {ord : MemOrder} {av : View}
+    → Sem-WriteSafe sp (loadQSca loc al ord av)
+unfolding loadQSca
+ws_loadQSca = search (sem_ws, ws_loadSlicesOrdered) depth 14
+
+ws_storeQSca : {sp : AddressSpace} {bs : Bytes} {al : Bool} {ord : MemOrder} {av dv : View}
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (storeQSca bs al ord av dv)
+unfolding storeQSca
+ws_storeQSca {bs = bs} hP =
+    let hTry = ws_bind_op ws_reqChoice λ _.
+      ws_cond _
+        (ws_bind_op ws_reqChoice
+          λ _. ws_storeSlicesOrdered _ _ _ _ _ (permits_splitChunksBytes 8 bs hP))
+        (ws_reqStore hP) in
+    ws_cond _ hTry (
+      ws_bind_op ws_reqChoice λ _.
+        ws_cond _
+          (ws_bind_op ws_reqChoice
+            λ _. ws_storeSlicesOrdered _ _ _ _ _ (permits_splitToBytes bs hP))
+          hTry)
+
+ws_loadFpSingleSca :
+    {sp : AddressSpace} {loc : Loc} {n : ℕ} {al : Bool} {ord : MemOrder} {av : View}
+    → Sem-WriteSafe sp (loadFpSingleSca loc n al ord av)
+unfolding loadFpSingleSca
+ws_loadFpSingleSca = search (sem_ws, ws_loadQSca, ws_loadMemorySca) depth 10
+
+ws_storeFpSingleSca :
+    {sp : AddressSpace} {bs : Bytes} {n : ℕ} {al : Bool} {ord : MemOrder} {av dv : View}
+    → Permits sp write (Bytes-loc bs)
+    → Sem-WriteSafe sp (storeFpSingleSca bs n al ord av dv)
+unfolding storeFpSingleSca
+ws_storeFpSingleSca hP = ws_cond _ (ws_storeQSca hP) (ws_storeMemorySca hP)
+
+ws_loadFpPairSca : {sp : AddressSpace} {loc : Loc} {n : ℕ} {al : Bool} {av : View}
+    → Sem-WriteSafe sp (loadFpPairSca loc n al av)
+unfolding loadFpPairSca
+ws_loadFpPairSca = search (sem_ws, ws_loadSlicesOrdered, ws_loadPairSca) depth 16
+
+ws_storeFpPairSca : {sp : AddressSpace} {loc : Loc} {n : ℕ} {al : Bool} {av : View} {d1 d2 : SVal ℕ}
+    → Permits sp write loc
+    → Sem-WriteSafe sp (storeFpPairSca loc n al av d1 d2)
+unfolding storeFpPairSca
+ws_storeFpPairSca {loc = loc} hP =
+    let h1 = permits_splitChunksBytes 8 _ (permits_placeAux _ (permits_take 16 hP)) in
+    let h2 = permits_splitChunksBytes 8 _ (permits_placeAux _ (permits_drop 16 hP)) in
+    ws_cond _
+      (ws_bind_op ws_reqChoice λ _.
+        ws_cond _
+          (ws_bind_op ws_reqChoice λ _.
+            ws_cond _
+              (ws_seq_op (ws_storeSlicesOrdered true _ _ _ _ h2)
+                (ws_storeSlicesOrdered true _ _ _ _ h1))
+              (ws_seq_op (ws_storeSlicesOrdered false _ _ _ _ h1)
+                (ws_storeSlicesOrdered false _ _ _ _ h2)))
+          (ws_storePairSca hP))
+      (ws_storePairSca hP)
+
+ws_loadElemListFwd :
+    {sp : AddressSpace} (sls : List Loc) (av : View) → Sem-WriteSafe sp (loadElemListFwd sls av)
+unfolding loadElemListFwd
+ws_loadElemListFwd [] _ = ws_ret
+ws_loadElemListFwd (_ ∷ rest) av =
+    ws_bind_op ws_reqLoad λ _. ws_bind_op (ws_loadElemListFwd rest av) λ _. ws_ret
+
+ws_loadElemListRev :
+    {sp : AddressSpace} (sls : List Loc) (av : View) → Sem-WriteSafe sp (loadElemListRev sls av)
+unfolding loadElemListRev
+ws_loadElemListRev [] _ = ws_ret
+ws_loadElemListRev (_ ∷ rest) av =
+    ws_bind_op (ws_loadElemListRev rest av) λ _. ws_bind_op ws_reqLoad λ _. ws_ret
+
+ws_loadElemListOrdered : {sp : AddressSpace} (reord : Bool) (sls : List Loc) (av : View)
+    → Sem-WriteSafe sp (loadElemListOrdered reord sls av)
+unfolding loadElemListOrdered
+ws_loadElemListOrdered false sls av = ws_loadElemListFwd sls av
+ws_loadElemListOrdered true sls av = ws_loadElemListRev sls av
+
+ws_loadSimdElemsSca : {sp : AddressSpace} {loc : Loc} {eb ne : ℕ} {al : Bool} {av : View}
+    → Sem-WriteSafe sp (loadSimdElemsSca loc eb ne al av)
+unfolding loadSimdElemsSca
+ws_loadSimdElemsSca =
+    search (sem_ws, ws_loadMemorySca, ws_loadElemListOrdered, ws_loadSlicesOrdered) depth 16
+
+ws_storeElemSlicesFwd : {sp : AddressSpace} (sls : List (Bytes × View)) (av : View)
+    → AllPermitsTagged sp sls
+    → Sem-WriteSafe sp (storeElemSlicesFwd sls av)
+unfolding storeElemSlicesFwd
+ws_storeElemSlicesFwd [] _ _ = ws_ret
+ws_storeElemSlicesFwd (p ∷ rest) av h =
+    ws_seq_op (ws_reqStore (h p (Memᴰ.head refl)))
+      (ws_storeElemSlicesFwd rest av λ q mq. h q (Memᴰ.tail mq))
+
+ws_storeElemSlicesRev : {sp : AddressSpace} (sls : List (Bytes × View)) (av : View)
+    → AllPermitsTagged sp sls
+    → Sem-WriteSafe sp (storeElemSlicesRev sls av)
+unfolding storeElemSlicesRev
+ws_storeElemSlicesRev [] _ _ = ws_ret
+ws_storeElemSlicesRev (p ∷ rest) av h =
+    ws_seq_op (ws_storeElemSlicesRev rest av λ q mq. h q (Memᴰ.tail mq))
+      (ws_reqStore (h p (Memᴰ.head refl)))
+
+ws_storeElemSlicesOrdered :
+    {sp : AddressSpace} (reord : Bool) (sls : List (Bytes × View)) (av : View)
+    → AllPermitsTagged sp sls
+    → Sem-WriteSafe sp (storeElemSlicesOrdered reord sls av)
+unfolding storeElemSlicesOrdered
+ws_storeElemSlicesOrdered false sls av h = ws_storeElemSlicesFwd sls av h
+ws_storeElemSlicesOrdered true sls av h = ws_storeElemSlicesRev sls av h
+
+ws_storeSimdElemsSca :
+    {sp : AddressSpace} {elems : List (Bytes × View)} {eb ne : ℕ} {al : Bool} {av : View}
+    → AllPermitsTagged sp elems
+    → Sem-WriteSafe sp (storeSimdElemsSca elems eb ne al av)
+unfolding storeSimdElemsSca
+ws_storeSimdElemsSca {elems = elems} h =
+    let hWhole = permits_concatTaggedBytes elems h in
+    let hTry = ws_bind_op ws_reqChoice λ _.
+      ws_cond _ (ws_bind_op ws_reqChoice λ _. ws_storeElemSlicesOrdered _ _ _ h)
+        (ws_reqStore hWhole) in
+    ws_cond _ (ws_storeMemorySca hWhole) (
+      ws_cond _ hTry (
+        ws_bind_op ws_reqChoice λ _.
+          ws_cond _
+            (ws_bind_op ws_reqChoice
+              λ _. ws_storeElemSlicesOrdered _ _ _ (permits_splitTaggedToBytes elems h))
+            hTry))
+
+ws_execSimdPostWb :
+    {sp : AddressSpace} (doWb : Bool) (rn : AArch64.Syntax.Operand.RegOrSp)
+    (rm : AArch64.Syntax.Operand.RegOrZr) (base : SVal (Bits 64)) (tot : ℕ)
+    → Sem-WriteSafe sp (execSimdPostWb doWb rn rm base tot)
+unfolding execSimdPostWb
+ws_execSimdPostWb false _ _ _ _ = ws_ret
+ws_execSimdPostWb true _ _ _ _ = search sem_ws depth 12
+
+ws_writeSimdMultRegs :
+    {sp : AddressSpace} (rt : AArch64.State.RegFile.VReg) (idx rem selem elems ebytes : ℕ)
+    (bigEnd : Bool) (vs : List (SVal ℕ))
+    → Sem-WriteSafe sp (writeSimdMultRegs rt idx rem selem elems ebytes bigEnd vs)
+unfolding writeSimdMultRegs
+ws_writeSimdMultRegs _ _ zero _ _ _ _ _ = ws_ret
+ws_writeSimdMultRegs rt idx (suc rem) selem elems ebytes bigEnd vs =
+    ws_seq_op ws_writeVec (ws_writeSimdMultRegs rt (suc idx) rem selem elems ebytes bigEnd vs)
+
+ws_readVecRegsAux : {sp : AddressSpace} (rt : AArch64.State.RegFile.VReg) (k rem : ℕ)
+    → Sem-WriteSafe sp (readVecRegsAux rt k rem)
+unfolding readVecRegsAux
+ws_readVecRegsAux _ _ zero = ws_ret
+ws_readVecRegsAux rt k (suc rem) =
+    ws_bind_op ws_readVec λ _. ws_bind_op (ws_readVecRegsAux rt (suc k) rem) λ _. ws_ret
+
+ws_writeSimdRepRegs :
+    {sp : AddressSpace} (rt : AArch64.State.RegFile.VReg) (k ds eb : ℕ) (be : Bool)
+    (vs : List (SVal ℕ))
+    → Sem-WriteSafe sp (writeSimdRepRegs rt k ds eb be vs)
+unfolding writeSimdRepRegs
+ws_writeSimdRepRegs _ _ _ _ _ [] = ws_ret
+ws_writeSimdRepRegs rt k ds eb be (_ ∷ rest) =
+    ws_seq_op ws_writeVec (ws_writeSimdRepRegs rt (suc k) ds eb be rest)
+
+ws_writeSimdSingleLaneRegs :
+    {sp : AddressSpace} (rt : AArch64.State.RegFile.VReg) (k lane eb : ℕ) (be : Bool)
+    (vs : List (SVal ℕ))
+    → Sem-WriteSafe sp (writeSimdSingleLaneRegs rt k lane eb be vs)
+unfolding writeSimdSingleLaneRegs
+ws_writeSimdSingleLaneRegs _ _ _ _ _ [] = ws_ret
+ws_writeSimdSingleLaneRegs rt k lane eb be (_ ∷ rest) =
+    ws_seq_op ws_updateVecLane (ws_writeSimdSingleLaneRegs rt (suc k) lane eb be rest)
+
+ws_execFpSingleAccess :
+    (sp : AddressSpace) (op : AArch64.Syntax.Instr.FpLdStOp) (rn : AArch64.Syntax.Operand.RegOrSp)
+    (rt : AArch64.State.RegFile.VReg) (ea : Bits 64) (av : View) (doWb : Bool) (wbAddr : Bits 64)
+    (bv : View)
+    → Sem-WriteSafe sp (execFpSingleAccess op rn rt ea av doWb wbAddr bv)
+unfolding execFpSingleAccess ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+ws_execFpSingleAccess sp op rn rt ea av doWb wbAddr bv =
+    split_bool (AArch64.Insn.FpSimd.LdSt.fpLdStOpIsStore op)
+      (λ hSt. rw hSt (
+        ws_bind ws_readVec λ _. ws_bindPost (ws_translateAligned_write (inl refl)) λ tr hP.
+          ws_bind (ws_storeFpSingleSca (permits_placeAux _ hP)) λ _. ws_cond _ ws_writeXSp ws_ret))
+      λ hLd. rw hLd (
+        ws_bind ws_translateAligned λ _.
+          ws_bind ws_loadFpSingleSca λ _. ws_bind ws_writeVec λ _. ws_cond _ ws_writeXSp ws_ret)
+
+ws_execFpPair :
+    (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (op : AArch64.Syntax.Instr.FpPairOp)
+    (mode : AArch64.Syntax.Instr.PairMode) (imm7 : Bits 7) (rt2 : AArch64.State.RegFile.VReg)
+    (rn : AArch64.Syntax.Operand.RegOrSp) (rt : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execFpPair cpu w op mode imm7 rt2 rn rt)
+unfolding execFpPair ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+ws_execFpPair sp cpu w op mode imm7 rt2 rn rt = ws_cond_choice_raise _ (
+    ws_bind (ws_bind ws_checkFpEnabled λ _. ws_readXSp) λ _. ws_bind ws_checkSpAlign λ _.
+      split_bool (AArch64.Insn.FpSimd.LdSt.fpPairOpIsStore op)
+        (λ hSt. rw hSt (
+          ws_bind ws_readVec λ _. ws_bind ws_readVec λ _.
+            ws_bindPost (ws_translateAligned_write (inl refl))
+              λ tr hP. ws_bind (ws_storeFpPairSca hP) λ _. ws_cond _ ws_writeXSp ws_ret))
+        λ hLd. rw hLd (
+          ws_bind ws_translateAligned λ _.
+            ws_bind (ws_cond _ (ws_bind ws_reqChoice λ _. ws_ret) ws_ret) λ _.
+              ws_bind ws_loadFpPairSca λ _.
+                ws_cond _
+                  (ws_bind ws_pickChipResultVec
+                    λ _. ws_bind ws_writeVec λ _. ws_cond _ ws_writeXSp ws_ret)
+                  (ws_bind (ws_bind ws_writeVec λ _. ws_writeVec)
+                    λ _. ws_cond _ ws_writeXSp ws_ret)))
+
+ws_execSimdMult :
+    (sp : AddressSpace) (w : Bits 32) (doWb q isLoad : Bool) (rm : AArch64.Syntax.Operand.RegOrZr)
+    (op : AArch64.Syntax.Instr.SimdStructMultOp) (sz : Bits 2) (rn : AArch64.Syntax.Operand.RegOrSp)
+    (rt : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execSimdMult w doWb q isLoad rm op sz rn rt)
+unfolding execSimdMult ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+ws_execSimdMult sp w doWb q false rm op sz rn rt =
+    ws_bind (ws_bind ws_checkFpEnabled λ _. ws_readXSp) λ base. ws_bind ws_checkSpAlign λ _.
+      ws_bind (ws_readVecRegsAux rt 0 _) λ regs.
+        ws_bindPost (ws_translateAligned_write (inl refl)) λ tr hP.
+          ws_bind
+            (ws_storeSimdElemsSca
+              (permits_buildMultStoreSlices _ _ _ _ _ regs _ (permits_splitChunksLoc _ tr.0 hP)))
+            λ _. ws_execSimdPostWb doWb rn rm base _
+ws_execSimdMult sp w doWb q true rm op sz rn rt =
+    ws_bind (ws_bind ws_checkFpEnabled λ _. ws_readXSp) λ base. ws_bind ws_checkSpAlign λ _.
+      ws_bind ws_translateAligned λ _. ws_bind ws_loadSimdElemsSca λ elems.
+        ws_bind (ws_writeSimdMultRegs rt 0 _ _ _ _ _ elems) λ _. ws_execSimdPostWb doWb rn rm base _
+
+ws_execSimdSingle :
+    (sp : AddressSpace) (w : Bits 32) (doWb q isLoad r : Bool) (rm : AArch64.Syntax.Operand.RegOrZr)
+    (opc : Bits 3) (s : Bool) (sz : Bits 2) (rn : AArch64.Syntax.Operand.RegOrSp)
+    (rt : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execSimdSingle w doWb q isLoad r rm opc s sz rn rt)
+unfolding execSimdSingle ◌>>=◌ ◌>>◌ AArch64.State.Translation.Access-store
+ws_execSimdSingle sp w doWb q false r rm opc s sz rn rt =
+    ws_bind (ws_bind ws_checkFpEnabled λ _. ws_readXSp) λ base. ws_bind ws_checkSpAlign λ _.
+      ws_bind (ws_readVecRegsAux rt 0 _) λ regs.
+        ws_bindPost (ws_translateAligned_write (inl refl)) λ tr hP.
+          ws_bind
+            (ws_storeSimdElemsSca
+              (permits_buildSingleStoreSlices _ _ _ regs _ (permits_splitChunksLoc _ tr.0 hP)))
+            λ _. ws_execSimdPostWb doWb rn rm base _
+ws_execSimdSingle sp w doWb q true r rm opc s sz rn rt =
+    ws_bind (ws_bind ws_checkFpEnabled λ _. ws_readXSp) λ base. ws_bind ws_checkSpAlign λ _.
+      ws_bind ws_translateAligned λ _. ws_bind ws_loadSimdElemsSca λ elems.
+        ws_bind
+          (ws_cond _ (ws_writeSimdRepRegs rt 0 _ _ _ elems)
+            (ws_writeSimdSingleLaneRegs rt 0 _ _ _ elems))
+          λ _. ws_execSimdPostWb doWb rn rm base _
+
+execFpSimdLdSt_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (ls : FpSimdLdSt)
+    → Sem-WriteSafe sp (execFpSimdLdSt cpu w ls)
+unfolding execFpSimdLdSt execFpLoadLit
+execFpSimdLdSt_ws sp _ _ (AArch64.Syntax.Instr.fpLdStPos op _ rn rt) =
+    ws_bind_op (ws_seq_op ws_checkFpEnabled ws_readXSp)
+      λ _. ws_seq_op ws_checkSpAlign (ws_execFpSingleAccess sp op rn rt _ _ _ _ _)
+execFpSimdLdSt_ws sp _ _ (AArch64.Syntax.Instr.fpLdStImm op _ _ rn rt) =
+    ws_bind_op (ws_seq_op ws_checkFpEnabled ws_readXSp)
+      λ _. ws_seq_op ws_checkSpAlign (ws_execFpSingleAccess sp op rn rt _ _ _ _ _)
+execFpSimdLdSt_ws sp _ _ (AArch64.Syntax.Instr.fpLdStReg op _ _ _ rn rt) =
+    ws_bind_op (ws_seq_op ws_checkFpEnabled ws_readXSp) λ _.
+      ws_bind_op (ws_seq_op ws_checkSpAlign ws_readXZr)
+        λ _. ws_execFpSingleAccess sp op rn rt _ _ _ _ _
+execFpSimdLdSt_ws _ _ _ (AArch64.Syntax.Instr.fpLoadLit _ _ _) =
+    search (sem_ws, fp_env_ws, ws_translateAligned, ws_loadFpSingleSca) depth 14
+execFpSimdLdSt_ws sp cpu w (AArch64.Syntax.Instr.fpLdStPair op mode imm7 rt2 rn rt) =
+    ws_execFpPair sp cpu w op mode imm7 rt2 rn rt
+execFpSimdLdSt_ws sp _ w (AArch64.Syntax.Instr.simdStructMult q l op sz rn rt) =
+    ws_execSimdMult sp w false q l AArch64.Syntax.Operand.zr op sz rn rt
+execFpSimdLdSt_ws sp _ w (AArch64.Syntax.Instr.simdStructMultPost q l rm op sz rn rt) =
+    ws_execSimdMult sp w true q l rm op sz rn rt
+execFpSimdLdSt_ws sp _ w (AArch64.Syntax.Instr.simdStructSingle q l r opc s sz rn rt) =
+    ws_execSimdSingle sp w false q l r AArch64.Syntax.Operand.zr opc s sz rn rt
+execFpSimdLdSt_ws sp _ w (AArch64.Syntax.Instr.simdStructSinglePost q l r rm opc s sz rn rt) =
+    ws_execSimdSingle sp w true q l r rm opc s sz rn rt
+
+-- ## `ScalarFp`, `ScalarSimd`, `VecArith`, `VecLane` (pure register/FP ops, zero stores)
+
+ws_readScalarFloat : {sp : AddressSpace} (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (readScalarFloat fmt vn)
+unfolding readScalarFloat
+ws_readScalarFloat half _ = search sem_ws depth 10
+ws_readScalarFloat single _ = search sem_ws depth 10
+ws_readScalarFloat double _ = search sem_ws depth 10
+
+ws_writeScalarFloat :
+    {sp : AddressSpace} (fmt : FloatFormat) (vd : AArch64.State.RegFile.VReg)
+    (sv : SVal (AArch64.Arith.Ieee.FloatBits fmt))
+    → Sem-WriteSafe sp (writeScalarFloat fmt vd sv)
+unfolding writeScalarFloat
+ws_writeScalarFloat half _ _ = search sem_ws depth 10
+ws_writeScalarFloat single _ _ = search sem_ws depth 10
+ws_writeScalarFloat double _ _ = search sem_ws depth 10
+
+ruleset scalar_fp_ws = (ws_readScalarFloat, ws_writeScalarFloat)
+
+execScalarFp_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (s : ScalarFp)
+    → Sem-WriteSafe sp (execScalarFp cpu w s)
+unfolding execScalarFp execFloatDp1 execFloatCvt execFloatDp2 execFloatDp3 execFloatCmp
+    execFloatCcmp execFloatSel execFloatImm execFloatToInt execIntToFloat execFmovFtoI execFmovItoF
+    execFmovTopFtoI execFmovTopItoF execFloatToIntFix execIntToFloatFix
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp1 _ AArch64.Syntax.Instr.fpMov _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp1 _ AArch64.Syntax.Instr.fpAbs _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp1 _ AArch64.Syntax.Instr.fpNeg _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp1 _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatCvt _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp2 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatDp3 _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatCmp _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatCcmp _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatSel _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatImm _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatToInt w32 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatToInt w64 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.intToFloat w32 _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.intToFloat w64 _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.fmovFtoI _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.fmovItoF _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.fmovTopFtoI _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.fmovTopItoF _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 14
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatToIntFix w32 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.floatToIntFix w64 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.intToFloatFix w32 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+execScalarFp_ws _ _ _ (AArch64.Syntax.Instr.intToFloatFix w64 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, scalar_fp_ws) depth 16
+
+ws_readScalarBits : {sp : AddressSpace} {w : ℕ} {vn : AArch64.State.RegFile.VReg}
+    → Sem-WriteSafe sp (readScalarBits w vn)
+unfolding readScalarBits
+ws_readScalarBits = search sem_ws depth 10
+
+ws_readScalarFpFmt : {sp : AddressSpace} (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (readScalarFpFmt fmt vn)
+unfolding readScalarFpFmt
+ws_readScalarFpFmt half _ = search (sem_ws, ws_readScalarBits) depth 10
+ws_readScalarFpFmt single _ = search (sem_ws, ws_readScalarBits) depth 10
+ws_readScalarFpFmt double _ = search (sem_ws, ws_readScalarBits) depth 10
+
+ws_readScalarFpPair : {sp : AddressSpace} (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (readScalarFpPair fmt vn)
+unfolding readScalarFpPair
+ws_readScalarFpPair half _ = search sem_ws depth 10
+ws_readScalarFpPair single _ = search sem_ws depth 10
+ws_readScalarFpPair double _ = search sem_ws depth 10
+
+ws_readIndexedFpFmt :
+    {sp : AddressSpace} (fmt : FloatFormat) (vm : AArch64.State.RegFile.VReg) (idx : ℕ)
+    → Sem-WriteSafe sp (readIndexedFpFmt fmt vm idx)
+unfolding readIndexedFpFmt
+ws_readIndexedFpFmt half _ _ = search sem_ws depth 10
+ws_readIndexedFpFmt single _ _ = search sem_ws depth 10
+ws_readIndexedFpFmt double _ _ = search sem_ws depth 10
+
+ws_writeScalarSat :
+    {sp : AddressSpace} {w : ℕ} {vd : AArch64.State.RegFile.VReg} {res : Bits w × Bool} {vw : View}
+    → Sem-WriteSafe sp (writeScalarSat vd res vw)
+unfolding writeScalarSat
+ws_writeScalarSat = search (sem_ws, fp_env_ws) depth 10
+
+ws_writeScalarFpFmt :
+    {sp : AddressSpace} (fmt : FloatFormat) (vd : AArch64.State.RegFile.VReg)
+    (v : AArch64.Arith.Ieee.FloatBits fmt) (vw : View)
+    → Sem-WriteSafe sp (writeScalarFpFmt fmt vd v vw)
+unfolding writeScalarFpFmt
+ws_writeScalarFpFmt half _ _ _ = search sem_ws depth 10
+ws_writeScalarFpFmt single _ _ _ = search sem_ws depth 10
+ws_writeScalarFpFmt double _ _ _ = search sem_ws depth 10
+
+ws_readVecLo64 :
+    {sp : AddressSpace} {v : AArch64.State.RegFile.VReg} → Sem-WriteSafe sp (readVecLo64 v)
+unfolding readVecLo64
+ws_readVecLo64 = search sem_ws depth 10
+
+ws_readVecHi64 :
+    {sp : AddressSpace} {v : AArch64.State.RegFile.VReg} → Sem-WriteSafe sp (readVecHi64 v)
+unfolding readVecHi64
+ws_readVecHi64 = search sem_ws depth 10
+
+ruleset sc_simd_ws = (ws_readVecLo64, ws_readVecHi64, ws_readScalarBits, ws_readScalarFpFmt,
+    ws_readScalarFpPair, ws_readIndexedFpFmt, ws_writeScalarSat, ws_writeScalarFpFmt)
+
+execScalarSimd_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (s : ScalarSimd)
+    → Sem-WriteSafe sp (execScalarSimd cpu w s)
+unfolding execScalarSimd execScSame execScSameFp execScSameFp16 execScSame2Rdm execScMisc
+    execScMiscFp execScMiscFp16 execScDiff execScElem execScElemFp execScShf execScOne execScPair
+    execScPairFp
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scSame _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 28 fits 8000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scSameFp16 _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 24 fits 4000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scSame2Rdm _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 16
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scMisc _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 28 fits 8000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scMiscFp16 _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 24 fits 4000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scDiff _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 20 fits 4000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scElem _ _ _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 24 fits 4000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scShf _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 24 fits 4000
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scOne _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 16
+execScalarSimd_ws _ _ _ (AArch64.Syntax.Instr.scPair _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, sc_simd_ws) depth 24 fits 4000
+
+ws_writeVecPart64 :
+    {sp : AddressSpace} (q : Bool) (vd : AArch64.State.RegFile.VReg) (v : Bits 64) (vw : View)
+    → Sem-WriteSafe sp (writeVecPart64 q vd v vw)
+unfolding writeVecPart64
+ws_writeVecPart64 false _ _ _ = search sem_ws depth 10
+ws_writeVecPart64 true _ _ _ = search sem_ws depth 10
+
+ws_commitVecFpFmt :
+    {totalW : ℕ} {sp : AddressSpace} (fmt : FloatFormat) {cpu : CpuModel}
+    {fpcr : AArch64.State.FpControl.Fpcr} {old : Bits totalW} {ov : View}
+    {lanes : List (AArch64.Arith.Ieee.FloatResult (AArch64.Arith.Ieee.FloatBits fmt))} {dv : View}
+    {writeDst : Bits totalW → View → Sem (Unit {0})}
+    → ((b : Bits totalW) (v : View) → Sem-WriteSafe sp (writeDst b v))
+    → Sem-WriteSafe sp (commitVecFpFmt totalW fmt cpu fpcr old ov lanes dv writeDst)
+unfolding commitVecFpFmt
+ws_commitVecFpFmt half hw = ws_commitVectorFp hw
+ws_commitVecFpFmt single hw = ws_commitVectorFp hw
+ws_commitVecFpFmt double hw = ws_commitVectorFp hw
+
+ruleset vec_base_ws =
+    (ws_readVecLo64, ws_readVecHi64, ws_writeVecPart64, ws_commitVecFpFmt, ws_writeScalarFpFmt)
+
+ws_execVecSameFp :
+    {sp : AddressSpace} (cpu : CpuModel) (w : Bits 32) (q : Bool) (fmt : FloatFormat) (u a : Bool)
+    (opc3 : ℕ) (rm rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecSameFp cpu w q fmt u a opc3 rm rn rd)
+unfolding execVecSameFp
+ws_execVecSameFp _ _ false _ _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecSameFp _ _ true _ _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ws_execVecSameInt :
+    {sp : AddressSpace} (w : Bits 32) (q u : Bool) (sz : Bits 2) (op : ℕ)
+    (rm rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecSameInt w q u sz op rm rn rd)
+unfolding execVecSameInt
+ws_execVecSameInt _ false _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+ws_execVecSameInt _ true _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+
+ws_execVecSame2Rdm :
+    {sp : AddressSpace} (w : Bits 32) (q sub : Bool) (sz : Bits 2)
+    (rm rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecSame2Rdm w q sub sz rm rn rd)
+unfolding execVecSame2Rdm
+ws_execVecSame2Rdm _ false _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 16
+ws_execVecSame2Rdm _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 16
+
+ws_execVecMiscFp :
+    {sp : AddressSpace} (cpu : CpuModel) (w : Bits 32) (q : Bool) (fmt : FloatFormat) (u a : Bool)
+    (op : ℕ) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecMiscFp cpu w q fmt u a op rn rd)
+unfolding execVecMiscFp
+ws_execVecMiscFp _ _ false _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+ws_execVecMiscFp _ _ true _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+
+ws_execVecMiscInt :
+    {sp : AddressSpace} (w : Bits 32) (q u : Bool) (sz : Bits 2) (op : ℕ)
+    (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecMiscInt w q u sz op rn rd)
+unfolding execVecMiscInt
+ws_execVecMiscInt _ false _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+ws_execVecMiscInt _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+
+ws_execVecAllInt :
+    {sp : AddressSpace} (w : Bits 32) (q u : Bool) (sz : Bits 2) (op : ℕ)
+    (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecAllInt w q u sz op rn rd)
+unfolding execVecAllInt
+ws_execVecAllInt _ false _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecAllInt _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ws_execVecAllFp :
+    {sp : AddressSpace} (cpu : CpuModel) (w : Bits 32) (q : Bool) (fmt : FloatFormat)
+    (isMin isNum : Bool) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecAllFp cpu w q fmt isMin isNum rn rd)
+unfolding execVecAllFp
+ws_execVecAllFp _ _ false _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecAllFp _ _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ruleset vec_arith_ws = (ws_execVecSameFp, ws_execVecSameInt, ws_execVecSame2Rdm, ws_execVecMiscFp,
+    ws_execVecMiscInt, ws_execVecAllInt, ws_execVecAllFp)
+
+execVecArith_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (v : VecArith)
+    → Sem-WriteSafe sp (execVecArith cpu w v)
+unfolding execVecArith execVecSame execVecSameFp16 execVecMisc execVecMiscNarrowWiden
+    execVecMiscFp16 execVecAll
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecSame _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 28 fits 8000
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecSameFp16 _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 20 fits 4000
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecSame2Rdm _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 16
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecMisc _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 28 fits 8000
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecMiscFp16 _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 20 fits 4000
+execVecArith_ws _ _ _ (AArch64.Syntax.Instr.vecAll _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_arith_ws) depth 24 fits 4000
+
+ws_readVecPart64 : {sp : AddressSpace} (q : Bool) (v : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (readVecPart64 q v)
+unfolding readVecPart64
+ws_readVecPart64 false _ = search (sem_ws, vec_base_ws) depth 10
+ws_readVecPart64 true _ = search (sem_ws, vec_base_ws) depth 10
+
+ws_readTblRegsAux :
+    {sp : AddressSpace} (idx k : ℕ) (vw : View) → Sem-WriteSafe sp (readTblRegsAux idx k vw)
+unfolding readTblRegsAux
+ws_readTblRegsAux _ zero _ = ws_ret
+ws_readTblRegsAux idx (suc k) vw =
+    ws_bind_op ws_readVec λ _. ws_bind_op (ws_readTblRegsAux (suc idx) k _) λ _. ws_ret
+
+ws_execVecElemFp :
+    {sp : AddressSpace} (cpu : CpuModel) (w : Bits 32) (q : Bool) (fmt : FloatFormat) (u : Bool)
+    (op : ℕ) (rm : AArch64.State.RegFile.VReg) (idx : ℕ) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecElemFp cpu w q fmt u op rm idx rn rd)
+unfolding execVecElemFp
+ws_execVecElemFp _ _ false _ _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecElemFp _ _ true _ _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ws_execVecElemIntSame :
+    {sp : AddressSpace} (w : Bits 32) (q u : Bool) (esize op : ℕ) (rm : AArch64.State.RegFile.VReg)
+    (idx : ℕ) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecElemIntSame w q u esize op rm idx rn rd)
+unfolding execVecElemIntSame
+ws_execVecElemIntSame _ false _ _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecElemIntSame _ true _ _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ws_execVecShfFixedFp :
+    {sp : AddressSpace} (cpu : CpuModel) (w : Bits 32) (q u : Bool) (fmt : FloatFormat)
+    (fbits op : ℕ) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecShfFixedFp cpu w q u fmt fbits op rn rd)
+unfolding execVecShfFixedFp
+ws_execVecShfFixedFp _ _ false _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+ws_execVecShfFixedFp _ _ true _ _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws) depth 20 fits 4000
+
+ws_execVecShfReg :
+    {sp : AddressSpace} (w : Bits 32) (q u : Bool) (esize op rsh lsh : ℕ)
+    (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecShfReg w q u esize op rsh lsh rn rd)
+unfolding execVecShfReg
+ws_execVecShfReg _ false _ _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+ws_execVecShfReg _ true _ _ _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 24 fits 4000
+
+ws_execVecPerm :
+    {sp : AddressSpace} (w : Bits 32) (q : Bool) (sz : Bits 2) (rm : AArch64.State.RegFile.VReg)
+    (opc : Bits 3) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecPerm w q sz rm opc rn rd)
+unfolding execVecPerm
+ws_execVecPerm _ false _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 16
+ws_execVecPerm _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 16
+
+ws_execVecExt :
+    {sp : AddressSpace} (w : Bits 32) (q : Bool) (rm : AArch64.State.RegFile.VReg) (imm4 : Bits 4)
+    (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecExt w q rm imm4 rn rd)
+unfolding execVecExt
+ws_execVecExt _ false _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 14
+ws_execVecExt _ true _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws) depth 14
+
+ws_execVecTbl :
+    {sp : AddressSpace} (w : Bits 32) (q : Bool) (rm : AArch64.State.RegFile.VReg) (len : Bits 2)
+    (op : Bool) (rn rd : AArch64.State.RegFile.VReg)
+    → Sem-WriteSafe sp (execVecTbl w q rm len op rn rd)
+unfolding execVecTbl
+ws_execVecTbl _ false _ _ _ _ _ =
+    search (sem_ws, fp_env_ws, vec_base_ws, ws_readTblRegsAux) depth 16
+ws_execVecTbl _ true _ _ _ _ _ = search (sem_ws, fp_env_ws, vec_base_ws, ws_readTblRegsAux) depth 16
+
+ruleset vec_lane_ws = (ws_readVecPart64, ws_readTblRegsAux, ws_execVecElemFp, ws_execVecElemIntSame,
+    ws_execVecShfFixedFp, ws_execVecShfReg, ws_execVecPerm, ws_execVecExt, ws_execVecTbl)
+
+execVecLane_ws : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (v : VecLane)
+    → Sem-WriteSafe sp (execVecLane cpu w v)
+unfolding execVecLane execVecDiff execVecElem execVecElemIntWiden execVecShf execVecShfNarrow
+    execVecImm execVecIns
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecDiff _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 28 fits 8000
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecElem _ _ _ _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 24 fits 4000
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecShf _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 24 fits 4000
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecImm _ _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 20 fits 4000
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecIns _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 24 fits 4000
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecPerm _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 16
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecExt _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 16
+execVecLane_ws _ _ _ (AArch64.Syntax.Instr.vecTbl _ _ _ _ _ _) =
+    search (sem_ws, fp_env_ws, vec_base_ws, vec_lane_ws) depth 16
+
+-- ## Top-level `execInstr_writeSafe` and `aarch64Isa_writeSafe`
+
+pub execInstr_writeSafe : (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (instr : Instr)
+    → Sem-WriteSafe sp (execInstr cpu w instr)
+unfolding execInstr
+execInstr_writeSafe sp _ _ (AArch64.Syntax.Instr.dpImm d) =
+    ws_seq_op (execDataProcImm_ws sp d) ws_ret
+execInstr_writeSafe sp _ _ (AArch64.Syntax.Instr.dpReg d) =
+    ws_seq_op (execDataProcReg_ws sp d) ws_ret
+execInstr_writeSafe sp _ _ (AArch64.Syntax.Instr.branch b) = execBranch_ws sp b
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.system s) =
+    ws_seq_op (execSystem_ws sp cpu w s) ws_ret
+execInstr_writeSafe sp _ w (AArch64.Syntax.Instr.privileged p) =
+    ws_seq_op (execPrivileged_ws sp w p) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.loadStore ls) =
+    ws_seq_op (execLoadStore_ws sp cpu w ls) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.lse a) = ws_seq_op (execLse_ws sp cpu w a) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.fpSimd (AArch64.Syntax.Instr.fpSimdLdSt ls)) =
+    ws_seq_op (execFpSimdLdSt_ws sp cpu w ls) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.fpSimd (AArch64.Syntax.Instr.scalarFp s)) =
+    ws_seq_op (execScalarFp_ws sp cpu w s) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.fpSimd (AArch64.Syntax.Instr.vecArith v)) =
+    ws_seq_op (execVecArith_ws sp cpu w v) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.fpSimd (AArch64.Syntax.Instr.vecLane v)) =
+    ws_seq_op (execVecLane_ws sp cpu w v) ws_ret
+execInstr_writeSafe sp cpu w (AArch64.Syntax.Instr.fpSimd (AArch64.Syntax.Instr.scalarSimd s)) =
+    ws_seq_op (execScalarSimd_ws sp cpu w s) ws_ret
+
+ws_prog_cond : {A : Type 0} {sp : AddressSpace} {P : A → Type 0} (b : Bool) {t f : Prog A}
+    → Prog-WriteSafe sp P t
+    → Prog-WriteSafe sp P f
+    → Prog-WriteSafe sp P (cond b t f)
+ws_prog_cond true ht _ = ht
+ws_prog_cond false _ hf = hf
+
+ws_decoded : {r : Regs} (sp : AddressSpace) (cpu : CpuModel) (w : Bits 32) (dec : DecodeResult)
+    → Prog-WriteSafe sp
+        (λ _. Unit {0})
+        (elim dec [
+          | undefined ↦ exit (AArch64.Machine.Request.raise (AArch64.State.Exception.unknown w))
+          | unmodelled ↦
+              exit (AArch64.Machine.Request.stuck (AArch64.Machine.Request.instruction w))
+          | decOk instr ↦ Prog-map (λ p. advancePc r.user.pc p.0 p.1) (execInstr cpu w instr r)
+        ])
+ws_decoded _ _ _ undefined = Prog-WriteSafe.exit
+ws_decoded _ _ _ unmodelled = Prog-WriteSafe.exit
+ws_decoded {r} sp cpu w (decOk instr) =
+    Prog-WriteSafe_map (execInstr_writeSafe sp cpu w instr r) λ _ _. tt
+
+pub cycleWithin_writeSafe : (sp : AddressSpace) (subset : InstrSet) (cpu : CpuModel) (r : Regs)
+    → Prog-WriteSafe sp (λ _. Unit {0}) (cycleWithin subset cpu r)
+unfolding cycleWithin
+cycleWithin_writeSafe sp subset cpu r =
+    ws_prog_cond _
+      (Prog-WriteSafe.translate λ tr _.
+        elim tr
+          as (λ t.
+            Prog-WriteSafe sp (λ _. Unit {0})
+              (elim t [
+                | fault cause ↦ exit (AArch64.Machine.Request.raise
+                      (AArch64.State.Exception.instAbort r.user.pc cause))
+                | ok loc _ ↦ step (AArch64.Machine.Request.fetch loc) λ mf. elim mf [
+                  | none ↦ exit (AArch64.Machine.Request.stuck AArch64.Machine.Request.staleCode)
+                  | some raw ↦
+                      let word = AArch64.Base.Bits.ofNat32 raw.val in
+                      let decoded = AArch64.Decode.decode cpu.decode word in
+                      cond (subset r word decoded)
+                        (elim decoded [
+                          | undefined ↦ exit (AArch64.Machine.Request.raise
+                                (AArch64.State.Exception.unknown word))
+                          | unmodelled ↦ exit (AArch64.Machine.Request.stuck
+                                (AArch64.Machine.Request.instruction word))
+                          | decOk instr ↦
+                              Prog-map (λ p. advancePc r.user.pc p.0 p.1)
+                                (execInstr cpu word instr r)
+                        ])
+                        (exit (AArch64.Machine.Request.stuck
+                            (AArch64.Machine.Request.instruction word)))
+                ]
+              ])) [
+                | fault _ ↦ Prog-WriteSafe.exit
+                | ok loc _ ↦ Prog-WriteSafe.other tt λ mf.
+                    elim mf
+                      as (λ o.
+                        Prog-WriteSafe sp (λ _. Unit {0})
+                          (elim o [
+                            | none ↦
+                                exit
+                                  (AArch64.Machine.Request.stuck AArch64.Machine.Request.staleCode)
+                            | some raw ↦
+                                let word = AArch64.Base.Bits.ofNat32 raw.val in
+                                let decoded = AArch64.Decode.decode cpu.decode word in
+                                cond (subset r word decoded)
+                                  (elim decoded [
+                                    | undefined ↦ exit (AArch64.Machine.Request.raise
+                                          (AArch64.State.Exception.unknown word))
+                                    | unmodelled ↦ exit (AArch64.Machine.Request.stuck
+                                          (AArch64.Machine.Request.instruction word))
+                                    | decOk instr ↦
+                                        Prog-map (λ p. advancePc r.user.pc p.0 p.1)
+                                          (execInstr cpu word instr r)
+                                  ])
+                                  (exit (AArch64.Machine.Request.stuck
+                                      (AArch64.Machine.Request.instruction word)))
+                          ])) [
+                            | none ↦ Prog-WriteSafe.exit
+                            | some raw ↦
+                                ws_prog_cond _
+                                  (ws_decoded sp cpu (AArch64.Base.Bits.ofNat32 raw.val) _)
+                                  Prog-WriteSafe.exit
+                          ]
+              ])
+      Prog-WriteSafe.exit
+
+pub aarch64Isa_writeSafe : (sp : AddressSpace) (cpu : CpuModel) (r : Regs) (ep : EntryPoint)
+    → Prog-WriteSafe sp (λ _. Unit {0}) (aarch64Isa cpu r ep)
+unfolding aarch64Isa aarch64IsaWithin
+aarch64Isa_writeSafe sp cpu r epInstruction = cycleWithin_writeSafe sp _ cpu r
+aarch64Isa_writeSafe _ _ _ (exception _) = Prog-WriteSafe.exit
+aarch64Isa_writeSafe _ _ _ (interrupt _) = Prog-WriteSafe.exit
+
+-- ## 4. `UserCertify` soundness: `UserCertify_absent_empty`, `UserCertify_inKernel_empty`,
+--        and `UserCertify_prom_valid`
+
+pub UserCertify_absent_empty :
+    {I : Interface} {κ : Type 0} {isa : AArch64.Isa.Isa} {h : UserConfig} {sp : AddressSpace}
+    {i : ℕ} {m : Memory ℕ} {cert : List CertAction}
+    → UserCertify {I = I} {κ = κ} isa h sp i absent m cert
+    → (get m.local (Agent-thread i)).prom ≡ []
+UserCertify_absent_empty (UserCertify.done empty) = empty
+UserCertify_absent_empty (UserCertify.step {a = CertAction.certStart} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+UserCertify_absent_empty (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+UserCertify_absent_empty (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+
+pub UserCertify_inKernel_empty :
+    {I : Interface} {κ : Type 0} {isa : AArch64.Isa.Isa} {h : UserConfig} {sp : AddressSpace}
+    {i : ℕ} {pins : AArch64User.Machine.UserMachine.Pins} {views : AArch64.State.Regs.RegViews}
+    {rest : AArch64User.Machine.KernelProg.KernelProg I κ AArch64.State.Regs.UserRegs}
+    {m : Memory ℕ} {cert : List CertAction}
+    → UserCertify {I = I} {κ = κ} isa h sp i (inKernel pins views rest) m cert
+    → (get m.local (Agent-thread i)).prom ≡ []
+UserCertify_inKernel_empty (UserCertify.done empty) = empty
+UserCertify_inKernel_empty (UserCertify.step {a = CertAction.certStart} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+UserCertify_inKernel_empty (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+UserCertify_inKernel_empty (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) =
+    unfold userStepCert in absurd (cc hOk)
+
+-- Helper lemmas for `removeFirstNat`, `PromList-Bounded`, and `userStepAnswer` monotonicity.
+removeFirstNat_mem_cases : (tw t : View) (prom prom' : List View)
+    → removeFirstNat tw prom ≡ some prom'
+    → Memᴰ t prom
+    → (t ≡ tw) ⊎ Memᴰ t prom'
+unfolding removeFirstNat
+removeFirstNat_mem_cases _ _ [] _ h _ = absurd (cc h)
+removeFirstNat_mem_cases tw t (x ∷ xs) prom' h m =
+    split_bool (nat_eqb x tw)
+      (λ hEq.
+        let hX : x ≡ tw = (native.Bool.eqb-eq-true_iff x tw).0 hEq in
+        let hP : xs ≡ prom' = cc (rw hEq at h) in
+        elim m [ Memᴰ.head hTx ↦ inl (hTx ∙ hX) | Memᴰ.tail mXs ↦ inr (rw (← hP) mXs) ])
+      λ hNe.
+        go (removeFirstNat tw xs) refl (rw hNe at h)
+          λ r hR mXs. removeFirstNat_mem_cases tw t xs r hR mXs
+  where
+    go : (o : Option (List View))
+        → removeFirstNat tw xs ≡ o
+        → elim o [ none ↦ none | some r ↦ some (x ∷ r) ] ≡ some prom'
+        → ((r : List View) → removeFirstNat tw xs ≡ some r → Memᴰ t xs → (t ≡ tw) ⊎ Memᴰ t r)
+        → (t ≡ tw) ⊎ Memᴰ t prom'
+    go none _ hf _ = absurd (cc hf)
+    go (some r) hR hEq rec =
+        let hP : x ∷ r ≡ prom' = cc hEq in
+        elim m [
+          | Memᴰ.head hTx ↦ inr (rw (← hP) (Memᴰ.head hTx))
+          | Memᴰ.tail mXs ↦ elim (rec r hR mXs) [
+            | inl eq ↦ inl eq
+            | inr mR ↦ inr (rw (← hP) (Memᴰ.tail mR))
+          ]
+        ]
+
+removeFirstNat_sub : (tw : View) (prom prom' : List View)
+    → removeFirstNat tw prom ≡ some prom'
+    → (t : View) → Memᴰ t prom'
+    → Memᴰ t prom
+unfolding removeFirstNat
+removeFirstNat_sub _ [] _ h _ _ = absurd (cc h)
+removeFirstNat_sub tw (x ∷ xs) prom' h t m =
+    split_bool (nat_eqb x tw)
+      (λ hEq. let hP : xs ≡ prom' = cc (rw hEq at h) in Memᴰ.tail (rw (← hP) at m))
+      λ hNe.
+        go (removeFirstNat tw xs) refl (rw hNe at h) λ r hR mR. removeFirstNat_sub tw xs r hR t mR
+  where
+    go : (o : Option (List View))
+        → removeFirstNat tw xs ≡ o
+        → elim o [ none ↦ none | some r ↦ some (x ∷ r) ] ≡ some prom'
+        → ((r : List View) → removeFirstNat tw xs ≡ some r → Memᴰ t r → Memᴰ t xs)
+        → Memᴰ t (x ∷ xs)
+    go none _ hf _ = absurd (cc hf)
+    go (some r) hR hEq rec =
+        let hP : x ∷ r ≡ prom' = cc hEq in
+        elim (rw (← hP) at m) [
+          | Memᴰ.head hTx ↦ Memᴰ.head hTx
+          | Memᴰ.tail mR ↦ Memᴰ.tail (rec r hR mR)
+        ]
+
+promList_bounded_mono :
+    {prom : List View} {n₁ n₂ : ℕ} → n₁ ≤ n₂ → PromList-Bounded prom n₁ → PromList-Bounded prom n₂
+promList_bounded_mono {prom = prom} hLe hBd =
+    all_mono prom _ _ (λ t ht. (leb-eq-true_iff t _).1 (omega ((leb-eq-true_iff t _).0 ht, hLe)))
+      hBd
+
+promList_bounded_remove : {tw n : ℕ} {prom prom' : List View}
+    → removeFirstNat tw prom ≡ some prom'
+    → PromList-Bounded prom n
+    → PromList-Bounded prom' n
+promList_bounded_remove {tw = tw} {prom = prom} {prom' = prom'} hRem hBd =
+    AArch64User.Proofs.Basics.all_of_forall _ prom'
+      λ t m. all_of_mem _ (removeFirstNat_sub tw prom prom' hRem t m) hBd
+
+fulfill_removeFirst :
+    {tid : AArch64.Machine.Memory.Agent ℕ} {bs : Bytes} {tw : View} {prom prom' : List View}
+    {log : List (Msg ℕ)}
+    → fulfill ⦃d = ℕ_discrete⦄ tid bs tw prom log ≡ some prom'
+    → removeFirstNat tw prom ≡ some prom'
+unfolding fulfill
+fulfill_removeFirst {tid = tid} {bs = bs} {tw = tw} {prom = prom} {prom' = prom'} {log = log} h =
+    go (msgAt log tw) refl h
+  where
+    go : (o : Option (Msg ℕ))
+        → msgAt log tw ≡ o
+        → elim o [
+          | none ↦ none
+          | some msg ↦
+              cond
+                (AArch64.Machine.Memory.Agent-eqb ⦃d = ℕ_discrete⦄ msg.tid tid
+                  && AArch64.Machine.Memory.bytesEq msg.bytes bs)
+                (removeFirstNat tw prom)
+                none
+        ]
+          ≡ some prom'
+        → removeFirstNat tw prom ≡ some prom'
+    go none _ hf = absurd (cc hf)
+    go (some msg) _ hEq =
+        split_bool
+          (AArch64.Machine.Memory.Agent-eqb ⦃d = ℕ_discrete⦄ msg.tid tid
+            && AArch64.Machine.Memory.bytesEq msg.bytes bs)
+          (λ ht. rw ht at hEq) λ hf. absurd (cc (rw hf at hEq))
+
+some_inj {ℓ} : {A : Type ℓ} {x y : A} → some x ≡ some y → x ≡ y
+some_inj h = cc h
+
+some_snd_eq {ℓ κ} : {A : Type ℓ} {B : Type κ} {a₁ a₂ : A} {b₁ b₂ : B}
+    → ◌≡◌ {A = Option (A × B)} (some (a₁, b₁)) (some (a₂, b₂))
+    → b₁ ≡ b₂
+some_snd_eq {A = A} {B = B} h = ap (λ (p : A × B). p.1) (some_inj h)
+
+cond_some_aux {ℓ} : {A : Type ℓ} {b : Bool} {x : Option A} {y : A}
+    → cond b x none ≡ some y
+    → (b ≡ true) × (x ≡ some y)
+cond_some_aux {b = true} h = (refl, h)
+cond_some_aux {b = false} h = absurd (cc h)
+
+opt_some_aux {ℓ κ} : {A : Type ℓ} {B : Type κ} (o : Option A) {f : A → Option B} {y : B}
+    → elim o [ none ↦ none | some a ↦ f a ] ≡ some y
+    → (a : A) × (o ≡ some a) × (f a ≡ some y)
+opt_some_aux none h = absurd (cc h)
+opt_some_aux (some a) h = (a, refl, h)
+
+opt_none_some_aux {ℓ κ} : {A : Type ℓ} {B : Type κ} (o : Option A) {x y : B}
+    → elim o [ none ↦ some x | some _ ↦ none ] ≡ some y
+    → x ≡ y
+opt_none_some_aux none h = cc h
+opt_none_some_aux (some _) h = absurd (cc h)
+
+-- Result of one `userStepAnswer` step on a `Prog-WriteSafe` request `q`:
+-- either `tw` remains in `prom'` (with `coh` monotone, `log` monotone, `prom'` bounded),
+-- OR `tw` was fulfilled right here (giving `msgAt`, `tid`, `Permits sp write`, and `coh < tw`).
+abbrev pub PromSatisfied : AddressSpace → ℕ → Memory ℕ → View → Type 0
+PromSatisfied sp i m tw =
+    (msg : Msg ℕ) × (msgAt m.log tw ≡ some msg)
+    × (msg.tid ≡ Agent-thread i)
+    × Permits sp write (Bytes-loc msg.bytes)
+    × ((a : PAddr) → Memᴰ a (Bytes-loc msg.bytes) → get (get m.local (Agent-thread i)).coh a < tw)
+
+-- Unpack `stepLoad` monotonicity.
+stepLoad_monotone :
+    {m m' : Memory ℕ} {i : ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv tread pv : View}
+    {val : Loc-Value loc}
+    → stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread ≡ some (val, pv, m')
+    → (m'.log ≡ m.log)
+      × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+      × ((a : PAddr)
+          → get (get m.local (Agent-thread i)).coh a ≤ get (get m'.local (Agent-thread i)).coh a)
+unfolding stepLoad read_from
+stepLoad_monotone {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread} h =
+    let (_, hSome) = cond_some_aux h in
+    let hM = ap (λ (r : Loc-Value loc × View × Memory ℕ). r.2) (some_inj hSome) in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (readBytesFrom_coh_ge m.initial m.log (get m.local (Agent-thread i)).fwdb
+            (get m.local (Agent-thread i)).coh ord loc tread a)))
+
+-- Unpack `stepStore` monotonicity + fulfillment witness.
+stepStore_cert_step :
+    {sp : AddressSpace} {m m' : Memory ℕ} {i : ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    {mode : WriteMode}
+    → Permits sp write (Bytes-loc bs)
+    → PromList-Bounded (get m.local (Agent-thread i)).prom (length m.log)
+    → stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread i) bs ord av dv cv mode ≡ some m'
+    → (length m.log ≤ length m'.log)
+      × ((t : View) (msg : Msg ℕ)
+          → msgAt m'.log t ≡ some msg
+          → t ≤ length m.log
+          → msgAt m.log t ≡ some msg)
+      × PromList-Bounded (get m'.local (Agent-thread i)).prom (length m'.log)
+      × ((a : PAddr)
+          → get (get m.local (Agent-thread i)).coh a ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((tw : View)
+          → Memᴰ tw (get m.local (Agent-thread i)).prom
+          → Memᴰ tw (get m'.local (Agent-thread i)).prom ⊎ PromSatisfied sp i m tw)
+unfolding stepStore
+stepStore_cert_step {m = m} {m' = m'} {i = i} {bs = bs} {mode = WriteMode.immediate} _ hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (_, h2) = cond_some_aux h1 in
+    let hM = some_inj h2 in
+    let hLog : m'.log ≡ record { tid = Agent-thread i; bytes = bs } ∷ m.log =
+      sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom =
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    (rw hLog omega,
+      λ t msg hAt hLe.
+        sym (msgAt_cons_prev (record { tid = Agent-thread i; bytes = bs }) m.log t hLe)
+        ∙ rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_mono omega hBd),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (get_updateCoh_ge (get m.local (Agent-thread i)).coh (Bytes-loc bs) (suc (length m.log))
+            a)),
+      λ tw mTw. inl (rw hProm mTw))
+stepStore_cert_step {sp = sp} {m = m} {m' = m'} {i = i} {bs = bs}
+      {mode = WriteMode.fulfillAt twrite} hP hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (hCond, h2) = cond_some_aux h1 in
+    let (prom', hFul, h3) =
+      opt_some_aux
+        (fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite (get m.local (Agent-thread i)).prom
+          m.log)
+        h2 in
+    let hM = some_inj h3 in
+    let hLog : m'.log ≡ m.log = sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ prom' = rw (← hM) (
+      ap (λ tv. tv.prom)
+        (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    let hRem = fulfill_removeFirst hFul in
+    let (msg, hMsgAt, hTid, hBytes) =
+      fulfill_some_msgAt ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite
+        (get m.local (Agent-thread i)).prom prom' m.log hFul in
+    let hCohLt : cohMax (get m.local (Agent-thread i)).coh (Bytes-loc bs) < twrite =
+      (ltb-eq-true_iff _ _).0 (grind_qf hCond) in
+    (rw hLog omega, λ t m0 hAt _. rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_remove hRem hBd),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (get_updateCoh_ge (get m.local (Agent-thread i)).coh (Bytes-loc bs) twrite a)),
+      λ tw mTw.
+        elim (removeFirstNat_mem_cases twrite tw (get m.local (Agent-thread i)).prom prom' hRem
+          mTw) [
+            | inr mP' ↦ inl (rw hProm mP')
+            | inl hEq ↦ inr (msg, rw hEq hMsgAt, hTid, rw hBytes hP,
+                λ a ma.
+                  let ma' : Memᴰ a (Bytes-loc bs) = rw hBytes at ma in
+                  omega
+                    (cohMax_ge_of_inLoc (get m.local (Agent-thread i)).coh (Bytes-loc bs) a
+                        (inLoc_of_mem a _ ma'),
+                      hCohLt, hEq))
+          ])
+
+-- Unpack `stepStoreExclOk` monotonicity + fulfillment witness.
+stepStoreExclOk_cert_step :
+    {sp : AddressSpace} {p : AArch64.Config.Profile.Profile} {m m' : Memory ℕ} {i : ℕ} {bs : Bytes}
+    {ord : MemOrder} {av dv cv pv : View} {mode : WriteMode}
+    → Permits sp write (Bytes-loc bs)
+    → PromList-Bounded (get m.local (Agent-thread i)).prom (length m.log)
+    → stepStoreExclOk ⦃d = ℕ_discrete⦄ p m (Agent-thread i) bs ord av dv cv mode ≡ some (pv, m')
+    → (length m.log ≤ length m'.log)
+      × ((t : View) (msg : Msg ℕ)
+          → msgAt m'.log t ≡ some msg
+          → t ≤ length m.log
+          → msgAt m.log t ≡ some msg)
+      × PromList-Bounded (get m'.local (Agent-thread i)).prom (length m'.log)
+      × ((a : PAddr)
+          → get (get m.local (Agent-thread i)).coh a ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((tw : View)
+          → Memᴰ tw (get m.local (Agent-thread i)).prom
+          → Memᴰ tw (get m'.local (Agent-thread i)).prom ⊎ PromSatisfied sp i m tw)
+unfolding stepStoreExclOk
+stepStoreExclOk_cert_step {m = m} {m' = m'} {i = i} {bs = bs} {mode = WriteMode.immediate} _ hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (_, _, h2) = opt_some_aux (get m.local (Agent-thread i)).xclb h1 in
+    let (_, h3) = cond_some_aux h2 in
+    let (_, h4) = cond_some_aux h3 in
+    let hM = ap (λ (r : View × Memory ℕ). r.1) (some_inj h4) in
+    let hLog : m'.log ≡ record { tid = Agent-thread i; bytes = bs } ∷ m.log =
+      sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom =
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    (rw hLog omega,
+      λ t msg hAt hLe.
+        sym (msgAt_cons_prev (record { tid = Agent-thread i; bytes = bs }) m.log t hLe)
+        ∙ rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_mono omega hBd),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (get_updateCoh_ge (get m.local (Agent-thread i)).coh (Bytes-loc bs) (suc (length m.log))
+            a)),
+      λ tw mTw. inl (rw hProm mTw))
+stepStoreExclOk_cert_step {sp = sp} {m = m} {m' = m'} {i = i} {bs = bs}
+      {mode = WriteMode.fulfillAt twrite} hP hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (_, _, h2) = opt_some_aux (get m.local (Agent-thread i)).xclb h1 in
+    let (_, h3) = cond_some_aux h2 in
+    let (hCond, h4) = cond_some_aux h3 in
+    let (prom', hFul, h5) =
+      opt_some_aux
+        (fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite (get m.local (Agent-thread i)).prom
+          m.log)
+        h4 in
+    let hM = ap (λ (r : View × Memory ℕ). r.1) (some_inj h5) in
+    let hLog : m'.log ≡ m.log = sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ prom' = rw (← hM) (
+      ap (λ tv. tv.prom)
+        (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    let hRem = fulfill_removeFirst hFul in
+    let (msg, hMsgAt, hTid, hBytes) =
+      fulfill_some_msgAt ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite
+        (get m.local (Agent-thread i)).prom prom' m.log hFul in
+    let hCohLt : cohMax (get m.local (Agent-thread i)).coh (Bytes-loc bs) < twrite =
+      (ltb-eq-true_iff _ _).0 (grind_qf hCond) in
+    (rw hLog omega, λ t m0 hAt _. rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_remove hRem hBd),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (get_updateCoh_ge (get m.local (Agent-thread i)).coh (Bytes-loc bs) twrite a)),
+      λ tw mTw.
+        elim (removeFirstNat_mem_cases twrite tw (get m.local (Agent-thread i)).prom prom' hRem
+          mTw) [
+            | inr mP' ↦ inl (rw hProm mP')
+            | inl hEq ↦ inr (msg, rw hEq hMsgAt, hTid, rw hBytes hP,
+                λ a ma.
+                  let ma' : Memᴰ a (Bytes-loc bs) = rw hBytes at ma in
+                  omega
+                    (cohMax_ge_of_inLoc (get m.local (Agent-thread i)).coh (Bytes-loc bs) a
+                        (inLoc_of_mem a _ ma'),
+                      hCohLt, hEq))
+          ])
+
+-- Unpack `stepRmwUpdate` monotonicity + fulfillment witness.
+stepRmwUpdate_cert_step :
+    {sp : AddressSpace} {m m' : Memory ℕ} {i : ℕ} {loc : Loc} {ord : MemOrder} {rdd : Bool}
+    {av dv cv tread pv : View} {oldVal newVal : Loc-Value loc} {mode : WriteMode}
+    → Permits sp write loc
+    → PromList-Bounded (get m.local (Agent-thread i)).prom (length m.log)
+    → stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord rdd av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → (length m.log ≤ length m'.log)
+      × ((t : View) (msg : Msg ℕ)
+          → msgAt m'.log t ≡ some msg
+          → t ≤ length m.log
+          → msgAt m.log t ≡ some msg)
+      × PromList-Bounded (get m'.local (Agent-thread i)).prom (length m'.log)
+      × ((a : PAddr)
+          → get (get m.local (Agent-thread i)).coh a ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((tw : View)
+          → Memᴰ tw (get m.local (Agent-thread i)).prom
+          → Memᴰ tw (get m'.local (Agent-thread i)).prom ⊎ PromSatisfied sp i m tw)
+unfolding stepRmwUpdate read_from
+stepRmwUpdate_cert_step {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread}
+      {newVal = newVal} {mode = WriteMode.immediate} _ hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (_, h2) = cond_some_aux h1 in
+    let hM = ap (λ (r : Loc-Value loc × View × Memory ℕ). r.2) (some_inj h2) in
+    let hLog : m'.log ≡ record {
+      tid = Agent-thread i;
+      bytes = AArch64.Base.Address.Loc-place loc newVal;
+    }
+          ∷ m.log =
+      sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom =
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    (rw hLog omega,
+      λ t msg hAt hLe.
+        sym (
+          msgAt_cons_prev
+            (record { tid = Agent-thread i; bytes = AArch64.Base.Address.Loc-place loc newVal })
+            m.log t hLe)
+        ∙ rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_mono omega hBd),
+      λ a.
+        let cohRead =
+          (readBytesFrom m.initial m.log (get m.local (Agent-thread i)).fwdb
+            (get m.local (Agent-thread i)).coh ord loc tread).2 in
+        let h1' =
+          readBytesFrom_coh_ge m.initial m.log (get m.local (Agent-thread i)).fwdb
+            (get m.local (Agent-thread i)).coh ord loc tread a in
+        let h2' = get_updateCoh_ge cohRead loc (suc (length m.log)) a in
+        rw (← hM) (
+          rw
+            (ap (λ tv. get tv.coh a)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+            (omega (h1', h2'))),
+      λ tw mTw. inl (rw hProm mTw))
+stepRmwUpdate_cert_step {sp = sp} {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread}
+      {newVal = newVal} {mode = WriteMode.fulfillAt twrite} hP hBd h =
+    let (_, h1) = cond_some_aux h in
+    let (hCond, h2) = cond_some_aux h1 in
+    let bs = AArch64.Base.Address.Loc-place loc newVal in
+    let (prom', hFul, h3) =
+      opt_some_aux
+        (fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite (get m.local (Agent-thread i)).prom
+          m.log)
+        h2 in
+    let hM = ap (λ (r : Loc-Value loc × View × Memory ℕ). r.2) (some_inj h3) in
+    let hLog : m'.log ≡ m.log = sym (ap (λ x. x.log) hM) in
+    let hProm : (get m'.local (Agent-thread i)).prom ≡ prom' = rw (← hM) (
+      ap (λ tv. tv.prom)
+        (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)) in
+    let hRem = fulfill_removeFirst hFul in
+    let (msg, hMsgAt, hTid, hBytes) =
+      fulfill_some_msgAt ⦃d = ℕ_discrete⦄ (Agent-thread i) bs twrite
+        (get m.local (Agent-thread i)).prom prom' m.log hFul in
+    let cohRead =
+      (readBytesFrom m.initial m.log (get m.local (Agent-thread i)).fwdb
+        (get m.local (Agent-thread i)).coh ord loc tread).2 in
+    let hCohLt : cohMax cohRead loc < twrite = (ltb-eq-true_iff _ _).0 (grind_qf hCond) in
+    (rw hLog omega, λ t m0 hAt _. rw (← hLog) hAt,
+      rw (hLog, hProm) (promList_bounded_remove hRem hBd),
+      λ a.
+        let h1' =
+          readBytesFrom_coh_ge m.initial m.log (get m.local (Agent-thread i)).fwdb
+            (get m.local (Agent-thread i)).coh ord loc tread a in
+        let h2' = get_updateCoh_ge cohRead loc twrite a in
+        rw (← hM) (
+          rw
+            (ap (λ tv. get tv.coh a)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+            (omega (h1', h2'))),
+      λ tw mTw.
+        elim (removeFirstNat_mem_cases twrite tw (get m.local (Agent-thread i)).prom prom' hRem
+          mTw) [
+            | inr mP' ↦ inl (rw hProm mP')
+            | inl hEq ↦ inr (msg, rw hEq hMsgAt, hTid, rw hBytes (permits_Loc_place newVal hP),
+                λ a ma.
+                  let ma' : Memᴰ a loc = rw (Loc-place_loc loc newVal) at (rw hBytes at ma) in
+                  let hGe =
+                    readBytesFrom_coh_ge m.initial m.log (get m.local (Agent-thread i)).fwdb
+                      (get m.local (Agent-thread i)).coh ord loc tread a in
+                  omega (hGe, cohMax_ge_of_inLoc cohRead loc a (inLoc_of_mem a _ ma'), hCohLt, hEq))
+          ])
+
+-- Simple memory-unchanged / coh-unchanged helper for non-store `userStepAnswer` cases.
+stepBarrier_coh_prom : {m m' : Memory ℕ} {i : ℕ} {b : AArch64.Machine.Request.Barrier}
+    → stepBarrier ⦃d = ℕ_discrete⦄ m (Agent-thread i) b ≡ some m'
+    → (m'.log ≡ m.log)
+      × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+      × ((a : PAddr)
+          → get (get m'.local (Agent-thread i)).coh a ≡ get (get m.local (Agent-thread i)).coh a)
+unfolding stepBarrier
+stepBarrier_coh_prom {m = m} {m' = m'} {i = i}
+      {b = AArch64.Machine.Request.Barrier.dmb dom AArch64.Machine.Request.ld} h =
+    split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+      (λ hG.
+        let (_, hs) = cond_some_aux (rw hG at h) in
+        let hM = some_inj hs in
+        (sym (ap (λ x. x.log) hM),
+          rw (← hM) (
+            ap (λ tv. tv.prom)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+          λ a. rw (← hM) (
+            ap (λ tv. get tv.coh a)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))))
+      λ hL.
+        let (_, hs) = cond_some_aux (rw hL at h) in
+        let hM = some_inj hs in (sym (ap (λ x. x.log) hM), rw (← hM) refl, λ _. rw (← hM) refl)
+stepBarrier_coh_prom {m = m} {m' = m'} {i = i}
+      {b = AArch64.Machine.Request.Barrier.dmb dom AArch64.Machine.Request.st} h =
+    split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+      (λ hG.
+        let (_, hs) = cond_some_aux (rw hG at h) in
+        let hM = some_inj hs in
+        (sym (ap (λ x. x.log) hM),
+          rw (← hM) (
+            ap (λ tv. tv.prom)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+          λ a. rw (← hM) (
+            ap (λ tv. get tv.coh a)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))))
+      λ hL.
+        let (_, hs) = cond_some_aux (rw hL at h) in
+        let hM = some_inj hs in (sym (ap (λ x. x.log) hM), rw (← hM) refl, λ _. rw (← hM) refl)
+stepBarrier_coh_prom {m = m} {m' = m'} {i = i}
+      {b = AArch64.Machine.Request.Barrier.dmb dom AArch64.Machine.Request.full} h =
+    split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+      (λ hG.
+        let (_, hs) = cond_some_aux (rw hG at h) in
+        let hM = some_inj hs in
+        (sym (ap (λ x. x.log) hM),
+          rw (← hM) (
+            ap (λ tv. tv.prom)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+          λ a. rw (← hM) (
+            ap (λ tv. get tv.coh a)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))))
+      λ hL.
+        let (_, hs) = cond_some_aux (rw hL at h) in
+        let hM = some_inj hs in (sym (ap (λ x. x.log) hM), rw (← hM) refl, λ _. rw (← hM) refl)
+stepBarrier_coh_prom {m = m} {m' = m'} {i = i} {b = AArch64.Machine.Request.Barrier.dsb dom _} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = some_inj hs in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        rw
+          (ap (λ tv. tv.prom)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (split_bool (AArch64.Machine.Memory.isGlobalDomain dom) (λ ht. rw ht refl)
+            λ hf. rw hf refl)),
+      λ a. rw (← hM) (
+        rw
+          (ap (λ tv. get tv.coh a)
+            (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _))
+          (split_bool (AArch64.Machine.Memory.isGlobalDomain dom) (λ ht. rw ht refl)
+            λ hf. rw hf refl)))
+stepBarrier_coh_prom {m = m} {m' = m'} {i = i} {b = AArch64.Machine.Request.Barrier.isb} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = some_inj hs in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        ap (λ tv. get tv.coh a)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)))
+
+stepBranch_coh_prom : {m m' : Memory ℕ} {i : ℕ} {cv : View}
+    → stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread i) cv ≡ some m'
+    → (m'.log ≡ m.log)
+      × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+      × ((a : PAddr)
+          → get (get m'.local (Agent-thread i)).coh a ≡ get (get m.local (Agent-thread i)).coh a)
+unfolding stepBranch
+stepBranch_coh_prom {m = m} {m' = m'} {i = i} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = some_inj hs in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        ap (λ tv. get tv.coh a)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)))
+
+stepCacheOp_coh_prom : {m m' : Memory ℕ} {i : ℕ} {op : AArch64.Machine.Request.CacheOp} {av : View}
+    → stepCacheOp ⦃d = ℕ_discrete⦄ m (Agent-thread i) op av ≡ some m'
+    → (m'.log ≡ m.log)
+      × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+      × ((a : PAddr)
+          → get (get m'.local (Agent-thread i)).coh a ≡ get (get m.local (Agent-thread i)).coh a)
+unfolding stepCacheOp
+stepCacheOp_coh_prom {m = m} {m' = m'} {i = i} {op = AArch64.Machine.Request.dcCvau _} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = some_inj hs in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        ap (λ tv. get tv.coh a)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)))
+stepCacheOp_coh_prom {m = m} {m' = m'} {i = i} {op = AArch64.Machine.Request.icIvau _} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = some_inj hs in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        ap (λ tv. get tv.coh a)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)))
+
+stepStoreExclFail_coh_prom :
+    {p : AArch64.Config.Profile.Profile} {m m' : Memory ℕ} {i : ℕ} {bs : Bytes} {av cv pv : View}
+    → stepStoreExclFail ⦃d = ℕ_discrete⦄ p m (Agent-thread i) bs av cv ≡ some (pv, m')
+    → (m'.log ≡ m.log)
+      × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+      × ((a : PAddr)
+          → get (get m'.local (Agent-thread i)).coh a ≡ get (get m.local (Agent-thread i)).coh a)
+unfolding stepStoreExclFail
+stepStoreExclFail_coh_prom {m = m} {m' = m'} {i = i} h =
+    let (_, hs) = cond_some_aux h in
+    let hM = ap (λ (r : View × Memory ℕ). r.1) (some_inj hs) in
+    (sym (ap (λ x. x.log) hM),
+      rw (← hM) (
+        ap (λ tv. tv.prom)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)),
+      λ a. rw (← hM) (
+        ap (λ tv. get tv.coh a)
+          (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)))
+
+-- Combined single-step lemma for `userStepAnswer` preserving `Prog-WriteSafe` and tracking `prom`.
+userStepAnswer_cert_step :
+    {h : UserConfig} {sp : AddressSpace} {i : ℕ} {q : Req} {k : Resp q → Prog Regs}
+    {m m' : Memory ℕ} {act : ReqAction} {resp : Resp q}
+    → Prog-WriteSafe sp (λ _. Unit {0}) (step q k)
+    → PromList-Bounded (get m.local (Agent-thread i)).prom (length m.log)
+    → userStepAnswer h sp i q m act ≡ some (resp, m')
+    → Prog-WriteSafe sp (λ _. Unit {0}) (k resp)
+      × (length m.log ≤ length m'.log)
+      × ((t : View) (msg : Msg ℕ)
+          → msgAt m'.log t ≡ some msg
+          → t ≤ length m.log
+          → msgAt m.log t ≡ some msg)
+      × PromList-Bounded (get m'.local (Agent-thread i)).prom (length m'.log)
+      × ((a : PAddr)
+          → get (get m.local (Agent-thread i)).coh a ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((tw : View)
+          → Memᴰ tw (get m.local (Agent-thread i)).prom
+          → Memᴰ tw (get m'.local (Agent-thread i)).prom ⊎ PromSatisfied sp i m tw)
+unfolding userStepAnswer stepRmwReadOnly
+userStepAnswer_cert_step {m = m} {m' = m'} {act = AArch64.Machine.Step.actTranslate}
+      (Prog-WriteSafe.translate hk) hBd hAns =
+    let hPair = some_inj hAns in
+    let hR = ap (λ (p : Translation × Memory ℕ). p.0) hPair in
+    let hM : m ≡ m' = ap (λ (p : Translation × Memory ℕ). p.1) hPair in
+    (hk _ (sym hR), rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+      λ _ mTw. inl (rw (← hM) mTw))
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actAny _} (Prog-WriteSafe.translate _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actChoice _} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchFresh} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchPrefetched _}
+      (Prog-WriteSafe.translate _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchStale} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actLoad _} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStore _} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclOk _} (Prog-WriteSafe.translate _)
+      _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclFail} (Prog-WriteSafe.translate _)
+      _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actClearExcl} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwReadOnly _} (Prog-WriteSafe.translate _)
+      _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwUpdate _ _} (Prog-WriteSafe.translate _)
+      _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBarrier} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBranch} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actCacheOp} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actPlatform _} (Prog-WriteSafe.translate _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {i = i} {m = m} {act = AArch64.Machine.Step.actStore mode}
+      (Prog-WriteSafe.store hP hk) hBd hAns =
+    let (m1, hStep, hEq) =
+      opt_some_aux (stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread i) _ _ _ _ _ mode) hAns in
+    let hM = some_snd_eq hEq in
+    let res = stepStore_cert_step hP hBd (rw hM at hStep) in
+    (hk _, res.0, res.1, res.2, res.3, res.4)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actAny _} (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actChoice _} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actTranslate} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchFresh} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchPrefetched _}
+      (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchStale} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actLoad _} (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclOk _} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclFail} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actClearExcl} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwReadOnly _} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwUpdate _ _} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBarrier} (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBranch} (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actCacheOp} (Prog-WriteSafe.store _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actPlatform _} (Prog-WriteSafe.store _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {h = h} {i = i} {m = m} {act = AArch64.Machine.Step.actStoreExclOk mode}
+      (Prog-WriteSafe.storeExcl hP hk) hBd hAns =
+    let (r1, hStep, hEq) =
+      opt_some_aux
+        (stepStoreExclOk ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) _ _ _ _ _ mode) hAns in
+    let hM = some_snd_eq hEq in
+    let res = stepStoreExclOk_cert_step hP hBd (rw hM at hStep) in
+    (hk _, res.0, res.1, res.2, res.3, res.4)
+userStepAnswer_cert_step {h = h} {i = i} {m = m} {act = AArch64.Machine.Step.actStoreExclFail}
+      (Prog-WriteSafe.storeExcl _ hk) hBd hAns =
+    let (r1, hStep, hEq) =
+      opt_some_aux (stepStoreExclFail ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) _ _ _)
+        hAns in
+    let hM = some_snd_eq hEq in
+    let (hLog, hProm, hCoh) = stepStoreExclFail_coh_prom (rw hM at hStep) in
+    (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd, λ a. omega (hCoh a),
+      λ _ mTw. inl (rw hProm mTw))
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actAny _} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actChoice _} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actTranslate} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchFresh} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchPrefetched _}
+      (Prog-WriteSafe.storeExcl _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchStale} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actLoad _} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStore _} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actClearExcl} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwReadOnly _}
+      (Prog-WriteSafe.storeExcl _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actRmwUpdate _ _}
+      (Prog-WriteSafe.storeExcl _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBarrier} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBranch} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actCacheOp} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actPlatform _} (Prog-WriteSafe.storeExcl _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {i = i} {m = m} {act = AArch64.Machine.Step.actRmwReadOnly tread}
+      (Prog-WriteSafe.rmw _ hk) hBd hAns =
+    let (r1, hStep, hU) =
+      opt_some_aux (stepRmwReadOnly ⦃d = ℕ_discrete⦄ m (Agent-thread i) _ _ _ _ tread) hAns in
+    let hM = ap (λ (p : (Loc-Value _ × View) × Memory ℕ). p.1) (opt_none_some_aux _ hU) in
+    let (hLog, hProm, hCoh) = stepLoad_monotone (rw hM at hStep) in
+    (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd, hCoh,
+      λ _ mTw. inl (rw hProm mTw))
+userStepAnswer_cert_step {i = i} {q = Req.rmw loc ord _ _ _ _ upd} {m = m}
+      {act = AArch64.Machine.Step.actRmwUpdate tread mode} (Prog-WriteSafe.rmw hP hk) hBd hAns =
+    let tv = get m.local (Agent-thread i) in
+    let (newVal, _, hStepOpt) =
+      opt_some_aux (upd (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0) hAns in
+    let (r1, hStep, hEq) =
+      opt_some_aux
+        (stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord _ _ _ _ newVal tread mode)
+        hStepOpt in
+    let hM = some_snd_eq hEq in
+    let res = stepRmwUpdate_cert_step hP hBd (rw hM at hStep) in
+    (hk _, res.0, res.1, res.2, res.3, res.4)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actAny _} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actChoice _} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actTranslate} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchFresh} (Prog-WriteSafe.rmw _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchPrefetched _} (Prog-WriteSafe.rmw _ _)
+      _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actFetchStale} (Prog-WriteSafe.rmw _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actLoad _} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStore _} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclOk _} (Prog-WriteSafe.rmw _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actStoreExclFail} (Prog-WriteSafe.rmw _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actClearExcl} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBarrier} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actBranch} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actCacheOp} (Prog-WriteSafe.rmw _ _) _ hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {act = AArch64.Machine.Step.actPlatform _} (Prog-WriteSafe.rmw _ _) _
+      hAns =
+    absurd (cc hAns)
+userStepAnswer_cert_step {q = Req.translate _ _ _} (Prog-WriteSafe.other hN _) _ _ = absurd hN
+userStepAnswer_cert_step {q = Req.store _ _ _ _ _} (Prog-WriteSafe.other hN _) _ _ = absurd hN
+userStepAnswer_cert_step {q = Req.storeExcl _ _ _ _ _} (Prog-WriteSafe.other hN _) _ _ = absurd hN
+userStepAnswer_cert_step {q = Req.rmw _ _ _ _ _ _ _} (Prog-WriteSafe.other hN _) _ _ = absurd hN
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.any n} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.any n) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actAny _ ↦ λ hx.
+          let hM = some_snd_eq hx in
+          (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+            λ _ mTw. inl (rw (← hM) mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.choice c} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.choice c) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actChoice _ ↦ λ hx.
+          let (_, hs) = cond_some_aux hx in
+          let hM = some_snd_eq hs in
+          (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+            λ _ mTw. inl (rw (← hM) mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.fetch loc} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.fetch loc) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actFetchFresh ↦ λ hx.
+          let (_, _, hEq) =
+            opt_some_aux
+              (AArch64.Machine.Memory.stepFetchFresh ⦃d = ℕ_discrete⦄ h.cfg.profile m
+                (Agent-thread i) loc)
+              hx in
+          let hM = some_snd_eq hEq in
+          (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+            λ _ mTw. inl (rw (← hM) mTw))
+      | AArch64.Machine.Step.actFetchPrefetched idx ↦ λ hx.
+          let (_, _, hEq) =
+            opt_some_aux
+              (AArch64.Machine.Memory.stepFetchPrefetched ⦃d = ℕ_discrete⦄ h.cfg.profile m
+                (Agent-thread i) loc idx)
+              hx in
+          let hM = some_snd_eq hEq in
+          (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+            λ _ mTw. inl (rw (← hM) mTw))
+      | AArch64.Machine.Step.actFetchStale ↦ λ hx.
+          let (_, hs) = cond_some_aux hx in
+          let hM = some_snd_eq hs in
+          (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+            λ _ mTw. inl (rw (← hM) mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.load loc ord excl av cv} {m = m}
+      {m' = m'} {act = act} {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act
+        as (λ a. userStepAnswer h sp i (Req.load loc ord excl av cv) m a ≡ some (resp, m') → _) [
+          | AArch64.Machine.Step.actLoad tread ↦ λ hx.
+              let (r1, hStep, hEq) =
+                opt_some_aux (stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread)
+                  hx in
+              let hM = some_snd_eq hEq in
+              let (hLog, hProm, hCoh) = stepLoad_monotone (rw hM at hStep) in
+              (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd, hCoh,
+                λ _ mTw. inl (rw hProm mTw))
+          | _ ↦ λ hx. absurd (cc hx)
+        ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.clearExcl} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i Req.clearExcl m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actClearExcl ↦ λ hx.
+          let hM = some_snd_eq hx in
+          let hLog : (Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread i)).log ≡ m.log =
+            unfold Memory-clearExcl in refl in
+          let hProm : (get (Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread i)).local
+                (Agent-thread i)).prom
+              ≡ (get m.local (Agent-thread i)).prom =
+            unfold Memory-clearExcl in
+            ap (λ tv. tv.prom)
+              (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _) in
+          let hCoh : (a : PAddr)
+              → get
+                  (get (Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread i)).local
+                    (Agent-thread i)).coh
+                  a
+                ≡ get (get m.local (Agent-thread i)).coh a =
+            λ a.
+              unfold Memory-clearExcl in
+              ap (λ tv. get tv.coh a)
+                (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _) in
+          (hk _, rw (← hM, hLog) omega, λ _ _ hAt _. rw (← hM, hLog) at hAt,
+            rw (← hM, hLog, hProm) hBd, λ a. rw (← hM, hCoh a) omega,
+            λ _ mTw. inl (rw (← hM, hProm) mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.barrier b} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.barrier b) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actBarrier ↦ λ hx.
+          let (m1, hStep, hEq) =
+            opt_some_aux (stepBarrier ⦃d = ℕ_discrete⦄ m (Agent-thread i) b) hx in
+          let hM = some_snd_eq hEq in
+          let (hLog, hProm, hCoh) = stepBarrier_coh_prom (rw hM at hStep) in
+          (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd,
+            λ a. omega (hCoh a), λ _ mTw. inl (rw hProm mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.branch cv} {m = m} {m' = m'} {act = act}
+      {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.branch cv) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actBranch ↦ λ hx.
+          let (m1, hStep, hEq) =
+            opt_some_aux (stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread i) cv) hx in
+          let hM = some_snd_eq hEq in
+          let (hLog, hProm, hCoh) = stepBranch_coh_prom (rw hM at hStep) in
+          (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd,
+            λ a. omega (hCoh a), λ _ mTw. inl (rw hProm mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.cacheOp op av} {m = m} {m' = m'}
+      {act = act} {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim act as (λ a. userStepAnswer h sp i (Req.cacheOp op av) m a ≡ some (resp, m') → _) [
+      | AArch64.Machine.Step.actCacheOp ↦ λ hx.
+          let (m1, hStep, hEq) =
+            opt_some_aux (stepCacheOp ⦃d = ℕ_discrete⦄ m (Agent-thread i) op av) hx in
+          let hM = some_snd_eq hEq in
+          let (hLog, hProm, hCoh) = stepCacheOp_coh_prom (rw hM at hStep) in
+          (hk _, rw hLog omega, λ _ _ hAt _. rw (← hLog) hAt, rw (hLog, hProm) hBd,
+            λ a. omega (hCoh a), λ _ mTw. inl (rw hProm mTw))
+      | _ ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+userStepAnswer_cert_step {h = h} {sp = sp} {i = i} {q = Req.platform p} {m = m} {m' = m'}
+      {act = act} {resp = resp} (Prog-WriteSafe.other _ hk) hBd hAns =
+    elim p as (λ pr. userStepAnswer h sp i (Req.platform pr) m act ≡ some (resp, m') → _) [
+      | AArch64.Machine.Request.readSysReg sr ↦ λ hx.
+          elim act
+              as (λ a.
+                userStepAnswer h sp i (Req.platform (AArch64.Machine.Request.readSysReg sr)) m a
+                  ≡ some (resp, m')
+                → _) [
+                  | AArch64.Machine.Step.actPlatform _ ↦ λ hy.
+                      let (_, hs) = cond_some_aux hy in
+                      let hM = some_snd_eq hs in
+                      (hk _, rw hM omega, λ _ _ hAt _. rw hM hAt, rw (← hM) hBd, λ _. rw hM omega,
+                        λ _ mTw. inl (rw (← hM) mTw))
+                  | _ ↦ λ hy. absurd (cc hy)
+                ]
+            hx
+      | AArch64.Machine.Request.counter ↦ λ hx. absurd (cc hx)
+      | AArch64.Machine.Request.random ↦ λ hx. absurd (cc hx)
+    ]
+      hAns
+
+-- Headline `UserCertify` soundness theorem: every pending Promise of thread `i` in a
+-- `Thread-WriteSafe` certified state points to a thread-`i` write log entry permitted for `write`
+-- in `sp` and strictly above thread `i`'s current `coh` at every written byte.
+pub UserCertify_prom_valid :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {sp : AddressSpace} {i : ℕ} {t : Thread I κ}
+    {m : Memory ℕ} {cert : List CertAction}
+    → Thread-WriteSafe sp t
+    → PromList-Bounded (get m.local (Agent-thread i)).prom (length m.log)
+    → UserCertify {I = I} {κ = κ} aarch64Isa h sp i t m cert
+    → (tw : View) → Memᴰ tw (get m.local (Agent-thread i)).prom
+    → PromSatisfied sp i m tw
+unfolding userStepCert
+UserCertify_prom_valid _ _ (UserCertify.done empty) _ mTw = elim (rw empty at mTw) [ ]
+UserCertify_prom_valid {I = I} {κ = κ} {h = h} {sp = sp} {i = i} {t = ready u v} {m = m} _ hBd
+      (UserCertify.step {t' = t'} {m' = m'} {a = CertAction.certStart} j _ _ hOk more) tw mTw =
+    let hPair = some_inj hOk in
+    let hT = ap (λ (p : Thread I κ × Memory ℕ). p.0) hPair in
+    let hM = ap (λ (p : Thread I κ × Memory ℕ). p.1) hPair in
+    let hWs' : Thread-WriteSafe sp t' =
+      rw (← hT) (aarch64Isa_writeSafe sp (h.cfg.cpu j) _ epInstruction) in
+    rw hM (UserCertify_prom_valid hWs' (rw (← hM) hBd) more tw (rw (← hM) mTw))
+UserCertify_prom_valid {t = absent} _ _ (UserCertify.step {a = CertAction.certStart} _ _ _ hOk _) _
+      _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = running _ _ _} _ _
+      (UserCertify.step {a = CertAction.certStart} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = inKernel _ _ _} _ _
+      (UserCertify.step {a = CertAction.certStart} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {I = I} {κ = κ} {sp = sp} {t = running saved d (done r')} {m = m} _ hBd
+      (UserCertify.step {t' = t'} {m' = m'} {a = CertAction.certDone} _ _ _ hOk more) tw mTw =
+    let hPair = some_inj hOk in
+    let hT = ap (λ (p : Thread I κ × Memory ℕ). p.0) hPair in
+    let hM = ap (λ (p : Thread I κ × Memory ℕ). p.1) hPair in
+    let hWs' : Thread-WriteSafe sp t' = rw (← hT) tt in
+    rw hM (UserCertify_prom_valid hWs' (rw (← hM) hBd) more tw (rw (← hM) mTw))
+UserCertify_prom_valid {I = I} {κ = κ} {sp = sp}
+      {t = running saved d
+        (exit (AArch64.Machine.Request.Exit.stop AArch64.Machine.Request.Stop.wfe))}
+      {m = m} _ hBd (UserCertify.step {t' = t'} {m' = m'} {a = CertAction.certDone} _ _ _ hOk more)
+      tw mTw =
+    let hPair = some_inj hOk in
+    let hT = ap (λ (p : Thread I κ × Memory ℕ). p.0) hPair in
+    let hM = ap (λ (p : Thread I κ × Memory ℕ). p.1) hPair in
+    let hWs' : Thread-WriteSafe sp t' = rw (← hT) tt in
+    rw hM (UserCertify_prom_valid hWs' (rw (← hM) hBd) more tw (rw (← hM) mTw))
+UserCertify_prom_valid
+      {t = running _ _ (exit (AArch64.Machine.Request.Exit.stop AArch64.Machine.Request.Stop.wfi))}
+      _ _ (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = running _ _ (exit (AArch64.Machine.Request.Exit.raise _))} _ _
+      (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = running _ _ (exit (AArch64.Machine.Request.Exit.stuck _))} _ _
+      (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = running _ _ (step _ _)} _ _
+      (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = absent} _ _ (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _
+      _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = ready _ _} _ _ (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _)
+      _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = inKernel _ _ _} _ _
+      (UserCertify.step {a = CertAction.certDone} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {I = I} {κ = κ} {h = h} {sp = sp} {i = i} {t = running saved d (step q k)}
+      {m = m} hWsP hBd
+      (UserCertify.step {t' = t'} {m' = m'} {a = CertAction.certAnswer act} _ _ _ hOk more) tw mTw =
+    let (res, hAns, hEq) = opt_some_aux (userStepAnswer h sp i q m act) hOk in
+    let hPair = some_inj hEq in
+    let hT = ap (λ (p : Thread I κ × Memory ℕ). p.0) hPair in
+    let hM = ap (λ (p : Thread I κ × Memory ℕ). p.1) hPair in
+    let (hWsK, _, hMsgBack, hBd', hCohMono, hPromCases) =
+      userStepAnswer_cert_step hWsP hBd (rw hM at hAns) in
+    let hWs' : Thread-WriteSafe sp t' = rw (← hT) hWsK in
+    elim (hPromCases tw mTw) [
+      | inr sat ↦ sat
+      | inl mTw' ↦
+          let (msg, hMsgAt', hTid, hPerm, hCohLt') =
+            UserCertify_prom_valid hWs' hBd' more tw mTw' in
+          let hTwLe : tw ≤ length m.log =
+            (leb-eq-true_iff tw (length m.log)).0 (all_of_mem _ mTw hBd) in
+          (msg, hMsgBack tw msg hMsgAt' hTwLe, hTid, hPerm,
+            λ a ma. omega (hCohMono a, hCohLt' a ma))
+    ]
+UserCertify_prom_valid {t = running _ _ (done _)} _ _
+      (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = running _ _ (exit _)} _ _
+      (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = absent} _ _ (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _)
+      _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = ready _ _} _ _
+      (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid {t = inKernel _ _ _} _ _
+      (UserCertify.step {a = CertAction.certAnswer _} _ _ _ hOk _) _ _ =
+    absurd (cc hOk)
+UserCertify_prom_valid hWs hBd (UserCertify.sample {k = k} _ allSamples) tw mTw =
+    let hWs0 : Prog-WriteSafe _ (λ _. Unit {0}) (k (AArch64.Base.Bits.zeroBits 64)) = elim hWs [
+      | Prog-WriteSafe.other _ hk ↦ hk (AArch64.Base.Bits.zeroBits 64)
+    ] in
+    UserCertify_prom_valid hWs0 hBd (allSamples (AArch64.Base.Bits.zeroBits 64)) tw mTw
