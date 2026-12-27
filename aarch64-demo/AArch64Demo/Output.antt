@@ -1,0 +1,86 @@
+-- Trusted stdout/output specification for `AArch64Demo`.
+-- Ports `X86Demo.Output` directly into constructive `Type 0` with zero imports from
+-- `ProofInfra` or `Proofs`.
+
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, toNat, ◌#◌
+from AArch64.Base.List use contains
+from AArch64User.Abi.Sysno use Sysno, Sysno-discrete, number as sysno_number
+from AArch64User.Linux.Interface use Arg, ExitStatus, Request, Request-Reply, interface
+from AArch64User.Linux.Monad use isErrno
+from AArch64User.Linux.State use SeccompFilter, listIsEmpty
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use Event, U64
+from AArch64User.Machine.World use World
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from native.List use take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], flat_map, ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- A seccomp filter that never intercepts `call`, for any syscall arguments.
+abbrev pub SeccompFilter-Passes : SeccompFilter → Sysno → Type 0
+SeccompFilter-Passes filter call = (args : List U64) → filter (sysno_number call) args ≡ none
+
+-- Output-producing file-descriptor write syscalls.
+unfoldable pub writeCalls : List Sysno
+writeCalls = [ Sysno.write, Sysno.writev ]
+
+-- A `write` or `writev` request targeting descriptor `fd` with a valid input buffer.
+unfoldable pub isTransfer : (fd : ℕ) → Request → Bool
+isTransfer fd (Request.syscall call (Arg.value f ∷ Arg.input _ ∷ _) _) =
+    contains ⦃d = Sysno-discrete⦄ writeCalls call && nat_eqb (toNat f) fd
+isTransfer _ _ = false
+
+-- The reply to a syscall failed with an errno or transferred zero bytes of a non-empty buffer.
+unfoldable pub movedNothing : (q : Request) → Request-Reply q → Bool
+movedNothing (Request.syscall _ (_ ∷ Arg.input bs ∷ _) _) a =
+    isErrno a.result || (bits_eqb a.result (0 # 64) && not (listIsEmpty bs))
+movedNothing (Request.syscall _ _ _) a = isErrno a.result || bits_eqb a.result (0 # 64)
+movedNothing _ _ = false
+
+-- The reply to a syscall raised a signal on the calling thread (such as `SIGPIPE` or `SIGXFSZ`).
+unfoldable pub raisedSignal : (q : Request) → Request-Reply q → Bool
+raisedSignal (Request.syscall _ _ _) a = optIsSome a.signal
+raisedSignal _ _ = false
+
+-- Bytes written to descriptor `fd` by a single trace event.
+unfoldable pub bytesWritten : (fd : ℕ) → Event interface → List Byte
+bytesWritten fd (Event.reply _ (Request.syscall call (Arg.value f ∷ Arg.input bs ∷ _) _) a) =
+    cond
+      (contains ⦃d = Sysno-discrete⦄ writeCalls call
+        && nat_eqb (toNat f) fd
+        && not (isErrno a.result))
+      (take (toNat a.result) bs) []
+bytesWritten _ _ = []
+
+-- Concatenated bytes written to descriptor `fd` across a trace.
+unfoldable pub output : (fd : ℕ) → List (Event interface) → List Byte
+output fd trace = flat_map (bytesWritten fd) trace
+
+-- The process exited cleanly with status 0 and wrote exactly `expected` to stdout (`fd = 1`).
+abbrev pub Prints :
+    (expected : List Byte) (trace : List (Event interface)) (status : ExitStatus) → Type 0
+Prints expected trace status = (status ≡ ExitStatus.exited (0 # 8)) × (output 1 trace ≡ expected)
+
+-- A quiet stateless world (no asynchronous actions) that answers every request with any reply
+-- admitted by `ok`.
+unfoldable pub World-ofReplies :
+    (ok : (q : Request) → Request-Reply q → Bool) → World interface (Unit {0})
+World-ofReplies ok = record {
+  Initial = λ _ _. Unit {0};
+  input = λ _ _. tt;
+  describes = λ _ _ _. true;
+  Replies = λ _ _ q a _. ok q a ≡ true;
+  willReply = λ _ _ _. true;
+  Samples = λ _ _ _ _ _. Unit {0};
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+-- A quiet world where writes to descriptor `fd` never fail, never move zero bytes of a non-empty
+-- buffer, and never raise `SIGPIPE` or `SIGXFSZ`.
+unfoldable pub World-reliableOutput : (fd : ℕ) → World interface (Unit {0})
+World-reliableOutput fd =
+    World-ofReplies λ q a. not (isTransfer fd q && (movedNothing q a || raisedSignal q a))

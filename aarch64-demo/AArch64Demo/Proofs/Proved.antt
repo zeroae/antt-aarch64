@@ -1,0 +1,250 @@
+-- Concrete verification checks and master theorem re-exports for `AArch64Demo`.
+-- Ticket #100 validates the trusted specification (`Output`, `Compiler`), ELF64 parsing &
+-- `loadable`, `AArch64.Decode.decodeBytes` round-trips of emitted A64 instructions, and
+-- non-vacuity of `Ready` before `CompilerCorrect` is proved in subsequent tickets.
+
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, neg as bits_neg, ofNat64, sign64, ◌#◌
+from AArch64.Config.DecodeConfig use DecodeConfig-baseline
+from AArch64.Decode use DecodeResult, decodeBytes
+from AArch64.Encode use encodeBytes
+pub from AArch64.Proofs.Proved use allProved as aarch64Proved
+from AArch64Demo.Compiler use
+    BinOp, Expr, Ready, UnOp, base, compile, encodeInstr, eval, executable, fits, headerSize,
+    programCode, signedDecimal, stackSize, stackTop
+from AArch64Demo.Output use
+    Prints, SeccompFilter-Passes, World-reliableOutput, bytesWritten, isTransfer, movedNothing,
+    output, raisedSignal, writeCalls
+from AArch64Demo.Proofs.Unfold use all
+use AArch64User.Abi.Elf as Elf
+from AArch64User.Abi.ElfNumbers use STK_LIM
+from AArch64User.Abi.Errno use EIO, EPERM
+from AArch64User.Abi.Signal use SIGPIPE
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Exec.PlainHost use plainHost
+from AArch64User.Linux.Execve.Loaded use Launch, loadable
+from AArch64User.Linux.Interface use Arg, ExitStatus, Request, SyscallReply, interface
+from AArch64User.Linux.Monad use negErrno
+from AArch64User.Linux.State use SeccompFilter-allowAll
+from AArch64User.Machine.Interface use Event
+from AArch64User.Proofs.Plain use plainHost_valid
+pub from AArch64User.Proofs.Proved use allProved as aarch64UserProved
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb as nat_eqb
+from native.List use drop, length, take
+from std.Bool use false, not, true, ◌&&◌
+from std.List use List, Memᴰ, [], all as list_all, map, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- Canonical demo expression `1 2 add 7 mul neg` (`-((1 + 2) * 7) = -21`).
+pub sampleExpr : Expr
+sampleExpr = Expr.un UnOp.neg (
+    Expr.bin BinOp.mul (Expr.bin BinOp.add (Expr.const (1 # 64)) (Expr.const (2 # 64)))
+      (Expr.const (7 # 64)))
+
+-- Expression exercising every `UnOp` (`neg`, `not`), every `BinOp` (`add`, `sub`, `mul`, `and`,
+-- `or`, `xor`), and a 64-bit constant with all four 16-bit lanes non-zero.
+pub allOpsExpr : Expr
+allOpsExpr =
+    Expr.bin BinOp.xor
+      (Expr.bin BinOp.or
+        (Expr.bin BinOp.and
+          (Expr.bin BinOp.sub
+            (Expr.bin BinOp.mul
+              (Expr.bin BinOp.add (Expr.const (0x123456789ABCDEF0 # 64)) (Expr.const (7 # 64)))
+              (Expr.const (3 # 64)))
+            (Expr.const (5 # 64)))
+          (Expr.un UnOp.not (Expr.const (0xFF # 64))))
+        (Expr.un UnOp.neg (Expr.const (42 # 64))))
+      (Expr.const (0x0F0F0F0F0F0F0F0F # 64))
+
+-- Concrete valid `Launch` with stdout (`fd = 1`) open and permissive seccomp.
+pub sampleLaunch : Launch
+sampleLaunch = record {
+  path = [ 0x64 # 8 ];
+  args = [ [ 0x64 # 8 ] ];
+  env = [];
+  stackLimit = STK_LIM;
+  auxv = [];
+  blocked = 0 # 64;
+  ignored = 0 # 64;
+  seccomp = SeccompFilter-allowAll;
+  interpreter = Elf.File-ofList [];
+  fixedLayout = true;
+  descriptors = [ 0, 1, 2 ];
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+}
+
+-- Helper decoding a stream of 4-byte A64 instructions with explicit structural fuel.
+decodeStreamAux : ℕ → List Byte → List DecodeResult
+decodeStreamAux zero _ = []
+decodeStreamAux _ [] = []
+decodeStreamAux (suc fuel) bs =
+    decodeBytes DecodeConfig-baseline (take 4 bs) ∷ decodeStreamAux fuel (drop 4 bs)
+
+pub decodeStream : List Byte → List DecodeResult
+decodeStream bs = decodeStreamAux (length bs) bs
+
+-- ## 1. Trusted `Output` specification checks
+
+pub output_spec_check :
+    let reqWrite1 : Request =
+      Request.syscall Sysno.write
+        [ Arg.value (1 # 64), Arg.input [ 45 # 8 ], Arg.value (1 # 64) ]
+        false in
+    let reqWrite2 : Request =
+      Request.syscall Sysno.write
+        [ Arg.value (2 # 64), Arg.input [ 45 # 8 ], Arg.value (1 # 64) ]
+        false in
+    let reqWrite0 : Request =
+      Request.syscall Sysno.write [ Arg.value (1 # 64), Arg.input [], Arg.value (0 # 64) ] false in
+    let repOk1 : SyscallReply = record { result = 1 # 64; outputs = []; signal = none } in
+    let repZero : SyscallReply = record { result = 0 # 64; outputs = []; signal = none } in
+    let repErr : SyscallReply = record { result = negErrno EIO; outputs = []; signal = none } in
+    let repSig : SyscallReply = record { result = 1 # 64; outputs = []; signal = some SIGPIPE } in
+    let trace : List (Event interface) = [ Event.request 0 reqWrite1,
+      Event.reply 0 reqWrite1 repOk1, Event.reply 0 reqWrite2 repOk1,
+      Event.reply 0 reqWrite1 repErr ] in
+    (nat_eqb (length writeCalls) 2
+      && isTransfer 1 reqWrite1
+      && not (isTransfer 1 reqWrite2)
+      && isTransfer 1 reqWrite0
+      && not (movedNothing reqWrite1 repOk1)
+      && movedNothing reqWrite1 repZero
+      && movedNothing reqWrite1 repErr
+      && not (movedNothing reqWrite0 repZero)
+      && not (raisedSignal reqWrite1 repOk1)
+      && raisedSignal reqWrite1 repSig
+      && Elf.bytesEqb (bytesWritten 1 (Event.reply 0 reqWrite1 repOk1)) [ 45 # 8 ]
+      && Elf.bytesEqb (output 1 trace) [ 45 # 8 ])
+    ≡ true
+unfolding all
+output_spec_check = refl
+
+pub output_prints_and_seccomp_check :
+    let reqWrite1 : Request =
+      Request.syscall Sysno.write
+        [ Arg.value (1 # 64), Arg.input [ 48 # 8 ], Arg.value (1 # 64) ]
+        false in
+    let repOk1 : SyscallReply = record { result = 1 # 64; outputs = []; signal = none } in
+    SeccompFilter-Passes SeccompFilter-allowAll Sysno.write
+    × SeccompFilter-Passes SeccompFilter-allowAll Sysno.exit_group
+    × (World-reliableOutput 1).Replies tt 0 reqWrite1 repOk1 tt
+    × Prints [ 48 # 8 ] [ Event.reply 0 reqWrite1 repOk1 ] (ExitStatus.exited (0 # 8))
+unfolding all
+output_prints_and_seccomp_check = (λ _. refl, λ _. refl, refl, (refl, refl))
+
+-- ## 2. `eval` and pure AnTT `signedDecimal` checks (`0`, `-21`, `INT64_MIN`, `INT64_MAX`, ops)
+
+pub eval_and_signedDecimal_check :
+    let int64Min = ofNat64 sign64 in
+    let int64Max = ofNat64 (sign64 - 1) in
+    (bits_eqb (eval (Expr.const (0 # 64))) (0 # 64)
+      && bits_eqb (eval sampleExpr) (bits_neg (21 # 64))
+      && bits_eqb (eval (Expr.bin BinOp.sub (Expr.const (10 # 64)) (Expr.const (3 # 64)))) (7 # 64)
+      && bits_eqb
+          (eval (Expr.bin BinOp.and (Expr.const (0xF0 # 64)) (Expr.const (0x3C # 64))))
+          (0x30 # 64)
+      && bits_eqb
+          (eval (Expr.bin BinOp.or (Expr.const (0xF0 # 64)) (Expr.const (0x0F # 64))))
+          (0xFF # 64)
+      && bits_eqb
+          (eval (Expr.bin BinOp.xor (Expr.const (0xFF # 64)) (Expr.const (0x0F # 64))))
+          (0xF0 # 64)
+      && bits_eqb (eval (Expr.un UnOp.not (Expr.const (0 # 64)))) (bits_neg (1 # 64))
+      -- `0` -> `"0"`
+      && Elf.bytesEqb (signedDecimal (0 # 64)) [ 48 # 8 ]
+      -- `-21` -> `"-21"`
+      && Elf.bytesEqb (signedDecimal (eval sampleExpr)) [ 45 # 8, 50 # 8, 49 # 8 ]
+      -- `INT64_MIN` -> `"-9223372036854775808"`
+      && Elf.bytesEqb (signedDecimal int64Min) [ 45 # 8, 57 # 8, 50 # 8, 50 # 8, 51 # 8, 51 # 8,
+          55 # 8, 50 # 8, 48 # 8, 51 # 8, 54 # 8, 56 # 8, 53 # 8, 52 # 8, 55 # 8, 55 # 8, 53 # 8,
+          56 # 8, 48 # 8, 56 # 8 ]
+      -- `INT64_MAX` -> `"9223372036854775807"`
+      && Elf.bytesEqb (signedDecimal int64Max) [ 57 # 8, 50 # 8, 50 # 8, 51 # 8, 51 # 8, 55 # 8,
+          50 # 8, 48 # 8, 51 # 8, 54 # 8, 56 # 8, 53 # 8, 52 # 8, 55 # 8, 55 # 8, 53 # 8, 56 # 8,
+          48 # 8, 55 # 8 ])
+    ≡ true
+unfolding all sampleExpr
+eval_and_signedDecimal_check = refl
+
+-- ## 3. ELF64 parsing, `loadable`, and `fits` checks
+
+pub elf_parse_and_loadable_check :
+    let f = compile sampleExpr in
+    let stSz = stackSize f.size in
+    let stBase = stackTop - stSz in
+    (nat_eqb headerSize 176
+      && nat_eqb base 0x400000
+      && nat_eqb stackTop 0xAAAAAAAAA000
+      && nat_eqb f.size (headerSize + 4 * length (programCode sampleExpr))
+      && Elf.isElf f
+      && loadable f sampleLaunch
+      && loadable (compile (Expr.const (0 # 64))) sampleLaunch
+      && elim (Elf.parse f) [
+        | none ↦ false
+        | some e ↦
+            Elf.Kind-eqb e.kind Elf.Kind.exec
+            && nat_eqb e.entry (base + headerSize)
+            && nat_eqb e.phdr (base + 64)
+            && nat_eqb e.phnum 2
+            && not e.executableStack
+            && Elf.fitsWith e 0
+            && elim e.interpreter [ none ↦ true | some _ ↦ false ]
+            && elim e.segments [
+              | [ s0, s1 ] ↦
+                  nat_eqb s0.addr base
+                  && nat_eqb s0.memSize f.size
+                  && nat_eqb s0.offset 0
+                  && nat_eqb s0.fileSize f.size
+                  && s0.readable
+                  && not s0.writable
+                  && s0.executable
+                  && nat_eqb s1.addr stBase
+                  && nat_eqb s1.memSize stSz
+                  && nat_eqb s1.offset 0
+                  && nat_eqb s1.fileSize 0
+                  && s1.readable
+                  && s1.writable
+                  && not s1.executable
+              | _ ↦ false
+            ]
+      ])
+    ≡ true
+unfolding all sampleExpr sampleLaunch
+elf_parse_and_loadable_check = refl
+
+pub sample_fits_check : fits (compile sampleExpr).size
+unfolding all sampleExpr
+sample_fits_check = omega
+
+-- ## 4. A64 encode/decode round-trip check across all emitted instructions
+
+pub decode_roundtrip_check :
+    let prog = programCode allOpsExpr in
+    let codeBytes = drop headerSize (executable allOpsExpr) in
+    (list_all prog (λ i. elim (encodeBytes DecodeConfig-baseline i) [
+      | none ↦ false
+      | some bs ↦ nat_eqb (length bs) 4
+    ])
+      ≡ true)
+    × (map (λ i. decodeBytes DecodeConfig-baseline (encodeInstr i)) prog ≡ map DecodeResult.ok prog)
+    × (decodeStream codeBytes ≡ map DecodeResult.ok prog)
+unfolding all allOpsExpr decodeStream decodeStreamAux
+decode_roundtrip_check = (refl, refl, refl)
+
+-- ## 5. Non-vacuity witness for `Ready`
+
+pub ready_witness_check : Ready (plainHost 0) sampleLaunch (World-reliableOutput 1)
+unfolding all sampleLaunch
+ready_witness_check = record {
+  host = plainHost_valid 0 omega;
+  launchValid = refl;
+  passWrite = λ _. refl;
+  passExit = λ _. refl;
+  hasStdout = Memᴰ.tail (Memᴰ.head refl);
+  worldEq = refl;
+}
