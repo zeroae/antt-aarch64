@@ -69,7 +69,9 @@ check_antt_import() {
   local file="$1"
   local mod_name="$2"
   local escaped_mod="${mod_name//./\\.}"
-  strip_antt_comments "$file" | grep -Eq "^[[:space:]]*(pub[[:space:]]+)?(from[[:space:]]+${escaped_mod}[[:space:]]+use([[:space:]]|$)|use[[:space:]]+${escaped_mod}([[:space:]]|$))"
+  local stripped
+  stripped="$(strip_antt_comments "$file")"
+  grep -Eq "^[[:space:]]*(pub[[:space:]]+)?(from[[:space:]]+${escaped_mod}[[:space:]]+use([[:space:]]|$)|use[[:space:]]+${escaped_mod}([[:space:]]|$))" <<<"$stripped"
 }
 
 check_fmt_dir() {
@@ -149,7 +151,7 @@ check_negative_controls() {
       return 1
     fi
     fixture_mods+=("$base_name")
-  done < <(find "$nc_dir/src" -name '*.antt' ! -name 'Lib.antt' | sort)
+  done < <(find "$nc_dir/src" -name '*.antt' ! -path "$nc_dir/src/Lib.antt" | sort)
 
   if [ "${#fixtures[@]}" -eq 0 ]; then
     echo "FAIL: no negative-control/src/False*.antt fixtures found" >&2
@@ -204,9 +206,10 @@ check_negative_controls() {
   done
   echo "OK: negative-control/src/Lib.antt matches all ${#fixtures[@]} False*.antt fixtures (5 subsystems + AxiomNotAccepted covered)"
 
-  local fixture base header kind decl out status err_lines line matched axiom_checked=0
+  local fixture base escaped_base header kind decl out status axiom_lines axiom_line err_lines line matched axiom_checked=0
   for fixture in "${fixtures[@]}"; do
     base="$(basename "$fixture")"
+    escaped_base="${base//./\\.}"
     header="$(head -n 1 "$fixture")"
     if [[ ! "$header" =~ ^--\ expect:\ reject\ \[([^]]+)\]\ (.+)$ ]]; then
       echo "FAIL: $fixture line 1 must match '-- expect: reject [<Kind>] <declaration>', got: $header" >&2
@@ -228,13 +231,23 @@ check_negative_controls() {
       return 1
     fi
 
+    axiom_lines=""
     if [ "$kind" = "AxiomNotAccepted" ]; then
-      if ! axioms_only "$out" >/dev/null; then
+      axiom_lines="$(axioms_only "$out" || true)"
+      if [ -z "$axiom_lines" ]; then
         printf '%s\n' "$out" >&2
         echo "FAIL: $fixture expected an axiom refusal line" >&2
         return 1
       fi
-      if ! grep -Eq "^src/${base}: [0-9]+ declaration\(s\) admitted, 0 rejected, 0 with holes(, [1-9][0-9]* axiom)?(; native code enabled.*)?$" <<<"$out"; then
+      while IFS= read -r axiom_line; do
+        [ -z "$axiom_line" ] && continue
+        if [[ ! "$axiom_line" =~ ^src/${escaped_base}:\ axiom:\ ([A-Za-z0-9_.]+)$ ]]; then
+          printf '%s\n' "$out" >&2
+          echo "FAIL: $fixture reported unexpected axiom line: $axiom_line" >&2
+          return 1
+        fi
+      done <<<"$axiom_lines"
+      if ! grep -Eq "^src/${escaped_base}: [0-9]+ declaration\(s\) admitted, 0 rejected, 0 with holes(, [1-9][0-9]* axiom)?(; native code enabled.*)?$" <<<"$out"; then
         printf '%s\n' "$out" >&2
         echo "FAIL: $fixture verdict line did not match AxiomNotAccepted contract" >&2
         return 1
@@ -246,15 +259,14 @@ check_negative_controls() {
         echo "FAIL: $fixture unexpectedly referenced an axiom" >&2
         return 1
       fi
-      if ! grep -Eq "^src/${base}: [0-9]+ declaration\(s\) admitted, [1-9][0-9]* rejected, 0 with holes(; native code enabled.*)?$" <<<"$out"; then
+      if ! grep -Eq "^src/${escaped_base}: [0-9]+ declaration\(s\) admitted, [1-9][0-9]* rejected, 0 with holes(; native code enabled.*)?$" <<<"$out"; then
         printf '%s\n' "$out" >&2
         echo "FAIL: $fixture verdict line did not match non-zero rejected contract" >&2
         return 1
       fi
     fi
 
-    local escaped_base="${base//./\\.}"
-    err_lines="$(grep -E '^[^ ].*(:[0-9]+:[0-9]+)?: [A-Z][A-Za-z0-9_]*: ' <<<"$out" || true)"
+    err_lines="$(grep -E '^[^ ].*(:[0-9]+:[0-9]+)?: [A-Z][A-Za-z0-9_]*: ' <<<"$out" | grep -vE '^[^ ].*:[0-9]+:[0-9]+: note: ' || true)"
     if [ -z "$err_lines" ]; then
       printf '%s\n' "$out" >&2
       echo "FAIL: $fixture produced no diagnostic error line" >&2
@@ -275,9 +287,21 @@ check_negative_controls() {
         return 1
       fi
       if [ "$kind" = "AxiomNotAccepted" ]; then
-        if [[ "$line" != *"\`${decl}\`"* ]]; then
+        if [[ ! "$line" =~ ^src/${escaped_base}(:[0-9]+:[0-9]+)?:\ AxiomNotAccepted:\ this\ check\ does\ not\ accept\ the\ axiom\ \`([A-Za-z0-9_.]+)\`,\ on\ which\ \`([^\`]+)\`\ rests ]]; then
           printf '%s\n' "$out" >&2
-          echo "FAIL: $fixture expected declaration \`$decl\` in: $line" >&2
+          echo "FAIL: $fixture AxiomNotAccepted diagnostic did not match expected format: $line" >&2
+          return 1
+        fi
+        local refused_axiom="${BASH_REMATCH[2]}"
+        local refused_decl="${BASH_REMATCH[3]}"
+        if ! grep -Fxq "src/${base}: axiom: ${refused_axiom}" <<<"$axiom_lines"; then
+          printf '%s\n' "$out" >&2
+          echo "FAIL: $fixture AxiomNotAccepted named axiom \`$refused_axiom\` not present in src/$base axiom list" >&2
+          return 1
+        fi
+        if [ "$refused_decl" != "$decl" ] && [[ "$refused_decl" != *".${decl}" ]]; then
+          printf '%s\n' "$out" >&2
+          echo "FAIL: $fixture expected declaration \`$decl\`, got \`$refused_decl\` in: $line" >&2
           return 1
         fi
       else

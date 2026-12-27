@@ -698,29 +698,82 @@ class TestExtendedFuzzCorpus(unittest.TestCase):
             sys.path.insert(0, str(HERE))
         import random
         from corpus import _rand_mem_case_for_class
-        from corpus_fpsimd import _rand_fpsimd_dp_word, _template_opcode_key, detect_host_features
+        from corpus_fpsimd import (
+            FP16_ONLY_CLASSES,
+            _rand_fpsimd_dp_word,
+            _template_opcode_key,
+            detect_host_features,
+        )
 
         has_fp16 = detect_host_features()["fp16"]
         rng = random.Random(0xA64_D17E)
 
-        same_opcodes = {
-            _template_opcode_key("asimdsame", _rand_fpsimd_dp_word(rng, "asimdsame", has_fp16=has_fp16))
-            for _ in range(150)
+        min_forms_by_class = {
+            "asimdsame": 6,
+            "asimdmisc": 8,
+            "asimdmiscfp16": 5,
+            "asimdshf": 5,
+            "asimddiff": 5,
+            "asimdelem": 5,
+            "asisdshf": 5,
+            "asisdmiscfp16": 5,
+            "asimdimm": 5,
+            "asimdall": 5,
+            "asisdelem": 5,
+            "asisdpair": 5,
+            "asisddiff": 3,
         }
-        misc_opcodes = {
-            _template_opcode_key("asimdmisc", _rand_fpsimd_dp_word(rng, "asimdmisc", has_fp16=has_fp16))
+        for enc_class, min_forms in min_forms_by_class.items():
+            if not has_fp16 and enc_class in FP16_ONLY_CLASSES:
+                continue
+            words = [_rand_fpsimd_dp_word(rng, enc_class, has_fp16=has_fp16) for _ in range(150)]
+            opcodes = {_template_opcode_key(enc_class, w) for w in words}
+            self.assertGreaterEqual(
+                len(opcodes),
+                min_forms,
+                f"expected >= {min_forms} distinct forms for {enc_class}, got {len(opcodes)}",
+            )
+            if enc_class == "asisddiff":
+                self.assertEqual(
+                    {(w >> 12) & 0xF for w in words},
+                    {9, 11, 13},
+                    "asisddiff must exercise all 3 forms (SQDMLAL, SQDMLSL, SQDMULL)",
+                )
+            if enc_class == "asimdimm":
+                imm8s = {(((w >> 16) & 0x7) << 5) | ((w >> 5) & 0x1F) for w in words}
+                self.assertGreaterEqual(len(imm8s), 20, "asimdimm must randomize 8-bit immediate abc:defgh")
+            if enc_class in ("asimdshf", "asisdshf"):
+                immbs = {(w >> 16) & 0x7 for w in words}
+                self.assertGreaterEqual(len(immbs), 6, f"{enc_class} must randomize shift immb")
+            if enc_class in ("asimdelem", "asisdelem"):
+                lanes = {(((w >> 11) & 1) << 2) | (((w >> 21) & 1) << 1) | ((w >> 20) & 1) for w in words}
+                self.assertGreaterEqual(len(lanes), 6, f"{enc_class} must randomize lane index H:L:M")
+
+        # Also confirm `asisdone` (`DUP` scalar element) varies `imm5` across valid sizes/lanes.
+        asisdone_imm5s = {
+            (_rand_fpsimd_dp_word(rng, "asisdone", has_fp16=has_fp16) >> 16) & 0x1F
             for _ in range(150)
         }
         self.assertGreaterEqual(
-            len(same_opcodes),
-            6,
-            f"expected diverse asimdsame opcodes beyond 2 XML templates, got {len(same_opcodes)}",
+            len(asisdone_imm5s),
+            4,
+            f"expected >= 4 distinct imm5 values for asisdone, got {len(asisdone_imm5s)}",
         )
-        self.assertGreaterEqual(
-            len(misc_opcodes),
-            8,
-            f"expected diverse asimdmisc opcodes beyond 2 XML templates, got {len(misc_opcodes)}",
-        )
+        self.assertTrue(all((imm5 & 0xF) != 0 for imm5 in asisdone_imm5s))
+
+        # Verify `has_fp16=False` still provides full diversity across non-FP16 classes too.
+        for enc_class, min_forms in min_forms_by_class.items():
+            if enc_class in FP16_ONLY_CLASSES:
+                continue
+            opcodes_no16 = {
+                _template_opcode_key(enc_class, _rand_fpsimd_dp_word(rng, enc_class, has_fp16=False))
+                for _ in range(150)
+            }
+            self.assertGreaterEqual(
+                len(opcodes_no16),
+                min_forms,
+                f"expected >= {min_forms} distinct forms for {enc_class} (has_fp16=False), got {len(opcodes_no16)}",
+            )
 
         # Every cache_maint fuzz case must execute a real EL0 cache-maintenance instruction
         # (DC CVAU = 0xd50b7b20|Rt, IC IVAU = 0xd50b7520|Rt, DC ZVA = 0xd50b7420|Rt).
@@ -745,6 +798,7 @@ class TestExtendedFuzzCorpus(unittest.TestCase):
             ["--quick", "--nightly"],
             ["--xml-vectors", "--fuzz-vectors", "4"],
             ["--fuzz-snippets", "5"],
+            ["--chunk-size", "50"],
             ["--fuzz-vectors", "4", "--fuzz-snippets", "-1"],
             ["--fuzz-vectors", "4", "--chunk-size", "-1"],
             ["--fuzz-vectors", "4", "--chunk-size", "0"],

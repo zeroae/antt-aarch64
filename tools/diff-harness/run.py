@@ -1805,6 +1805,8 @@ def main() -> int:
         parser.error("--chunk-size must be a positive integer")
     if args.fuzz_snippets is not None and not fuzz_mode:
         parser.error("--fuzz-snippets requires --nightly or --fuzz-vectors")
+    if args.chunk_size is not None and not fuzz_mode:
+        parser.error("--chunk-size requires --nightly or --fuzz-vectors")
     if fuzz_mode:
         conflicts = [
             flag

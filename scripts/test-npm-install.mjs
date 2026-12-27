@@ -29,7 +29,16 @@ const LIBRARIES = {
 };
 
 const EXPECTED_FILES = ["aarch64", "aarch64-user", "README.md", "LICENSE", "NOTICE"];
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+// Strict SemVer 2.0.0 grammar (https://semver.org/#is-there-a-suggested-regular-expression-regex-to-check-a-semver-string).
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+// Self-test strict SemVer 2.0.0 validation (zero extra runtime cost).
+for (const valid of ["0.0.1", "0.1.0", "1.0.0-rc.1+build.2"]) {
+  assert.match(valid, SEMVER_RE, `SEMVER_RE must accept valid SemVer 2.0.0: ${valid}`);
+}
+for (const invalid of ["01.2.3", "1.2.3-01", "1.2.3-beta..1", "1.2.3+", "1.2.3-"]) {
+  assert.doesNotMatch(invalid, SEMVER_RE, `SEMVER_RE must reject invalid SemVer 2.0.0: ${invalid}`);
+}
 const LEGACY_ANTT_INIT_FALLBACK_VERSION = "0.0.261222";
 const UNACCEPTED_AXIOM = "Prim.Axiom.lem";
 const UNACCEPTED_AXIOM_DECL = "bad_lem";

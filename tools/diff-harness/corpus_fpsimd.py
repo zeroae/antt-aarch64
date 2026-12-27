@@ -532,6 +532,134 @@ def enc_asimd_smov(q: int, imm5: int, rn: int, rd: int) -> int:
     return ((q & 1) << 30) | (0b001110000 << 21) | ((imm5 & 31) << 16) | (0b001011 << 10) | ((rn & 31) << 5) | (rd & 31)
 
 
+def enc_asimddiff(q: int, u: int, size: int, rm: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        ((q & 1) << 30)
+        | ((u & 1) << 29)
+        | (0b01110 << 24)
+        | ((size & 3) << 22)
+        | (1 << 21)
+        | ((rm & 31) << 16)
+        | ((opcode & 15) << 12)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asimdelem(
+    q: int, u: int, size: int, lbit: int, mbit: int, rm4: int, opcode: int, hbit: int, rn: int, rd: int
+) -> int:
+    return (
+        ((q & 1) << 30)
+        | ((u & 1) << 29)
+        | (0b01111 << 24)
+        | ((size & 3) << 22)
+        | ((lbit & 1) << 21)
+        | ((mbit & 1) << 20)
+        | ((rm4 & 15) << 16)
+        | ((opcode & 15) << 12)
+        | ((hbit & 1) << 11)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asimdshf(q: int, u: int, immh: int, immb: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        ((q & 1) << 30)
+        | ((u & 1) << 29)
+        | (0b011110 << 23)
+        | ((immh & 15) << 19)
+        | ((immb & 7) << 16)
+        | ((opcode & 31) << 11)
+        | (1 << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asimdimm(q: int, op: int, abc: int, cmode: int, o2: int, defgh: int, rd: int) -> int:
+    return (
+        ((q & 1) << 30)
+        | ((op & 1) << 29)
+        | (0b0111100000 << 19)
+        | ((abc & 7) << 16)
+        | ((cmode & 15) << 12)
+        | ((o2 & 1) << 11)
+        | (1 << 10)
+        | ((defgh & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asisdmiscfp16(u: int, a: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        (0b01 << 30)
+        | ((u & 1) << 29)
+        | (0b11110 << 24)
+        | ((a & 1) << 23)
+        | (0b111100 << 17)
+        | ((opcode & 0x1F) << 12)
+        | (0b10 << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asisddiff(size: int, rm: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        (0b01011110 << 24)
+        | ((size & 3) << 22)
+        | (1 << 21)
+        | ((rm & 31) << 16)
+        | ((opcode & 15) << 12)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asisdelem(
+    u: int, size: int, lbit: int, mbit: int, rm4: int, opcode: int, hbit: int, rn: int, rd: int
+) -> int:
+    return (
+        (0b01 << 30)
+        | ((u & 1) << 29)
+        | (0b11111 << 24)
+        | ((size & 3) << 22)
+        | ((lbit & 1) << 21)
+        | ((mbit & 1) << 20)
+        | ((rm4 & 15) << 16)
+        | ((opcode & 15) << 12)
+        | ((hbit & 1) << 11)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asisdshf(u: int, immh: int, immb: int, opcode: int, rn: int, rd: int) -> int:
+    return (
+        (0b01 << 30)
+        | ((u & 1) << 29)
+        | (0b111110 << 23)
+        | ((immh & 15) << 19)
+        | ((immb & 7) << 16)
+        | ((opcode & 31) << 11)
+        | (1 << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_asisdone(imm5: int, rn: int, rd: int) -> int:
+    return (
+        (0b01011110000 << 21)
+        | ((imm5 & 31) << 16)
+        | (0b000001 << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
 def enc_asisdsame(u: int, size: int, rm: int, opcode: int, rn: int, rd: int) -> int:
     return (
         (0b01 << 30)
@@ -1613,6 +1741,183 @@ SINGLE_FP_MEM_FORMS: Tuple[Tuple[int, int, int], ...] = (
 
 _DET_DP_TEMPLATES_CACHE: Dict[bool, Dict[str, List[int]]] = {}
 
+# Valid `imm5` encodings for `asisdone` (`DUP <V><d>, <Vn>.<Ts>[<index>]`): `imm5[3:0] != 0000`.
+_VALID_ASISDONE_IMM5: Tuple[int, ...] = tuple(i for i in range(1, 32) if (i & 0xF) != 0)
+
+
+def _build_extra_advsimd_dp_templates(has_fp16: bool) -> Dict[str, List[int]]:
+    """Verified ARMv8.2-A baseline template pool across all 11 AdvSIMD DP classes that
+    previously had only 2 XML templates each (matching `AArch64.Codec.FpSimd*` predicates)."""
+    extra: Dict[str, List[int]] = {}
+
+    # 1. `asimdmiscfp16`: all 29 FP16 vector misc opcodes across Q in (0, 1).
+    if has_fp16:
+        vec_fp_misc = (
+            (0, 0, (24, 25, 26, 27, 28, 29)),
+            (0, 1, (12, 13, 14, 15, 24, 25, 26, 27, 29)),
+            (1, 0, (24, 25, 26, 27, 28, 29)),
+            (1, 1, (12, 13, 15, 25, 26, 27, 29, 31)),
+        )
+        extra["asimdmiscfp16"] = [
+            enc_asimdmiscfp16(q, u, a, opc, 1, 0)
+            for u, a, opcs in vec_fp_misc
+            for opc in opcs
+            for q in (0, 1)
+        ]
+
+    # 2. `asisdmiscfp16`: all 20 FP16 scalar misc opcodes.
+    if has_fp16:
+        sc_fp_misc = (
+            (0, 0, (26, 27, 28, 29)),
+            (0, 1, (12, 13, 14, 26, 27, 29, 31)),
+            (1, 0, (26, 27, 28, 29)),
+            (1, 1, (12, 13, 26, 27, 29)),
+        )
+        extra["asisdmiscfp16"] = [
+            enc_asisdmiscfp16(u, a, opc, 1, 0)
+            for u, a, opcs in sc_fp_misc
+            for opc in opcs
+        ]
+
+    # 3. `asimdall`: all 11 non-FP16 forms (7 int across valid widths/Q + 4 FP32) + 4 FP16 forms.
+    all_words: List[int] = []
+    for q, sz in ((0, 0), (1, 0), (0, 1), (1, 1), (1, 2)):
+        for u in (0, 1):
+            for opc in (3, 10, 26):  # SADDLV/UADDLV, SMAXV/UMAXV, SMINV/UMINV
+                all_words.append(enc_asimdall(q, u, sz, opc, 1, 0))
+        all_words.append(enc_asimdall(q, 0, sz, 27, 1, 0))  # ADDV
+    for sz in (0, 2):
+        for opc in (12, 15):  # FMAXNMV/FMINNMV, FMAXV/FMINV (FP32 4S: U=1, Q=1)
+            all_words.append(enc_asimdall(1, 1, sz, opc, 1, 0))
+            if has_fp16:
+                for q in (0, 1):  # FP16 (4H/8H: U=0, Q in {0,1})
+                    all_words.append(enc_asimdall(q, 0, sz, opc, 1, 0))
+    extra["asimdall"] = all_words
+
+    # 4. `asimddiff`: all 26 ARMv8.2-A baseline widening/narrowing/long/PMULL8 opcodes.
+    diff_words: List[int] = []
+    for q in (0, 1):
+        for u in (0, 1):
+            for opc in (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12):
+                for sz in (0, 1, 2):
+                    diff_words.append(enc_asimddiff(q, u, sz, 2, opc, 1, 0))
+        for opc in (9, 11, 13):  # SQDMLAL, SQDMLSL, SQDMULL
+            for sz in (1, 2):
+                diff_words.append(enc_asimddiff(q, 0, sz, 2, opc, 1, 0))
+        diff_words.append(enc_asimddiff(q, 0, 0, 2, 14, 1, 0))  # PMULL/PMULL2 (8-bit baseline)
+    extra["asimddiff"] = diff_words
+
+    # 5. `asisddiff`: all 3 scalar baseline forms (SQDMLAL, SQDMLSL, SQDMULL) x H/S.
+    extra["asisddiff"] = [
+        enc_asisddiff(sz, 2, opc, 1, 0)
+        for opc in (9, 11, 13)
+        for sz in (1, 2)
+    ]
+
+    # 6. `asimdelem`: all 20 non-FP16 (int, FEAT_RDM, FP32/64) + 4 FP16 forms.
+    velem_words: List[int] = []
+    for q in (0, 1):
+        for sz in (1, 2):
+            for opc in (2, 3, 6, 7, 8, 10, 11, 12, 13):
+                velem_words.append(enc_asimdelem(q, 0, sz, 0, 0, 2, opc, 0, 1, 0))
+            for opc in (0, 2, 4, 6, 10, 13, 15):
+                velem_words.append(enc_asimdelem(q, 1, sz, 0, 0, 2, opc, 0, 1, 0))
+    fp_elem_ops = ((0, 1), (0, 5), (0, 9), (1, 9))  # FMLA, FMLS, FMUL, FMULX
+    for u, opc in fp_elem_ops:
+        for q in (0, 1):
+            velem_words.append(enc_asimdelem(q, u, 2, 0, 0, 2, opc, 0, 1, 0))  # FP32 (2S/4S)
+            if has_fp16:
+                velem_words.append(enc_asimdelem(q, u, 0, 0, 0, 2, opc, 0, 1, 0))  # FP16 (4H/8H)
+        velem_words.append(enc_asimdelem(1, u, 3, 0, 0, 2, opc, 0, 1, 0))  # FP64 (2D, Q=1, L=0)
+    extra["asimdelem"] = velem_words
+
+    # 7. `asisdelem`: all 11 non-FP16 (5 int, 2 FEAT_RDM, 4 FP32/64) + 4 FP16 forms.
+    selem_words: List[int] = []
+    for sz in (1, 2):
+        for opc in (3, 7, 11, 12, 13):
+            selem_words.append(enc_asisdelem(0, sz, 0, 0, 2, opc, 0, 1, 0))
+        for opc in (13, 15):
+            selem_words.append(enc_asisdelem(1, sz, 0, 0, 2, opc, 0, 1, 0))
+    for u, opc in fp_elem_ops:
+        selem_words.append(enc_asisdelem(u, 2, 0, 0, 2, opc, 0, 1, 0))  # FP32
+        selem_words.append(enc_asisdelem(u, 3, 0, 0, 2, opc, 0, 1, 0))  # FP64 (L=0)
+        if has_fp16:
+            selem_words.append(enc_asisdelem(u, 0, 0, 0, 2, opc, 0, 1, 0))  # FP16
+    extra["asisdelem"] = selem_words
+
+    # 8. `asimdshf`: all 28 opcodes across valid element widths (immh=1/2/4/8 representatives;
+    #    `_randomize_xml_template` varies `immh:immb` across the full width class).
+    vshf_words: List[int] = []
+    for u in (0, 1):
+        for opc in (0, 2, 4, 6, 10, 14):  # SSHR/USHR, SSRA/USRA, SRSHR/URSHR, SRSRA/URSRA, SHL/SLI, SQSHL/UQSHL
+            for q, immh in ((0, 1), (1, 1), (0, 2), (1, 2), (0, 4), (1, 4), (1, 8)):
+                vshf_words.append(enc_asimdshf(q, u, immh, 3, opc, 1, 0))
+        for opc in (16, 17, 18, 19, 20):  # SHRN/SQSHRUN, RSHRN/SQRSHRUN, SQSHRN/UQSHRN, SQRSHRN/UQRSHRN, SSHLL/USHLL
+            for q in (0, 1):
+                for immh in (1, 2, 4):
+                    vshf_words.append(enc_asimdshf(q, u, immh, 3, opc, 1, 0))
+        for opc in (28, 31):  # SCVTF/UCVTF, FCVTZS/FCVTZU fixed-point
+            for q, immh in ((0, 4), (1, 4), (1, 8)):
+                vshf_words.append(enc_asimdshf(q, u, immh, 3, opc, 1, 0))
+            if has_fp16:
+                for q in (0, 1):
+                    vshf_words.append(enc_asimdshf(q, u, 2, 3, opc, 1, 0))
+    for opc in (8, 12):  # SRI, SQSHLU (U=1)
+        for q, immh in ((0, 1), (1, 1), (0, 2), (1, 2), (0, 4), (1, 4), (1, 8)):
+            vshf_words.append(enc_asimdshf(q, 1, immh, 3, opc, 1, 0))
+    extra["asimdshf"] = vshf_words
+
+    # 9. `asisdshf`: all 24 scalar shift opcodes across valid element widths.
+    sshf_words: List[int] = []
+    for u in (0, 1):
+        for opc in (0, 2, 4, 6, 10):  # 64-bit scalar shifts (immh in 8..15)
+            sshf_words.append(enc_asisdshf(u, 8, 3, opc, 1, 0))
+        for immh in (1, 2, 4, 8):  # SQSHL / UQSHL (all widths)
+            sshf_words.append(enc_asisdshf(u, immh, 3, 14, 1, 0))
+        for opc in (18, 19):  # SQSHRN/UQSHRN, SQRSHRN/UQRSHRN (immh in 1..7)
+            for immh in (1, 2, 4):
+                sshf_words.append(enc_asisdshf(u, immh, 3, opc, 1, 0))
+        for opc in (28, 31):  # SCVTF/UCVTF, FCVTZS/FCVTZU fixed-point
+            for immh in (4, 8):
+                sshf_words.append(enc_asisdshf(u, immh, 3, opc, 1, 0))
+            if has_fp16:
+                sshf_words.append(enc_asisdshf(u, 2, 3, opc, 1, 0))
+    sshf_words.append(enc_asisdshf(1, 8, 3, 8, 1, 0))  # SRI (64-bit, U=1)
+    for immh in (1, 2, 4, 8):  # SQSHLU (all widths, U=1)
+        sshf_words.append(enc_asisdshf(1, immh, 3, 12, 1, 0))
+    for opc in (16, 17):  # SQSHRUN, SQRSHRUN (immh in 1..7, U=1)
+        for immh in (1, 2, 4):
+            sshf_words.append(enc_asisdshf(1, immh, 3, opc, 1, 0))
+    extra["asisdshf"] = sshf_words
+
+    # 10. `asimdimm`: all 15 non-FP16 forms (o2=0) + FP16 FMOV (o2=1, op=0, cmode=15).
+    imm_words: List[int] = []
+    for q in (0, 1):
+        for op in (0, 1):
+            for cmode in range(16):
+                if op == 1 and cmode == 15 and q == 0:
+                    continue  # UNALLOCATED per `vecImmValid`
+                imm_words.append(enc_asimdimm(q, op, 3, cmode, 0, 17, 0))
+        if has_fp16:
+            imm_words.append(enc_asimdimm(q, 0, 3, 15, 1, 17, 0))
+    extra["asimdimm"] = imm_words
+
+    # 11. `asisdpair`: all 6 non-FP16 forms (ADDP + FP32/64 pairwise) + 5 FP16 forms.
+    pair_words: List[int] = [enc_asisdpair(0, 3, 27, 1, 0)]  # ADDP Dd, Vn.2D
+    for sz in (0, 1, 2, 3):  # FMAXNMP/FMINNMP, FMAXP/FMINP (S/D: U=1)
+        pair_words.append(enc_asisdpair(1, sz, 12, 1, 0))
+        pair_words.append(enc_asisdpair(1, sz, 15, 1, 0))
+    for sz in (0, 1):  # FADDP (S/D: U=1)
+        pair_words.append(enc_asisdpair(1, sz, 13, 1, 0))
+    if has_fp16:
+        for sz in (0, 2):  # FMAXNMP/FMINNMP, FMAXP/FMINP (H: U=0)
+            pair_words.append(enc_asisdpair(0, sz, 12, 1, 0))
+            pair_words.append(enc_asisdpair(0, sz, 15, 1, 0))
+        pair_words.append(enc_asisdpair(0, 0, 13, 1, 0))  # FADDP (H: U=0)
+    extra["asisdpair"] = pair_words
+
+    return extra
+
 
 def _is_asimdins_gpr_write(word: int) -> bool:
     """Return True for `asimdins` encodings that write a GPR (`SMOV`/`UMOV`)."""
@@ -1620,55 +1925,102 @@ def _is_asimdins_gpr_write(word: int) -> bool:
 
 
 def _template_opcode_key(enc_class: str, word: int) -> int:
-    """Mask out the register operands randomized by `_randomize_xml_template`."""
+    """Mask out variable register/immediate/lane fields randomized by `_randomize_xml_template`."""
     if enc_class == "asimdimm":
-        return word & ~0x1F
+        return word & ~(0x7 << 16) & ~0x3FF
+    if enc_class in ("asimdshf", "asisdshf"):
+        # Collapse `immh:immb` to element-width class (`immh.bit_length()`) so distinct shift
+        # amounts in the same width class share a template key while widths stay distinct.
+        immh = (word >> 19) & 0xF
+        wclass = immh.bit_length()
+        return (word & ~(0x7F << 16) & ~0x3FF) | (wclass << 19)
+    if enc_class in ("asimdelem", "asisdelem"):
+        return word & ~(0x3F << 16) & ~(1 << 11) & ~0x3FF
     if enc_class in (
-        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdshf", "asimdins",
-        "asisdmisc", "asisdmiscfp16", "asisdone", "asisdpair", "asisdshf",
+        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdins",
+        "asisdmisc", "asisdmiscfp16", "asisdone", "asisdpair",
     ):
         return word & ~0x3FF
-    if enc_class in ("asimdelem", "asisdelem"):
-        return word & ~(0xF << 16) & ~0x3FF
     return word & ~(0x1F << 16) & ~0x3FF
 
 
 def _get_det_dp_templates(has_fp16: bool) -> Dict[str, List[int]]:
-    """Build and cache deduplicated single-instruction templates from `build_fpsimd_corpus`."""
+    """Build and cache deduplicated single-instruction templates from `build_fpsimd_corpus`
+    merged with the comprehensive ARMv8.2-A baseline template pool across all thin AdvSIMD classes."""
     cached = _DET_DP_TEMPLATES_CACHE.get(has_fp16)
     if cached is not None:
         return cached
     by_class: Dict[str, List[int]] = {}
     seen_keys: Dict[str, set[int]] = {}
+
+    def _add(enc_class: str, word: int) -> None:
+        key = _template_opcode_key(enc_class, word)
+        seen = seen_keys.setdefault(enc_class, set())
+        if key not in seen:
+            seen.add(key)
+            by_class.setdefault(enc_class, []).append(word)
+
     for tc in build_fpsimd_corpus(has_fp16=has_fp16):
         if len(tc.words) != 1:
             continue
-        word = tc.words[0]
-        key = _template_opcode_key(tc.enc_class, word)
-        seen = seen_keys.setdefault(tc.enc_class, set())
-        if key not in seen:
-            seen.add(key)
-            by_class.setdefault(tc.enc_class, []).append(word)
+        _add(tc.enc_class, tc.words[0])
+    for enc_class, words in _build_extra_advsimd_dp_templates(has_fp16=has_fp16).items():
+        for word in words:
+            _add(enc_class, word)
     _DET_DP_TEMPLATES_CACHE[has_fp16] = by_class
     return by_class
 
 
 def _randomize_xml_template(rng: random.Random, enc_class: str, word: int) -> int:
-    """Randomize architectural register operands on a proven-valid SIMD template."""
+    """Randomize architectural register operands and safe variable immediate/lane/shift fields."""
     rd = rng.randrange(32)
     rn = rng.randrange(32)
     rm = rng.randrange(32)
+    if enc_class == "asisdone":
+        return enc_asisdone(rng.choice(_VALID_ASISDONE_IMM5), rn, rd)
     if enc_class == "asimdimm":
-        return (word & ~0x1F) | rd
+        abc = rng.randrange(8)
+        defgh = rng.randrange(32)
+        return (word & ~(0x7 << 16) & ~0x3FF) | (abc << 16) | (defgh << 5) | rd
+    if enc_class in ("asimdshf", "asisdshf"):
+        immh_orig = (word >> 19) & 0xF
+        if immh_orig == 1:
+            new_immh = 1
+        elif immh_orig <= 3:
+            new_immh = rng.randint(2, 3)
+        elif immh_orig <= 7:
+            new_immh = rng.randint(4, 7)
+        else:
+            new_immh = rng.randint(8, 15)
+        new_immb = rng.randrange(8)
+        return (
+            (word & ~(0x7F << 16) & ~0x3FF)
+            | (new_immh << 19)
+            | (new_immb << 16)
+            | (rn << 5)
+            | rd
+        )
+    if enc_class in ("asimdelem", "asisdelem"):
+        size = (word >> 22) & 3
+        rm4 = rng.randrange(16)
+        mbit = rng.randrange(2)
+        hbit = rng.randrange(2)
+        # FP64 (`size == 3`) requires `L == 0`; H/S/FP16 (`size in {0,1,2}`) allow any `L`.
+        lbit = 0 if size == 3 else rng.randrange(2)
+        return (
+            (word & ~(0x3F << 16) & ~(1 << 11) & ~0x3FF)
+            | (lbit << 21)
+            | (mbit << 20)
+            | (rm4 << 16)
+            | (hbit << 11)
+            | (rn << 5)
+            | rd
+        )
     if enc_class in (
-        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdshf", "asimdins",
-        "asisdmisc", "asisdmiscfp16", "asisdone", "asisdpair", "asisdshf",
+        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdins",
+        "asisdmisc", "asisdmiscfp16", "asisdpair",
     ):
         return (word & ~0x3FF) | (rn << 5) | rd
-    if enc_class in ("asimdelem", "asisdelem"):
-        # Keep Rm in 0..15 (4-bit field) so both H (4-bit) and S/D (5-bit) forms remain valid.
-        rm4 = rng.randrange(16)
-        return (word & ~(0xF << 16) & ~0x3FF) | (rm4 << 16) | (rn << 5) | rd
     # 3-register AdvSIMD classes (asimdsame, asimdsame2, asimdsamefp16, asimddiff,
     # asimdperm, asimdtbl, asisdsame, asisdsame2, asisdsamefp16, asisddiff)
     return (word & ~(0x1F << 16) & ~0x3FF) | (rm << 16) | (rn << 5) | rd
