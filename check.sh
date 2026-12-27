@@ -299,7 +299,8 @@ check_negative_controls() {
           echo "FAIL: $fixture AxiomNotAccepted named axiom \`$refused_axiom\` not present in src/$base axiom list" >&2
           return 1
         fi
-        if [ "$refused_decl" != "$decl" ] && [[ "$refused_decl" != *".${decl}" ]]; then
+        local expected_qual="NegativeControl.${base%.antt}.${decl}"
+        if [ "$refused_decl" != "$decl" ] && [ "$refused_decl" != "$expected_qual" ]; then
           printf '%s\n' "$out" >&2
           echo "FAIL: $fixture expected declaration \`$decl\`, got \`$refused_decl\` in: $line" >&2
           return 1
