@@ -1,0 +1,258 @@
+-- What the table of descriptors promises of a reply. A file opened by name may be served by code
+-- that gives any error, so most promises are about files that Linux makes itself. The state has
+-- the table that held all through the call (`State-since`).
+
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ofNat64, slice, toNat, ◌#◌
+from AArch64.Base.List use contains, zipIdx
+from AArch64User.Abi.Commands use
+    FileKind, NR_OPEN_DEFAULT, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, PIPE_BUF
+from AArch64User.Abi.Commands.FileKind use
+    epoll, eventfd, inotify, memfd, named, pidfd, pipe, signalfd, socket, timerfd
+from AArch64User.Abi.Elf use optAll, optAny
+from AArch64User.Abi.Errno use
+    EBADF, EINTR, EINVAL, ENOTSOCK, ERESTARTNOHAND, ERESTARTNOINTR, ERESTART_RESTARTBLOCK, ESPIPE,
+    Errno
+from AArch64User.Abi.Flags use AT_FDCWD, has, slash
+from AArch64User.Abi.Sysno use eqb as sysno_eqb
+from AArch64User.Abi.Sysno.Sysno use pread64, preadv, preadv2, read, readv, write, writev
+from AArch64User.Linux.Descriptors use State-fdInfo, State-fdState, State-notFound, onReply
+from AArch64User.Linux.External.Replies use Answered-members, head?
+from AArch64User.Linux.External.SignalRecords use FileKind-eqb, optFileKindEqb
+from AArch64User.Linux.External.Signature use FdNeed, FdUse, Mark, NewFile, Param, Signature
+from AArch64User.Linux.External.Signature.FdNeed use
+    any as fdNeedAny, entry, ofKind, readable, seekable, start, writable
+from AArch64User.Linux.External.Signature.FdUse use
+    closes, getsAccess, getsMark, reads, replaces, uses, writes
+from AArch64User.Linux.External.Signature.NewFile use copy, made, opened, other, pipeEnds, taken
+from AArch64User.Linux.External.Signature.Param use descriptor, fdSet
+from AArch64User.Linux.Interface use SyscallReply
+from AArch64User.Linux.Mm.FileMap use getLast?
+from AArch64User.Linux.Monad use M, errnoOf, isErrno, negErrno, u64At
+from AArch64User.Linux.State use FdInfo, FdInfo-unknown, FdState, FdState-eqb, State, listIsEmpty
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf
+from AArch64User.Machine.KernelProg use interpret
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Option-to_list, [], all, any, filter_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, map as optMap, none, some
+
+unfoldable pub FdNeed-eqb : FdNeed → FdNeed → Bool
+FdNeed-eqb entry entry = true
+FdNeed-eqb start start = true
+FdNeed-eqb fdNeedAny fdNeedAny = true
+FdNeed-eqb FdNeed.file FdNeed.file = true
+FdNeed-eqb readable readable = true
+FdNeed-eqb writable writable = true
+FdNeed-eqb seekable seekable = true
+FdNeed-eqb (ofKind a) (ofKind b) = FileKind-eqb a b
+FdNeed-eqb _ _ = false
+
+unfoldable pub optByteEqb : Option Byte → Option Byte → Bool
+optByteEqb none none = true
+optByteEqb (some a) (some b) = bits_eqb a b
+optByteEqb _ _ = false
+
+-- ## New descriptors
+
+unfoldable pub accessOf : (flags : U64) → ℕ
+accessOf flags = cond (has flags (ofNat64 O_PATH)) O_PATH (toNat (slice 0 2 flags))
+
+unfoldable pub Mark-value : (word : ℕ → U64) → Mark → Bool
+Mark-value _ Mark.no = false
+Mark-value _ Mark.yes = true
+Mark-value word (Mark.ifFlag arg mask) = has (word arg) (ofNat64 mask)
+
+unfoldable pub NewFile-info : (word : ℕ → U64) (original : FdInfo) (place : ℕ) → NewFile → FdInfo
+NewFile-info _ _ _ other = FdInfo-unknown
+NewFile-info _ _ _ taken = FdInfo-unknown
+NewFile-info _ _ _ (made kind access) = record {
+  kind = some kind;
+  access = some access;
+  cloexec = none;
+}
+NewFile-info word _ _ (opened arg) = record {
+  kind = some named;
+  access = some (accessOf (word arg));
+  cloexec = none;
+}
+NewFile-info _ _ place pipeEnds = record {
+  kind = some pipe;
+  access = some (cond (nat_eqb place 0) O_RDONLY O_WRONLY);
+  cloexec = none;
+}
+NewFile-info _ original _ copy = original
+
+unfoldable pub newFd :
+    (word : ℕ → U64) (file : NewFile) (mark : Mark) (x : State) (place : ℕ) → FdInfo
+newFd word file mark x place =
+    record (NewFile-info word (State-fdInfo x (toNat (word 0))) place file) {
+      cloexec = some (Mark-value word mark);
+    }
+
+-- ## Descriptors that are refused
+
+unfoldable pub FileKind-missing : (kind : FileKind) → Errno
+FileKind-missing kind = cond (FileKind-eqb kind socket) ENOTSOCK EINVAL
+
+unfoldable pub FdInfo-lacks : (f : FdInfo) (access : ℕ) → Option Errno
+FdInfo-lacks f access =
+    cond (optAll (contains ⦃d = ℕ_discrete⦄ [ access, O_RDWR ]) f.access) none (some EBADF)
+
+unfoldable pub FdNeed-refusal : (f : FdInfo) → FdNeed → Option Errno
+FdNeed-refusal _ entry = none
+FdNeed-refusal _ start = none
+FdNeed-refusal _ fdNeedAny = none
+FdNeed-refusal _ FdNeed.file = none
+FdNeed-refusal f readable = FdInfo-lacks f O_RDONLY
+FdNeed-refusal f writable = FdInfo-lacks f O_WRONLY
+FdNeed-refusal f seekable =
+    cond (optAny (λ k. any [ pipe, socket ] (FileKind-eqb k)) f.kind) (some ESPIPE) none
+FdNeed-refusal f (ofKind kind) =
+    cond (optAll (λ y. FileKind-eqb y kind) f.kind) none (some (FileKind-missing kind))
+
+unfoldable pub FdNeed-takesPath : FdNeed → Bool
+FdNeed-takesPath entry = true
+FdNeed-takesPath start = true
+FdNeed-takesPath fdNeedAny = true
+FdNeed-takesPath _ = false
+
+-- The error for argument `k`, and whether it is early.
+unfoldable pub Param-fdRefusal :
+    (x : State) (word : ℕ → U64) (input : ℕ → List Byte) (k : ℕ) → Param → Option (Errno × Bool)
+Param-fdRefusal x word input k (descriptor needs early) =
+    cond
+      (FdNeed-eqb needs start
+        && (bits_eqb (word k) AT_FDCWD || optByteEqb (head? (input (k + 1))) (some slash)))
+      none
+      (cond (State-notFound x (toNat (word k)) (FdNeed-takesPath needs)) (some (EBADF, early))
+        (optMap (λ y. (y, early)) (FdNeed-refusal (State-fdInfo x (toNat (word k))) needs)))
+Param-fdRefusal _ _ _ _ _ = none
+
+-- ## Descriptors that are good
+
+-- The lookup succeeds, and no code of a file system or driver runs.
+unfoldable pub State-goodFd : (x : State) (n : ℕ) → FdNeed → Bool
+State-goodFd x n entry = FdState-eqb (State-fdState x n) FdState.live
+State-goodFd x n _ = optAny (λ y. not (FileKind-eqb y named)) (State-fdInfo x n).kind
+
+unfoldable pub Param-goodFd :
+    (x : State) (word : ℕ → U64) (input : ℕ → List Byte) (k : ℕ) → Param → Bool
+Param-goodFd x word _ k (descriptor needs _) = State-goodFd x (toNat (word k)) needs
+Param-goodFd x word input k (fdSet arg) =
+    all (Answered-members (input k)) λ n. leb (toNat (word arg)) n || State-goodFd x n entry
+Param-goodFd _ _ _ _ _ = true
+
+unfoldable pub Param-kindError : Param → Option Errno
+Param-kindError (descriptor (ofKind kind) true) = some (FileKind-missing kind)
+Param-kindError _ = none
+
+unfoldable pub Param-isEntry : Param → Bool
+Param-isEntry (descriptor needs _) = FdNeed-eqb needs entry
+Param-isEntry _ = false
+
+-- The call gives `EBADF` and `kindError` only for the arguments of its row.
+unfoldable pub Signature-namesAllFds : (x : State) (word : ℕ → U64) (c : Signature) → Bool
+Signature-namesAllFds x word c = elim c.fds [
+  | replaces arg _ ↦ optAny (λ y. ltb (toNat (word arg)) (min NR_OPEN_DEFAULT y)) x.fdLimit
+  | uses ↦ true
+  | _ ↦ any c.params Param-isEntry
+]
+
+unfoldable pub FdUse-closesOne : FdUse → Bool
+FdUse-closesOne (closes first last) = nat_eqb first last
+FdUse-closesOne _ = false
+
+-- The results of `read` with room of this size, other than errors.
+unfoldable pub FileKind-reads : (size : ℕ) → FileKind → Option (ℕ → Bool)
+FileKind-reads _ eventfd = some λ result. nat_eqb result 8
+FileKind-reads size timerfd = some λ result. leb 8 size && contains ⦃d = ℕ_discrete⦄ [ 0, 8 ] result
+FileKind-reads _ signalfd = some λ result. not (nat_eqb result 0) && nat_eqb (result % 128) 0
+FileKind-reads _ inotify = some λ result. not (nat_eqb result 0) && nat_eqb (result % 16) 0
+FileKind-reads _ epoll = some λ _. false
+FileKind-reads _ pidfd = some λ _. false
+FileKind-reads _ _ = none
+
+unfoldable pub FileKind-writes : (size : ℕ) → FileKind → Option (ℕ → Bool)
+FileKind-writes _ eventfd = some λ result. nat_eqb result 8
+FileKind-writes size pipe =
+    some λ result. cond (leb size PIPE_BUF) (nat_eqb result size) (not (nat_eqb result 0))
+FileKind-writes _ named = none
+FileKind-writes _ socket = none
+FileKind-writes _ memfd = none
+FileKind-writes _ _ = some λ _. false
+
+-- What the first argument stands for decides a result that is no error.
+unfoldable pub Signature-success : (x : State) (word : ℕ → U64) (c : Signature) → Option (ℕ → Bool)
+Signature-success x word c =
+    let f = State-fdInfo x (toNat (word 0)) in
+    elim c.fds [
+      | getsMark ↦ optMap (λ set result. nat_eqb result (cond set 1 0)) f.cloexec
+      | getsAccess ↦ optMap (λ access result. nat_eqb (accessOf (ofNat64 result)) access) f.access
+      | reads ↦ optBind f.kind (FileKind-reads (toNat (word 2)))
+      | writes ↦ optBind f.kind (FileKind-writes (toNat (word 2)))
+      | _ ↦ none
+    ]
+
+-- Tests of the result. `excused` are the errors for other arguments.
+unfoldable pub Signature-fdPromises :
+    (x : State) (c : Signature) (words : List U64) (inputs : List (List Byte))
+    (excused : U64 → Bool)
+    → List (U64 → Bool)
+Signature-fdPromises x c words inputs excused =
+    let word : ℕ → U64 = λ arg. get_or words arg (0 # 64) in
+    let input : ℕ → List Byte = λ arg. get_or inputs arg [] in
+    let refused = filter_map (λ y. Param-fdRefusal x word input y.1 y.0) (zipIdx c.params) in
+    let good = all (zipIdx c.params) λ y. Param-goodFd x word input y.1 y.0 in
+    let barred = EBADF ∷ filter_map Param-kindError c.params in
+    cond (not (listIsEmpty refused))
+      [ λ result.
+          any refused (λ y. bits_eqb (negErrno y.0) result)
+          || excused result
+          || (not (any refused λ y. y.1) && isErrno result) ]
+      (cond (FdUse-closesOne c.fds) (cond good [ λ result. not (isErrno result) ] []) (
+        cond (good && Signature-namesAllFds x word c)
+          [ λ result. excused result || not (contains ⦃d = ℕ_discrete⦄ barred (errnoOf result)) ] []
+        ++ map (λ fits result. isErrno result || fits (toNat result))
+            (Option-to_list (Signature-success x word c))))
+
+-- At most `left` events. Each has 16 bytes, which end in the length of a name that follows.
+unfoldable pub areEvents : (bytes : List Byte) (left : ℕ) → Bool
+areEvents bytes zero = listIsEmpty bytes
+areEvents bytes (suc left) =
+    let size = toNat (slice 0 32 (u64At bytes 12)) in
+    let name = take size (drop 16 bytes) in
+    listIsEmpty bytes
+    || (nat_eqb (length name) size
+        && nat_eqb (size % 16) 0
+        && optAll (bits_eqb (0 # 8)) (getLast? name)
+        && areEvents (drop (16 + size) bytes) left)
+
+-- `SA_RESTART` works on known kinds but `named`, `socket` and `memfd`. `inotify` gives whole events
+-- to a buffer that is `apart`.
+unfoldable pub Signature-transferPromises :
+    (x : State) (c : Signature) (n : ℕ) (apart : Bool) → List (SyscallReply → Bool)
+Signature-transferPromises x c n apart =
+    let kind = (State-fdInfo x n).kind in
+    let restarts : SyscallReply → Bool = λ a. not (
+      contains ⦃d = ℕ_discrete⦄ [ EINTR, ERESTARTNOINTR, ERESTARTNOHAND, ERESTART_RESTARTBLOCK ]
+        (errnoOf a.result)) in
+    cond (optAll (λ k. any [ named, socket, memfd ] (FileKind-eqb k)) kind) [] (
+      cond (any [ read, readv, pread64, preadv, preadv2 ] (sysno_eqb c.call)) [ restarts,
+          λ a.
+            not (optFileKindEqb kind (some inotify))
+            || not apart
+            || isErrno a.result
+            || all a.outputs λ y. areEvents (take (toNat a.result) y) (length y) ]
+        (cond (any [ write, writev ] (sysno_eqb c.call)) [ restarts ] []))
+
+-- The reply keeps the promises, if there are any as the call starts in `x`.
+unfoldable pub keepingPromises :
+    (x : State) (promises : State → List (SyscallReply → Bool)) (c : M SyscallReply)
+    → M SyscallReply
+keepingPromises x promises c =
+    cond (listIsEmpty (promises x)) c
+      (interpret (onReply λ a y. admitIf (λ l. all l λ fits. fits a) (promises y) y) c)

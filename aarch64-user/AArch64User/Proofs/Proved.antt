@@ -42,7 +42,14 @@ from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 use AArch64User.Linux.Attr as Attr
 use AArch64User.Linux.Descriptors as Desc
+use AArch64User.Linux.External.AttrUses as ExtAttrUses
+use AArch64User.Linux.External.Checks as ExtChecks
+use AArch64User.Linux.External.FdPromises as ExtFdPromises
 use AArch64User.Linux.External.Marshal as ExtMarshal
+use AArch64User.Linux.External.OpenFiles as ExtOpenFiles
+use AArch64User.Linux.External.Replies as ExtReplies
+use AArch64User.Linux.External.SignalRecords as ExtSignalRecords
+use AArch64User.Linux.External.Signature as ExtSig
 use AArch64User.Linux.Host as Host
 use AArch64User.Linux.Interface as LinuxIface
 use AArch64User.Linux.Kernel as LinuxKernel
@@ -62,6 +69,7 @@ use AArch64User.Linux.Signal.Frame as SigFrame
 use AArch64User.Linux.Signal.Pending as SigPending
 use AArch64User.Linux.State as LinuxState
 use AArch64User.Linux.Syscalls as Syscalls
+use AArch64User.Linux.WorldActions as WorldActions
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate, translateByte
 from AArch64User.Machine.Entry use svcContext, svcViews
@@ -3821,6 +3829,569 @@ pub signal_syscalls_dispatch_check :
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
     readSliceOrZero defaultChoiceAnswer
 signal_syscalls_dispatch_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #83: External.{Checks,AttrUses,FdPromises,SignalRecords,OpenFiles,Replies},
+-- Marshal integration, and WorldActions.take
+-- ---------------------------------------------------------------------------
+
+-- `External.Checks` (`rusage` = 144B, `timespec`, `EP_MAX_EVENTS`, `randomFlags`) and
+-- `External.AttrUses` (UID/GID/groupCount credential tracking + `CLONE_NEWUSER` clearing).
+pub external_checks_and_attr_uses_check :
+    -- 1. `Checks`: `outUsage` = 144B with valid `tv_usec < 10^6` at offsets 8 and 24.
+    let zero112 = native.List.replicate 112 (0 # 8) in
+    let goodUsage =
+      toBytes (5 # 64)
+      ++ toBytes (999999 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (500000 # 64)
+      ++ zero112 in
+    let badUsage1 =
+      toBytes (5 # 64)
+      ++ toBytes (1000000 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (500000 # 64)
+      ++ zero112 in
+    let badUsage2 =
+      toBytes (5 # 64)
+      ++ toBytes (500000 # 64)
+      ++ toBytes (2 # 64)
+      ++ toBytes (1000000 # 64)
+      ++ zero112 in
+    let usageCheckOk : Bool = elim ExtChecks.outUsage [
+      | ExtSig.Param.outChecked sz chk ↦
+          eqb sz 144
+          && ExtMarshal.Check-passes goodUsage chk
+          && not (ExtMarshal.Check-passes badUsage1 chk)
+          && not (ExtMarshal.Check-passes badUsage2 chk)
+      | _ ↦ false
+    ] in
+    let goodTs = toBytes (42 # 64) ++ toBytes (999999999 # 64) in
+    let badTs = toBytes (42 # 64) ++ toBytes (1000000000 # 64) in
+    let checksOk : Bool =
+      usageCheckOk
+      && ExtMarshal.Check-passes goodTs ExtChecks.timespec
+      && not (ExtMarshal.Check-passes badTs ExtChecks.timespec)
+      && ExtMarshal.Check-passes (toBytes (5 # 64)) ExtChecks.randomFlags
+      && not (ExtMarshal.Check-passes (toBytes (6 # 64)) ExtChecks.randomFlags)
+      && elim ExtChecks.eventCount [
+        | ExtSig.Param.checked chk ExtSig.Param.int ↦
+            ExtMarshal.Check-passes (toBytes (1 # 64)) chk
+            && ExtMarshal.Check-passes (toBytes (0x7FFFFFF # 64)) chk
+            && not (ExtMarshal.Check-passes (toBytes (0 # 64)) chk)
+            && not (ExtMarshal.Check-passes (toBytes (0x8000000 # 64)) chk)
+        | _ ↦ false
+      ] in
+    -- 2. `AttrUses`: `getuid` -> learn 1000 -> reject conflicting 1001 -> `setresuid` -> `setgroups`
+    --    -> `unshare(CLONE_NEWUSER)` forgets creds while keeping `groupCount`.
+    let st0 = sampleKernelState in
+    let mkView : (ℕ → ℕ) → Option Attr.AttrValue → LinuxState.State → ExtAttrUses.CallView =
+      λ arg res st. record {
+        arg = arg;
+        result = res;
+        output = λ _. none;
+        old = ExtAttrUses.State-attr st 0;
+      } in
+    let attrOk : Bool =
+      elim (ExtAttrUses.applyAll 0
+        (ExtAttrUses.CallView-uses (mkView (λ _. 0) (some [ 1000 ]) st0) Sysno.Sysno.getuid)
+        st0) [
+          | none ↦ false
+          | some st1 ↦
+              -- Conflicting `getuid = 1001` is rejected.
+              (elim (ExtAttrUses.applyAll 0
+                (ExtAttrUses.CallView-uses (mkView (λ _. 0) (some [ 1001 ]) st1) Sysno.Sysno.getuid)
+                st1) [ none ↦ true | some _ ↦ false ])
+              -- `setresuid(1000, 2000, -1)` sets real=1000, eff=2000, fs=2000.
+              && let argRes : ℕ → ℕ = λ k. cond (eqb k 0) 1000 (cond (eqb k 1) 2000 0xFFFFFFFF) in
+                elim (ExtAttrUses.applyAll 0
+                  (ExtAttrUses.CallView-uses (mkView argRes (some [ 0 ]) st1) Sysno.Sysno.setresuid)
+                  st1) [
+                    | none ↦ false
+                    | some st2 ↦
+                        ExtAttrUses.optAttrValueEqb
+                          (ExtAttrUses.State-attr st2 0 (Attr.Attr.effectiveId Attr.IdKind.user))
+                          (some [ 2000 ])
+                        && ExtAttrUses.optAttrValueEqb
+                            (ExtAttrUses.State-attr st2 0 (Attr.Attr.fileId Attr.IdKind.user))
+                            (some [ 2000 ])
+                        -- `setgroups(3)` then `unshare(CLONE_NEWUSER)` clears creds, keeps `groupCount`.
+                        && elim (ExtAttrUses.applyAll 0
+                            (ExtAttrUses.CallView-uses
+                              (mkView (λ _. 3) (some [ 0 ]) st2)
+                              Sysno.Sysno.setgroups)
+                            st2) [
+                              | none ↦ false
+                              | some st3 ↦
+                                  elim (ExtAttrUses.applyAll 0
+                                    (ExtAttrUses.CallView-uses
+                                      (mkView (λ _. toNat Flags.CLONE_NEWUSER) (some [ 0 ]) st3)
+                                      Sysno.Sysno.unshare)
+                                    st3) [
+                                      | none ↦ false
+                                      | some st4 ↦
+                                          ExtAttrUses.optAttrValueEqb
+                                            (ExtAttrUses.State-attr st4 0
+                                              (Attr.Attr.effectiveId Attr.IdKind.user))
+                                            none
+                                          && ExtAttrUses.optAttrValueEqb
+                                              (ExtAttrUses.State-attr st4 0 Attr.Attr.groupCount)
+                                              (some [ 3 ])
+                                    ]
+                            ]
+                  ]
+        ] in
+    (checksOk && attrOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_checks_and_attr_uses_check = refl
+
+-- AArch64 16-byte unpacked `struct epoll_event` (`events` @ 0, 4B pad @ 4..7, `data` @ 8..15)
+-- across `Replies` and `OpenFiles`, plus `pselect6` synthetic probe and `replyRule` surface.
+pub external_epoll_16byte_and_replies_check :
+    -- Build two 16-byte unpacked `struct epoll_event` entries with non-zero padding at offsets 4..7
+    -- and 20..23 so any x86 12-byte packed / offset-4 decoding would immediately disagree!
+    let data0 : AArch64.Base.Bits.Bits 64 = 0x1122334455667788 # 64 in
+    let data1 : AArch64.Base.Bits.Bits 64 = 0xAABBCCDDEEFF0011 # 64 in
+    let ev0Bytes = toBytes (1 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes data0 in
+    let ev1Bytes = toBytes (4 # 32) ++ toBytes (0xCAFEBABE # 32) ++ toBytes data1 in
+    let twoEv16 = ev0Bytes ++ ev1Bytes in
+    -- Buffer whose offset 12..15 is non-zero (0x11223344) while offset 16..19 (`events` of entry 1)
+    -- is 0: proves `Answered-eventsFound` uses 16-byte stride (not x86's 12-byte stride)!
+    let badStride16 = ev0Bytes ++ toBytes (0 # 32) ++ toBytes (0 # 32) ++ toBytes data1 in
+    let epAns : List Byte → ExtReplies.Answered = λ outBuf. record {
+      before = sampleKernelState;
+      words = [ 3 # 64, 0x200000 # 64, 4 # 64, 100 # 64 ];
+      inputs = [ [], [], [], [] ];
+      outputs = [ [], outBuf, [], [] ];
+      result = 2 # 64;
+    } in
+    let repliesEpollOk : Bool =
+      elim (ExtReplies.replyRule Sysno.Sysno.epoll_pwait) [
+        | some rule ↦ rule (epAns twoEv16) && not (rule (epAns badStride16))
+        | none ↦ false
+      ]
+      && elim (ExtReplies.replyRule Sysno.Sysno.epoll_pwait2) [
+        | some rule ↦
+            let ans2 : ExtReplies.Answered = record (epAns twoEv16) {
+              words = [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64 ];
+            } in
+            rule ans2 && not (rule (record ans2 { result = 0 # 64 }))
+        | none ↦ false
+      ]
+      && elim (ExtReplies.replyRule Sysno.Sysno.clock_gettime) [ none ↦ true | some _ ↦ false ] in
+    -- `OpenFiles.FileUse-controls`: registers `ev0Bytes`, verifying `Watch.«data»` is extracted
+    -- from offset 8 (`0x1122334455667788`), NOT offset 4 (`0x55667788DEADBEEF`).
+    let epOpen0 =
+      ExtOpenFiles.OpenFile-new (some 0) (ExtOpenFiles.FileKind-body 0 0 Cmd.FileKind.epoll) in
+    let ctlUse = ExtOpenFiles.FileUse-controls 3 0 5 ev0Bytes in
+    let epAfterStart = ctlUse.starts epOpen0 in
+    let ctlDecodeOk : Bool = elim epAfterStart.body [
+      | LinuxState.FileBody.watches [ w ] _ _ ↦
+          eqb w.number 5 && eqb w.events 1 && eqb w.«data» (toNat data0)
+      | _ ↦ false
+    ] in
+    -- `OpenFiles.FileUse-awaits`: validates 2 unpacked 16-byte events against 2 watches, accepting
+    -- `twoEv16` (and `EPOLLERR`), and rejecting wrong `data` at offset 8 or disallowed event bit 2.
+    let w0 : LinuxState.Watch = record {
+      number = 5;
+      turn = some 0;
+      file = none;
+      events = 1;
+      «data» = toNat data0;
+      adder = none;
+      gone = false;
+    } in
+    let w1 : LinuxState.Watch = record {
+      number = 6;
+      turn = some 0;
+      file = none;
+      events = 4;
+      «data» = toNat data1;
+      adder = none;
+      gone = false;
+    } in
+    let epWithWatches = ExtOpenFiles.OpenFile-new (some 0) (
+      LinuxState.FileBody.watches
+        [ w0, w1 ]
+        (const LinuxState.CallCount-none)
+        LinuxState.CallCount-none) in
+    let awaitUse = ExtOpenFiles.FileUse-awaits 3 true in
+    let epWaiting = awaitUse.starts epWithWatches in
+    let evWithErr = toBytes (9 # 32) ++ toBytes (0x12345678 # 32) ++ toBytes data0 ++ ev1Bytes in
+    let evBadData =
+      toBytes (1 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes (0x9999 # 64) ++ ev1Bytes in
+    let evBadMask = toBytes (2 # 32) ++ toBytes (0xDEADBEEF # 32) ++ toBytes data0 ++ ev1Bytes in
+    let awaitsOk : Bool =
+      (elim (awaitUse.ends (epAns twoEv16) epWithWatches.body epWaiting) [
+        | some _ ↦ true
+        | none ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evWithErr) epWithWatches.body epWaiting) [
+        | some _ ↦ true
+        | none ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evBadData) epWithWatches.body epWaiting) [
+        | none ↦ true
+        | some _ ↦ false
+      ])
+      && (elim (awaitUse.ends (epAns evBadMask) epWithWatches.body epWaiting) [
+        | none ↦ true
+        | some _ ↦ false
+      ]) in
+    -- `pselect6`: normal call validates bitset count & timespec; synthetic count probe (`arg 5 = 1`)
+    -- is exempted even with empty outputs.
+    let goodTs = toBytes (1 # 64) ++ toBytes (500 # 64) in
+    let psNormalOk : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 8 # 64, 0x200000 # 64, 0 # 64, 0 # 64, 0x200020 # 64, 0 # 64 ];
+      inputs = [ [], [ 0x05 # 8 ], [], [], goodTs, [] ];
+      outputs = [ [], [ 0x05 # 8 ], [], [], goodTs, [] ];
+      result = 2 # 64;
+    } in
+    let psNormalBad : ExtReplies.Answered = record psNormalOk { result = 3 # 64 } in
+    let psProbe : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 1 # 64 ];
+      inputs = [ [], [], [], [], [], [] ];
+      outputs = [ [], [], [], [], [], [] ];
+      result = 64 # 64;
+    } in
+    let pselectOk : Bool = elim (ExtReplies.replyRule Sysno.Sysno.pselect6) [
+      | some rule ↦ rule psNormalOk && not (rule psNormalBad) && rule psProbe
+      | none ↦ false
+    ] in
+    -- `getcwd` starts with `/`; `getcpu` checks `≤ maxCpu`.
+    let cwdAns : List Byte → ExtReplies.Answered = λ bs. record {
+      before = sampleKernelState;
+      words = [ 0x200000 # 64, 16 # 64 ];
+      inputs = [ [], [] ];
+      outputs = [ bs, [] ];
+      result = 2 # 64;
+    } in
+    let miscRepliesOk : Bool = elim (ExtReplies.replyRule Sysno.Sysno.getcwd) [
+      | some rule ↦ rule (cwdAns [ 0x2F # 8, 0 # 8 ]) && not (rule (cwdAns [ 0x61 # 8, 0 # 8 ]))
+      | none ↦ false
+    ] in
+    (repliesEpollOk && ctlDecodeOk && awaitsOk && pselectOk && miscRepliesOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_epoll_16byte_and_replies_check = refl
+
+-- `External.FdPromises` and `External.OpenFiles` checks: AArch64 `O_DIRECT = 0x10000` /
+-- `SETFL_MASK = 0x50C00`, descriptor kind/access refusals, `inotify` events, `eventfd`, `memfd`.
+pub external_fd_promises_and_open_files_check :
+    -- 1. `O_DIRECT = 0x10000` and `SETFL_MASK = 0x50C00` in `OpenFiles`:
+    --    `pipe2` with `O_NONBLOCK | O_DIRECT` (`0x10800`) gives read end `0x800`, write end `0x10800`;
+    --    passing x86's `0x4000` (`O_DIRECTORY` on AArch64) gives `0`, not `0x4000`.
+    let pipeRead =
+      ExtOpenFiles.NewFile-fresh
+        (λ _. 0 # 64)
+        (Cmd.O_NONBLOCK + Cmd.O_DIRECT)
+        0 ExtSig.NewFile.pipeEnds in
+    let pipeWrite =
+      ExtOpenFiles.NewFile-fresh
+        (λ _. 0 # 64)
+        (Cmd.O_NONBLOCK + Cmd.O_DIRECT)
+        1 ExtSig.NewFile.pipeEnds in
+    let pipeX86Dir = ExtOpenFiles.NewFile-fresh (λ _. 0 # 64) 0x4000 1 ExtSig.NewFile.pipeEnds in
+    let pipeFlagsOk : Bool =
+      (elim pipeRead [ some f ↦ Desc.optNatEqb f.flags (some 0x800) | none ↦ false ])
+      && (elim pipeWrite [ some f ↦ Desc.optNatEqb f.flags (some 0x10800) | none ↦ false ])
+      && (elim pipeX86Dir [ some f ↦ Desc.optNatEqb f.flags (some 0) | none ↦ false ]) in
+    -- `fcntl(F_SETFL, 0x54C00)` strips `0x4000` (`O_DIRECTORY`), keeping `SETFL_MASK = 0x50C00`;
+    -- `ioctl(FIONBIO, 0)` clears `O_NONBLOCK` (`0x800`) while keeping `O_DIRECT` (`0x10000`) etc.
+    let setflAns : ExtReplies.Answered = record {
+      before = sampleKernelState;
+      words = [ 3 # 64, ofNat64 Cmd.F_SETFL, 0x54C00 # 64 ];
+      inputs = [ [], [], [] ];
+      outputs = [ [], [], [] ];
+      result = 0 # 64;
+    } in
+    let getflAns : ℕ → ExtReplies.Answered = λ res. record {
+      before = sampleKernelState;
+      words = [ 3 # 64, ofNat64 Cmd.F_GETFL ];
+      inputs = [ [], [] ];
+      outputs = [ [], [] ];
+      result = ofNat64 res;
+    } in
+    let baseOpen = ExtOpenFiles.OpenFile-new (some 0) LinuxState.FileBody.stream in
+    let setflOk : Bool = elim (ExtOpenFiles.fileUses 0 setflAns true true Sysno.Sysno.fcntl) [
+      | [ u ] ↦ elim (u.ends setflAns baseOpen.body baseOpen) [
+        | some f1 ↦
+            Desc.optNatEqb f1.flags (some 0x50C00)
+            && (elim ((ExtOpenFiles.FileUse-getsFlags 3).ends (getflAns 0x50C02) f1.body f1) [
+              | some _ ↦ true
+              | none ↦ false
+            ])
+            && (elim ((ExtOpenFiles.FileUse-getsFlags 3).ends (getflAns 0x44C02) f1.body f1) [
+              | none ↦ true
+              | some _ ↦ false
+            ])
+            && (elim ((ExtOpenFiles.FileUse-setsBlocking 3 true).ends setflAns f1.body f1) [
+              | some f2 ↦ Desc.optNatEqb f2.flags (some 0x50400)
+              | none ↦ false
+            ])
+        | none ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    -- 2. `FdPromises`: `accessOf`, `newFd`, descriptor refusals (`EBADF`/`ESPIPE`/`ENOTSOCK`),
+    --    `FileKind-reads`/`FileKind-writes`, and `areEvents` (inotify).
+    let pipeWrInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.pipe;
+      access = some Cmd.O_WRONLY;
+      cloexec = some true;
+    } in
+    let pathInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.named;
+      access = some Cmd.O_PATH;
+      cloexec = some false;
+    } in
+    let evfdInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.eventfd;
+      access = some Cmd.O_RDWR;
+      cloexec = some true;
+    } in
+    let slots1 =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdState.free) 3 LinuxState.FdState.live)
+          4 LinuxState.FdState.live)
+        5 LinuxState.FdState.live in
+    let infos1 =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdInfo-unknown) 3 pipeWrInfo)
+          4 pathInfo)
+        5 evfdInfo in
+    let stFds : LinuxState.State = record sampleKernelState {
+      current = record sampleKernelState.current {
+        group = record sampleKernelState.current.group {
+          fds = some (LinuxState.FdTable-of slots1 (LinuxState.FdFiles-of infos1 6));
+          lowestFds = true;
+        };
+      };
+    } in
+    let readRow =
+      ExtSig.onFds
+        (ExtSig.locking Sysno.Sysno.read ExtSig.Result.wide
+          [ ExtSig.fd ExtSig.FdNeed.readable, ExtSig.Param.outReceived 2, ExtSig.Param.long ])
+        ExtSig.FdUse.reads in
+    let seekRow =
+      ExtSig.locking Sysno.Sysno.lseek ExtSig.Result.wide
+        [ ExtSig.fd ExtSig.FdNeed.seekable, ExtSig.Param.long, ExtSig.Param.int ] in
+    let sockRow =
+      ExtSig.locking Sysno.Sysno.listen ExtSig.Result.zero [ ExtSig.socketFd, ExtSig.Param.int ] in
+    let checkPromises : List (AArch64.Base.Bits.Bits 64 → Bool) → AArch64.Base.Bits.Bits 64 → Bool =
+      λ ps res. list_all ps λ p. p res in
+    -- Reading `O_WRONLY` pipe fd 3 -> must fail with `EBADF`; `O_PATH` fd 4 -> must fail with `EBADF`;
+    -- `lseek` on pipe fd 3 -> must fail with `ESPIPE`; `listen` on pipe fd 3 -> must fail with `ENOTSOCK`;
+    -- reading `eventfd` fd 5 -> non-error result must be 8.
+    let psReadWr =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 3 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psReadPath =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 4 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psSeekPipe =
+      ExtFdPromises.Signature-fdPromises stFds seekRow
+        [ 3 # 64, 0 # 64, 0 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let psSockPipe =
+      ExtFdPromises.Signature-fdPromises stFds sockRow [ 3 # 64, 1 # 64 ] [ [], [] ] λ _. false in
+    let psReadEvfd =
+      ExtFdPromises.Signature-fdPromises stFds readRow
+        [ 5 # 64, 0x200000 # 64, 8 # 64 ]
+        [ [], [], [] ]
+        λ _. false in
+    let inotifyGood =
+      toBytes (1 # 32)
+      ++ toBytes (2 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes (16 # 32)
+      ++ [ 0x61 # 8 ]
+      ++ native.List.replicate 15 (0 # 8) in
+    let inotifyBad =
+      toBytes (1 # 32)
+      ++ toBytes (2 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes (12 # 32)
+      ++ native.List.replicate 12 (0 # 8) in
+    let promisesOk : Bool =
+      eqb (ExtFdPromises.accessOf (ofNat64 (Cmd.O_PATH + Cmd.O_RDWR))) Cmd.O_PATH
+      && eqb (ExtFdPromises.accessOf (ofNat64 (Cmd.O_NONBLOCK + Cmd.O_RDWR))) Cmd.O_RDWR
+      && checkPromises psReadWr (Monad.negErrno Errno.EBADF)
+      && not (checkPromises psReadWr (8 # 64))
+      && checkPromises psReadPath (Monad.negErrno Errno.EBADF)
+      && not (checkPromises psReadPath (0 # 64))
+      && checkPromises psSeekPipe (Monad.negErrno Errno.ESPIPE)
+      && not (checkPromises psSeekPipe (0 # 64))
+      && checkPromises psSockPipe (Monad.negErrno Errno.ENOTSOCK)
+      && not (checkPromises psSockPipe (0 # 64))
+      && checkPromises psReadEvfd (8 # 64)
+      && not (checkPromises psReadEvfd (4 # 64))
+      && ExtFdPromises.areEvents inotifyGood 32
+      && not (ExtFdPromises.areEvents inotifyBad 28) in
+    -- 3. `OpenFiles`: `eventfd` counter write (5) -> read (5 -> 0) and `memfd` `lseek` (`SEEK_SET`).
+    let evOpen0 =
+      ExtOpenFiles.OpenFile-new
+        (some Cmd.O_NONBLOCK)
+        (ExtOpenFiles.FileKind-body 0 0 Cmd.FileKind.eventfd) in
+    let wrEvAns : ExtReplies.Answered = record {
+      before = stFds;
+      words = [ 5 # 64, 0x200000 # 64, 8 # 64 ];
+      inputs = [ [], toBytes (5 # 64), [] ];
+      outputs = [ [], [], [] ];
+      result = 8 # 64;
+    } in
+    let rdEvAns : ExtReplies.Answered = record {
+      before = stFds;
+      words = [ 5 # 64, 0x200000 # 64, 8 # 64 ];
+      inputs = [ [], [], [] ];
+      outputs = [ [], toBytes (5 # 64), [] ];
+      result = 8 # 64;
+    } in
+    let evfdCycleOk : Bool =
+      elim ((ExtOpenFiles.FileUse-writes 5 true).ends wrEvAns evOpen0.body evOpen0) [
+        | some evOpen1 ↦ elim ((ExtOpenFiles.FileUse-reads 5).ends rdEvAns evOpen1.body evOpen1) [
+          | some evOpen2 ↦ elim evOpen2.body [
+            | LinuxState.FileBody.count (some zero) false ↦ true
+            | _ ↦ false
+          ]
+          | none ↦ false
+        ]
+        | none ↦ false
+      ] in
+    (pipeFlagsOk && setflOk && promisesOk && evfdCycleOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_fd_promises_and_open_files_check = refl
+
+-- `External.SignalRecords` (128-byte `signalfd_siginfo`), `WorldActions.take` (peek & dequeue),
+-- and parameterized `External.Marshal.Signature-findIn` check.
+pub external_signal_records_and_world_take_check :
+    -- 1. Build a pending `SIGUSR1 (10)` with `SI_USER`, `pid = 100`, `uid = 1000` in `fields[0..8]`.
+    let sigUsr1 : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = AArch64.Base.Bits.zext 256 (AArch64.Base.Bits.splice 32 (100 # 64) (1000 # 32));
+      queued = none;
+    } in
+    -- 128-byte `signalfd_siginfo`: bytes 0..11 = `siginfoBytes[0..12]`, bytes 12..19 = pid/uid.
+    let recGood =
+      native.List.take 12 (SigPending.siginfoBytes sigUsr1)
+      ++ toBytes (100 # 32)
+      ++ toBytes (1000 # 32)
+      ++ native.List.replicate 108 (0 # 8) in
+    let recBadUid =
+      native.List.take 12 (SigPending.siginfoBytes sigUsr1)
+      ++ toBytes (100 # 32)
+      ++ toBytes (1001 # 32)
+      ++ native.List.replicate 108 (0 # 8) in
+    let recShort = native.List.take 127 recGood in
+    let recordLayoutOk : Bool =
+      eqb (length recGood) 128
+      && ExtSignalRecords.isRecord sigUsr1 recGood
+      && not (ExtSignalRecords.isRecord sigUsr1 recBadUid)
+      && not (ExtSignalRecords.isRecord sigUsr1 recShort)
+      && ExtSignalRecords.reports recGood [ sigUsr1 ]
+      && not (ExtSignalRecords.reports [] [ sigUsr1 ]) in
+    -- 2. `WorldActions.take`: thread 0 reading a live `FileKind.signalfd` fd 3 with room for 1 record.
+    let sfdInfo : LinuxState.FdInfo = record {
+      kind = some Cmd.FileKind.signalfd;
+      access = some Cmd.O_RDWR;
+      cloexec = some true;
+    } in
+    let fdTbl =
+      LinuxState.FdTable-of
+        (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdState.free) 3 LinuxState.FdState.live)
+        (LinuxState.FdFiles-of
+          (set ⦃d = ℕ_discrete⦄ (const LinuxState.FdInfo-unknown) 3 sfdInfo)
+          4) in
+    let reading0 : LinuxState.Reading = record {
+      thread = 0;
+      fd = 3;
+      table = some fdTbl;
+      room = some 1;
+      taken = [];
+    } in
+    let stNoRead : LinuxState.State = record sampleKernelState {
+      current = record sampleKernelState.current {
+        signals = record sampleKernelState.current.signals { pending = [ sigUsr1 ] };
+        group = record sampleKernelState.current.group {
+          fds = some fdTbl;
+          lowestFds = true;
+          readings = [];
+        };
+      };
+    } in
+    let stReading : LinuxState.State = record stNoRead {
+      current = record stNoRead.current {
+        group = record stNoRead.current.group { readings = [ reading0 ] };
+      };
+    } in
+    let askedMask = SigPending.sigset [ 10 ] in
+    let viewPeek = WorldActions.State-view stReading 0 askedMask 0 in
+    let viewTake = WorldActions.State-view stReading 0 askedMask 10 in
+    let viewWrong : LinuxIface.TaskView = record viewPeek { blocked = 1 # 64 } in
+    let actPeek = LinuxIface.WorldAction.take 0 (some viewPeek) 0 in
+    let actPeekWrong = LinuxIface.WorldAction.take 0 (some viewWrong) 0 in
+    let actTake = LinuxIface.WorldAction.take 0 (some viewTake) 10 in
+    let goodReply : LinuxIface.SyscallReply = record {
+      result = 128 # 64;
+      outputs = [ recGood ];
+      signal = none;
+    } in
+    let badReply : LinuxIface.SyscallReply = record {
+      result = 0 # 64;
+      outputs = [ [] ];
+      signal = none;
+    } in
+    let worldTakeOk : Bool =
+      ExtSignalRecords.State-mayTake stReading 0
+      && not (ExtSignalRecords.State-mayTake stNoRead 0)
+      && WorldActions.actionFinds actPeek stNoRead
+      && not (WorldActions.actionFinds actPeekWrong stNoRead)
+      && not (WorldActions.actionFinds actTake stNoRead)
+      && WorldActions.actionFinds actTake stReading
+      && elim (WorldActions.actionNext actTake stReading) [
+        | [ stAfter ] ↦
+            eqb (length stAfter.pending) 0
+            && not (ExtSignalRecords.State-mayTake stAfter 0)
+            && elim stAfter.readings [
+              | [ rAfter ] ↦
+                  eqb (length rAfter.taken) 1
+                  && ExtSignalRecords.Reading-fits rAfter stAfter goodReply
+                  && not (ExtSignalRecords.Reading-fits rAfter stAfter badReply)
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- 3. `Marshal.Signature-findIn` stays parameterized over arbitrary row tables (e.g. `epoll_pwait`).
+    let customRows : List ExtSig.Signature =
+      [ ExtSig.lockless Sysno.Sysno.epoll_pwait ExtSig.Result.small
+          [ ExtSig.fd (ExtSig.FdNeed.ofKind Cmd.FileKind.epoll), ExtSig.Param.outCounted 2 16,
+            ExtChecks.eventCount, ExtSig.Param.int, ExtSig.Param.optional (ExtSig.Param.inStruct 8),
+            ExtSig.Param.const 8 ] ] in
+    let findInOk : Bool =
+      elim (ExtMarshal.Signature-findIn customRows Sysno.Sysno.epoll_pwait
+        [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64, 0 # 64, 8 # 64 ]) [
+          | some row ↦ Sysno.eqb row.call Sysno.Sysno.epoll_pwait
+          | none ↦ false
+        ]
+      && elim (ExtMarshal.Signature-findIn customRows Sysno.Sysno.epoll_pwait
+          [ 3 # 64, 0x200000 # 64, 4 # 64, 0 # 64, 0 # 64, 16 # 64 ]) [
+            | none ↦ true
+            | some _ ↦ false
+          ] in
+    (recordLayoutOk && worldTakeOk && findInOk) ≡ true
+unfolding all sampleMmState sampleKernelState
+external_signal_records_and_world_take_check = refl
 
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists

@@ -7,13 +7,14 @@ from AArch64.Base.Address use pageBytes
 from AArch64.Base.Bits use
     Byte, add as bits_add, eqb as bits_eqb, msb, ofNat64, toBytes, toNat, ~~~◌, ◌#◌, ◌&&&◌
 from AArch64.Base.List use contains, filterBool, find?, range, sumNat, zipIdx
+from AArch64.Base.Table use get as tableGet
 from AArch64.State.Translation use AccessKind, read, write
 from AArch64User.Abi.Commands use
     MAX_RW_COUNT, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_MAX_FD, SECCOMP_FILTER_FLAG_LOG,
     SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
     SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES, SECCOMP_SET_MODE_FILTER,
     SECCOMP_SET_MODE_STRICT, UIO_MAXIOV
-from AArch64User.Abi.Elf use optAll, optAny
+from AArch64User.Abi.Elf use optAll, optAny, optFilter, optIsNone
 from AArch64User.Abi.ElfNumbers use PATH_MAX
 from AArch64User.Abi.Errno use
     EFAULT, EINTR, EINVAL, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
@@ -24,18 +25,27 @@ from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
 from AArch64User.Abi.Sysno.Sysno use
     close, getdents64, ioctl, kill, pwritev2, read as sysRead, seccomp, write as sysWrite, writev
 from AArch64User.Linux.Descriptors use
-    closingFds, fdsIn, fdsInControl, gettingFdLimit, givingFds, isRefusal, markingFds, replacingFd,
-    settingFdLimit
+    State-since, closingFds, fdsIn, fdsInControl, gettingFdLimit, givingFds, isRefusal, markingFds,
+    onReply, replacingFd, settingFdLimit
+from AArch64User.Linux.External.AttrUses use CallView, CallView-uses, usingAttrs
+from AArch64User.Linux.External.FdPromises use
+    Mark-value, Signature-fdPromises, Signature-transferPromises, keepingPromises, newFd
+from AArch64User.Linux.External.OpenFiles use
+    Mark-flags, NewFile-fresh, Placing, Placing-nothing, fileUses, followingFiles
+from AArch64User.Linux.External.Replies use Answered, replyRule
+from AArch64User.Linux.External.SignalRecords use readingSignals
 from AArch64User.Linux.External.Signature use
-    Check, Extent, FdNeed, FdUse, Locking, Locking-eqb, Mark, Param, Param-truncate, Raise,
+    Check, Extent, FdNeed, FdUse, Locking, Locking-eqb, NewFile, Param, Param-truncate, Raise,
     Raise-eqb, Result, Shape, Signature, accepts, fd, lateFd, locking, lockingAlone, lockless,
     onFds, raising, zipList
 from AArch64User.Linux.Interface use Arg, Notice, Request, Request-Reply, SyscallReply, interface
 from AArch64User.Linux.Interface.Chance use failsLate, partialWrite
-from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, getLast?
+from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, frames as FileMap-frames, getLast?
 from AArch64User.Linux.Mm.Freed use fillingFreed
+use AArch64User.Linux.Mm.PageRange as PR
 from AArch64User.Linux.Mm.Pages use
-    MmState-bufferMustFault, MmState-mustFault, MmState-sharedAt, State-isUserAddress
+    MmState-bufferMustFault, MmState-mapsAny, MmState-mustFault, MmState-sharedAt,
+    State-isUserAddress
 from AArch64User.Linux.Mm.Stack use MmState-unreached, growToRefused, ofOption
 from AArch64User.Linux.Mm.UserCopy use failIfFaults, isWriteKind, splitByPage
 from AArch64User.Linux.Monad use
@@ -45,7 +55,7 @@ from AArch64User.Linux.Monad use
 from AArch64User.Linux.Signal.Pending use
     State-signalPending, changeMask, raiseOnSelf, setSigpending
 from AArch64User.Linux.State use
-    FdInfo, FdInfo-unknown, FdWork, State, ThreadGroup-dying, alone, listIsEmpty, singleThreaded,
+    FdInfo, FdWork, State, ThreadGroup-dying, alone, listIsEmpty, singleThreaded, spaceThreads,
     task, updateTask
 from AArch64User.Machine.AddressSpace use Buffer, optIsSome
 from AArch64User.Machine.Interface use U64
@@ -804,31 +814,25 @@ controlRoom words arg = cond (nat_eqb (argNat words arg) 0) 0 ((argNat words (ar
 unfoldable pub State-recordRoom : (x : State) (args : List Marshalled) → Option ℕ
 State-recordRoom x args = admitIf (State-fillsApart x args) 1 (totalSize (outputs args) / 128)
 
-unfoldable pub Mark-value : (word : ℕ → U64) → Mark → Bool
-Mark-value _ Mark.no = false
-Mark-value _ Mark.yes = true
-Mark-value word (Mark.ifFlag arg mask) = has (word arg) (ofNat64 mask)
-
-unfoldable pub newFdBasic : (word : ℕ → U64) (mark : Mark) → FdInfo
-newFdBasic word mark = record FdInfo-unknown { cloexec = some (Mark-value word mark) }
-
 unfoldable pub FdUse-around :
     (i : ℕ) (x : State) (words : List U64) (args : List Marshalled) (c : M SyscallReply)
     → FdUse
     → M SyscallReply
 FdUse-around _ _ _ _ c FdUse.keeps = c
 FdUse-around _ _ _ _ c FdUse.uses = c
-FdUse-around _ _ _ _ c FdUse.reads = c
-FdUse-around _ _ _ _ c FdUse.scatters = c
+FdUse-around i x words args c FdUse.reads =
+    readingSignals i (argNat words 0) x (State-recordRoom x args) c
+FdUse-around i x words args c FdUse.scatters =
+    readingSignals i (argNat words 0) x (State-recordRoom x args) c
 FdUse-around _ _ _ _ c FdUse.writes = c
 FdUse-around _ _ _ _ c FdUse.getsMark = c
 FdUse-around _ _ _ _ c FdUse.getsAccess = c
-FdUse-around i x words args c (FdUse.returns lowest _ mark) =
+FdUse-around i x words args c (FdUse.returns lowest file mark) =
     givingFds i FdWork.returns 1 (optGetOr (optMap (argNat words) lowest) 0) x.fds
-      (λ _ _. newFdBasic (leadingWord words args) mark)
+      (newFd (leadingWord words args) file mark)
       (λ a. some (cond (isErrno a.result) [] [ toNat a.result ])) c
-FdUse-around i x words args c (FdUse.fills arg count _ mark) =
-    givingFds i FdWork.fills count 0 x.fds (λ _ _. newFdBasic (leadingWord words args) mark)
+FdUse-around i x words args c (FdUse.fills arg count file mark) =
+    givingFds i FdWork.fills count 0 x.fds (newFd (leadingWord words args) file mark)
       (filledFds args arg count) c
 FdUse-around i x words args c (FdUse.receives arg) =
     let room = controlRoom words arg in
@@ -842,8 +846,9 @@ FdUse-around i x words args c (FdUse.receives arg) =
       givingFds i FdWork.fills (min room SCM_MAX_FD + 1) 0 x.fds (λ _ _. new)
         (receivedFds x args arg) c)
 FdUse-around i x words args c (FdUse.replaces arg mark) =
-    cond (nat_eqb (argNat words arg) (argNat words 0)) c
-      (replacingFd i (argNat words arg) x.fds (λ _. newFdBasic (leadingWord words args) mark) c)
+    cond (nat_eqb (argNat words arg) (argNat words 0)) c (
+      replacingFd i (argNat words arg) x.fds
+        (λ y. newFd (leadingWord words args) NewFile.copy mark y 0) c)
 FdUse-around i x words args c (FdUse.marks first last mark) =
     markingFds i (argNat words first) (argNat words last + 1 - argNat words first)
       (Mark-value (leadingWord words args) mark) x.fds c
@@ -853,6 +858,139 @@ FdUse-around i _ words _ c (FdUse.closes first last) =
 FdUse-around _ _ _ args c (FdUse.getsLimit arg) = gettingFdLimit (λ a. writtenFor args a arg) c
 FdUse-around _ _ _ args c FdUse.setsLimit =
     settingFdLimit (toNat (u64At (flat_map (λ y. Arg-contents y.arg) args) 0)) c
+
+-- The reply keeps the rule, if that holds for such buffers.
+unfoldable pub keepingRule :
+    (x : State) (words : List U64) (args : List Marshalled) (c : M SyscallReply)
+    → Option (Answered → Bool)
+    → M SyscallReply
+keepingRule _ _ _ c none = c
+keepingRule x words args c (some rule) =
+    let places = range (length args) in
+    let holds = all places (State-fillsApart x args) in
+    let shown : SyscallReply → Answered = λ a. record {
+      before = x;
+      words = words;
+      inputs = map (λ y. Arg-contents y.arg) args;
+      outputs = map (writtenFor args a) places;
+      result = a.result;
+    } in
+    interpret (onReply λ a. admitIf (λ y. not holds || rule y) (shown a)) c
+
+unfoldable pub FdUse-placing :
+    (x : State) (words : List U64) (args : List Marshalled) → FdUse → Option Placing
+FdUse-placing x words args =
+    let word = leadingWord words args in
+    let result : SyscallReply → Option (List ℕ) =
+      λ a. some (cond (isErrno a.result) [] [ toNat a.result ]) in
+    λ u. elim u [
+      | FdUse.returns _ NewFile.copy _ ↦ some (record {
+        source = some (argNat words 0);
+        target = none;
+        fresh = λ _. none;
+        shown = result;
+      })
+      | FdUse.returns _ NewFile.taken _ ↦ some (record {
+        source = none;
+        target = none;
+        fresh = λ _. none;
+        shown = λ a. optFilter listIsEmpty (result a);
+      })
+      | FdUse.returns _ file mark ↦ some (record {
+        source = none;
+        target = none;
+        fresh = λ place. NewFile-fresh word (Mark-flags word mark) place file;
+        shown = result;
+      })
+      | FdUse.fills arg count file mark ↦ some (record {
+        source = none;
+        target = none;
+        fresh = λ place. NewFile-fresh word (Mark-flags word mark) place file;
+        shown = filledFds args arg count;
+      })
+      | FdUse.receives arg ↦
+          admitIf (λ y. not (nat_eqb y 0)) (controlRoom words arg)
+            (record {
+              source = none;
+              target = none;
+              fresh = λ _. none;
+              shown = receivedFds x args arg;
+            })
+      | FdUse.replaces arg _ ↦
+          admitIf (λ y. not (nat_eqb y (argNat words 0))) (argNat words arg)
+            (record {
+              source = some (argNat words 0);
+              target = some (argNat words arg);
+              fresh = λ _. none;
+              shown = result;
+            })
+      | _ ↦ none
+    ]
+
+-- A lone thread's calls are not followed if they place no file and name none in `names`.
+unfoldable pub Signature-onFiles :
+    (c : Signature) (i : ℕ) (x : State) (words : List U64) (args : List Marshalled)
+    (bare : M SyscallReply)
+    → M SyscallReply
+Signature-onFiles c i x words args bare =
+    let view : State → SyscallReply → Answered = λ y a. record {
+      before = y;
+      words = words;
+      inputs = map (λ z. Arg-contents z.arg) args;
+      outputs = map (writtenFor args a) (range (length args));
+      result = a.result;
+    } in
+    let fixed =
+      nat_eqb (length (spaceThreads x)) 1
+      && not (
+          MmState-mapsAny x.mm (PR.around (get_or words 1 (0 # 64)) 8) λ frame.
+            tableGet x.shared frame || any x.files λ v. PR.contains (FileMap-frames v) frame) in
+    let uses =
+      fileUses i (view x (record { result = 0 # 64; outputs = []; signal = none })) fixed
+        (State-fillsApart x args 1) c.call in
+    let placing = FdUse-placing x words args c.fds in
+    let idle =
+      all uses λ «use».
+        nat_eqb (length x.tasks) 1 && optIsNone (tableGet x.openFiles.names «use».number) in
+    cond (not x.lowestFds || (optIsNone placing && idle)) bare
+      (followingFiles i x.fds uses (optGetOr placing Placing-nothing) view bare)
+
+-- The rules about descriptors: the table, open files and promises.
+unfoldable pub Signature-onTable :
+    (c : Signature) (i : ℕ) (x : State) (words : List U64) (args : List Marshalled)
+    (bare : M SyscallReply)
+    → M SyscallReply
+Signature-onTable c i x words args bare =
+    let excused : U64 → Bool = λ result.
+      Signature-admits c words args (λ _. false) result
+      || (bits_eqb result (negErrno EFAULT) && any args λ z. Arg-eqb z.arg Arg.fault) in
+    let table = x.fds in
+    let apart = State-fillsApart x args 1 in
+    let promises : State → List (SyscallReply → Bool) = λ y.
+      map (λ (fits : U64 → Bool) (a : SyscallReply). fits a.result)
+        (Signature-fdPromises (State-since y i table) c words (map (λ z. Arg-contents z.arg) args)
+          excused)
+      ++ Signature-transferPromises (State-since y i table) c (argNat words 0) apart in
+    FdUse-around i x words args
+      (Signature-onFiles c i x words args (keepingPromises x promises bare)) c.fds
+
+unfoldable pub attrsAround :
+    (i : ℕ) (x : State) (call : Sysno) (words : List U64) (args : List Marshalled)
+    (c : M SyscallReply)
+    → M SyscallReply
+attrsAround i x call words args c =
+    let asked : CallView = record {
+      arg = argNat words;
+      result = none;
+      output = λ _. none;
+      old = λ _. none;
+    } in
+    let shows : ℕ → Bool =
+      λ arg. not (nat_eqb (argNat words arg) 0) && State-fillsApart x args arg in
+    let output : SyscallReply → ℕ → Option (List ℕ) =
+      λ a arg. admitIf shows arg (fdsIn (writtenFor args a arg)) in
+    cond (listIsEmpty (CallView-uses asked call) || not x.keepsIds) c
+      (usingAttrs i call asked output c)
 
 unfoldable pub Signature-words : (c : Signature) (registers : List U64) → List U64
 Signature-words c registers = map (λ x. Param-truncate x.1 x.0) (zipList c.params registers)
@@ -896,11 +1034,13 @@ Signature-invoke c i x words allowed marshal = mapM marshal (zipList c.params wo
     fillingFreed x.mm (outputs args) (Signature-filled c args) (
       pinOutputs args
       >> when (not (any c.params Param-readsLate)) unpinReads
-      >> FdUse-around i x words args (Signature-ask c i words fits args) c.fds)
+      >> Signature-onTable c i x words args (
+          attrsAround i x c.call words args
+            (keepingRule x words args (Signature-ask c i words fits args) (replyRule c.call))))
     >>= λ a.
         let target = cond (sysno_eqb c.call kill) (get_or words 0 (0 # 64)) (0 # 64) in
         forM (raiseOnSelf i (cond (any c.raises (Raise-eqb Raise.sent)) (some target) none))
-          (ofOption (AArch64User.Abi.Elf.optFilter (Signature-mayRaise c words) a.signal))
+          (ofOption (optFilter (Signature-mayRaise c words) a.signal))
         >> pure a.result
 
 -- ## Bad pointers
