@@ -1,0 +1,2578 @@
+-- Pinning/non-interference operational proofs (`Lent`), UMPromising `UserAnswer` exactness
+-- helpers, contestation/thread monotonicity, and `SeqCertify` / `Memory-ViewsBounded` /
+-- `UserMachine-Ready` preservation lemmas.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, Loc-Value, Loc-place, PAddr,
+    overlap, pageBytes, placeAux
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, ext as Bits_ext, ofNat, toNat, toNat_lt
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Table use Table, const, get, get_const, get_ofFn, get_set_other, get_set_same, set
+from AArch64.Config.Profile use Profile
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, FwdItem, MemEvent, Memory, Memory-clearExcl, Memory-init, Msg, Serve,
+    ThreadView, WriteMode, evBarrier, evBranch, evCacheOp, evClearExcl, evFetch, evLoad, evRmw,
+    evStore, evStoreExcl, fulfill, initThreadView, locEq, optView, readByteAt, readBytesFrom,
+    read_from, removeFirstNat, stepBarrier, stepBranch, stepCacheOp, stepLoad, stepPrefetch,
+    stepPromise, stepRmwReadOnly, stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk,
+    updateCoh, updateFwdb
+from AArch64.Machine.Prog use Prog, step as progStep
+from AArch64.Machine.Request use MemOrder, Req, platform
+from AArch64.Machine.Step use CertAction, Idx, ReqAction
+from AArch64.Proofs.Basics use Bits_eqb_refl, Bytes_loc_place, eq_of_Bits_eqb, length_rangeFrom
+from AArch64.Proofs.Bytes use
+    fulfill_some_msgAt, latestTimeAt_def, latestTimeAt_le_len, msgAt_bounds
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use RegViews, Regs, UserRegs
+from AArch64.State.SystemRegs use SystemRegs
+from AArch64.State.Translation use AccessKind, write
+from AArch64User.Machine.AddressSpace use
+    AddressSpace, Buffer, Buffer-accessible, Buffer-addresses, Buffer-loc
+from AArch64User.Machine.Closed use Closed, Label as ClosedLabel, Step as ClosedStep
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, ask, exit as kExit
+from AArch64User.Machine.Modelled use
+    Closed-Modelled, Memory-ViewsBounded, OptFwd-Bounded, OptXcl-Bounded, PromList-Bounded,
+    Req-Modelled, Req-ViewsBounded, Thread-Modelled, ThreadView-ViewsBounded, UserMachine-Modelled,
+    UserMachine-Ready
+from AArch64User.Machine.Pins use
+    AccessKind-eqb, Buffer-pin, Pin-intact, Pin-isLooseInput, Thread-contest, Thread-contested,
+    Thread-pinned, Thread-pinnedForWrite, UserMachine-accepts, UserMachine-disturbed,
+    UserMachine-input, UserMachine-pinnedForWrite, dropLoc, intact, listIsEmpty, underLoose
+from AArch64User.Machine.Step use
+    KernelAnswer, KernelStep, SeqCertify, Step, StepLabel, UserAnswer, UserCertify,
+    UserMachine-copyingTo, UserStep, appendImmediateWrite, appendWorldWrites, applyCopyOut,
+    bytesAgreeOutside, clearPrefetched, drainMem, fillFrames, flushCodeMem, syncThreadView,
+    userStepAnswer, userStepCert
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pin, Pins, Serves, Thread, Threads, Threads-get, Threads-set, UserMachine,
+    ViewConsistent, absent, inKernel, memViewAt, reach as machineReach, running, seenBy, setThread,
+    space as machineSpace, threadReadMin, viewConsistentAt
+from AArch64User.Machine.World use World
+from AArch64User.Proofs.Basics use
+    all_mono, all_of_forall, all_of_mem, filterBool_none, length_filter_map_of_isSome, length_map,
+    mem_filterBool, mem_filterBool_of_mem, mem_flat_map, mem_map, mem_of_any, mem_of_contains,
+    mem_right, not_contains, or_true, split_bool, split_option
+from AArch64User.Proofs.Threads use
+    Threads-get_map, Threads-get_nil, Threads-get_set_ne, Threads-get_set_same, Threads-length_set,
+    Threads-mem_flat_map
+from Prim.Native.Nat use
+    max, shift_right, shift_right-div, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use
+    eqb as nat_eqb, eqb-eq-true_iff, leb as nat_leb, leb-eq-true_iff, ltb as nat_ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from native.Nat use div-add-mod, pow-add
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌
+from std.List use List, Memᴰ, [], all, any, append-nil, flat_map, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- 1. Byte, overlap, buffer, and pin invariants
+-- ---------------------------------------------------------------------------
+
+pub of_overlap : (a b : Loc) → overlap a b ≡ true → (x : PAddr) × Memᴰ x a × Memᴰ x b
+unfolding overlap
+of_overlap a b h =
+    let (x, hx, hy) = mem_of_any (λ p. any b λ q. nat_eqb p q) a h in
+    let (y, hyMem, hEq) = mem_of_any (λ q. nat_eqb x q) b hy in
+    let eq : x ≡ y = (eqb-eq-true_iff x y).0 hEq in (x, hx, rw eq hyMem)
+
+overlap_of_mem : (a b : Loc) {x : PAddr} → Memᴰ x a → Memᴰ x b → overlap a b ≡ true
+unfolding overlap
+overlap_of_mem a b {x} ha hb =
+    AArch64User.Proofs.Basics.any_of_mem (λ p. any b λ q. nat_eqb p q) ha
+      (AArch64User.Proofs.Basics.any_of_mem (λ q. nat_eqb x q) hb ((eqb-eq-true_iff x x).1 refl))
+
+pub overlap_eq_false : (a b : Loc) → (overlap a b ≡ false) ↔ ((x : PAddr) → Memᴰ x a → ¬ Memᴰ x b)
+overlap_eq_false a b = (λ hf x ha hb. true≢false (sym (overlap_of_mem a b ha hb) ∙ hf),
+    λ disj.
+      split_bool (overlap a b) (λ ht. let (x, ha, hb) = of_overlap a b ht in absurd (disj x ha hb))
+        λ hf. hf)
+
+pub Contents-holds_iff : (c : Contents) (bs : Bytes)
+    → (Contents-holds c bs ≡ true) ↔ ((a : PAddr) (b : Byte) → Memᴰ (a, b) bs → get c a ≡ b)
+unfolding Contents-holds
+Contents-holds_iff c bs =
+    (λ h a b m. eq_of_Bits_eqb (all_of_mem (λ ab. bits_eqb (get c ab.0) ab.1) m h),
+      λ each.
+        all_of_forall (λ ab. bits_eqb (get c ab.0) ab.1) bs
+          λ ab m. rw (each ab.0 ab.1 m) (Bits_eqb_refl ab.1))
+
+pub locEq_refl : (l : Loc) → locEq l l ≡ true
+unfolding locEq
+locEq_refl [] = refl
+locEq_refl (a ∷ rest) = rw ((eqb-eq-true_iff a a).1 refl, locEq_refl rest) refl
+
+pub locEq_eq : (l₁ l₂ : Loc) → locEq l₁ l₂ ≡ true → l₁ ≡ l₂
+unfolding locEq
+locEq_eq [] [] _ = refl
+locEq_eq [] (_ ∷ _) h = absurd (false≢true h)
+locEq_eq (_ ∷ _) [] h = absurd (false≢true h)
+locEq_eq (a ∷ r₁) (b ∷ r₂) h =
+    let ha : a ≡ b = (eqb-eq-true_iff a b).0 (grind_qf h) in
+    let hr : r₁ ≡ r₂ = locEq_eq r₁ r₂ (grind_qf h) in rw (ha, hr) refl
+
+pub Buffer-size_loc : (x : Buffer) (space : AddressSpace)
+    → Buffer-accessible x space ≡ true
+    → length (Buffer-loc x space) ≡ x.size
+unfolding Buffer-accessible Buffer-loc Buffer-addresses
+Buffer-size_loc x space h =
+    length_filter_map_of_isSome (λ a. a) _ h
+    ∙ length_map _ _
+    ∙ length_rangeFrom (toNat x.start) x.size
+
+pub Buffer-pin_intact : (x : Buffer) (space : AddressSpace)
+    → Buffer-accessible x space ≡ true
+    → Pin-intact (Buffer-pin x space) space ≡ true
+unfolding Pin-intact Buffer-pin
+Buffer-pin_intact x space h = rw (h, locEq_refl (Buffer-loc x space)) refl
+
+-- Every pin held by every thread of `s` is intact in that thread's reachable `AddressSpace`.
+abbrev pub UserMachine-Pins :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) → Type 0
+UserMachine-Pins K s =
+    (i : ℕ) (p : Pin)
+    → Memᴰ p (Thread-pinned (Threads-get s.threads i))
+    → Pin-intact p (machineReach K (seenBy K s i)) ≡ true
+
+thread_modelled_intact :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (n i : ℕ) (pins : Pins)
+    (views : AArch64.State.Regs.RegViews) (rest : KernelProg I κ AArch64.State.Regs.UserRegs)
+    → Thread-Modelled K x n i (inKernel pins views rest)
+    → intact pins (AArch64User.Machine.Kernel.reach K x) ≡ true
+thread_modelled_intact _ _ _ _ _ _ (kExit (KernelExit.fail _)) h = absurd h
+thread_modelled_intact _ _ _ _ _ _ (kExit KernelExit.unmodelled) h = absurd h
+thread_modelled_intact _ _ _ _ _ _ (kExit (KernelExit.thread _)) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (KernelProg.ret _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.choose _) _) h = h.1
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.exec _ _) _) h = h.1
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.getModify _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.scanNonzero _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.pinRead _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.pin _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.pinLoose _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.unpin _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.peek _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.load _ _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.store _ _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.rmw _ _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask KernelReq.drain _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.drainOther _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.flushCode _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask KernelReq.resetViews _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.block _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.spawn _ _ _ _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.fork _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.notify _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.send _ _) _) h = grind_qf h
+thread_modelled_intact _ _ _ _ _ _ (ask (KernelReq.receive _ _ _) _) h = grind_qf h
+
+pub UserMachine-Pins_of_modelled :
+    {I : Interface} {κ : Type 0} {K : Kernel I κ} {s : UserMachine I κ}
+    → UserMachine-Modelled K s
+    → UserMachine-Pins K s
+unfolding Thread-pinned intact machineReach
+UserMachine-Pins_of_modelled {I} {κ} {K} {s} hm i p hp =
+    go (Threads-get s.threads i) refl (hm.threads i) hp
+  where
+    go : (t : Thread I κ)
+        → Threads-get s.threads i ≡ t
+        → Thread-Modelled K (seenBy K s i).kernel (length s.mem.log) i t
+        → Memᴰ p (Thread-pinned t)
+        → Pin-intact p (AArch64User.Machine.Kernel.reach K (seenBy K s i).kernel) ≡ true
+    go absent _ _ m = elim m [ ]
+    go (Thread.ready _ _) _ _ m = elim m [ ]
+    go (running _ _ _) _ _ m = elim m [ ]
+    go (inKernel pins views rest) _ hMod m =
+        all_of_mem (λ x. Pin-intact x (AArch64User.Machine.Kernel.reach K (seenBy K s i).kernel)) m
+          (thread_modelled_intact K (seenBy K s i).kernel (length s.mem.log) i pins views rest hMod)
+
+pub mem_without : (loc : Loc) (bytes : Bytes) {x : PAddr × Byte}
+    → Memᴰ x (dropLoc loc bytes)
+    → Memᴰ x bytes × ¬ Memᴰ x.0 loc
+unfolding dropLoc
+mem_without loc bytes {x} m =
+    let (hMem, hNot) = mem_filterBool (λ y. not (contains ⦃d = ℕ_discrete⦄ loc y.0)) bytes m in
+    let hFalse : contains ⦃d = ℕ_discrete⦄ loc x.0 ≡ false = grind_qf hNot in
+    (hMem, (not_contains ⦃d = ℕ_discrete⦄ loc x.0).0 hFalse)
+
+pub without_mem : (loc : Loc) (bytes : Bytes) {x : PAddr × Byte}
+    → Memᴰ x bytes
+    → ¬ Memᴰ x.0 loc
+    → Memᴰ x (dropLoc loc bytes)
+unfolding dropLoc
+without_mem loc bytes {x} m hNot =
+    let hFalse : contains ⦃d = ℕ_discrete⦄ loc x.0 ≡ false =
+      (not_contains ⦃d = ℕ_discrete⦄ loc x.0).1 hNot in
+    mem_filterBool_of_mem (λ y. not (contains ⦃d = ℕ_discrete⦄ loc y.0)) m (rw hFalse refl)
+
+pub addr_of_bytes : (bs : Bytes) (a : PAddr) (b : Byte) → Memᴰ (a, b) bs → Memᴰ a (Bytes-loc bs)
+unfolding Bytes-loc
+addr_of_bytes bs a b m = (mem_map (λ p. p.0) bs).1 ((a, b), m, refl)
+
+pub addr_of_place : (loc : Loc) (v : Loc-Value loc) (a : PAddr) (b : Byte)
+    → Memᴰ (a, b) (Loc-place loc v)
+    → Memᴰ a loc
+addr_of_place loc v a b m = rw (← Bytes_loc_place loc v) (addr_of_bytes (Loc-place loc v) a b m)
+
+accessKind_eqb_write_iff : (k : AccessKind) → (AccessKind-eqb k write ≡ true) ↔ (k ≡ write)
+unfolding AccessKind-eqb
+accessKind_eqb_write_iff AccessKind.read = (λ h. absurd (false≢true h), λ h. absurd (cc h))
+accessKind_eqb_write_iff write = (λ _. refl, λ _. refl)
+accessKind_eqb_write_iff AccessKind.execute = (λ h. absurd (false≢true h), λ h. absurd (cc h))
+accessKind_eqb_write_iff AccessKind.atomic = (λ h. absurd (false≢true h), λ h. absurd (cc h))
+
+pub UserMachine-mem_lent : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (a : PAddr)
+    → Memᴰ a (UserMachine-pinnedForWrite s) ↔ (
+        (i : ℕ) × (i < length s.threads)
+        × (p : Pin) × Memᴰ p (Thread-pinned (Threads-get s.threads i))
+        × (p.buffer.kind ≡ write)
+        × Memᴰ a p.loc)
+unfolding UserMachine-pinnedForWrite Thread-pinnedForWrite
+UserMachine-mem_lent s a = (to_lent, of_lent)
+  where
+    to_lent :
+        Memᴰ a (flat_map Thread-pinnedForWrite s.threads)
+        → (i : ℕ) × (i < length s.threads)
+          × (p : Pin) × Memᴰ p (Thread-pinned (Threads-get s.threads i))
+          × (p.buffer.kind ≡ write)
+          × Memᴰ a p.loc
+    to_lent m =
+        let (i, hlt, mi) = (Threads-mem_flat_map Thread-pinnedForWrite s.threads).0 m in
+        let (p, hpFilt, haLoc) =
+          (mem_flat_map (λ x. x.loc)
+              (filterBool (λ x. AccessKind-eqb x.buffer.kind write)
+                (Thread-pinned (Threads-get s.threads i)))).0
+            mi in
+        let (hpMem, hpKind) =
+          mem_filterBool (λ x. AccessKind-eqb x.buffer.kind write)
+            (Thread-pinned (Threads-get s.threads i)) hpFilt in
+        (i, hlt, p, hpMem, (accessKind_eqb_write_iff p.buffer.kind).0 hpKind, haLoc)
+
+    of_lent :
+        (i : ℕ) × (i < length s.threads)
+          × (p : Pin) × Memᴰ p (Thread-pinned (Threads-get s.threads i))
+          × (p.buffer.kind ≡ write)
+          × Memᴰ a p.loc
+        → Memᴰ a (flat_map Thread-pinnedForWrite s.threads)
+    of_lent (i, hlt, p, hpMem, hpWrite, haLoc) =
+        let hpFilt =
+          mem_filterBool_of_mem (λ x. AccessKind-eqb x.buffer.kind write) hpMem
+            ((accessKind_eqb_write_iff p.buffer.kind).1 hpWrite) in
+        let mi =
+          (mem_flat_map (λ x. x.loc)
+              (filterBool (λ x. AccessKind-eqb x.buffer.kind write)
+                (Thread-pinned (Threads-get s.threads i)))).1
+            (p, hpFilt, haLoc) in
+        (Threads-mem_flat_map Thread-pinnedForWrite s.threads).1 (i, hlt, mi)
+
+-- ---------------------------------------------------------------------------
+-- 2. `UMPromising` `UserAnswer` helpers and non-lent `bytesAgreeOutside` lemmas
+-- ---------------------------------------------------------------------------
+
+pub bytesAgreeOutside_refl : (free : Loc) (bs : Bytes) → bytesAgreeOutside free bs bs ≡ true
+unfolding bytesAgreeOutside
+bytesAgreeOutside_refl _ [] = refl
+bytesAgreeOutside_refl free ((a, b) ∷ rest) =
+    rw (Bits_eqb_refl b, or_true (contains ⦃d = ℕ_discrete⦄ free a),
+        bytesAgreeOutside_refl free rest)
+      refl
+
+pub bytesAgreeOutside_disjoint_eq : (free : Loc) (bs₁ bs₂ : Bytes)
+    → Bytes-loc bs₁ ≡ Bytes-loc bs₂
+    → overlap free (Bytes-loc bs₁) ≡ false
+    → bytesAgreeOutside free bs₁ bs₂ ≡ true
+    → bs₁ ≡ bs₂
+unfolding bytesAgreeOutside Bytes-loc
+bytesAgreeOutside_disjoint_eq _ [] [] _ _ _ = refl
+bytesAgreeOutside_disjoint_eq _ [] (_ ∷ _) hLoc _ _ = absurd (cc hLoc)
+bytesAgreeOutside_disjoint_eq _ (_ ∷ _) [] hLoc _ _ = absurd (cc hLoc)
+bytesAgreeOutside_disjoint_eq free ((a₁, b₁) ∷ r₁) ((a₂, b₂) ∷ r₂) hLoc hDisj hAgree =
+    let hA : a₁ ≡ a₂ = cc hLoc in
+    let hLocRest : Bytes-loc r₁ ≡ Bytes-loc r₂ = cc hLoc in
+    let hDisjFun = (overlap_eq_false free (a₁ ∷ Bytes-loc r₁)).0 hDisj in
+    let hNotIn : ¬ Memᴰ a₁ free = λ m. hDisjFun a₁ m (Memᴰ.head refl) in
+    let hCont : contains ⦃d = ℕ_discrete⦄ free a₁ ≡ false =
+      (not_contains ⦃d = ℕ_discrete⦄ free a₁).1 hNotIn in
+    let hB : b₁ ≡ b₂ = eq_of_Bits_eqb (grind_qf (hCont, hAgree)) in
+    let hDisjRest : overlap free (Bytes-loc r₁) ≡ false =
+      (overlap_eq_false free (Bytes-loc r₁)).1 λ x hx hxR. hDisjFun x hx (Memᴰ.tail hxR) in
+    let hR : r₁ ≡ r₂ =
+      bytesAgreeOutside_disjoint_eq free r₁ r₂ hLocRest hDisjRest (grind_qf hAgree) in
+    rw (hA, hB, hR) refl
+
+pub bytesAgreeOutside_nil_eq : (bs₁ bs₂ : Bytes)
+    → Bytes-loc bs₁ ≡ Bytes-loc bs₂
+    → bytesAgreeOutside [] bs₁ bs₂ ≡ true
+    → bs₁ ≡ bs₂
+unfolding overlap any
+bytesAgreeOutside_nil_eq bs₁ bs₂ hLoc hAgree =
+    bytesAgreeOutside_disjoint_eq [] bs₁ bs₂ hLoc refl hAgree
+
+placeAux_eq_to_nat_eq : (loc : Loc) (n₁ n₂ : ℕ)
+    → n₁ < 2 ^ (8 * length loc)
+    → n₂ < 2 ^ (8 * length loc)
+    → placeAux loc n₁ ≡ placeAux loc n₂
+    → n₁ ≡ n₂
+unfolding placeAux
+placeAux_eq_to_nat_eq [] n₁ n₂ h₁ h₂ _ = omega (h₁, h₂)
+placeAux_eq_to_nat_eq (a ∷ rest) n₁ n₂ h₁ h₂ hEq =
+    let hByte : ofNat 8 n₁ ≡ ofNat 8 n₂ = cc hEq in
+    let hMod : n₁ % 256 ≡ n₂ % 256 =
+      let p : (ofNat 8 n₁).val ≡ (ofNat 8 n₂).val = ap (λ b. b.val) hByte in unfold ofNat in p in
+    let hPow : 2 ^ (8 * suc (length rest)) ≡ 256 * 2 ^ (8 * length rest) =
+      ap (λ e. 2 ^ e) omega ∙ pow-add 2 8 (8 * length rest) in
+    let h1' : n₁ < 256 * 2 ^ (8 * length rest) = rw hPow at h₁ in
+    let h2' : n₂ < 256 * 2 ^ (8 * length rest) = rw hPow at h₂ in
+    let hSh1 : shift_right n₁ 8 ≡ n₁ / 256 = shift_right-div n₁ 8 in
+    let hSh2 : shift_right n₂ 8 ≡ n₂ / 256 = shift_right-div n₂ 8 in
+    let hTail : placeAux rest (n₁ / 256) ≡ placeAux rest (n₂ / 256) =
+      let raw : placeAux rest (shift_right n₁ 8) ≡ placeAux rest (shift_right n₂ 8) = cc hEq in
+      rw (hSh1, hSh2) at raw in
+    let hDiv : n₁ / 256 ≡ n₂ / 256 =
+      placeAux_eq_to_nat_eq rest (n₁ / 256) (n₂ / 256) omega omega hTail in
+    omega (div-add-mod n₁ 256, div-add-mod n₂ 256, hDiv, hMod)
+
+pub Loc-place_injective :
+    (loc : Loc) (v₁ v₂ : Loc-Value loc) → Loc-place loc v₁ ≡ Loc-place loc v₂ → v₁ ≡ v₂
+unfolding Loc-place toNat
+Loc-place_injective loc v₁ v₂ h =
+    Bits_ext (placeAux_eq_to_nat_eq loc v₁.val v₂.val (toNat_lt v₁) (toNat_lt v₂) h)
+
+pub Loc-place_eq_of_bytesAgreeOutside_disjoint : (free loc : Loc) (v₁ v₂ : Loc-Value loc)
+    → overlap free loc ≡ false
+    → bytesAgreeOutside free (Loc-place loc v₁) (Loc-place loc v₂) ≡ true
+    → v₁ ≡ v₂
+Loc-place_eq_of_bytesAgreeOutside_disjoint free loc v₁ v₂ hDisj hAgree =
+    let hLoc : Bytes-loc (Loc-place loc v₁) ≡ Bytes-loc (Loc-place loc v₂) =
+      Bytes_loc_place loc v₁ ∙ sym (Bytes_loc_place loc v₂) in
+    let hDisj' : overlap free (Bytes-loc (Loc-place loc v₁)) ≡ false =
+      ap (overlap free) (Bytes_loc_place loc v₁) ∙ hDisj in
+    Loc-place_injective loc v₁ v₂
+      (bytesAgreeOutside_disjoint_eq free (Loc-place loc v₁) (Loc-place loc v₂) hLoc hDisj' hAgree)
+
+pub Loc-place_eq_of_bytesAgreeOutside_nil : (loc : Loc) (v₁ v₂ : Loc-Value loc)
+    → bytesAgreeOutside [] (Loc-place loc v₁) (Loc-place loc v₂) ≡ true
+    → v₁ ≡ v₂
+unfolding overlap any
+Loc-place_eq_of_bytesAgreeOutside_nil loc v₁ v₂ hAgree =
+    Loc-place_eq_of_bytesAgreeOutside_disjoint [] loc v₁ v₂ refl hAgree
+
+pub UserAnswer-exact :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r : Regs} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv : View} {v : Loc-Value loc}
+    {pv : View} {m : Memory ℕ}
+    → Serves h s i (evLoad loc ord excl av cv v pv) m
+    → UserAnswer h K s i r (Req.load loc ord excl av cv) (v, pv) r m
+UserAnswer-exact {loc = loc} {v = v} served =
+    UserAnswer.load [] (λ _ m. elim m [ ]) served (bytesAgreeOutside_refl [] (Loc-place loc v))
+
+pub UserAnswer-rmwReadOnlyExact :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r : Regs} {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+    {upd : Loc-Value loc → Option (Loc-Value loc)} {old : Loc-Value loc} {pv : View} {m : Memory ℕ}
+    → upd old ≡ none
+    → Serves h s i (evRmw loc ord rdd av dv cv old none pv) m
+    → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (old, pv) r m
+UserAnswer-rmwReadOnlyExact {loc = loc} {old = old} noUpd served =
+    UserAnswer.rmwReadOnly [] (λ _ m. elim m [ ]) noUpd served
+      (bytesAgreeOutside_refl [] (Loc-place loc old))
+
+pub UserAnswer-rmwUpdateExact :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r : Regs} {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv : View}
+    {upd : Loc-Value loc → Option (Loc-Value loc)} {old new : Loc-Value loc} {pv : View}
+    {m : Memory ℕ}
+    → upd old ≡ some new
+    → Serves h s i (evRmw loc ord rdd av dv cv old (some new) pv) m
+    → UserAnswer h K s i r (Req.rmw loc ord rdd av dv cv upd) (old, pv) r m
+UserAnswer-rmwUpdateExact {loc = loc} {old = old} doesUpd served =
+    UserAnswer.rmwUpdate [] (λ _ m. elim m [ ]) doesUpd served
+      (bytesAgreeOutside_refl [] (Loc-place loc old))
+
+-- ---------------------------------------------------------------------------
+-- 3. Copy-out, loose-pin input, contestation, `Step-threads`, `Step-absent`
+-- ---------------------------------------------------------------------------
+
+pub fills_at : (m : Memory ℕ) (first count : ℕ) (new : Contents) (a : PAddr)
+    → get (fillFrames m first count new).initial a
+      ≡ cond
+          (nat_leb first (a / pageBytes) && nat_ltb (a / pageBytes) (first + count))
+          (get new (a - first * pageBytes))
+          (get m.initial a)
+unfolding fillFrames
+fills_at m first count new a = get_ofFn _ a
+
+pub UserMachine-fills_within :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (loc : Loc) (whole parts : Bytes)
+    → UserMachine-copyingTo s i loc whole parts ≡ true
+    → (a : PAddr) → Memᴰ a (Bytes-loc parts)
+    → Memᴰ a (Thread-pinnedForWrite (Threads-get s.threads i)) × Memᴰ a loc
+unfolding UserMachine-copyingTo
+UserMachine-fills_within s i loc whole parts h a m =
+    let mBoth : Memᴰ a (Bytes-loc whole ++ Bytes-loc parts) = mem_right (Bytes-loc whole) m in
+    let hA = all_of_mem _ mBoth h in
+    (mem_of_contains ⦃d = ℕ_discrete⦄ (Thread-pinnedForWrite (Threads-get s.threads i)) a
+        (grind_qf hA),
+      mem_of_contains ⦃d = ℕ_discrete⦄ loc a (grind_qf hA))
+
+pub UserMachine-input_one :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (ts : PAddr → View) (junk : Bytes)
+    (p : Pin)
+    → Pin-isLooseInput p ≡ true
+    → UserMachine-input s i ts junk [ p ]
+      ≡ map
+          (get (
+            Contents-write (memViewAt s.mem ts) (
+              filterBool
+                (λ x.
+                  contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite (setThread s i absent)) x.0)
+                junk)))
+          p.loc
+unfolding UserMachine-input filterBool flat_map
+UserMachine-input_one s i ts junk p hLoose = rw (hLoose, append-nil p.loc) refl
+
+pub UserMachine-input_length :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (ts : PAddr → View) (junk : Bytes)
+    (pins : List Pin)
+    → length (UserMachine-input s i ts junk pins)
+      ≡ length (flat_map (λ x. x.loc) (filterBool Pin-isLooseInput pins))
+unfolding UserMachine-input
+UserMachine-input_length s i ts junk pins = length_map _ _
+
+pub UserMachine-undisturbed : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ)
+    → Thread-contested (Threads-get s.threads i) ≡ []
+    → UserMachine-disturbed s i ≡ none
+unfolding UserMachine-disturbed listIsEmpty
+UserMachine-undisturbed {I} {κ} s i h = go (Threads-get s.threads i) refl h
+  where
+    go : (t : Thread I κ)
+        → Threads-get s.threads i ≡ t
+        → Thread-contested t ≡ []
+        → (elim t [
+          | inKernel _ _ (ask (KernelReq.receive q _ _) _) ↦
+              cond (listIsEmpty (Thread-contested (Threads-get s.threads i))) none (some q)
+          | _ ↦ none
+        ])
+          ≡ none
+    go absent _ _ = refl
+    go (Thread.ready _ _) _ _ = refl
+    go (running _ _ _) _ _ = refl
+    go (inKernel _ _ (KernelProg.ret _)) _ _ = refl
+    go (inKernel _ _ (kExit _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.receive _ _ _) _)) eq hEmpty = rw (eq, hEmpty) refl
+    go (inKernel _ _ (ask (KernelReq.choose _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.getModify _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.scanNonzero _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.pinRead _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.pin _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.pinLoose _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.unpin _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.peek _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.load _ _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.store _ _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.rmw _ _) _)) _ _ = refl
+    go (inKernel _ _ (ask KernelReq.drain _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.drainOther _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.flushCode _) _)) _ _ = refl
+    go (inKernel _ _ (ask KernelReq.resetViews _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.block _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.spawn _ _ _ _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.fork _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.exec _ _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.notify _) _)) _ _ = refl
+    go (inKernel _ _ (ask (KernelReq.send _ _) _)) _ _ = refl
+
+pub UserMachine-next_of_accepts :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act)
+    → UserMachine-accepts K s a ≡ true
+    → (x : κ) × Memᴰ x (K.effectOf s.kernel a).next
+unfolding UserMachine-accepts listIsEmpty
+UserMachine-next_of_accepts {κ = κ} K s a h = go (K.effectOf s.kernel a).next refl (grind_qf h)
+  where
+    go : (xs : List κ)
+        → (K.effectOf s.kernel a).next ≡ xs
+        → not (listIsEmpty xs) ≡ true
+        → (x : κ) × Memᴰ x (K.effectOf s.kernel a).next
+    go [] _ hne = absurd (false≢true hne)
+    go (x ∷ _) eq _ = (x, rw eq (Memᴰ.head refl))
+
+pub Thread-contest_nil : {I : Interface} {κ : Type 0} (t : Thread I κ) → Thread-contest [] t ≡ t
+unfolding Thread-contest underLoose filterBool
+Thread-contest_nil absent = refl
+Thread-contest_nil (Thread.ready _ _) = refl
+Thread-contest_nil (running _ _ _) = refl
+Thread-contest_nil (inKernel _ _ _) = refl
+
+pub Thread-contest_unpinned : {I : Interface} {κ : Type 0} (loc : Loc) (t : Thread I κ)
+    → Thread-pinned t ≡ []
+    → Thread-contest loc t ≡ t
+unfolding Thread-contest Thread-pinned underLoose
+Thread-contest_unpinned _ absent _ = refl
+Thread-contest_unpinned _ (Thread.ready _ _) _ = refl
+Thread-contest_unpinned _ (running _ _ _) _ = refl
+Thread-contest_unpinned loc (inKernel pins views rest) hHeld =
+    let hEmpty : filterBool (λ a. any pins.held λ x. x.loose && contains ⦃d = ℕ_discrete⦄ x.loc a)
+          loc
+        ≡ [] =
+      filterBool_none _ loc λ a _. rw hHeld unfold any in refl in
+    rw hEmpty refl
+
+pub Thread-contest_running :
+    {I : Interface} {κ : Type 0} (loc : Loc) (saved : Regs) (d : Bool) (rest : Prog Regs)
+    → Thread-contest {I = I} {κ = κ} loc (running saved d rest) ≡ running saved d rest
+unfolding Thread-contest
+Thread-contest_running _ _ _ _ = refl
+
+pub Thread-contest_ready :
+    {I : Interface} {κ : Type 0} (loc : Loc) (u : AArch64.State.Regs.UserRegs)
+    (v : AArch64.State.Regs.RegViews)
+    → Thread-contest {I = I} {κ = κ} loc (Thread.ready u v) ≡ Thread.ready u v
+unfolding Thread-contest
+Thread-contest_ready _ _ _ = refl
+
+pub Thread-contest_absent :
+    {I : Interface} {κ : Type 0} (loc : Loc) → Thread-contest {I = I} {κ = κ} loc absent ≡ absent
+unfolding Thread-contest
+Thread-contest_absent _ = refl
+
+pub Threads-get_contest : {I : Interface} {κ : Type 0} (loc : Loc) (ts : Threads I κ) (i : ℕ)
+    → Threads-get (map (Thread-contest loc) ts) i ≡ Thread-contest loc (Threads-get ts i)
+Threads-get_contest loc ts i = Threads-get_map (Thread-contest loc) ts i (Thread-contest_absent loc)
+
+kernelAnswer_threads :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {q : KernelReq I κ} {a : AArch64User.Machine.KernelProg.KernelReq-Ans q}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelAnswer h K s i q a e t
+    → length s.threads ≤ length t.threads
+unfolding setThread AArch64User.Machine.Step.UserMachine-afterFork
+    AArch64User.Machine.Step.UserMachine-afterExec
+kernelAnswer_threads (KernelAnswer.choose _) = omega
+kernelAnswer_threads (KernelAnswer.getModify _) = omega
+kernelAnswer_threads (KernelAnswer.scanNonzero _ _ _) = omega
+kernelAnswer_threads (KernelAnswer.pinRead _ _) = omega
+kernelAnswer_threads KernelAnswer.pin = omega
+kernelAnswer_threads (KernelAnswer.pinLoose _ _ _) = omega
+kernelAnswer_threads KernelAnswer.unpin = omega
+kernelAnswer_threads (KernelAnswer.peek _ _) = omega
+kernelAnswer_threads (KernelAnswer.load _ _) = omega
+kernelAnswer_threads (KernelAnswer.store _) = omega
+kernelAnswer_threads (KernelAnswer.rmw _ _) = omega
+kernelAnswer_threads (KernelAnswer.drain _) = omega
+kernelAnswer_threads (KernelAnswer.drainOther _ _) = omega
+kernelAnswer_threads (KernelAnswer.flushCode _) = omega
+kernelAnswer_threads KernelAnswer.resetViews = omega
+kernelAnswer_threads (KernelAnswer.wake _) = omega
+kernelAnswer_threads {s = s} (KernelAnswer.spawn {j = j} _ _) =
+    rw (Threads-length_set s.threads j _) omega
+kernelAnswer_threads (KernelAnswer.noSpawn _) = omega
+kernelAnswer_threads {s = s} (KernelAnswer.fork {j = j} _ _ _ _ _) =
+    rw (Threads-length_set s.threads j _) omega
+kernelAnswer_threads (KernelAnswer.noFork _ _) = omega
+kernelAnswer_threads (KernelAnswer.forkOutside _) = omega
+kernelAnswer_threads (KernelAnswer.exec _ _ _ _) = omega
+kernelAnswer_threads KernelAnswer.notify = omega
+kernelAnswer_threads (KernelAnswer.send _) = omega
+kernelAnswer_threads (KernelAnswer.receive _ _) = omega
+kernelAnswer_threads (KernelAnswer.noReply _) = omega
+
+kernelStep_threads :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {pins : Pins} {views : AArch64.State.Regs.RegViews}
+    {rest : KernelProg I κ AArch64.State.Regs.UserRegs}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelStep h K s i pins views rest e t
+    → t.status ≡ none
+    → length s.threads ≤ length t.threads
+unfolding setThread
+kernelStep_threads {s = s} {i = i} KernelStep.resume _ = rw (Threads-length_set s.threads i _) omega
+kernelStep_threads {s = s} {i = i} (KernelStep.endThread _ _ _) _ =
+    rw (Threads-length_set s.threads i _) omega
+kernelStep_threads (KernelStep.endAll _ _) hNone = absurd (cc hNone)
+kernelStep_threads {i = i} (KernelStep.answer {t = t} ans) _ =
+    omega (kernelAnswer_threads ans, Threads-length_set t.threads i _)
+kernelStep_threads {s = s} {i = i} (KernelStep.copyOut _ _ _) _ =
+    rw (Threads-length_set s.threads i _) omega
+
+pub Step-threads :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I}
+    → Step isa h K s l s'
+    → s'.status ≡ none
+    → length s.threads ≤ length s'.threads
+unfolding setThread seenBy
+Step-threads {s = s} (Step.user {i = i} _ _ _ _ _) _ = rw (Threads-length_set s.threads i _) omega
+Step-threads (Step.kernel _ work _) hNone = kernelStep_threads work hNone
+Step-threads {s = s} (Step.act _ _ _ _ _ _) _ = rw (length_map _ s.threads) omega
+Step-threads {s = s} (Step.contest {i = i} _ _ _) _ = rw (Threads-length_set s.threads i _) omega
+Step-threads (Step.reread _ _ _ _ _) _ = omega
+Step-threads (Step.promise _ _ _ _ _) _ = omega
+Step-threads (Step.prefetch _ _ _ _ _ _) _ = omega
+Step-threads (Step.forget _ _) _ = omega
+Step-threads Step.stutter _ = omega
+
+userStep_not_absent :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+    → UserStep isa h K s i old l new m
+    → old ≡ absent
+    → ⊥
+userStep_not_absent (UserStep.start _ _ _) eq = cc eq
+userStep_not_absent (UserStep.answer _) eq = cc eq
+userStep_not_absent (UserStep.sample _) eq = cc eq
+userStep_not_absent (UserStep.pageFault _) eq = cc eq
+userStep_not_absent UserStep.commit eq = cc eq
+userStep_not_absent UserStep.wfe eq = cc eq
+userStep_not_absent (UserStep.svc _) eq = cc eq
+userStep_not_absent (UserStep.fault _ _) eq = cc eq
+userStep_not_absent (UserStep.delayedFault _ _) eq = cc eq
+userStep_not_absent (UserStep.interrupt _) eq = cc eq
+userStep_not_absent (UserStep.signal _ _) eq = cc eq
+
+kernelAnswer_absent :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i j : ℕ}
+    {q : KernelReq I κ} {a : AArch64User.Machine.KernelProg.KernelReq-Ans q}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelAnswer h K s i q a e t
+    → j < length s.threads
+    → Threads-get s.threads j ≡ absent
+    → Threads-get t.threads j ≡ absent
+unfolding setThread AArch64User.Machine.Step.UserMachine-afterFork
+    AArch64User.Machine.Step.UserMachine-afterExec
+kernelAnswer_absent (KernelAnswer.choose _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.getModify _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.scanNonzero _ _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.pinRead _ _) _ hAbs = hAbs
+kernelAnswer_absent KernelAnswer.pin _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.pinLoose _ _ _) _ hAbs = hAbs
+kernelAnswer_absent KernelAnswer.unpin _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.peek _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.load _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.store _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.rmw _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.drain _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.drainOther _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.flushCode _) _ hAbs = hAbs
+kernelAnswer_absent KernelAnswer.resetViews _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.wake _) _ hAbs = hAbs
+kernelAnswer_absent {s = s} {j = j} (KernelAnswer.spawn {j = k} can _) hlt hAbs =
+    let ne : k ≢ j = λ eq. absurd (omega (can.next, eq, hlt)) in
+    Threads-get_set_ne s.threads k j _ ne ∙ hAbs
+kernelAnswer_absent (KernelAnswer.noSpawn _) _ hAbs = hAbs
+kernelAnswer_absent {s = s} {j = j} (KernelAnswer.fork {j = k} _ _ can _ _) hlt hAbs =
+    let ne : k ≢ j = λ eq. absurd (omega (can.next, eq, hlt)) in
+    Threads-get_set_ne s.threads k j _ ne ∙ hAbs
+kernelAnswer_absent (KernelAnswer.noFork _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.forkOutside _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.exec _ _ _ _) _ hAbs = hAbs
+kernelAnswer_absent KernelAnswer.notify _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.send _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.receive _ _) _ hAbs = hAbs
+kernelAnswer_absent (KernelAnswer.noReply _) _ hAbs = hAbs
+
+kernelStep_absent :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i j : ℕ}
+    {pins : Pins} {views : AArch64.State.Regs.RegViews}
+    {rest : KernelProg I κ AArch64.State.Regs.UserRegs}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelStep h K s i pins views rest e t
+    → i ≢ j
+    → j < length s.threads
+    → Threads-get s.threads j ≡ absent
+    → Threads-get t.threads j ≡ absent
+unfolding setThread
+kernelStep_absent {s = s} KernelStep.resume ne _ hAbs = Threads-get_set_ne s.threads _ _ _ ne ∙ hAbs
+kernelStep_absent {s = s} (KernelStep.endThread _ _ _) ne _ hAbs =
+    Threads-get_set_ne s.threads _ _ _ ne ∙ hAbs
+kernelStep_absent (KernelStep.endAll _ _) _ _ _ = Threads-get_nil _
+kernelStep_absent (KernelStep.answer {t = t} ans) ne hlt hAbs =
+    Threads-get_set_ne t.threads _ _ _ ne ∙ kernelAnswer_absent ans hlt hAbs
+kernelStep_absent {s = s} (KernelStep.copyOut _ _ _) ne _ hAbs =
+    Threads-get_set_ne s.threads _ _ _ ne ∙ hAbs
+
+pub Step-absent :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I} {j : ℕ}
+    → Step isa h K s l s'
+    → j < length s.threads
+    → Threads-get s.threads j ≡ absent
+    → Threads-get s'.threads j ≡ absent
+unfolding setThread seenBy
+Step-absent {s = s} {j = j} (Step.user {i = i} now st _ _ _) _ hAbs = elim (ℕ_discrete i j) [
+  | yes eq ↦
+      let hAbs' : Threads-get s.threads i ≡ absent = rw eq hAbs in
+      absurd (userStep_not_absent st (sym now ∙ hAbs'))
+  | no ne ↦ Threads-get_set_ne s.threads i j _ ne ∙ hAbs
+]
+Step-absent {s = s} {j = j} (Step.kernel {i = i} inside work _) hlt hAbs = elim (ℕ_discrete i j) [
+  | yes eq ↦
+      let hAbs' : Threads-get s.threads i ≡ absent = rw eq hAbs in absurd (cc (sym inside ∙ hAbs'))
+  | no ne ↦ kernelStep_absent work ne hlt hAbs
+]
+Step-absent {s = s} {j = j} (Step.act _ _ _ _ _ _) _ hAbs =
+    Threads-get_contest _ s.threads j ∙ rw hAbs (Thread-contest_absent _)
+Step-absent {s = s} {j = j} (Step.contest {i = i} _ _ _) _ hAbs = elim (ℕ_discrete i j) [
+  | yes eq ↦ rw eq (Threads-get_set_same s.threads j _ ∙ rw hAbs (Thread-contest_absent _))
+  | no ne ↦ Threads-get_set_ne s.threads i j _ ne ∙ hAbs
+]
+Step-absent (Step.reread _ _ _ _ _) _ hAbs = hAbs
+Step-absent (Step.promise _ _ _ _ _) _ hAbs = hAbs
+Step-absent (Step.prefetch _ _ _ _ _ _) _ hAbs = hAbs
+Step-absent (Step.forget _ _) _ hAbs = hAbs
+Step-absent Step.stutter _ hAbs = hAbs
+
+-- ---------------------------------------------------------------------------
+-- 4. `SeqCertify`, `Memory-ViewsBounded`, and `UserMachine-Ready` preservation
+-- ---------------------------------------------------------------------------
+
+-- ## 4.1 `SeqCertify` helpers and preservation across `Step` / `Closed.Step`
+
+cond_some {ℓ} : {A : Type ℓ} {b : Bool} {x : Option A} {y : A}
+    → cond b x none ≡ some y
+    → (b ≡ true) × (x ≡ some y)
+cond_some {b = true} h = (refl, h)
+cond_some {b = false} h = absurd (cc h)
+
+opt_some {ℓ κ} : {A : Type ℓ} {B : Type κ} (o : Option A) {f : A → Option B} {y : B}
+    → elim o [ none ↦ none | some a ↦ f a ] ≡ some y
+    → (a : A) × (o ≡ some a) × (f a ≡ some y)
+opt_some none h = absurd (cc h)
+opt_some (some a) h = (a, refl, h)
+
+some_eq {ℓ} : {A : Type ℓ} {a b : A} → some a ≡ some b → a ≡ b
+some_eq h = cc h
+
+agent_thread_ne : {i j : ℕ} → j ≢ i → Agent-thread j ≢ Agent-thread i
+unfolding Agent-thread
+agent_thread_ne ne eq = ne (cc eq)
+
+stepLoad_local_other :
+    {m m' : Memory ℕ} {i j : ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv tread : View}
+    {val : Loc-Value loc} {pv : View}
+    → j ≢ i
+    → stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread ≡ some (val, pv, m')
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepLoad
+stepLoad_local_other {m = m} ne h =
+    let (_, hEq) = cond_some h in
+    rw (sym (ap (λ r. r.2) (some_eq hEq)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepStore_local_other :
+    {m m' : Memory ℕ} {i j : ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv : View} {mode : WriteMode}
+    → j ≢ i
+    → stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread i) bs ord av dv cv mode ≡ some m'
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepStore
+stepStore_local_other {m = m} {mode = WriteMode.immediate} ne h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    rw (sym (some_eq h2))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+stepStore_local_other {m = m} {i = i} {bs = bs} {mode = WriteMode.fulfillAt tw} ne h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let (_, _, h3) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) bs tw
+          (get m.local (Agent-thread i)).prom m.log)
+        h2 in
+    rw (sym (some_eq h3))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepStoreExclOk_local_other :
+    {p : Profile} {m m' : Memory ℕ} {i j : ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv pv : View}
+    {mode : WriteMode}
+    → j ≢ i
+    → stepStoreExclOk ⦃d = ℕ_discrete⦄ p m (Agent-thread i) bs ord av dv cv mode ≡ some (pv, m')
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepStoreExclOk
+stepStoreExclOk_local_other {m = m} {i = i} {mode = WriteMode.immediate} ne h =
+    let (_, h1) = cond_some h in
+    let (_, _, h2) = opt_some (get m.local (Agent-thread i)).xclb h1 in
+    let (_, h3) = cond_some h2 in
+    let (_, h4) = cond_some h3 in
+    rw (sym (ap (λ r. r.1) (some_eq h4)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+stepStoreExclOk_local_other {m = m} {i = i} {bs = bs} {mode = WriteMode.fulfillAt tw} ne h =
+    let (_, h1) = cond_some h in
+    let (_, _, h2) = opt_some (get m.local (Agent-thread i)).xclb h1 in
+    let (_, h3) = cond_some h2 in
+    let (_, h4) = cond_some h3 in
+    let (_, _, h5) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) bs tw
+          (get m.local (Agent-thread i)).prom m.log)
+        h4 in
+    rw (sym (ap (λ r. r.1) (some_eq h5)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepStoreExclFail_local_other :
+    {p : Profile} {m m' : Memory ℕ} {i j : ℕ} {bs : Bytes} {av cv pv : View}
+    → j ≢ i
+    → stepStoreExclFail ⦃d = ℕ_discrete⦄ p m (Agent-thread i) bs av cv ≡ some (pv, m')
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepStoreExclFail
+stepStoreExclFail_local_other {m = m} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (ap (λ r. r.1) (some_eq h1)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepRmwUpdate_local_other :
+    {m m' : Memory ℕ} {i j : ℕ} {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv tread : View}
+    {oldVal newVal : Loc-Value loc} {pv : View} {mode : WriteMode}
+    → j ≢ i
+    → stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord rdd av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepRmwUpdate
+stepRmwUpdate_local_other {m = m} {mode = WriteMode.immediate} ne h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    rw (sym (ap (λ r. r.2) (some_eq h2)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+stepRmwUpdate_local_other {m = m} {i = i} {loc = loc} {newVal = newVal}
+      {mode = WriteMode.fulfillAt tw} ne h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let (_, _, h3) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) (Loc-place loc newVal) tw
+          (get m.local (Agent-thread i)).prom m.log)
+        h2 in
+    rw (sym (ap (λ r. r.2) (some_eq h3)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepBarrier_local_other : {m m' : Memory ℕ} {i j : ℕ} {b : AArch64.Machine.Request.Barrier}
+    → j ≢ i
+    → stepBarrier ⦃d = ℕ_discrete⦄ m (Agent-thread i) b ≡ some m'
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepBarrier
+stepBarrier_local_other {m = m} {m' = m'} {i = i} {j = j}
+      {b = AArch64.Machine.Request.Barrier.dmb dom kind} ne h =
+    split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+      (λ hGlob.
+        let h' = rw hGlob at h in
+        elim kind
+            as (λ k.
+              (elim k [
+                | AArch64.Machine.Request.BarrierKind.ld ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil (get m.local (Agent-thread i)).vrd
+                        (get m.local (Agent-thread i)).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i)
+                              (record (get m.local (Agent-thread i)) {
+                                vdmb =
+                                    max (get m.local (Agent-thread i)).vdmb
+                                      (get m.local (Agent-thread i)).vrd;
+                              });
+                      }))
+                      none
+                | AArch64.Machine.Request.BarrierKind.st ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil (get m.local (Agent-thread i)).vwr
+                        (get m.local (Agent-thread i)).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i)
+                              (record (get m.local (Agent-thread i)) {
+                                vdmbst =
+                                    max (get m.local (Agent-thread i)).vdmbst
+                                      (get m.local (Agent-thread i)).vwr;
+                              });
+                      }))
+                      none
+                | AArch64.Machine.Request.BarrierKind.full ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil
+                        (max (get m.local (Agent-thread i)).vrd (get m.local (Agent-thread i)).vwr)
+                        (get m.local (Agent-thread i)).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i)
+                              (record (get m.local (Agent-thread i)) {
+                                vdmb = max (get m.local (Agent-thread i)).vdmb (
+                                    max (get m.local (Agent-thread i)).vrd
+                                      (get m.local (Agent-thread i)).vwr);
+                                vdmbRd =
+                                    max (get m.local (Agent-thread i)).vdmbRd
+                                      (get m.local (Agent-thread i)).vrd;
+                              });
+                      }))
+                      none
+              ])
+                ≡ some m'
+              → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)) [
+                | AArch64.Machine.Request.BarrierKind.ld ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) (
+                      get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _
+                        (agent_thread_ne ne))
+                | AArch64.Machine.Request.BarrierKind.st ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) (
+                      get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _
+                        (agent_thread_ne ne))
+                | AArch64.Machine.Request.BarrierKind.full ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) (
+                      get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _
+                        (agent_thread_ne ne))
+              ]
+          h')
+      λ hLoc. let h' = rw hLoc at h in let (_, h1) = cond_some h' in rw (sym (some_eq h1)) refl
+stepBarrier_local_other {m = m} {b = AArch64.Machine.Request.Barrier.dsb _ _} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+stepBarrier_local_other {m = m} {b = AArch64.Machine.Request.Barrier.isb} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepBranch_local_other : {m m' : Memory ℕ} {i j : ℕ} {cv : View}
+    → j ≢ i
+    → stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread i) cv ≡ some m'
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepBranch
+stepBranch_local_other {m = m} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+stepCacheOp_local_other :
+    {m m' : Memory ℕ} {i j : ℕ} {op : AArch64.Machine.Request.CacheOp} {av : View}
+    → j ≢ i
+    → stepCacheOp ⦃d = ℕ_discrete⦄ m (Agent-thread i) op av ≡ some m'
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding stepCacheOp
+stepCacheOp_local_other {m = m} {op = AArch64.Machine.Request.CacheOp.dcCvau _} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+stepCacheOp_local_other {m = m} {op = AArch64.Machine.Request.CacheOp.icIvau _} ne h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+
+pub userStepAnswer_other_local :
+    {h : UserConfig} {sp : AddressSpace} {i j : ℕ} {q : Req} {m m' : Memory ℕ} {act : ReqAction}
+    {resp : AArch64.Machine.Request.Resp q}
+    → j ≢ i
+    → userStepAnswer h sp i q m act ≡ some (resp, m')
+    → get m'.local (Agent-thread j) ≡ get m.local (Agent-thread j)
+unfolding userStepAnswer stepRmwReadOnly Memory-clearExcl
+userStepAnswer_other_local {q = Req.any _} {act = ReqAction.actAny _} _ ok =
+    rw (sym (ap (λ p. p.1) (some_eq ok))) refl
+userStepAnswer_other_local {h = h} {q = Req.choice c} {act = ReqAction.actChoice b} _ ok =
+    split_bool (AArch64.Config.Profile.Profile-allows h.cfg.profile c b)
+      (λ ht. rw (sym (ap (λ p. p.1) (some_eq (rw ht at ok)))) refl) λ hf. absurd (cc (rw hf at ok))
+userStepAnswer_other_local {q = Req.translate _ _ _} {act = ReqAction.actTranslate} _ ok =
+    rw (sym (ap (λ p. p.1) (some_eq ok))) refl
+userStepAnswer_other_local {h = h} {i = i} {q = Req.fetch loc} {m = m}
+      {act = ReqAction.actFetchFresh} _ ok =
+    let (_, _, h1) =
+      opt_some
+        (AArch64.Machine.Memory.stepFetchFresh ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i)
+          loc)
+        ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) refl
+userStepAnswer_other_local {h = h} {i = i} {q = Req.fetch loc} {m = m}
+      {act = ReqAction.actFetchPrefetched idx} _ ok =
+    let (_, _, h1) =
+      opt_some
+        (AArch64.Machine.Memory.stepFetchPrefetched ⦃d = ℕ_discrete⦄ h.cfg.profile m
+          (Agent-thread i) loc idx)
+        ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) refl
+userStepAnswer_other_local {h = h} {i = i} {q = Req.fetch loc} {m = m}
+      {act = ReqAction.actFetchStale} _ ok =
+    split_bool
+      (AArch64.Machine.Memory.stepFetchStale ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) loc)
+      (λ ht. rw (sym (ap (λ p. p.1) (some_eq (rw ht at ok)))) refl) λ hf. absurd (cc (rw hf at ok))
+userStepAnswer_other_local {i = i} {q = Req.load loc ord excl av cv} {m = m}
+      {act = ReqAction.actLoad tread} ne ok =
+    let (_, hs, h1) =
+      opt_some (stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepLoad_local_other ne hs)
+userStepAnswer_other_local {i = i} {q = Req.store bs ord av dv cv} {m = m}
+      {act = ReqAction.actStore mode} ne ok =
+    let (_, hs, h1) =
+      opt_some (stepStore ⦃d = ℕ_discrete⦄ m (Agent-thread i) bs ord av dv cv mode) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepStore_local_other ne hs)
+userStepAnswer_other_local {h = h} {i = i} {q = Req.storeExcl bs ord av dv cv} {m = m}
+      {act = ReqAction.actStoreExclOk mode} ne ok =
+    let (_, hs, h1) =
+      opt_some
+        (stepStoreExclOk ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) bs ord av dv cv mode)
+        ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepStoreExclOk_local_other ne hs)
+userStepAnswer_other_local {h = h} {i = i} {q = Req.storeExcl bs ord av dv cv} {m = m}
+      {act = ReqAction.actStoreExclFail} ne ok =
+    let (_, hs, h1) =
+      opt_some (stepStoreExclFail ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) bs av cv) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepStoreExclFail_local_other ne hs)
+userStepAnswer_other_local {q = Req.clearExcl} {m = m} {act = ReqAction.actClearExcl} ne ok =
+    rw (sym (ap (λ p. p.1) (some_eq ok)))
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ (agent_thread_ne ne))
+userStepAnswer_other_local {i = i} {q = Req.rmw loc ord _ av _ cv upd} {m = m}
+      {act = ReqAction.actRmwReadOnly tread} ne ok =
+    let (r, hs, h1) =
+      opt_some (stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord false av cv tread) ok in
+    split_option (upd r.0)
+      (λ hn. rw (sym (ap (λ p. p.1) (some_eq (rw hn at h1)))) (stepLoad_local_other ne hs))
+      λ _ hu. absurd (cc (rw hu at h1))
+userStepAnswer_other_local {i = i} {q = Req.rmw loc ord rdd av dv cv upd} {m = m}
+      {act = ReqAction.actRmwUpdate tread mode} ne ok =
+    let tv = get m.local (Agent-thread i) in
+    let oldVal = (read_from m.initial m.log tv.fwdb tv.coh ord loc tread).0 in
+    let (newVal, _, h1) = opt_some (upd oldVal) ok in
+    let (_, hs, h2) =
+      opt_some
+        (stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord rdd av dv cv newVal tread mode)
+        h1 in
+    rw (sym (ap (λ p. p.1) (some_eq h2))) (stepRmwUpdate_local_other ne hs)
+userStepAnswer_other_local {i = i} {q = Req.barrier b} {m = m} {act = ReqAction.actBarrier} ne ok =
+    let (_, hs, h1) = opt_some (stepBarrier ⦃d = ℕ_discrete⦄ m (Agent-thread i) b) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepBarrier_local_other ne hs)
+userStepAnswer_other_local {i = i} {q = Req.branch cv} {m = m} {act = ReqAction.actBranch} ne ok =
+    let (_, hs, h1) = opt_some (stepBranch ⦃d = ℕ_discrete⦄ m (Agent-thread i) cv) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepBranch_local_other ne hs)
+userStepAnswer_other_local {i = i} {q = Req.cacheOp op av} {m = m} {act = ReqAction.actCacheOp} ne
+      ok =
+    let (_, hs, h1) = opt_some (stepCacheOp ⦃d = ℕ_discrete⦄ m (Agent-thread i) op av) ok in
+    rw (sym (ap (λ p. p.1) (some_eq h1))) (stepCacheOp_local_other ne hs)
+userStepAnswer_other_local {h = h}
+      {q = platform (AArch64.Machine.Request.PlatformReq.readSysReg sr)}
+      {act = ReqAction.actPlatform v} _ ok =
+    split_bool (AArch64User.Machine.UserConfig.admitsSysReg h sr v)
+      (λ ht. rw (sym (ap (λ p. p.1) (some_eq (rw ht at ok)))) refl) λ hf. absurd (cc (rw hf at ok))
+userStepAnswer_other_local {q = Req.any _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.choice _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.translate _ _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.fetch _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.load _ _ _ _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.store _ _ _ _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.storeExcl _ _ _ _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.clearExcl} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.rmw _ _ _ _ _ _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.barrier _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.branch _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = Req.cacheOp _ _} {act = _} _ ok = absurd (cc ok)
+userStepAnswer_other_local {q = platform _} {act = _} _ ok = absurd (cc ok)
+
+pub userStepCert_other_prom :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {j : Idx (suc h.lastCore)}
+    {sys : SystemRegs} {sp : AddressSpace} {i k : ℕ} {t t' : Thread I κ} {m m' : Memory ℕ}
+    {a : CertAction}
+    → k ≢ i
+    → userStepCert isa h j sys sp i t m a ≡ some (t', m')
+    → (get m'.local (Agent-thread k)).prom ≡ (get m.local (Agent-thread k)).prom
+unfolding userStepCert
+userStepCert_other_prom {t = Thread.ready _ _} {m = m} {m' = m'} {a = CertAction.certStart} _ ok =
+    let hM : m ≡ m' = cc ok in rw hM refl
+userStepCert_other_prom {t = _} {a = CertAction.certStart} _ ok = absurd (cc ok)
+userStepCert_other_prom {t = running _ _ (Prog.done _)} {m = m} {m' = m'} {a = CertAction.certDone}
+      _ ok =
+    let hM : m ≡ m' = cc ok in rw hM refl
+userStepCert_other_prom
+      {t = running _ _
+        (Prog.exit (AArch64.Machine.Request.Exit.stop AArch64.Machine.Request.Stop.wfe))}
+      {m = m} {m' = m'} {a = CertAction.certDone} _ ok =
+    let hM : m ≡ m' = cc ok in rw hM refl
+userStepCert_other_prom {t = _} {a = CertAction.certDone} _ ok = absurd (cc ok)
+userStepCert_other_prom {h = h} {sp = sp} {i = i} {t = running _ _ (progStep q _)} {m = m} {m' = m'}
+      {a = CertAction.certAnswer act} ne ok =
+    split_option (userStepAnswer h sp i q m act) (λ hn. absurd (cc (rw hn at ok)))
+      λ res hs.
+        let hM : res.1 ≡ m' = cc (rw hs at ok) in
+        rw (← hM) (ap (λ tv. tv.prom) (userStepAnswer_other_local ne hs))
+userStepCert_other_prom {t = _} {a = CertAction.certAnswer _} _ ok = absurd (cc ok)
+
+seqCertifyOfUserCertifyAux :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} (i : ℕ)
+    (sp : AddressSpace) (cert : List CertAction) (s : UserMachine I κ) {t : Thread I κ}
+    {m : Memory ℕ}
+    → machineSpace K (seenBy K s i) ≡ sp
+    → Threads-get s.threads i ≡ t
+    → s.mem ≡ m
+    → UserCertify isa h sp i t m cert
+    → ((j : ℕ) → j ≢ i → (get s.mem.local (Agent-thread j)).prom ≡ [])
+    → SeqCertify isa h K s
+unfolding seenBy machineSpace setThread
+seqCertifyOfUserCertifyAux i _ _ s _ _ hMem (UserCertify.done empty) hOthers =
+    SeqCertify.done
+      λ j. elim (ℕ_discrete j i) [ yes eq ↦ rw (eq, hMem) empty | no ne ↦ hOthers j ne ]
+seqCertifyOfUserCertifyAux {isa = isa} {h = h} {K = K} i _ _ s hSp hT hMem
+      (UserCertify.step {t' = t'} {m' = m'} {a = a} {rest = rest} j sys mode ok more) hOthers =
+    let ok' : userStepCert isa h j sys (K.space (K.viewOf i s.kernel)) i (Threads-get s.threads i)
+          s.mem a
+        ≡ some (t', m') =
+      rw (hSp, hT, hMem) ok in
+    let hT' : Threads-get (Threads-set s.threads i t') i ≡ t' =
+      Threads-get_set_same s.threads i t' in
+    let hOthers' : (k : ℕ) → k ≢ i → (get m'.local (Agent-thread k)).prom ≡ [] =
+      λ k ne. userStepCert_other_prom ne ok' ∙ hOthers k ne in
+    SeqCertify.step i j sys mode a ok' rest (rw hSp more) (
+      seqCertifyOfUserCertifyAux i _ rest (record (setThread s i t') { mem = m' }) hSp hT' refl more
+        hOthers')
+seqCertifyOfUserCertifyAux i _ _ s hSp hT hMem
+      (UserCertify.sample {r = r} {d = d} {k = k} certs allSamples) hOthers =
+    SeqCertify.sample i hT certs (λ v. rw (hSp, hMem) (allSamples v))
+      λ v.
+        let hT' : Threads-get (Threads-set s.threads i (running r d (k v))) i ≡ running r d (k v) =
+          Threads-get_set_same s.threads i _ in
+        seqCertifyOfUserCertifyAux i _ (certs v)
+          (record (setThread s i (running r d (k v))) { mem = s.mem }) hSp hT' hMem (allSamples v)
+          hOthers
+
+-- Lift a single-thread `UserCertify` for thread `i` into `SeqCertify` when every other thread
+-- `j ≢ i` already has empty pending Promises.
+pub seqCertifyOfUserCertify :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    (i : ℕ) (cert : List CertAction)
+    → UserCertify isa h (machineSpace K (seenBy K s i)) i (Threads-get s.threads i) s.mem cert
+    → ((j : ℕ) → j ≢ i → (get s.mem.local (Agent-thread j)).prom ≡ [])
+    → SeqCertify isa h K s
+seqCertifyOfUserCertify {s = s} i cert wit hOthers =
+    seqCertifyOfUserCertifyAux i _ cert s refl refl refl wit hOthers
+
+pub seqCertify_Memory_init :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {c : Contents}
+    → s.mem ≡ Memory-init c
+    → SeqCertify isa h K s
+unfolding Memory-init initThreadView
+seqCertify_Memory_init hInit =
+    SeqCertify.done λ j. rw hInit (ap (λ tv. tv.prom) (get_const initThreadView (Agent-thread j)))
+
+-- Two states agree on `kernel`, `mem`, and all non-`inKernel` threads (used to transfer
+-- `SeqCertify` across `Step.contest`).
+abbrev SameUserThreads : {I : Interface} {κ : Type 0} → UserMachine I κ → UserMachine I κ → Type 0
+SameUserThreads {I} {κ} s₁ s₂ =
+    (s₁.kernel ≡ s₂.kernel)
+    × (s₁.mem ≡ s₂.mem)
+    × ((k : ℕ)
+        → (Threads-get s₁.threads k ≡ Threads-get s₂.threads k)
+          ⊎ (((p₁ : Pins) × (v₁ : RegViews) × (r₁ : KernelProg I κ UserRegs) × (Threads-get
+                    s₁.threads k
+                  ≡ inKernel p₁ v₁ r₁))
+              × ((p₂ : Pins) × (v₂ : RegViews) × (r₂ : KernelProg I κ UserRegs) × (Threads-get
+                      s₂.threads k
+                    ≡ inKernel p₂ v₂ r₂))))
+
+userStepCert_inKernel_absurd :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {j : Idx (suc h.lastCore)}
+    {sys : SystemRegs} {sp : AddressSpace} {i : ℕ} {pins : Pins} {views : RegViews}
+    {rest : KernelProg I κ UserRegs} {m m' : Memory ℕ} {t' : Thread I κ} {a : CertAction}
+    → userStepCert isa h j sys sp i (inKernel pins views rest) m a ≡ some (t', m')
+    → ⊥
+unfolding userStepCert
+userStepCert_inKernel_absurd {a = CertAction.certStart} h = cc h
+userStepCert_inKernel_absurd {a = CertAction.certDone} h = cc h
+userStepCert_inKernel_absurd {a = CertAction.certAnswer _} h = cc h
+
+sameUserThreads_setThread :
+    {I : Interface} {κ : Type 0} {s₁ s₂ : UserMachine I κ} (i : ℕ) (t' : Thread I κ) (m' : Memory ℕ)
+    → SameUserThreads s₁ s₂
+    → SameUserThreads
+        (record (setThread s₁ i t') { mem = m' })
+        (record (setThread s₂ i t') { mem = m' })
+unfolding setThread
+sameUserThreads_setThread {s₁ = s₁} {s₂ = s₂} i t' m' (hK, _, hTh) = (hK, refl,
+    λ k. elim (ℕ_discrete k i) [
+      | yes eq ↦ inl (
+          rw eq (Threads-get_set_same s₁.threads i t' ∙ sym (Threads-get_set_same s₂.threads i t')))
+      | no ne ↦
+          let ne' : i ≢ k = λ e. ne (sym e) in
+          let e1 = Threads-get_set_ne s₁.threads i k t' ne' in
+          let e2 = Threads-get_set_ne s₂.threads i k t' ne' in
+          elim (hTh k) [
+            | inl hEq ↦ inl (e1 ∙ hEq ∙ sym e2)
+            | inr ((p1, v1, r1, h1), (p2, v2, r2, h2)) ↦
+                inr ((p1, v1, r1, e1 ∙ h1), (p2, v2, r2, e2 ∙ h2))
+          ]
+    ])
+
+seqCertify_sameUserThreads :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s₁ s₂ : UserMachine I κ}
+    → SameUserThreads s₁ s₂
+    → SeqCertify isa h K s₁
+    → SeqCertify isa h K s₂
+seqCertify_sameUserThreads (_, hMem, _) (SeqCertify.done empty) =
+    SeqCertify.done λ j. rw (← hMem) (empty j)
+seqCertify_sameUserThreads {K = K} {s₁ = s₁} {s₂ = s₂} (hK, hMem, hTh)
+      (SeqCertify.step {t' = t'} {m' = m'} i j sys mode a ok cert selfCert more) =
+    let hRel : SameUserThreads s₁ s₂ = (hK, hMem, hTh) in
+    let hTi : Threads-get s₁.threads i ≡ Threads-get s₂.threads i = elim (hTh i) [
+      | inl eq ↦ eq
+      | inr ((_, _, _, hInK), _) ↦ absurd (userStepCert_inKernel_absurd (rw hInK at ok))
+    ] in
+    let hSp : machineSpace K (seenBy K s₁ i) ≡ machineSpace K (seenBy K s₂ i) =
+      unfold seenBy machineSpace in ap (λ x. K.space (K.viewOf i x)) hK in
+    let ok₂ = rw (hSp, hTi, hMem) at ok in
+    let self₂ = rw hSp at selfCert in
+    SeqCertify.step i j sys mode a ok₂ cert self₂
+      (seqCertify_sameUserThreads (sameUserThreads_setThread i t' m' hRel) more)
+seqCertify_sameUserThreads {K = K} {s₁ = s₁} {s₂ = s₂} (hK, hMem, hTh)
+      (SeqCertify.sample {r = r} {d = d} {k = k} i atSample certs selfCerts allSamples) =
+    let hRel : SameUserThreads s₁ s₂ = (hK, hMem, hTh) in
+    let hTi : Threads-get s₁.threads i ≡ Threads-get s₂.threads i = elim (hTh i) [
+      | inl eq ↦ eq
+      | inr ((_, _, _, hInK), _) ↦ absurd (cc (sym hInK ∙ atSample))
+    ] in
+    let hSp : machineSpace K (seenBy K s₁ i) ≡ machineSpace K (seenBy K s₂ i) =
+      unfold seenBy machineSpace in ap (λ x. K.space (K.viewOf i x)) hK in
+    SeqCertify.sample i (sym hTi ∙ atSample) certs (λ v. rw (hSp, hMem) at (selfCerts v))
+      λ v.
+        let hRel1 : SameUserThreads (record (setThread s₁ i (running r d (k v))) { mem = s₁.mem })
+            (record (setThread s₂ i (running r d (k v))) { mem = s₁.mem }) =
+          sameUserThreads_setThread {s₁ = s₁} {s₂ = s₂} i (running r d (k v)) s₁.mem hRel in
+        let hRel2 : SameUserThreads (record (setThread s₁ i (running r d (k v))) { mem = s₁.mem })
+            (record (setThread s₂ i (running r d (k v))) { mem = s₂.mem }) =
+          (hRel1.0, hMem, hRel1.2) in
+        seqCertify_sameUserThreads hRel2 (allSamples v)
+
+sameUserThreads_contest : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (loc : Loc)
+    → SameUserThreads s (setThread s i (Thread-contest loc (Threads-get s.threads i)))
+unfolding setThread
+sameUserThreads_contest {I} {κ} s i loc = (refl, refl,
+    λ k. elim (ℕ_discrete k i) [
+      | yes eq ↦ rw eq (go (Threads-get s.threads i) refl)
+      | no ne ↦ inl (sym (Threads-get_set_ne s.threads i k _ λ e. ne (sym e)))
+    ])
+  where
+    go : (t : Thread I κ)
+        → Threads-get s.threads i ≡ t
+        → (Threads-get s.threads i
+            ≡ Threads-get
+                (Threads-set s.threads i (Thread-contest loc (Threads-get s.threads i)))
+                i)
+          ⊎ (((p₁ : Pins) × (v₁ : RegViews) × (r₁ : KernelProg I κ UserRegs) × (Threads-get
+                    s.threads i
+                  ≡ inKernel p₁ v₁ r₁))
+              × ((p₂ : Pins) × (v₂ : RegViews) × (r₂ : KernelProg I κ UserRegs) × (Threads-get
+                      (Threads-set s.threads i (Thread-contest loc (Threads-get s.threads i)))
+                      i
+                    ≡ inKernel p₂ v₂ r₂)))
+    go absent eq =
+        inl (eq ∙ sym (Threads-get_set_same s.threads i _ ∙ rw eq (Thread-contest_absent loc)))
+    go (Thread.ready u v) eq =
+        inl (eq ∙ sym (Threads-get_set_same s.threads i _ ∙ rw eq (Thread-contest_ready loc u v)))
+    go (running sv d r) eq =
+        inl (
+          eq ∙ sym (Threads-get_set_same s.threads i _ ∙ rw eq (Thread-contest_running loc sv d r)))
+    go (inKernel pins views rest) eq = inr ((pins, views, rest, eq),
+        (record pins { contested = underLoose pins loc ++ pins.contested }, views, rest,
+        Threads-get_set_same s.threads i _ ∙ rw eq unfold Thread-contest in refl))
+
+pub Step_preserves_SeqCertify :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I}
+    → SeqCertify isa h K s
+    → Step isa h K s l s'
+    → SeqCertify isa h K s'
+Step_preserves_SeqCertify _ (Step.user _ _ _ _ seq) = seq
+Step_preserves_SeqCertify _ (Step.kernel _ _ seq) = seq
+Step_preserves_SeqCertify _ (Step.act _ _ _ _ _ seq) = seq
+Step_preserves_SeqCertify {s = s} hSeq (Step.contest {i = i} a _ _) =
+    seqCertify_sameUserThreads (sameUserThreads_contest s i [ a ]) hSeq
+Step_preserves_SeqCertify hSeq (Step.reread _ _ _ _ _) = hSeq
+Step_preserves_SeqCertify _ (Step.promise _ _ _ _ seq) = seq
+Step_preserves_SeqCertify _ (Step.prefetch _ _ _ _ _ seq) = seq
+Step_preserves_SeqCertify _ (Step.forget _ seq) = seq
+Step_preserves_SeqCertify hSeq Step.stutter = hSeq
+
+pub Closed-Step_preserves_SeqCertify :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s s' : Closed I κ ω} {l : ClosedLabel}
+    → SeqCertify isa h K s.machine
+    → ClosedStep isa h K W s l s'
+    → SeqCertify isa h K s'.machine
+Closed-Step_preserves_SeqCertify hSeq (ClosedStep.ofMachine st) = Step_preserves_SeqCertify hSeq st
+Closed-Step_preserves_SeqCertify hSeq (ClosedStep.ofWorld _ _) = hSeq
+Closed-Step_preserves_SeqCertify hSeq (ClosedStep.sync st _) = Step_preserves_SeqCertify hSeq st
+
+-- ## 4.2 `Req-ViewsBounded`, `Memory-ViewsBounded`, and `UserMachine-Ready` preservation
+
+pub Req-Modelled_viewsBounded : {space : AddressSpace} {n : ℕ} {r : Regs} {q : Req}
+    → Req-Modelled space n r q
+    → Req-ViewsBounded n q
+Req-Modelled_viewsBounded {q = Req.any _} _ = tt
+Req-Modelled_viewsBounded {q = Req.choice _} _ = tt
+Req-Modelled_viewsBounded {q = Req.translate _ _ _} _ = tt
+Req-Modelled_viewsBounded {q = Req.fetch _} _ = tt
+Req-Modelled_viewsBounded {q = Req.load _ _ _ _ _} h = h
+Req-Modelled_viewsBounded {q = Req.store _ _ _ _ _} h = (h.1, h.2, h.3)
+Req-Modelled_viewsBounded {q = Req.storeExcl _ _ _ _ _} h = (h.1, h.2, h.3)
+Req-Modelled_viewsBounded {q = Req.clearExcl} _ = tt
+Req-Modelled_viewsBounded {q = Req.rmw _ _ _ _ _ _ _} h = (h.1, h.2, h.3)
+Req-Modelled_viewsBounded {q = Req.barrier _} _ = tt
+Req-Modelled_viewsBounded {q = Req.branch _} h = h
+Req-Modelled_viewsBounded {q = Req.cacheOp _ _} h = h
+Req-Modelled_viewsBounded {q = platform _} _ = tt
+
+optFwd_mono : {o : Option FwdItem} {n₁ n₂ : ℕ} → n₁ ≤ n₂ → OptFwd-Bounded o n₁ → OptFwd-Bounded o n₂
+optFwd_mono {o = none} _ _ = tt
+optFwd_mono {o = some _} hle (h1, h2, h3) = (omega (hle, h1), omega (hle, h2), omega (hle, h3))
+
+optXcl_mono : {o : Option AArch64.Machine.Memory.XclItem} {n₁ n₂ : ℕ}
+    → n₁ ≤ n₂
+    → OptXcl-Bounded o n₁
+    → OptXcl-Bounded o n₂
+optXcl_mono {o = none} _ _ = tt
+optXcl_mono {o = some _} hle (h1, h2) = (omega (hle, h1), omega (hle, h2))
+
+promList_mono :
+    {prom : List View} {n₁ n₂ : ℕ} → n₁ ≤ n₂ → PromList-Bounded prom n₁ → PromList-Bounded prom n₂
+promList_mono {prom = prom} {n₁ = n₁} {n₂ = n₂} hle h =
+    all_mono prom (λ t. nat_leb t n₁) (λ t. nat_leb t n₂)
+      (λ t ht. (leb-eq-true_iff t n₂).1 (omega ((leb-eq-true_iff t n₁).0 ht, hle))) h
+
+pub ThreadView-ViewsBounded_mono : {tv : ThreadView} {n₁ n₂ : ℕ}
+    → n₁ ≤ n₂
+    → ThreadView-ViewsBounded tv n₁
+    → ThreadView-ViewsBounded tv n₂
+ThreadView-ViewsBounded_mono hle vb = record {
+  coh = λ a. omega (vb.coh a, hle);
+  vrd = omega (vb.vrd, hle);
+  vwr = omega (vb.vwr, hle);
+  vdmb = omega (vb.vdmb, hle);
+  vdmbst = omega (vb.vdmbst, hle);
+  vdmbRd = omega (vb.vdmbRd, hle);
+  visb = omega (vb.visb, hle);
+  vacq = omega (vb.vacq, hle);
+  vrel = omega (vb.vrel, hle);
+  vcap = omega (vb.vcap, hle);
+  fwdb = λ a. optFwd_mono hle (vb.fwdb a);
+  xclb = optXcl_mono hle vb.xclb;
+  prom = promList_mono hle vb.prom;
+}
+
+pub Memory-ViewsBounded_init : (c : Contents) → Memory-ViewsBounded (Memory-init c)
+unfolding Memory-init initThreadView zeroView all
+Memory-ViewsBounded_init c ag =
+    let hTv : get (const initThreadView) ag ≡ initThreadView = get_const initThreadView ag in
+    rw hTv (record {
+      coh = λ a. rw (get_const {V = View} 0 a) omega;
+      vrd = omega;
+      vwr = omega;
+      vdmb = omega;
+      vdmbst = omega;
+      vdmbRd = omega;
+      visb = omega;
+      vacq = omega;
+      vrel = omega;
+      vcap = omega;
+      fwdb = λ a. rw (get_const {V = Option FwdItem} none a) tt;
+      xclb = tt;
+      prom = refl;
+    })
+
+pub Memory-ViewsBounded_viewConsistent :
+    {m : Memory ℕ} → Memory-ViewsBounded m → (i : ℕ) → ViewConsistent m i λ _. length m.log
+unfolding viewConsistentAt threadReadMin
+Memory-ViewsBounded_viewConsistent {m = m} hVB i a =
+    let vb = hVB (Agent-thread i) in
+    let hMin : max (get (get m.local (Agent-thread i)).coh a) (
+          max (get m.local (Agent-thread i)).vdmb
+            (max (get m.local (Agent-thread i)).visb (get m.local (Agent-thread i)).vacq))
+        ≤ length m.log =
+      omega (vb.coh a, vb.vdmb, vb.visb, vb.vacq) in
+    rw ((leb-eq-true_iff _ _).1 hMin, (leb-eq-true_iff (length m.log) (length m.log)).1 omega) refl
+
+updateCoh_bounded : (coh : Table PAddr View) (loc : Loc) (t n : ℕ)
+    → ((a : PAddr) → get coh a ≤ n)
+    → t ≤ n
+    → (a : PAddr) → get (updateCoh coh loc t) a ≤ n
+unfolding updateCoh
+updateCoh_bounded _ [] _ _ hCoh _ a = hCoh a
+updateCoh_bounded coh (p ∷ rest) t n hCoh ht a =
+    updateCoh_bounded (set ⦃d = ℕ_discrete⦄ coh p (max (get coh p) t)) rest t n
+      (λ x. elim (ℕ_discrete x p) [
+        | yes eq ↦ rw eq (rw (get_set_same ⦃d = ℕ_discrete⦄ coh p _) (omega (hCoh p, ht)))
+        | no ne ↦ rw (get_set_other ⦃d = ℕ_discrete⦄ coh _ ne) (hCoh x)
+      ])
+      ht a
+
+updateFwdb_bounded :
+    (fwdb : Table PAddr (Option FwdItem)) (bs : Bytes) (twrite vdep : View) (xv : Option View)
+    (n : ℕ)
+    → ((a : PAddr) → OptFwd-Bounded (get fwdb a) n)
+    → twrite ≤ n
+    → vdep ≤ n
+    → optView xv ≤ n
+    → (a : PAddr) → OptFwd-Bounded (get (updateFwdb fwdb bs twrite vdep xv) a) n
+unfolding updateFwdb
+updateFwdb_bounded _ [] _ _ _ _ hFwdb _ _ _ a = hFwdb a
+updateFwdb_bounded fwdb ((p, b) ∷ rest) twrite vdep xv n hFwdb htw hvd hxv a =
+    updateFwdb_bounded
+      (set ⦃d = ℕ_discrete⦄ fwdb p
+        (some (record { time = twrite; view = vdep; byte = b; xclView = xv })))
+      rest twrite vdep xv n
+      (λ x. elim (ℕ_discrete x p) [
+        | yes eq ↦ rw eq (rw (get_set_same ⦃d = ℕ_discrete⦄ fwdb p _) (htw, hvd, hxv))
+        | no ne ↦ rw (get_set_other ⦃d = ℕ_discrete⦄ fwdb _ ne) (hFwdb x)
+      ])
+      htw hvd hxv a
+
+readBytesFrom_bounded :
+    (m : Memory ℕ) (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder)
+    (loc : Loc) (tread : View)
+    → ((a : PAddr) → OptFwd-Bounded (get fwdb a) (length m.log))
+    → ((a : PAddr) → get coh a ≤ length m.log)
+    → ((readBytesFrom m.initial m.log fwdb coh ord loc tread).1 ≤ length m.log)
+      × ((a : PAddr)
+          → get (readBytesFrom m.initial m.log fwdb coh ord loc tread).2 a ≤ length m.log)
+unfolding readBytesFrom zeroView
+readBytesFrom_bounded _ _ _ _ [] _ _ hCoh = (omega, hCoh)
+readBytesFrom_bounded m fwdb coh ord (p ∷ rest) tread hFwdb hCoh =
+    let tw = (readByteAt m.initial m.log tread p).1 in
+    let htw : tw ≤ length m.log =
+      rw (sym (latestTimeAt_def m tread p)) (latestTimeAt_le_len m tread p) in
+    let vb : View = elim (get fwdb p) [
+      | none ↦ tw
+      | some f ↦
+          cond (nat_eqb f.time tw)
+            (cond (AArch64.Machine.Memory.isAcquire ord) (max f.view (optView f.xclView)) f.view) tw
+    ] in
+    let hvb : vb ≤ length m.log = go tw htw (get fwdb p) (hFwdb p) in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh p (max (get coh p) tw) in
+    let hCoh1 : (a : PAddr) → get coh1 a ≤ length m.log = λ x. elim (ℕ_discrete x p) [
+      | yes eq ↦ rw eq (rw (get_set_same ⦃d = ℕ_discrete⦄ coh p _) (omega (hCoh p, htw)))
+      | no ne ↦ rw (get_set_other ⦃d = ℕ_discrete⦄ coh _ ne) (hCoh x)
+    ] in
+    let ih = readBytesFrom_bounded m fwdb coh1 ord rest tread hFwdb hCoh1 in
+    (omega (hvb, ih.0), ih.1)
+  where
+    go : (tw' : View)
+        → tw' ≤ length m.log
+        → (o : Option FwdItem) → OptFwd-Bounded o (length m.log)
+        → (elim o [
+          | none ↦ tw'
+          | some f ↦
+              cond
+                (nat_eqb f.time tw')
+                (cond
+                  (AArch64.Machine.Memory.isAcquire ord)
+                  (max f.view (optView f.xclView))
+                  f.view)
+                tw'
+        ])
+          ≤ length m.log
+    go _ htw' none _ = htw'
+    go tw' htw' (some f) (_, hv, hxv) =
+        split_bool (nat_eqb f.time tw')
+          (λ ht. rw ht (
+            split_bool (AArch64.Machine.Memory.isAcquire ord) (λ ha. rw ha (omega (hv, hxv)))
+              λ ha. rw ha hv))
+          λ hf. rw hf htw'
+
+removeFirstNat_bounded : (t : View) (prom prom' : List View) (n : ℕ)
+    → PromList-Bounded prom n
+    → removeFirstNat t prom ≡ some prom'
+    → PromList-Bounded prom' n
+unfolding removeFirstNat all
+removeFirstNat_bounded _ [] _ _ _ h = absurd (cc h)
+removeFirstNat_bounded t (x ∷ xs) prom' n hB h =
+    split_bool (nat_eqb x t)
+      (λ ht. let hEq : xs ≡ prom' = cc (rw ht at h) in rw (← hEq) (grind_qf hB))
+      λ hf.
+        let h' = rw hf at h in
+        split_option (removeFirstNat t xs) (λ hn. absurd (cc (rw hn at h')))
+          λ rest hs.
+            let hEq : x ∷ rest ≡ prom' = cc (rw hs at h') in
+            let hX : nat_leb x n ≡ true = grind_qf hB in
+            let ih = removeFirstNat_bounded t xs rest n (grind_qf hB) hs in
+            rw (← hEq) (rw (hX, ih) refl)
+
+fulfill_bounded :
+    {i : Agent ℕ} {bs : Bytes} {t : View} {prom prom' : List View} {log : List (Msg ℕ)}
+    → PromList-Bounded prom (length log)
+    → fulfill ⦃d = ℕ_discrete⦄ i bs t prom log ≡ some prom'
+    → (t ≤ length log) × PromList-Bounded prom' (length log)
+unfolding fulfill
+fulfill_bounded {i = i} {bs = bs} {t = t} {prom = prom} {prom' = prom'} {log = log} hB h =
+    let (msg, hMsg, _, _) = fulfill_some_msgAt ⦃d = ℕ_discrete⦄ i bs t prom prom' log h in
+    let ht : t ≤ length log = (msgAt_bounds log t msg hMsg).1 in
+    let h1 = rw hMsg at h in
+    let (_, hRem) = cond_some h1 in (ht, removeFirstNat_bounded t prom prom' (length log) hB hRem)
+
+-- Input-view bound for a `MemEvent` served against a log of length `n`.
+abbrev pub MemEvent-ViewsBounded : MemEvent → ℕ → Type 0
+MemEvent-ViewsBounded (evLoad _ _ _ av cv _ _) n = (av ≤ n) × (cv ≤ n)
+MemEvent-ViewsBounded (evStore _ _ av dv cv) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+MemEvent-ViewsBounded (evStoreExcl _ _ av dv cv _ _) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+MemEvent-ViewsBounded evClearExcl _ = Unit {0}
+MemEvent-ViewsBounded (evRmw _ _ _ av dv cv _ _ _) n = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+MemEvent-ViewsBounded (evBarrier _) _ = Unit {0}
+MemEvent-ViewsBounded (evBranch cv) n = cv ≤ n
+MemEvent-ViewsBounded (evCacheOp _ av) n = av ≤ n
+MemEvent-ViewsBounded (evFetch _ _) _ = Unit {0}
+
+pub Memory-ViewsBounded_clearExcl : {m : Memory ℕ} (ag : Agent ℕ)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (Memory-clearExcl ⦃d = ℕ_discrete⦄ m ag)
+unfolding Memory-clearExcl
+Memory-ViewsBounded_clearExcl {m = m} ag hVB k = elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+  | yes eq ↦
+      let vb = hVB ag in
+      rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+        (record {
+          coh = vb.coh;
+          vrd = vb.vrd;
+          vwr = vb.vwr;
+          vdmb = vb.vdmb;
+          vdmbst = vb.vdmbst;
+          vdmbRd = vb.vdmbRd;
+          visb = vb.visb;
+          vacq = vb.vacq;
+          vrel = vb.vrel;
+          vcap = vb.vcap;
+          fwdb = vb.fwdb;
+          xclb = tt;
+          prom = vb.prom;
+        })
+  | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+]
+
+pub Memory-ViewsBounded_drainMem :
+    {m : Memory ℕ} (i : ℕ) → Memory-ViewsBounded m → Memory-ViewsBounded (drainMem m i)
+unfolding drainMem syncThreadView
+Memory-ViewsBounded_drainMem {m = m} i hVB k =
+    elim (Agent-discrete ⦃d = ℕ_discrete⦄ k (Agent-thread i)) [
+      | yes eq ↦
+          let vb = hVB (Agent-thread i) in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _)
+            (record {
+              coh = λ a. rw (get_ofFn _ a) (omega (vb.coh a));
+              vrd = omega vb.vrd;
+              vwr = omega vb.vwr;
+              vdmb = omega vb.vdmb;
+              vdmbst = omega vb.vdmbst;
+              vdmbRd = omega vb.vdmbRd;
+              visb = omega vb.visb;
+              vacq = omega vb.vacq;
+              vrel = omega vb.vrel;
+              vcap = omega vb.vcap;
+              fwdb = vb.fwdb;
+              xclb = tt;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_flushCodeMem : {m : Memory ℕ} (i : ℕ) (drops : ℕ → ℕ → Bool)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (flushCodeMem m i drops)
+unfolding flushCodeMem
+Memory-ViewsBounded_flushCodeMem i _ hVB = Memory-ViewsBounded_drainMem i hVB
+
+pub Memory-ViewsBounded_clearPrefetched : {m : Memory ℕ} (ag : Agent ℕ)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (clearPrefetched m ag)
+unfolding clearPrefetched
+Memory-ViewsBounded_clearPrefetched _ hVB = hVB
+
+pub Memory-ViewsBounded_fillFrames : {m : Memory ℕ} (first count : ℕ) (new : Contents)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (fillFrames m first count new)
+unfolding fillFrames
+Memory-ViewsBounded_fillFrames _ _ _ hVB = hVB
+
+pub Memory-ViewsBounded_appendImmediateWrite : {m : Memory ℕ} (ag : Agent ℕ) (bs : Bytes)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (appendImmediateWrite m ag bs)
+unfolding appendImmediateWrite zeroView
+Memory-ViewsBounded_appendImmediateWrite _ [] hVB k = hVB k
+Memory-ViewsBounded_appendImmediateWrite {m = m} ag (ab ∷ rest) hVB k =
+    let bs = ab ∷ rest in
+    let tw = suc (length m.log) in
+    elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = ThreadView-ViewsBounded_mono {n₂ = tw} omega (hVB ag) in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = updateCoh_bounded (get m.local ag).coh (Bytes-loc bs) tw tw vb.coh omega;
+              vrd = vb.vrd;
+              vwr = omega vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = vb.vcap;
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb bs tw 0 none tw vb.fwdb omega omega
+                    unfold optView in omega;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+            (ThreadView-ViewsBounded_mono omega (hVB k))
+    ]
+
+pub Memory-ViewsBounded_applyCopyOut : {m : Memory ℕ} (ag : Agent ℕ) (pieces : List Bytes)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (applyCopyOut m ag pieces)
+unfolding applyCopyOut
+Memory-ViewsBounded_applyCopyOut _ [] hVB = hVB
+Memory-ViewsBounded_applyCopyOut {m = m} ag (p ∷ rest) hVB =
+    Memory-ViewsBounded_applyCopyOut {m = appendImmediateWrite m ag p} ag rest
+      (Memory-ViewsBounded_appendImmediateWrite ag p hVB)
+
+pub Memory-ViewsBounded_appendWorldWrites : {m : Memory ℕ} (bs : Bytes)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (appendWorldWrites m bs)
+unfolding appendWorldWrites
+Memory-ViewsBounded_appendWorldWrites [] hVB k = hVB k
+Memory-ViewsBounded_appendWorldWrites (_ ∷ _) hVB k = ThreadView-ViewsBounded_mono omega (hVB k)
+
+pub Memory-ViewsBounded_stepPromise : {m : Memory ℕ} (ag : Agent ℕ) (bs : Bytes)
+    → Memory-ViewsBounded m
+    → Memory-ViewsBounded (stepPromise ⦃d = ℕ_discrete⦄ m ag bs)
+unfolding stepPromise all
+Memory-ViewsBounded_stepPromise {m = m} ag bs hVB k =
+    let tnew = suc (length m.log) in
+    elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = ThreadView-ViewsBounded_mono {n₂ = tnew} omega (hVB ag) in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = vb.vcap;
+              fwdb = vb.fwdb;
+              xclb = vb.xclb;
+              prom = rw ((leb-eq-true_iff tnew tnew).1 omega, vb.prom) refl;
+            })
+      | no ne ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+            (ThreadView-ViewsBounded_mono omega (hVB k))
+    ]
+
+pub Memory-ViewsBounded_stepPrefetch :
+    {p : Profile} {m m' : Memory ℕ} {ag : Agent ℕ} {loc : Loc} {tread : View}
+    → Memory-ViewsBounded m
+    → stepPrefetch ⦃d = ℕ_discrete⦄ p m ag loc tread ≡ some m'
+    → Memory-ViewsBounded m'
+unfolding stepPrefetch
+Memory-ViewsBounded_stepPrefetch hVB h = let (_, h1) = cond_some h in rw (sym (some_eq h1)) hVB
+
+pub Memory-ViewsBounded_stepLoad :
+    {m m' : Memory ℕ} {ag : Agent ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv tread : View}
+    {val : Loc-Value loc} {pv : View}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → cv ≤ length m.log
+    → stepLoad ⦃d = ℕ_discrete⦄ m ag loc ord excl av cv tread ≡ some (val, pv, m')
+    → Memory-ViewsBounded m'
+unfolding stepLoad read_from zeroView
+Memory-ViewsBounded_stepLoad {m = m} {ag = ag} {loc = loc} {ord = ord} {excl = excl} {av = av}
+      {cv = cv} {tread = tread} hVB hAv hCv h =
+    let (ht, h1) = cond_some h in
+    let hTr : tread ≤ length m.log = (leb-eq-true_iff tread (length m.log)).0 (grind_qf ht) in
+    let vb = hVB ag in
+    let rdB =
+      readBytesFrom_bounded m (get m.local ag).fwdb (get m.local ag).coh ord loc tread vb.fwdb
+        vb.coh in
+    let vpre = max av (
+      max (get m.local ag).vdmb (
+        max (get m.local ag).visb (
+          max (get m.local ag).vacq
+            (cond (AArch64.Machine.Memory.isAcquire ord) (get m.local ag).vrel 0)))) in
+    let hVpre : vpre ≤ length m.log =
+      split_bool (AArch64.Machine.Memory.isAcquire ord)
+        (λ ha. rw ha (omega (hAv, vb.vdmb, vb.visb, vb.vacq, vb.vrel)))
+        λ ha. rw ha (omega (hAv, vb.vdmb, vb.visb, vb.vacq)) in
+    let hVpost : max vpre
+          (readBytesFrom m.initial m.log (get m.local ag).fwdb (get m.local ag).coh ord loc tread).1
+        ≤ length m.log =
+      omega (hVpre, rdB.0) in
+    rw (sym (ap (λ r. r.2) (some_eq h1))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = rdB.1;
+              vrd = omega (vb.vrd, hVpost);
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq =
+                  split_bool (AArch64.Machine.Memory.isAcquire ord)
+                    (λ ha. rw ha (omega (vb.vacq, hVpost))) λ ha. rw ha vb.vacq;
+              vrel = vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb = vb.fwdb;
+              xclb = split_bool excl (λ he. rw he (hTr, hVpost)) λ he. rw he vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepStore :
+    {m m' : Memory ℕ} {ag : Agent ℕ} {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    {mode : WriteMode}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → dv ≤ length m.log
+    → cv ≤ length m.log
+    → stepStore ⦃d = ℕ_discrete⦄ m ag bs ord av dv cv mode ≡ some m'
+    → Memory-ViewsBounded m'
+unfolding stepStore optView zeroView
+Memory-ViewsBounded_stepStore {m = m} {ag = ag} {bs = bs} {ord = ord} {av = av} {dv = dv}
+      {mode = WriteMode.immediate} hVB hAv hDv hCv h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let tw = suc (length m.log) in
+    rw (sym (some_eq h2)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = ThreadView-ViewsBounded_mono {n₂ = tw} omega (hVB ag) in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = updateCoh_bounded (get m.local ag).coh (Bytes-loc bs) tw tw vb.coh omega;
+              vrd = vb.vrd;
+              vwr = omega vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord) (λ hr. rw hr (omega vb.vrel))
+                    λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb bs tw (max av dv) none tw vb.fwdb omega
+                    (omega (hAv, hDv)) omega;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+            (ThreadView-ViewsBounded_mono omega (hVB k))
+    ]
+Memory-ViewsBounded_stepStore {m = m} {ag = ag} {bs = bs} {ord = ord} {av = av} {dv = dv}
+      {mode = WriteMode.fulfillAt tw} hVB hAv hDv hCv h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let (prom', hFul, h3) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ ag bs tw (get m.local ag).prom m.log) h2 in
+    let vb = hVB ag in
+    let (hTw, hProm') = fulfill_bounded vb.prom hFul in
+    rw (sym (some_eq h3)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh =
+                  updateCoh_bounded (get m.local ag).coh (Bytes-loc bs) tw (length m.log) vb.coh
+                    hTw;
+              vrd = vb.vrd;
+              vwr = omega (vb.vwr, hTw);
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord)
+                    (λ hr. rw hr (omega (vb.vrel, hTw))) λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb bs tw (max av dv) none (length m.log)
+                    vb.fwdb hTw (omega (hAv, hDv)) omega;
+              xclb = vb.xclb;
+              prom = hProm';
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepStoreExclOk :
+    {p : Profile} {m m' : Memory ℕ} {ag : Agent ℕ} {bs : Bytes} {ord : MemOrder}
+    {av dv cv pv : View} {mode : WriteMode}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → dv ≤ length m.log
+    → cv ≤ length m.log
+    → stepStoreExclOk ⦃d = ℕ_discrete⦄ p m ag bs ord av dv cv mode ≡ some (pv, m')
+    → Memory-ViewsBounded m'
+unfolding stepStoreExclOk optView zeroView
+Memory-ViewsBounded_stepStoreExclOk {m = m} {ag = ag} {bs = bs} {ord = ord} {av = av} {dv = dv}
+      {mode = WriteMode.immediate} hVB hAv hDv hCv h =
+    let (_, h1) = cond_some h in
+    let (_, _, h2) = opt_some (get m.local ag).xclb h1 in
+    let (_, h3) = cond_some h2 in
+    let (_, h4) = cond_some h3 in
+    let tw = suc (length m.log) in
+    rw (sym (ap (λ r. r.1) (some_eq h4))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = ThreadView-ViewsBounded_mono {n₂ = tw} omega (hVB ag) in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = updateCoh_bounded (get m.local ag).coh (Bytes-loc bs) tw tw vb.coh omega;
+              vrd = vb.vrd;
+              vwr = omega vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord) (λ hr. rw hr (omega vb.vrel))
+                    λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb bs tw (max av dv) (some tw) tw vb.fwdb
+                    omega (omega (hAv, hDv)) omega;
+              xclb = tt;
+              prom = vb.prom;
+            })
+      | no ne ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+            (ThreadView-ViewsBounded_mono omega (hVB k))
+    ]
+Memory-ViewsBounded_stepStoreExclOk {m = m} {ag = ag} {bs = bs} {ord = ord} {av = av} {dv = dv}
+      {mode = WriteMode.fulfillAt tw} hVB hAv hDv hCv h =
+    let (_, h1) = cond_some h in
+    let (_, _, h2) = opt_some (get m.local ag).xclb h1 in
+    let (_, h3) = cond_some h2 in
+    let (_, h4) = cond_some h3 in
+    let (prom', hFul, h5) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ ag bs tw (get m.local ag).prom m.log) h4 in
+    let vb = hVB ag in
+    let (hTw, hProm') = fulfill_bounded vb.prom hFul in
+    rw (sym (ap (λ r. r.1) (some_eq h5))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh =
+                  updateCoh_bounded (get m.local ag).coh (Bytes-loc bs) tw (length m.log) vb.coh
+                    hTw;
+              vrd = vb.vrd;
+              vwr = omega (vb.vwr, hTw);
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord)
+                    (λ hr. rw hr (omega (vb.vrel, hTw))) λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb bs tw (max av dv) (some tw)
+                    (length m.log) vb.fwdb hTw (omega (hAv, hDv)) hTw;
+              xclb = tt;
+              prom = hProm';
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepStoreExclFail :
+    {p : Profile} {m m' : Memory ℕ} {ag : Agent ℕ} {bs : Bytes} {av cv pv : View}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → cv ≤ length m.log
+    → stepStoreExclFail ⦃d = ℕ_discrete⦄ p m ag bs av cv ≡ some (pv, m')
+    → Memory-ViewsBounded m'
+unfolding stepStoreExclFail
+Memory-ViewsBounded_stepStoreExclFail {m = m} {ag = ag} hVB hAv hCv h =
+    let (_, h1) = cond_some h in
+    rw (sym (ap (λ r. r.1) (some_eq h1))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = hVB ag in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb = vb.fwdb;
+              xclb = tt;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepRmwUpdate :
+    {m m' : Memory ℕ} {ag : Agent ℕ} {loc : Loc} {ord : MemOrder} {rdd : Bool}
+    {av dv cv tread : View} {oldVal newVal : Loc-Value loc} {pv : View} {mode : WriteMode}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → dv ≤ length m.log
+    → cv ≤ length m.log
+    → stepRmwUpdate ⦃d = ℕ_discrete⦄ m ag loc ord rdd av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → Memory-ViewsBounded m'
+unfolding stepRmwUpdate read_from zeroView optView
+Memory-ViewsBounded_stepRmwUpdate {m = m} {ag = ag} {loc = loc} {ord = ord} {rdd = rdd} {av = av}
+      {dv = dv} {tread = tread} {newVal = newVal} {mode = WriteMode.immediate} hVB hAv hDv hCv h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let vb0 = hVB ag in
+    let rdB =
+      readBytesFrom_bounded m (get m.local ag).fwdb (get m.local ag).coh ord loc tread vb0.fwdb
+        vb0.coh in
+    let vpreR = max av (
+      max (get m.local ag).vdmb (
+        max (get m.local ag).visb (
+          max (get m.local ag).vacq
+            (cond (AArch64.Machine.Memory.isAcquire ord) (get m.local ag).vrel 0)))) in
+    let hVpreR : vpreR ≤ length m.log =
+      split_bool (AArch64.Machine.Memory.isAcquire ord)
+        (λ ha. rw ha (omega (hAv, vb0.vdmb, vb0.visb, vb0.vacq, vb0.vrel)))
+        λ ha. rw ha (omega (hAv, vb0.vdmb, vb0.visb, vb0.vacq)) in
+    let vpostR =
+      max vpreR
+        (readBytesFrom m.initial m.log (get m.local ag).fwdb (get m.local ag).coh ord loc
+          tread).1 in
+    let hVpostR : vpostR ≤ length m.log = omega (hVpreR, rdB.0) in
+    let tw = suc (length m.log) in
+    let cohRead =
+      (readBytesFrom m.initial m.log (get m.local ag).fwdb (get m.local ag).coh ord loc tread).2 in
+    let hCohR : (a : PAddr) → get cohRead a ≤ tw = λ a. omega (rdB.1 a) in
+    let vacqMid =
+      cond (AArch64.Machine.Memory.isAcquire ord) (max (get m.local ag).vacq vpostR)
+        (get m.local ag).vacq in
+    let hVacqMid : vacqMid ≤ length m.log =
+      split_bool (AArch64.Machine.Memory.isAcquire ord) (λ ha. rw ha (omega (vb0.vacq, hVpostR)))
+        λ ha. rw ha vb0.vacq in
+    let vdep = cond rdd (max (max av dv) vpostR) (max av dv) in
+    let hVdep : vdep ≤ tw =
+      split_bool rdd (λ hr. rw hr (omega (hAv, hDv, hVpostR))) λ hr. rw hr (omega (hAv, hDv)) in
+    rw (sym (ap (λ r. r.2) (some_eq h2))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = ThreadView-ViewsBounded_mono {n₂ = tw} omega vb0 in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = updateCoh_bounded cohRead loc tw tw hCohR omega;
+              vrd = omega (vb.vrd, hVpostR);
+              vwr = omega vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq =
+                  split_bool (AArch64.Machine.Memory.isAcqRel ord) (λ ha. rw ha (omega hVacqMid))
+                    λ ha. rw ha (omega hVacqMid);
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord) (λ hr. rw hr (omega vb.vrel))
+                    λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb (Loc-place loc newVal) tw vdep (some tw)
+                    tw vb.fwdb omega hVdep omega;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦
+          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+            (ThreadView-ViewsBounded_mono omega (hVB k))
+    ]
+Memory-ViewsBounded_stepRmwUpdate {m = m} {ag = ag} {loc = loc} {ord = ord} {rdd = rdd} {av = av}
+      {dv = dv} {tread = tread} {newVal = newVal} {mode = WriteMode.fulfillAt tw} hVB hAv hDv hCv
+      h =
+    let (_, h1) = cond_some h in
+    let (_, h2) = cond_some h1 in
+    let (prom', hFul, h3) =
+      opt_some
+        (AArch64.Machine.Memory.fulfill ⦃d = ℕ_discrete⦄ ag (Loc-place loc newVal) tw
+          (get m.local ag).prom m.log)
+        h2 in
+    let vb = hVB ag in
+    let (hTw, hProm') = fulfill_bounded vb.prom hFul in
+    let rdB =
+      readBytesFrom_bounded m (get m.local ag).fwdb (get m.local ag).coh ord loc tread vb.fwdb
+        vb.coh in
+    let vpreR = max av (
+      max (get m.local ag).vdmb (
+        max (get m.local ag).visb (
+          max (get m.local ag).vacq
+            (cond (AArch64.Machine.Memory.isAcquire ord) (get m.local ag).vrel 0)))) in
+    let hVpreR : vpreR ≤ length m.log =
+      split_bool (AArch64.Machine.Memory.isAcquire ord)
+        (λ ha. rw ha (omega (hAv, vb.vdmb, vb.visb, vb.vacq, vb.vrel)))
+        λ ha. rw ha (omega (hAv, vb.vdmb, vb.visb, vb.vacq)) in
+    let vpostR =
+      max vpreR
+        (readBytesFrom m.initial m.log (get m.local ag).fwdb (get m.local ag).coh ord loc
+          tread).1 in
+    let hVpostR : vpostR ≤ length m.log = omega (hVpreR, rdB.0) in
+    let cohRead =
+      (readBytesFrom m.initial m.log (get m.local ag).fwdb (get m.local ag).coh ord loc tread).2 in
+    let vacqMid =
+      cond (AArch64.Machine.Memory.isAcquire ord) (max (get m.local ag).vacq vpostR)
+        (get m.local ag).vacq in
+    let hVacqMid : vacqMid ≤ length m.log =
+      split_bool (AArch64.Machine.Memory.isAcquire ord) (λ ha. rw ha (omega (vb.vacq, hVpostR)))
+        λ ha. rw ha vb.vacq in
+    let vdep = cond rdd (max (max av dv) vpostR) (max av dv) in
+    let hVdep : vdep ≤ length m.log =
+      split_bool rdd (λ hr. rw hr (omega (hAv, hDv, hVpostR))) λ hr. rw hr (omega (hAv, hDv)) in
+    rw (sym (ap (λ r. r.2) (some_eq h3))) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = updateCoh_bounded cohRead loc tw (length m.log) rdB.1 hTw;
+              vrd = omega (vb.vrd, hVpostR);
+              vwr = omega (vb.vwr, hTw);
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq =
+                  split_bool (AArch64.Machine.Memory.isAcqRel ord)
+                    (λ ha. rw ha (omega (hVacqMid, hTw))) λ ha. rw ha hVacqMid;
+              vrel =
+                  split_bool (AArch64.Machine.Memory.isRelease ord)
+                    (λ hr. rw hr (omega (vb.vrel, hTw))) λ hr. rw hr vb.vrel;
+              vcap = omega (vb.vcap, hAv, hCv);
+              fwdb =
+                  updateFwdb_bounded (get m.local ag).fwdb (Loc-place loc newVal) tw vdep (some tw)
+                    (length m.log) vb.fwdb hTw hVdep hTw;
+              xclb = vb.xclb;
+              prom = hProm';
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepBarrier :
+    {m m' : Memory ℕ} {ag : Agent ℕ} {b : AArch64.Machine.Request.Barrier}
+    → Memory-ViewsBounded m
+    → stepBarrier ⦃d = ℕ_discrete⦄ m ag b ≡ some m'
+    → Memory-ViewsBounded m'
+unfolding stepBarrier zeroView
+Memory-ViewsBounded_stepBarrier {m = m} {m' = m'} {ag = ag}
+      {b = AArch64.Machine.Request.Barrier.dmb dom kind} hVB h =
+    split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+      (λ hGlob.
+        let h2 = rw hGlob at h in
+        elim kind
+            as (λ kd.
+              (elim kd [
+                | AArch64.Machine.Request.BarrierKind.ld ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil (get m.local ag).vrd
+                        (get m.local ag).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag
+                              (record (get m.local ag) {
+                                vdmb = max (get m.local ag).vdmb (get m.local ag).vrd;
+                              });
+                      }))
+                      none
+                | AArch64.Machine.Request.BarrierKind.st ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil (get m.local ag).vwr
+                        (get m.local ag).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag
+                              (record (get m.local ag) {
+                                vdmbst = max (get m.local ag).vdmbst (get m.local ag).vwr;
+                              });
+                      }))
+                      none
+                | AArch64.Machine.Request.BarrierKind.full ↦
+                    cond
+                      (AArch64.Machine.Memory.noPromisesUntil
+                        (max (get m.local ag).vrd (get m.local ag).vwr) (get m.local ag).prom)
+                      (some (record m {
+                        local =
+                            set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag
+                              (record (get m.local ag) {
+                                vdmb =
+                                    max (get m.local ag).vdmb
+                                      (max (get m.local ag).vrd (get m.local ag).vwr);
+                                vdmbRd = max (get m.local ag).vdmbRd (get m.local ag).vrd;
+                              });
+                      }))
+                      none
+              ])
+                ≡ some m'
+              → Memory-ViewsBounded m') [
+                | AArch64.Machine.Request.BarrierKind.ld ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+                      | yes eq ↦
+                          let vb = hVB ag in
+                          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+                            (record {
+                              coh = vb.coh;
+                              vrd = vb.vrd;
+                              vwr = vb.vwr;
+                              vdmb = omega (vb.vdmb, vb.vrd);
+                              vdmbst = vb.vdmbst;
+                              vdmbRd = vb.vdmbRd;
+                              visb = vb.visb;
+                              vacq = vb.vacq;
+                              vrel = vb.vrel;
+                              vcap = vb.vcap;
+                              fwdb = vb.fwdb;
+                              xclb = vb.xclb;
+                              prom = vb.prom;
+                            })
+                      | no ne ↦
+                          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+                            (hVB k)
+                    ]
+                | AArch64.Machine.Request.BarrierKind.st ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+                      | yes eq ↦
+                          let vb = hVB ag in
+                          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+                            (record {
+                              coh = vb.coh;
+                              vrd = vb.vrd;
+                              vwr = vb.vwr;
+                              vdmb = vb.vdmb;
+                              vdmbst = omega (vb.vdmbst, vb.vwr);
+                              vdmbRd = vb.vdmbRd;
+                              visb = vb.visb;
+                              vacq = vb.vacq;
+                              vrel = vb.vrel;
+                              vcap = vb.vcap;
+                              fwdb = vb.fwdb;
+                              xclb = vb.xclb;
+                              prom = vb.prom;
+                            })
+                      | no ne ↦
+                          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+                            (hVB k)
+                    ]
+                | AArch64.Machine.Request.BarrierKind.full ↦ λ hk.
+                    let (_, h1) = cond_some hk in
+                    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+                      | yes eq ↦
+                          let vb = hVB ag in
+                          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+                            (record {
+                              coh = vb.coh;
+                              vrd = vb.vrd;
+                              vwr = vb.vwr;
+                              vdmb = omega (vb.vdmb, vb.vrd, vb.vwr);
+                              vdmbst = vb.vdmbst;
+                              vdmbRd = omega (vb.vdmbRd, vb.vrd);
+                              visb = vb.visb;
+                              vacq = vb.vacq;
+                              vrel = vb.vrel;
+                              vcap = vb.vcap;
+                              fwdb = vb.fwdb;
+                              xclb = vb.xclb;
+                              prom = vb.prom;
+                            })
+                      | no ne ↦
+                          rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne)
+                            (hVB k)
+                    ]
+              ]
+          h2)
+      λ hLoc. let h2 = rw hLoc at h in let (_, h1) = cond_some h2 in rw (sym (some_eq h1)) hVB
+Memory-ViewsBounded_stepBarrier {m = m} {ag = ag} {b = AArch64.Machine.Request.Barrier.dsb dom kind}
+      hVB h =
+    let (_, h1) = cond_some h in
+    let vb = hVB ag in
+    let hV : (elim kind [
+      | AArch64.Machine.Request.BarrierKind.ld ↦ (get m.local ag).vrd
+      | AArch64.Machine.Request.BarrierKind.st ↦ (get m.local ag).vwr
+      | AArch64.Machine.Request.BarrierKind.full ↦ max (get m.local ag).vrd (get m.local ag).vwr
+    ])
+        ≤ length m.log =
+      elim kind
+        as (λ kd.
+          (elim kd [
+            | AArch64.Machine.Request.BarrierKind.ld ↦ (get m.local ag).vrd
+            | AArch64.Machine.Request.BarrierKind.st ↦ (get m.local ag).vwr
+            | AArch64.Machine.Request.BarrierKind.full ↦
+                max (get m.local ag).vrd (get m.local ag).vwr
+          ])
+          ≤ length m.log) [
+            | AArch64.Machine.Request.BarrierKind.ld ↦ vb.vrd
+            | AArch64.Machine.Request.BarrierKind.st ↦ vb.vwr
+            | AArch64.Machine.Request.BarrierKind.full ↦ omega (vb.vrd, vb.vwr)
+          ] in
+    let hVRd : (elim kind [
+      | AArch64.Machine.Request.BarrierKind.ld ↦ (get m.local ag).vrd
+      | AArch64.Machine.Request.BarrierKind.st ↦ 0
+      | AArch64.Machine.Request.BarrierKind.full ↦ (get m.local ag).vrd
+    ])
+        ≤ length m.log =
+      elim kind
+        as (λ kd.
+          (elim kd [
+            | AArch64.Machine.Request.BarrierKind.ld ↦ (get m.local ag).vrd
+            | AArch64.Machine.Request.BarrierKind.st ↦ 0
+            | AArch64.Machine.Request.BarrierKind.full ↦ (get m.local ag).vrd
+          ])
+          ≤ length m.log) [
+            | AArch64.Machine.Request.BarrierKind.ld ↦ vb.vrd
+            | AArch64.Machine.Request.BarrierKind.st ↦ omega
+            | AArch64.Machine.Request.BarrierKind.full ↦ vb.vrd
+          ] in
+    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (split_bool (AArch64.Machine.Memory.isGlobalDomain dom)
+              (λ hg. rw hg (record {
+                coh = vb.coh;
+                vrd = vb.vrd;
+                vwr = vb.vwr;
+                vdmb = omega (vb.vdmb, hV);
+                vdmbst = vb.vdmbst;
+                vdmbRd = omega (vb.vdmbRd, hVRd);
+                visb = vb.visb;
+                vacq = vb.vacq;
+                vrel = vb.vrel;
+                vcap = vb.vcap;
+                fwdb = vb.fwdb;
+                xclb = vb.xclb;
+                prom = vb.prom;
+              }))
+              λ hg. rw hg vb)
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+Memory-ViewsBounded_stepBarrier {m = m} {ag = ag} {b = AArch64.Machine.Request.Barrier.isb} hVB h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = hVB ag in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = omega (vb.visb, vb.vcap);
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = vb.vcap;
+              fwdb = vb.fwdb;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepBranch : {m m' : Memory ℕ} {ag : Agent ℕ} {cv : View}
+    → Memory-ViewsBounded m
+    → cv ≤ length m.log
+    → stepBranch ⦃d = ℕ_discrete⦄ m ag cv ≡ some m'
+    → Memory-ViewsBounded m'
+unfolding stepBranch
+Memory-ViewsBounded_stepBranch {m = m} {ag = ag} hVB hCv h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = hVB ag in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = omega (vb.vcap, hCv);
+              fwdb = vb.fwdb;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_stepCacheOp :
+    {m m' : Memory ℕ} {ag : Agent ℕ} {op : AArch64.Machine.Request.CacheOp} {av : View}
+    → Memory-ViewsBounded m
+    → av ≤ length m.log
+    → stepCacheOp ⦃d = ℕ_discrete⦄ m ag op av ≡ some m'
+    → Memory-ViewsBounded m'
+unfolding stepCacheOp
+Memory-ViewsBounded_stepCacheOp {m = m} {ag = ag} {op = AArch64.Machine.Request.CacheOp.dcCvau _}
+      hVB hAv h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = hVB ag in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = omega (vb.vcap, hAv);
+              fwdb = vb.fwdb;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+Memory-ViewsBounded_stepCacheOp {m = m} {ag = ag} {op = AArch64.Machine.Request.CacheOp.icIvau _}
+      hVB hAv h =
+    let (_, h1) = cond_some h in
+    rw (sym (some_eq h1)) λ k. elim (Agent-discrete ⦃d = ℕ_discrete⦄ k ag) [
+      | yes eq ↦
+          let vb = hVB ag in
+          rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _)
+            (record {
+              coh = vb.coh;
+              vrd = vb.vrd;
+              vwr = vb.vwr;
+              vdmb = vb.vdmb;
+              vdmbst = vb.vdmbst;
+              vdmbRd = vb.vdmbRd;
+              visb = vb.visb;
+              vacq = vb.vacq;
+              vrel = vb.vrel;
+              vcap = omega (vb.vcap, hAv);
+              fwdb = vb.fwdb;
+              xclb = vb.xclb;
+              prom = vb.prom;
+            })
+      | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) (hVB k)
+    ]
+
+pub Memory-ViewsBounded_serve :
+    {p : Profile} {m : Memory ℕ} {ag : Agent ℕ} {ev : MemEvent} {m' : Memory ℕ}
+    → Memory-ViewsBounded m
+    → MemEvent-ViewsBounded ev (length m.log)
+    → Serve ⦃d = ℕ_discrete⦄ p m ag ev m'
+    → Memory-ViewsBounded m'
+unfolding stepRmwReadOnly
+Memory-ViewsBounded_serve hVB hEv (Serve.serveLoad _ h) =
+    Memory-ViewsBounded_stepLoad hVB hEv.0 hEv.1 h
+Memory-ViewsBounded_serve hVB hEv (Serve.serveStore _ h) =
+    Memory-ViewsBounded_stepStore hVB hEv.0 hEv.1 hEv.2 h
+Memory-ViewsBounded_serve hVB hEv (Serve.serveStoreExclOk _ h) =
+    Memory-ViewsBounded_stepStoreExclOk hVB hEv.0 hEv.1 hEv.2 h
+Memory-ViewsBounded_serve hVB hEv (Serve.serveStoreExclFail h) =
+    Memory-ViewsBounded_stepStoreExclFail hVB hEv.0 hEv.2 h
+Memory-ViewsBounded_serve {ag = ag} hVB _ Serve.serveClearExcl =
+    Memory-ViewsBounded_clearExcl ag hVB
+Memory-ViewsBounded_serve hVB hEv (Serve.serveRmwReadOnly _ h) =
+    Memory-ViewsBounded_stepLoad hVB hEv.0 hEv.2 h
+Memory-ViewsBounded_serve hVB hEv (Serve.serveRmwUpdate _ _ h) =
+    Memory-ViewsBounded_stepRmwUpdate hVB hEv.0 hEv.1 hEv.2 h
+Memory-ViewsBounded_serve hVB _ (Serve.serveBarrier h) = Memory-ViewsBounded_stepBarrier hVB h
+Memory-ViewsBounded_serve hVB hCv (Serve.serveBranch h) = Memory-ViewsBounded_stepBranch hVB hCv h
+Memory-ViewsBounded_serve hVB hAv (Serve.serveCacheOp h) = Memory-ViewsBounded_stepCacheOp hVB hAv h
+Memory-ViewsBounded_serve hVB _ (Serve.serveFetchFresh _) = hVB
+Memory-ViewsBounded_serve hVB _ (Serve.serveFetchPrefetched _ _) = hVB
+Memory-ViewsBounded_serve hVB _ (Serve.serveFetchStale _) = hVB
+
+userAnswer_preserves_ViewsBounded :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r r' : Regs} {q : Req} {a : AArch64.Machine.Request.Resp q} {m : Memory ℕ}
+    → Memory-ViewsBounded s.mem
+    → Req-ViewsBounded (length s.mem.log) q
+    → UserAnswer h K s i r q a r' m
+    → Memory-ViewsBounded m
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.any _) = hVB
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.choice _) = hVB
+userAnswer_preserves_ViewsBounded hVB _ UserAnswer.translate = hVB
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.unpromised _) = hVB
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.fetch served) =
+    Memory-ViewsBounded_serve hVB tt served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.load _ _ served _) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.store served) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.storeExcl served) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.clearExcl served) =
+    Memory-ViewsBounded_serve hVB tt served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.rmwReadOnly _ _ _ served _) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.rmwUpdate _ _ _ served _) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.barrier served) =
+    Memory-ViewsBounded_serve hVB tt served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.branch served) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB hReq (UserAnswer.cacheOp served) =
+    Memory-ViewsBounded_serve hVB hReq served
+userAnswer_preserves_ViewsBounded hVB _ (UserAnswer.readSysReg _) = hVB
+
+pub UserStep_preserves_ViewsBounded :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+    → Thread-Modelled K s.kernel (length s.mem.log) i old
+    → Memory-ViewsBounded s.mem
+    → UserStep isa h K s i old l new m
+    → Memory-ViewsBounded m
+UserStep_preserves_ViewsBounded _ hVB (UserStep.start _ _ _) = hVB
+UserStep_preserves_ViewsBounded hMod hVB (UserStep.answer {r = r} ans) =
+    userAnswer_preserves_ViewsBounded hVB (Req-Modelled_viewsBounded {r = r} hMod) ans
+UserStep_preserves_ViewsBounded _ hVB (UserStep.sample _) = hVB
+UserStep_preserves_ViewsBounded _ hVB (UserStep.pageFault _) = hVB
+UserStep_preserves_ViewsBounded _ hVB UserStep.commit = hVB
+UserStep_preserves_ViewsBounded _ hVB UserStep.wfe = hVB
+UserStep_preserves_ViewsBounded {i = i} _ hVB (UserStep.svc _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+UserStep_preserves_ViewsBounded {i = i} _ hVB (UserStep.fault _ _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+UserStep_preserves_ViewsBounded {i = i} _ hVB (UserStep.delayedFault _ _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+UserStep_preserves_ViewsBounded {i = i} _ hVB (UserStep.interrupt _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+UserStep_preserves_ViewsBounded {i = i} _ hVB (UserStep.signal _ _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+
+kernelAnswer_preserves_ViewsBounded :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {q : KernelReq I κ} {a : AArch64User.Machine.KernelProg.KernelReq-Ans q}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → Memory-ViewsBounded s.mem
+    → KernelAnswer h K s i q a e t
+    → Memory-ViewsBounded t.mem
+unfolding setThread AArch64User.Machine.Step.UserMachine-afterFork
+    AArch64User.Machine.Step.UserMachine-afterExec zeroView
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.choose _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.getModify _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.scanNonzero _ _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.pinRead _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB KernelAnswer.pin = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.pinLoose _ _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB KernelAnswer.unpin = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.peek _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.load served _) =
+    Memory-ViewsBounded_serve hVB (omega, omega) served
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.store served) =
+    Memory-ViewsBounded_serve hVB (omega, omega, omega) served
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.rmw served _) =
+    Memory-ViewsBounded_serve hVB (omega, omega, omega) served
+kernelAnswer_preserves_ViewsBounded {i = i} hVB (KernelAnswer.drain _) =
+    Memory-ViewsBounded_drainMem i hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.drainOther {thread = th} _ _) =
+    Memory-ViewsBounded_drainMem th hVB
+kernelAnswer_preserves_ViewsBounded {i = i} hVB (KernelAnswer.flushCode _) =
+    Memory-ViewsBounded_flushCodeMem i _ hVB
+kernelAnswer_preserves_ViewsBounded hVB KernelAnswer.resetViews = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.wake _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.spawn {j = j} _ _) =
+    Memory-ViewsBounded_clearPrefetched (Agent-thread j) (Memory-ViewsBounded_drainMem j hVB)
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.noSpawn _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.fork {j = j} _ _ _ _ _) =
+    Memory-ViewsBounded_clearPrefetched (Agent-thread j)
+      (Memory-ViewsBounded_drainMem j (Memory-ViewsBounded_fillFrames _ _ _ hVB))
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.noFork _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.forkOutside _) = hVB
+kernelAnswer_preserves_ViewsBounded {i = i} hVB (KernelAnswer.exec _ _ _ _) =
+    Memory-ViewsBounded_clearPrefetched (Agent-thread i)
+      (Memory-ViewsBounded_fillFrames _ _ _ (Memory-ViewsBounded_drainMem i hVB))
+kernelAnswer_preserves_ViewsBounded hVB KernelAnswer.notify = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.send _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.receive _ _) = hVB
+kernelAnswer_preserves_ViewsBounded hVB (KernelAnswer.noReply _) = hVB
+
+pub KernelStep_preserves_ViewsBounded :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → Memory-ViewsBounded s.mem
+    → KernelStep h K s i pins views rest e t
+    → Memory-ViewsBounded t.mem
+unfolding setThread
+KernelStep_preserves_ViewsBounded hVB KernelStep.resume = hVB
+KernelStep_preserves_ViewsBounded {i = i} hVB (KernelStep.endThread _ _ _) =
+    Memory-ViewsBounded_clearExcl (Agent-thread i) hVB
+KernelStep_preserves_ViewsBounded hVB (KernelStep.endAll _ _) = hVB
+KernelStep_preserves_ViewsBounded hVB (KernelStep.answer ans) =
+    kernelAnswer_preserves_ViewsBounded hVB ans
+KernelStep_preserves_ViewsBounded {i = i} hVB (KernelStep.copyOut pieces _ _) =
+    Memory-ViewsBounded_applyCopyOut (Agent-thread i) pieces hVB
+
+pub Step_preserves_ViewsBounded :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I}
+    → UserMachine-Modelled K s
+    → Memory-ViewsBounded s.mem
+    → Step isa h K s l s'
+    → Memory-ViewsBounded s'.mem
+unfolding setThread seenBy
+Step_preserves_ViewsBounded hMod hVB (Step.user {i = i} now st _ _ _) =
+    UserStep_preserves_ViewsBounded (rw now at (hMod.threads i)) hVB st
+Step_preserves_ViewsBounded _ hVB (Step.kernel _ work _) =
+    KernelStep_preserves_ViewsBounded hVB work
+Step_preserves_ViewsBounded _ hVB (Step.act _ _ _ _ _ _) =
+    Memory-ViewsBounded_appendWorldWrites _ hVB
+Step_preserves_ViewsBounded _ hVB (Step.contest _ _ _) = hVB
+Step_preserves_ViewsBounded _ hVB (Step.reread _ _ _ _ _) = hVB
+Step_preserves_ViewsBounded _ hVB (Step.promise i bs _ _ _) =
+    Memory-ViewsBounded_stepPromise (Agent-thread i) bs hVB
+Step_preserves_ViewsBounded _ hVB (Step.prefetch _ _ _ _ hPref _) =
+    Memory-ViewsBounded_stepPrefetch hVB hPref
+Step_preserves_ViewsBounded _ hVB (Step.forget i _) =
+    Memory-ViewsBounded_clearPrefetched (Agent-thread i) hVB
+Step_preserves_ViewsBounded _ hVB Step.stutter = hVB
+
+pub UserMachine-Ready_Memory_init :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {c : Contents}
+    → s.mem ≡ Memory-init c
+    → UserMachine-Ready isa h K s
+UserMachine-Ready_Memory_init {c = c} hInit =
+    (seqCertify_Memory_init hInit, rw hInit (Memory-ViewsBounded_init c))
+
+pub Step_preserves_Ready :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I}
+    → UserMachine-Modelled K s
+    → UserMachine-Ready isa h K s
+    → Step isa h K s l s'
+    → UserMachine-Ready isa h K s'
+Step_preserves_Ready hMod (hSeq, hVB) st =
+    (Step_preserves_SeqCertify hSeq st, Step_preserves_ViewsBounded hMod hVB st)
+
+pub Closed-Step_preserves_Ready :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s s' : Closed I κ ω} {l : ClosedLabel}
+    → Closed-Modelled K W s
+    → UserMachine-Ready isa h K s.machine
+    → ClosedStep isa h K W s l s'
+    → UserMachine-Ready isa h K s'.machine
+Closed-Step_preserves_Ready hMod hReady (ClosedStep.ofMachine st) =
+    Step_preserves_Ready hMod.machine hReady st
+Closed-Step_preserves_Ready _ hReady (ClosedStep.ofWorld _ _) = hReady
+Closed-Step_preserves_Ready hMod hReady (ClosedStep.sync st _) =
+    Step_preserves_Ready hMod.machine hReady st

@@ -1,11 +1,15 @@
 -- The states about which the model makes a claim (EL0-only `CommitsInModel`, no x86 GDT/IDT/SyscallEntry).
 
-from AArch64.Base.Address use Bytes-loc, Contents, overlap
+from AArch64.Base.Address use Bytes-loc, Contents, PAddr, overlap
 from AArch64.Base.Bits use Bits, Byte
+from AArch64.Base.Table use get
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use Agent, FwdItem, Memory, ThreadView, XclItem, optView
 from AArch64.Machine.Prog use Prog, done, exit, step
 from AArch64.Machine.Request use
     Exit, Req, Stop, any, barrier, branch, cacheOp, choice, clearExcl, fetch, load, platform, rmw,
     store, storeExcl, translate
+from AArch64.State.RegFile use View
 from AArch64.State.Regs use RegViews, Regs, UserRegs
 from AArch64.State.Translation use El-eqb, atomic, el0, execute, write
 from AArch64User.Machine.AddressSpace use AddressSpace, Buffer-accessible, Permits
@@ -18,11 +22,14 @@ from AArch64User.Machine.KernelProg use
 from AArch64User.Machine.Pins use
     Thread-pinned, UserMachine-accepts, UserMachine-disturbed, UserMachine-racesWith,
     UserMachine-yields, intact
-from AArch64User.Machine.Step use SampleSource-req, SampleSource-value
+from AArch64User.Machine.Step use SampleSource-req, SampleSource-value, SeqCertify
+from AArch64User.Machine.UserConfig use UserConfig
 from AArch64User.Machine.UserMachine use
     Pins, Thread, Threads-get, UserMachine, absent, inKernel, ready, running, seenBy
 from AArch64User.Machine.World use World
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use leb as nat_leb
+from native.List use length
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, all, any as listAny
 from std.Logic use ◌≢◌
@@ -34,22 +41,42 @@ pub record PrivilegedUnchanged (saved r : Regs) : Type 0 where
   pub sys : r.sys ≡ saved.sys
   pub hidden : NothingPending r.hidden
 
--- The requests of user code that the model covers. A translation must be EL0, and a fetch/write/RMW
--- must hold the corresponding permission in `space`.
-abbrev pub Req-Modelled : (space : AddressSpace) (r : Regs) → Req → Type 0
-Req-Modelled _ _ (translate _ _ acc) = El-eqb acc.el el0 ≡ true
-Req-Modelled space _ (fetch loc) = Permits space execute loc
-Req-Modelled space _ (store bs _ _ _ _) = Permits space write (Bytes-loc bs)
-Req-Modelled space _ (storeExcl bs _ _ _ _) = Permits space write (Bytes-loc bs)
-Req-Modelled space _ (rmw loc _ _ _ _ _ _) = Permits space atomic loc
-Req-Modelled _ _ (any _) = Unit {0}
-Req-Modelled _ _ (choice _) = Unit {0}
-Req-Modelled _ _ (load _ _ _ _ _) = Unit {0}
-Req-Modelled _ _ clearExcl = Unit {0}
-Req-Modelled _ _ (barrier _) = Unit {0}
-Req-Modelled _ _ (branch _) = Unit {0}
-Req-Modelled _ _ (cacheOp _ _) = Unit {0}
-Req-Modelled _ _ (platform _) = Unit {0}
+-- Every memory/branch/cache Request view argument (`av`, `dv`, `cv`) is bounded by `n` (the current
+-- global memory log length `length s.mem.log`).
+abbrev pub Req-ViewsBounded : (n : ℕ) → Req → Type 0
+Req-ViewsBounded n (load _ _ _ av cv) = (av ≤ n) × (cv ≤ n)
+Req-ViewsBounded n (store _ _ av dv cv) = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-ViewsBounded n (storeExcl _ _ av dv cv) = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-ViewsBounded n (rmw _ _ _ av dv cv _) = (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-ViewsBounded n (branch cv) = cv ≤ n
+Req-ViewsBounded n (cacheOp _ av) = av ≤ n
+Req-ViewsBounded _ (any _) = Unit {0}
+Req-ViewsBounded _ (choice _) = Unit {0}
+Req-ViewsBounded _ (translate _ _ _) = Unit {0}
+Req-ViewsBounded _ (fetch _) = Unit {0}
+Req-ViewsBounded _ clearExcl = Unit {0}
+Req-ViewsBounded _ (barrier _) = Unit {0}
+Req-ViewsBounded _ (platform _) = Unit {0}
+
+-- The requests of user code that the model covers. A translation must be EL0, a fetch/write/RMW
+-- must hold the corresponding permission in `space`, and view arguments stay bounded by `n`.
+abbrev pub Req-Modelled : (space : AddressSpace) (n : ℕ) (r : Regs) → Req → Type 0
+Req-Modelled _ _ _ (translate _ _ acc) = El-eqb acc.el el0 ≡ true
+Req-Modelled space _ _ (fetch loc) = Permits space execute loc
+Req-Modelled space n _ (store bs _ av dv cv) =
+    Permits space write (Bytes-loc bs) × (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-Modelled space n _ (storeExcl bs _ av dv cv) =
+    Permits space write (Bytes-loc bs) × (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-Modelled space n _ (rmw loc _ _ av dv cv _) =
+    Permits space atomic loc × (av ≤ n) × (dv ≤ n) × (cv ≤ n)
+Req-Modelled _ n _ (load _ _ _ av cv) = (av ≤ n) × (cv ≤ n)
+Req-Modelled _ n _ (branch cv) = cv ≤ n
+Req-Modelled _ n _ (cacheOp _ av) = av ≤ n
+Req-Modelled _ _ _ (any _) = Unit {0}
+Req-Modelled _ _ _ (choice _) = Unit {0}
+Req-Modelled _ _ _ clearExcl = Unit {0}
+Req-Modelled _ _ _ (barrier _) = Unit {0}
+Req-Modelled _ _ _ (platform _) = Unit {0}
 
 -- Every normal EL0 instruction commit preserves privileged system registers (`SVC` exits via
 -- `Exit.raise (Exception.svc _)`, never via `done`).
@@ -59,22 +86,22 @@ CommitsInModel saved r = PrivilegedUnchanged saved r
 -- The next step of the thread is defined, the kernel uses only bytes within its reach, and each
 -- pinned buffer still has the physical addresses it was pinned with.
 abbrev pub Thread-Modelled :
-    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (i : ℕ) → Thread I κ → Type 0
-Thread-Modelled _ _ _ absent = Unit {0}
-Thread-Modelled _ _ _ (ready _ _) = Unit {0}
-Thread-Modelled _ _ _ (running _ _ (exit (Exit.raise _))) = Unit {0}
-Thread-Modelled _ _ _ (running _ _ (exit (Exit.stop Stop.wfe))) = Unit {0}
-Thread-Modelled _ _ _ (running _ _ (exit (Exit.stop Stop.wfi))) = ⊥
-Thread-Modelled _ _ _ (running _ _ (exit (Exit.stuck _))) = ⊥
-Thread-Modelled K x _ (running r _ (step q _)) = Req-Modelled (K.space x) r q
-Thread-Modelled _ _ _ (running saved _ (done r)) = CommitsInModel saved r
-Thread-Modelled _ _ _ (inKernel _ _ (kExit (KernelExit.fail _))) = ⊥
-Thread-Modelled _ _ _ (inKernel _ _ (kExit KernelExit.unmodelled)) = ⊥
-Thread-Modelled {I} K x _ (inKernel pins _ (ask (choose c) _)) =
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) (n i : ℕ) → Thread I κ → Type 0
+Thread-Modelled _ _ _ _ absent = Unit {0}
+Thread-Modelled _ _ _ _ (ready _ _) = Unit {0}
+Thread-Modelled _ _ _ _ (running _ _ (exit (Exit.raise _))) = Unit {0}
+Thread-Modelled _ _ _ _ (running _ _ (exit (Exit.stop Stop.wfe))) = Unit {0}
+Thread-Modelled _ _ _ _ (running _ _ (exit (Exit.stop Stop.wfi))) = ⊥
+Thread-Modelled _ _ _ _ (running _ _ (exit (Exit.stuck _))) = ⊥
+Thread-Modelled K x n _ (running r _ (step q _)) = Req-Modelled (K.space x) n r q
+Thread-Modelled _ _ _ _ (running saved _ (done r)) = CommitsInModel saved r
+Thread-Modelled _ _ _ _ (inKernel _ _ (kExit (KernelExit.fail _))) = ⊥
+Thread-Modelled _ _ _ _ (inKernel _ _ (kExit KernelExit.unmodelled)) = ⊥
+Thread-Modelled {I} K x _ _ (inKernel pins _ (ask (choose c) _)) =
     ((a : I.Answer c) × (I.allows c a ≡ true)) × (intact pins (kernelReach K x) ≡ true)
-Thread-Modelled {κ = κ} K x i (inKernel pins _ (ask (exec g _) _)) =
+Thread-Modelled {κ = κ} K x _ i (inKernel pins _ (ask (exec g _) _)) =
     ((y : NewImage κ) × K.Loads x i g y) × (intact pins (kernelReach K x) ≡ true)
-Thread-Modelled K x _ (inKernel pins _ rest) =
+Thread-Modelled K x _ _ (inKernel pins _ rest) =
     (all (ranges rest) (λ y. Buffer-accessible y (kernelReach K x))
       && intact pins (kernelReach K x))
     ≡ true
@@ -82,10 +109,54 @@ Thread-Modelled K x _ (inKernel pins _ rest) =
 -- Each thread is modelled, and none races with the pinned buffers of another.
 pub record UserMachine-Modelled {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ)
     : Type 0 where
-  pub threads : (i : ℕ) → Thread-Modelled K (seenBy K s i).kernel i (Threads-get s.threads i)
+  pub threads : (i : ℕ)
+      → Thread-Modelled K (seenBy K s i).kernel (length s.mem.log) i (Threads-get s.threads i)
   pub raceFree : (i j : ℕ) (junk : Contents)
       → i ≢ j
       → listAny (Thread-pinned (Threads-get s.threads i)) (UserMachine-racesWith K s j junk) ≡ false
+
+-- ## UMPromising memory view-boundedness and `UserMachine-Ready`
+
+abbrev pub FwdItem-Bounded : FwdItem → ℕ → Type 0
+FwdItem-Bounded f n = (f.time ≤ n) × (f.view ≤ n) × (optView f.xclView ≤ n)
+
+abbrev pub OptFwd-Bounded : Option FwdItem → ℕ → Type 0
+OptFwd-Bounded none _ = Unit {0}
+OptFwd-Bounded (some f) n = FwdItem-Bounded f n
+
+abbrev pub OptXcl-Bounded : Option XclItem → ℕ → Type 0
+OptXcl-Bounded none _ = Unit {0}
+OptXcl-Bounded (some x) n = (x.time ≤ n) × (x.view ≤ n)
+
+abbrev pub PromList-Bounded : List View → ℕ → Type 0
+PromList-Bounded prom n = all prom (λ t. nat_leb t n) ≡ true
+
+-- All 13 view/timestamp fields of `ThreadView` stay bounded by `n`.
+pub record ThreadView-ViewsBounded (tv : ThreadView) (n : ℕ) : Type 0 where
+  pub coh : (a : PAddr) → get tv.coh a ≤ n
+  pub vrd : tv.vrd ≤ n
+  pub vwr : tv.vwr ≤ n
+  pub vdmb : tv.vdmb ≤ n
+  pub vdmbst : tv.vdmbst ≤ n
+  pub vdmbRd : tv.vdmbRd ≤ n
+  pub visb : tv.visb ≤ n
+  pub vacq : tv.vacq ≤ n
+  pub vrel : tv.vrel ≤ n
+  pub vcap : tv.vcap ≤ n
+  pub fwdb : (a : PAddr) → OptFwd-Bounded (get tv.fwdb a) n
+  pub xclb : OptXcl-Bounded tv.xclb n
+  pub prom : PromList-Bounded tv.prom n
+
+-- Every agent's `ThreadView` in `m` stays bounded by `length m.log`.
+abbrev pub Memory-ViewsBounded : Memory ℕ → Type 0
+Memory-ViewsBounded m = (ag : Agent ℕ) → ThreadView-ViewsBounded (get m.local ag) (length m.log)
+
+-- Initial/reachable readiness invariant for constructive `FairRunExists`: joint sequential
+-- Certification across all threads plus bounded `UMPromising` memory views.
+abbrev pub UserMachine-Ready :
+    {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    → Type 0
+UserMachine-Ready isa h K s = SeqCertify isa h K s × Memory-ViewsBounded s.mem
 
 -- The world can give the replies it calls due, answer instructions, and take the steps it owes.
 pub record Closed-KeepsPromises {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω)
