@@ -42,6 +42,8 @@ use AArch64User.Abi.Signal as Sig
 use AArch64User.Abi.Sysno as Sysno
 use AArch64User.Abi.Vdso as Vdso
 use AArch64User.Abi.Wait as AbiWait
+from AArch64User.Exec.Interp use
+    KernelOracle-default, UserMachineAction, UserOracle-default, next as interpNext
 from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 use AArch64User.Linux.Attr as Attr
@@ -89,7 +91,7 @@ from AArch64User.Machine.Interface use Interface, U64
 from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
 from AArch64User.Machine.KernelProg use
     KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode,
-    resetViews as reqResetViews, ret, store
+    getModify as reqGetModify, resetViews as reqResetViews, ret, store
 from AArch64User.Machine.Modelled use Memory-ViewsBounded, Req-ViewsBounded, UserMachine-Ready
 from AArch64User.Machine.Pins use KernelReq-viewsAfter, Thread-updates, UserMachine-contests
 from AArch64User.Machine.Step use
@@ -115,6 +117,10 @@ pub from AArch64User.Proofs.Basics use
     rangeFrom_add, take_add, take_of_length_le, xor_assoc, xor_cancel, xor_cancel_left, xor_comm,
     xor_self, xor_zero, zero_xor
 pub from AArch64User.Proofs.Fair use admits_value, answerExists
+pub from AArch64User.Proofs.Interp use
+    Thread-isAbsent_iff, UserConfig-userMode, answerKernel_complete, answerKernel_sound,
+    answer_complete, answer_sound, execute_sound, next_complete, next_sound, userInterpreterExact,
+    work_complete, work_sound
 pub from AArch64User.Proofs.Lent use
     Buffer-pin_intact, Buffer-size_loc, Closed-Step_preserves_Ready,
     Closed-Step_preserves_SeqCertify, Contents-holds_iff, KernelStep_preserves_ViewsBounded,
@@ -171,7 +177,7 @@ pub from AArch64User.Proofs.Tidy use
     State-space_eq, State-unmapped, residentSpace_held, residentSpace_nonDemand
 from AArch64User.Proofs.Unfold use all
 pub from AArch64User.Proofs.ValidHost use valid, validHostExists
-from AArch64User.Theorems use AnswerExists, StartExists, ValidHostExists
+from AArch64User.Theorems use AnswerExists, StartExists, UserInterpreterExact, ValidHostExists
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
@@ -7578,6 +7584,184 @@ lent_and_views_bounded_check = (overlap_eq_false [ 4096, 4097 ] [ 8192, 8193 ],
     Memory-ViewsBounded_viewConsistent (Memory-ViewsBounded_init (const (0 # 8))) 0,
     UserMachine-Ready_Memory_init refl, (omega, omega, omega),
     λ _ _ hMod st. Step_preserves_Ready hMod (UserMachine-Ready_Memory_init refl) st)
+
+-- Ticket #93: Concrete `refl` checks exercising `Interp.next` across user steps, `SVC`,
+-- Kernel steps (`getModify`, `resetViews`, `resume`), and certified `Step.promise`, plus
+-- bidirectional `userInterpreterExact` round-trip checks.
+pub testReq_discrete : Discrete testInterface.Request
+unfolding testInterface
+testReq_discrete _ _ = yes refl
+
+pub testChoice_discrete : Discrete testInterface.Choice
+unfolding testInterface
+testChoice_discrete _ _ = yes refl
+
+pub testInterpKernel : Kernel testInterface Bool
+unfolding testInterface
+testInterpKernel = record testKernel {
+  enter = λ _ u _. ask (reqGetModify not) λ _. ask reqResetViews λ _. ret u;
+}
+
+pub interpRunList :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    → List (UserMachineAction I κ h)
+    → Option (UserMachine I κ)
+interpRunList _ _ _ s [] = some s
+interpRunList ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s (a ∷ rest) =
+    elim (interpNext ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a) [
+      | none ↦ none
+      | some res ↦ interpRunList ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K res.1 rest
+    ]
+
+-- Concrete `refl` check: executes `MOVZ X0, #42` (`0xD2800540`) + `SVC #0x1234` (`0xD4024681`) +
+-- Kernel `getModify not` + `resetViews` + `resume` end-to-end through `AArch64User.Exec.Interp.next`.
+pub interp_user_svc_kernel_refl_check :
+    let u0 = record zeroUserRegs { pc = 4096 # 64 } in
+    let v0 : RegViews = record zeroViews { gpr = GprMap-set zeroViews.gpr x1 11 } in
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (3531605312 # 32)))
+        (Loc-place [ 4100, 4101, 4102, 4103 ] (3556918913 # 32)) in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 v0 ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let sys = UserConfig-systemRegs sampleConfig48 in
+    let hid = AArch64.State.SystemRegs.initHiddenRegs in
+    let acts : List (UserMachineAction testInterface Bool sampleConfig48) = [
+      -- Instruction 1 (`MOVZ X0, #42` @ 4096): start, translate, fetch, commit
+      UserMachineAction.start 0 sampleCore0 sys hid [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      -- Instruction 2 (`SVC #0x1234` @ 4100): start, translate, fetch, svc
+      UserMachineAction.start 0 sampleCore0 sys hid [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      UserMachineAction.execute 0 UserOracle-default [],
+      -- Kernel steps: `getModify not`, `resetViews`, `resume`
+      UserMachineAction.kernel 0 KernelOracle-default,
+      UserMachineAction.kernel 0 KernelOracle-default,
+      UserMachineAction.kernel 0 KernelOracle-default,
+    ] in
+    (elim (interpRunList ⦃dReq = testReq_discrete⦄ ⦃dChoice = testChoice_discrete⦄ aarch64Isa
+      sampleConfig48 testInterpKernel s0 acts) [
+        | none ↦ false
+        | some sEnd ↦
+            sEnd.kernel && elim (AArch64User.Machine.UserMachine.Threads-get sEnd.threads 0) [
+              | ready uEnd vEnd ↦
+                  bits_eqb (GprMap-get uEnd.gpr x0) (42 # 64)
+                  && bits_eqb uEnd.pc (4104 # 64)
+                  && eqb (GprMap-get vEnd.gpr x1) 0
+              | _ ↦ false
+            ]
+      ])
+    ≡ true
+unfolding all sampleConfig48 sampleCore0 testSpace testInterface testKernel testInterpKernel
+    testReq_discrete testChoice_discrete interpRunList
+interp_user_svc_kernel_refl_check = refl
+
+-- Concrete `refl` + `userInterpreterExact` round-trip check exercising `Interp.next` on certified
+-- `Step.promise`, plus `UserConfig-userMode` and `Thread-isAbsent_iff`.
+pub interp_promise_roundtrip_check :
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+        (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr =
+          GprMap-set
+            (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64))
+            x3
+            (1 # 64);
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 zeroViews ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let promY = Loc-place locY (1 # 64) in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let s1 = record s0 { mem = stepPromise ⦃d = ℕ_discrete⦄ s0.mem (Agent-thread 0) promY } in
+    -- 1. Concrete `refl` check: `Interp.next` on `UserMachineAction.promise` produces `s1` with
+    --    pending promise `[ 1 ]` on thread 0.
+    (elim (interpNext ⦃dReq = testReq_discrete⦄ ⦃dChoice = testChoice_discrete⦄ aarch64Isa
+        sampleConfig48 testKernel s0
+        (UserMachineAction.promise 0 promY cert0)) [
+          | none ↦ false
+          | some res ↦ elim (get res.1.mem.local (Agent-thread 0)).prom [
+            | [ t ] ↦ eqb t 1
+            | _ ↦ false
+          ]
+        ]
+      ≡ true)
+    -- 2. Direct `refl` equality of `Interp.next` on `UserMachineAction.promise` to `some ((background, none), s1)`.
+    × (interpNext ⦃dReq = testReq_discrete⦄ ⦃dChoice = testChoice_discrete⦄ aarch64Isa
+          sampleConfig48 testKernel s0
+          (UserMachineAction.promise 0 promY cert0)
+        ≡ some ((Activity.background, none), s1))
+    -- 3. Forward `userInterpreterExact` round-trip from `user_promise_cert_check : Step ... s0 ... s1`.
+    × ((a : UserMachineAction testInterface Bool sampleConfig48)
+        × AArch64User.Exec.Interp.UserMachineAction-Valid ⦃dReq = testReq_discrete⦄
+            ⦃dChoice = testChoice_discrete⦄ aarch64Isa sampleConfig48 testKernel s0 a
+        × (interpNext ⦃dReq = testReq_discrete⦄ ⦃dChoice = testChoice_discrete⦄ aarch64Isa
+              sampleConfig48 testKernel s0 a
+            ≡ some ((Activity.background, none), s1)))
+    -- 4. Backward `userInterpreterExact` round-trip from `Interp.next` back to `Step`.
+    × Step aarch64Isa sampleConfig48 testKernel s0 (Activity.background, none) s1
+    -- 5. Rattle seam exports: `UserConfig-userMode` and `UserInterpreterExact` type inhabitation.
+    × UserMode sampleConfig48 (UserConfig-systemRegs sampleConfig48)
+    × UserInterpreterExact
+unfolding mem sampleConfig48 testSpace testInterface testKernel UserConfig-systemRegs
+    AArch64User.Exec.Interp.next AArch64User.Machine.AddressSpace.translate
+    AArch64User.Machine.AddressSpace.translateBytes AArch64User.Machine.AddressSpace.translateByte
+    AArch64User.Machine.AddressSpace.lookup AArch64User.Machine.AddressSpace.Mapping-allows
+    AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.optIsSome
+    AArch64User.Machine.AddressSpace.isRead AArch64User.Machine.Step.userRunCert
+    AArch64User.Machine.Step.userStepCert AArch64User.Machine.Step.userStepAnswer
+    AArch64User.Machine.UserMachine.Agent-thread AArch64User.Machine.UserMachine.Threads-get
+    AArch64User.Machine.UserMachine.seenBy AArch64User.Machine.UserMachine.space
+interp_promise_roundtrip_check =
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let initMem =
+      Contents-write
+        (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+        (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32)) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr =
+          GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64)) x3
+            (1 # 64);
+    } in
+    let s0 : UserMachine testInterface Bool = record {
+      threads = [ ready u0 zeroViews ];
+      kernel = false;
+      mem = Memory-init initMem;
+      status = none;
+    } in
+    let promY = Loc-place locY (1 # 64) in
+    let c0 : Idx 2 = record { val = 0; isLt = tt } in
+    let cert0 : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let s1 = record s0 { mem = stepPromise ⦃d = ℕ_discrete⦄ s0.mem (Agent-thread 0) promY } in
+    let wit0 =
+      userCertifyOfRun c0 (UserConfig-systemRegs sampleConfig48) user_mode_48 cert0 refl refl in
+    let seqWit0 = seqCertifyOfUserCertify 0 cert0 wit0 stepPromise_init_other_prom in
+    let exact =
+      userInterpreterExact testInterface testReq_discrete testChoice_discrete Bool aarch64Isa
+        sampleConfig48 testKernel s0 (Activity.background, none) s1 in
+    (refl, refl, exact.0 user_promise_cert_check,
+      exact.1 (UserMachineAction.promise 0 promY cert0, (wit0, seqWit0), refl),
+      UserConfig-userMode sampleConfig48, userInterpreterExact)
 
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists

@@ -1,0 +1,2315 @@
+-- Constructive exactness proof (`UserInterpreterExact`) for `AArch64User.Exec.Interp`.
+-- Proves bidirectional soundness and completeness across all 13 `Req`s, all 22 `KernelReq`s,
+-- all `UserStep` and `KernelStep` constructors, and all 9 `Step` constructors (including
+-- `Step.promise` with explicit `List CertAction` and `SeqCertify`) in constructive `Type 0`
+-- with zero axioms.
+
+from AArch64.Base.Address use Bytes, Bytes-loc, Contents-write, Loc, Loc-Value, Loc-place, PAddr
+from AArch64.Base.Bits use Bits, ext as Bits_ext, ofNat, ofNat32, toNat, toNat_lt
+from AArch64.Base.List use contains, filterBool, range
+from AArch64.Base.Table use get
+from AArch64.Config.CpuModel use instruction as epInstruction
+from AArch64.Config.Profile use Profile-allows
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Memory, Memory-clearExcl, WriteMode, exclusive, fulfill, fulfillAt, immediate, isAcquire,
+    isRelease, noPromisesUntil, nthOpt, read_from, serveBarrier, serveBranch, serveCacheOp,
+    serveClearExcl, serveFetchFresh, serveFetchPrefetched, serveFetchStale, serveLoad,
+    serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail, serveStoreExclOk, stepBarrier,
+    stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale, stepLoad,
+    stepPrefetch, stepRmwReadOnly, stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk
+from AArch64.Machine.Prog use Prog, done, exit, step
+from AArch64.Machine.Request use
+    Exit, MemOrder, Req, Resp, Stop, acqRel, barrier as reqBarrier, branch as reqBranch,
+    cacheOp as reqCacheOp, choice as reqChoice, clearExcl as reqClearExcl, counter as prCounter,
+    fetch as reqFetch, load as reqLoad, plain, platform, random as prRandom,
+    readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl,
+    translate as reqTranslate
+from AArch64.Machine.Step use CertAction
+from AArch64.Proofs.Basics use by_cases, by_option
+from AArch64.State.Exception use Exception, svc as excSvc
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use RegViews, Regs, UserRegs, zeroViews
+from AArch64.State.Translation use fault as trFault, normal, ok, read, write as trWrite
+from AArch64User.Exec.Interp use
+    FetchAction, KernelOracle, KernelOracle-default, KernelProg-Valid, KernelReq-Valid,
+    UserMachineAction, UserMachineAction-Valid, UserOracle, UserOracle-default, UserStepValid,
+    answer, answerKernel, copyOut, fetchFresh, fetchPrefetched, fetchStale, fork, kernelStep, next,
+    sample, spawn, stepLoadUnknown, stepRmwUnknown, tryCopyOut, userStep
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
+from AArch64User.Machine.AddressSpace use Buffer-forStore, Buffer-word32
+from AArch64User.Machine.Entry use NothingPending, isSvc, svcContext, svcViews
+from AArch64User.Machine.Interface use Event, Interface, SampleSource, notice, reply, request
+from AArch64User.Machine.Kernel use Kernel, KernelEntry
+from AArch64User.Machine.KernelProg use
+    ForkChild-join, KernelExit, KernelProg, KernelReq, KernelReq-Ans, ask, exit as kExit, ret
+from AArch64User.Machine.Pins use
+    KernelReq-pinsAfter, KernelReq-viewsAfter, Thread-contest, Thread-pinned, UserMachine-accepts,
+    UserMachine-contests, UserMachine-disturbed, UserMachine-input, UserMachine-nonzero,
+    UserMachine-pinnedForWrite
+from AArch64User.Machine.Step use
+    Activity, KernelAnswer, KernelStep, NoDanglingPromises, SampleSource-req, SampleSource-value,
+    SeqCertify, Step, StepLabel, UserAnswer, UserCertify, UserMachine-afterExec,
+    UserMachine-afterFork, UserMachine-copyingTo, UserStep, appendWorldWrites, applyCopyOut,
+    bytesAgreeOutside, clearPrefetched, drainMem, flushCodeMem, zipLocBytes
+from AArch64User.Machine.UserConfig use UserConfig, UserMode, admitsSysReg
+from AArch64User.Machine.UserMachine use
+    Agent-thread, CanStart, Pins, Thread, Thread-born, Thread-entering, Thread-isAbsent,
+    Thread-isRunning, Threads-get, UserMachine, absent, inKernel, loc as machineLoc, memContents,
+    promEmpty, reach as machineReach, ready, running, seenBy, setThread, space as machineSpace
+from AArch64User.Proofs.Lent use bytesAgreeOutside_refl
+from AArch64User.Theorems use UserInterpreterExact
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌
+from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.HLevel use hedberg
+from std.List use List, Memᴰ, [], all, any as listAny, flat_map, map, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, ◌↔◌, ◌≢◌
+from std.Option use Option, map as optMap, none, some
+from std.Path use ap, refl, subst, subst_refl, sym, ◌∙◌, ◌≡◌
+
+-- ---------------------------------------------------------------------------
+-- Rattle seam re-exports
+-- ---------------------------------------------------------------------------
+
+-- Canonical EL0t `UserMode` witness for `UserConfig-systemRegs h` (Rattle seam parity).
+pub UserConfig-userMode : (h : UserConfig) → UserMode h (UserConfig-systemRegs h)
+UserConfig-userMode = UserConfig-systemRegs_userMode
+
+pub Thread-isAbsent_iff :
+    {I : Interface} {κ : Type 0} (t : Thread I κ) → (Thread-isAbsent t ≡ true) ↔ (t ≡ absent)
+unfolding Thread-isAbsent
+Thread-isAbsent_iff absent = (λ _. refl, λ _. refl)
+Thread-isAbsent_iff (ready _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+Thread-isAbsent_iff (running _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+Thread-isAbsent_iff (inKernel _ _ _) = (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- ---------------------------------------------------------------------------
+-- Basic helper lemmas
+-- ---------------------------------------------------------------------------
+
+ofNat_val : {w : ℕ} (v : Bits w) → ofNat w v.val ≡ v
+unfolding ofNat toNat
+ofNat_val v = Bits_ext (mod-eq_of_lt (toNat_lt v))
+
+some_eq {ℓ} : {A : Type ℓ} {x y : A} → some x ≡ some y → x ≡ y
+some_eq h = cc h
+
+cond_none_some {ℓ} :
+    {A : Type ℓ} (b : Bool) (x y : A) → cond b (some x) none ≡ some y → (b ≡ true) × (x ≡ y)
+cond_none_some true _ _ h = (refl, cc h)
+cond_none_some false _ _ h = absurd (cc h)
+
+cond2_some {ℓ} :
+    {A : Type ℓ} (b₁ b₂ : Bool) (x y : A) → cond b₁ (cond b₂ (some x) none) none ≡ some y → x ≡ y
+cond2_some false _ _ _ h = absurd (cc h)
+cond2_some true false _ _ h = absurd (cc h)
+cond2_some true true _ _ h = cc h
+
+cond_opt_some {ℓ} :
+    {A : Type ℓ} (b : Bool) (x : Option A) (y : A) → cond b x none ≡ some y → x ≡ some y
+cond_opt_some true _ _ h = h
+cond_opt_some false _ _ h = absurd (cc h)
+
+and_eq_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_eq_true true true _ = (refl, refl)
+and_eq_true true false h = absurd (cc h)
+and_eq_true false _ h = absurd (cc h)
+
+not_eq_true : (b : Bool) → not b ≡ true → b ≡ false
+not_eq_true false _ = refl
+not_eq_true true h = absurd (cc h)
+
+nat_eqb_false_ne : (i j : ℕ) → nat_eqb i j ≡ false → i ≢ j
+nat_eqb_false_ne i j h eq = absurd grind
+
+nat_eqb_false_of_ne : (i j : ℕ) → i ≢ j → nat_eqb i j ≡ false
+nat_eqb_false_of_ne i j ne =
+    by_cases {P = λ _. nat_eqb i j ≡ false} (nat_eqb i j) (λ h. absurd (ne grind)) λ h. h
+
+promEmpty_to_nil :
+    (m : Memory ℕ) (i : ℕ) → promEmpty m i ≡ true → (get m.local (Agent-thread i)).prom ≡ []
+unfolding promEmpty
+promEmpty_to_nil m i h = go (get m.local (Agent-thread i)).prom refl h
+  where
+    go : (ps : List View)
+        → (get m.local (Agent-thread i)).prom ≡ ps
+        → elim ps [ [] ↦ true | _ ∷ _ ↦ false ] ≡ true
+        → (get m.local (Agent-thread i)).prom ≡ []
+    go [] eq _ = eq
+    go (_ ∷ _) _ h' = absurd (cc h')
+
+promEmpty_of_nil :
+    (m : Memory ℕ) (i : ℕ) → (get m.local (Agent-thread i)).prom ≡ [] → promEmpty m i ≡ true
+unfolding promEmpty
+promEmpty_of_nil _ _ h = rw h refl
+
+isSvc_true_eq : (e : Exception) → isSvc e ≡ true → (imm : Bits 16) × (e ≡ excSvc imm)
+unfolding isSvc
+isSvc_true_eq (excSvc imm) _ = (imm, refl)
+isSvc_true_eq (AArch64.State.Exception.brk _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.unknown _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.trappedWfx _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.fpAccessTrap _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.trappedSys _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.dataAbort _ _ _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.instAbort _ _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.spAlignment _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.pcAlignment _) h = absurd (cc h)
+isSvc_true_eq (AArch64.State.Exception.fpTrap _) h = absurd (cc h)
+isSvc_true_eq AArch64.State.Exception.softwareStep h = absurd (cc h)
+
+nthOpt_mem : {A : Type 0} (xs : List A) (k : ℕ) (x : A) → nthOpt xs k ≡ some x → Memᴰ x xs
+unfolding nthOpt
+nthOpt_mem [] _ _ h = absurd (cc h)
+nthOpt_mem (_ ∷ _) zero _ h = Memᴰ.head (sym (some_eq h))
+nthOpt_mem (_ ∷ xs) (suc k) x h = Memᴰ.tail (nthOpt_mem xs k x h)
+
+mem_to_nthOpt : {A : Type 0} {x : A} {xs : List A} → Memᴰ x xs → (k : ℕ) × (nthOpt xs k ≡ some x)
+unfolding nthOpt
+mem_to_nthOpt (Memᴰ.head eq) = (zero, ap some (sym eq))
+mem_to_nthOpt (Memᴰ.tail rest) = let pr = mem_to_nthOpt rest in (suc pr.0, pr.1)
+
+noDangling_refl : {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ)
+    → NoDanglingPromises K s s.kernel
+noDangling_refl _ _ _ _ = inl λ _ _ _ h. h
+
+subst_eq_self :
+    {A : Type 0} (d : Discrete A) (P : A → Type 0) (x : A) (eq : x ≡ x) (v : P x) → subst P eq v ≡ v
+subst_eq_self d P x eq v = ap (λ p. subst P p v) (hedberg d x x eq refl) ∙ subst_refl P v
+
+elim_opt_fst :
+    {A B C : Type 0} (o : Option (List View)) (x x' : A) (y y' : B) (f : List View → C) (z' : C)
+    → ◌≡◌ {A = Option (A × B × C)}
+        (elim o [ none ↦ none | some p ↦ some (x, y, f p) ])
+        (some (x', y', z'))
+    → x' ≡ x
+elim_opt_fst none _ _ _ _ _ _ h = absurd (cc h)
+elim_opt_fst (some _) _ _ _ _ _ _ h = sym (ap (λ p. p.0) (some_eq h))
+
+stepLoad_oldVal :
+    (m m' : Memory ℕ) (i : ℕ) (loc : Loc) (ord : MemOrder) (excl : Bool) (av cv : View)
+    (oldVal : Loc-Value loc) (tread pv : View)
+    → stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread ≡ some (oldVal, pv, m')
+    → oldVal ≡ (read_from m.initial m.log
+        (get m.local (Agent-thread i)).fwdb
+        (get m.local (Agent-thread i)).coh
+        ord loc tread).0
+unfolding stepLoad
+stepLoad_oldVal _ _ _ _ _ _ _ _ _ _ _ h = sym (ap (λ x. x.0) (cond_none_some _ _ _ h).1)
+
+stepRmwReadOnly_oldVal :
+    (m m' : Memory ℕ) (i : ℕ) (loc : Loc) (ord : MemOrder) (av cv : View) (oldVal : Loc-Value loc)
+    (tread pv : View)
+    → stepRmwReadOnly ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord av cv tread
+      ≡ some (oldVal, pv, m')
+    → oldVal ≡ (read_from m.initial m.log
+        (get m.local (Agent-thread i)).fwdb
+        (get m.local (Agent-thread i)).coh
+        ord loc tread).0
+unfolding stepRmwReadOnly
+stepRmwReadOnly_oldVal m m' i loc ord av cv oldVal tread pv h =
+    stepLoad_oldVal m m' i loc ord false av cv oldVal tread pv h
+
+stepRmwUpdate_oldVal :
+    (m m' : Memory ℕ) (i : ℕ) (loc : Loc) (ord : MemOrder) (readDataDep : Bool) (av dv cv : View)
+    (newVal oldVal : Loc-Value loc) (tread pv : View) (mode : WriteMode)
+    → stepRmwUpdate ⦃d = ℕ_discrete⦄ m
+        (Agent-thread i)
+        loc ord readDataDep av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → oldVal ≡ (read_from m.initial m.log
+        (get m.local (Agent-thread i)).fwdb
+        (get m.local (Agent-thread i)).coh
+        ord loc tread).0
+unfolding stepRmwUpdate
+stepRmwUpdate_oldVal _ _ _ _ _ _ _ _ _ _ _ _ _ immediate h =
+    sym (ap (λ x. x.0) (cond2_some _ _ _ _ h))
+stepRmwUpdate_oldVal m m' i loc ord _ av dv cv newVal oldVal tread pv (fulfillAt twrite) h =
+    let tv = get m.local (Agent-thread i) in
+    let vcap' = max tv.vcap (max av cv) in
+    let vpreRead =
+      max av (max tv.vdmb (max tv.visb (max tv.vacq (cond (isAcquire ord) tv.vrel zeroView)))) in
+    let readOk =
+      nat_leb tread (length m.log)
+      && nat_leb vpreRead tread
+      && nat_leb (AArch64.Machine.Memory.cohMax tv.coh loc) tread
+      && noPromisesUntil vcap' tv.prom in
+    let rd = read_from m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let vpostRead = max vpreRead rd.1 in
+    let vrdMid = max tv.vrd vpostRead in
+    let vacqMid = cond (isAcquire ord) (max tv.vacq vpostRead) tv.vacq in
+    let vpreWrite = max dv (
+      max vcap' (
+        max tv.vdmb (
+          max tv.vdmbst (
+            max tv.visb (
+              max vacqMid
+                (max vpostRead (cond (isRelease ord) (max vrdMid tv.vwr) zeroView))))))) in
+    let writeOk =
+      exclusive ⦃d = ℕ_discrete⦄ (Agent-thread i) loc tread twrite m.log
+      && nat_ltb vpreWrite twrite
+      && nat_ltb (AArch64.Machine.Memory.cohMax rd.2 loc) twrite in
+    let h1 = cond_opt_some readOk _ _ h in
+    let h2 = cond_opt_some writeOk _ _ h1 in
+    elim_opt_fst
+      (fulfill ⦃d = ℕ_discrete⦄ (Agent-thread i) (Loc-place loc newVal) twrite tv.prom m.log) rd.0
+      oldVal vpostRead pv _ m' h2
+
+-- ---------------------------------------------------------------------------
+-- User-mode soundness (`answer_sound`, `execute_sound`, `stepLoadUnknown_sound`,
+-- `stepRmwUnknown_sound`)
+-- ---------------------------------------------------------------------------
+
+pub answer_sound :
+    {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+    (r r' : Regs) (q : Req) (a : Resp q) (m' : Memory ℕ) (o : UserOracle)
+    → answer h K s i r q o ≡ some (a, r', m')
+    → UserAnswer h K s i r q a r' m'
+unfolding answer
+answer_sound h K s i r r' (Req.any w) a m' o eq =
+    subst (λ p. UserAnswer h K s i r (Req.any w) p.0 p.1 p.2) (some_eq eq)
+      (UserAnswer.any (ofNat w o.any))
+answer_sound h K s i r r' (reqChoice d) a m' o eq =
+    let pr =
+      cond_none_some (Profile-allows h.cfg.profile d o.choice) (o.choice, r, s.mem) (a, r', m')
+        eq in
+    subst (λ p. UserAnswer h K s i r (reqChoice d) p.0 p.1 p.2) pr.1 (UserAnswer.choice pr.0)
+answer_sound h K s i r r' (reqTranslate la sz acc) a m' _ eq =
+    subst (λ p. UserAnswer h K s i r (reqTranslate la sz acc) p.0 p.1 p.2) (some_eq eq)
+      UserAnswer.translate
+answer_sound h K s i r r' (reqFetch loc) a m' o eq = go o.fetch eq
+  where
+    rhs : Option (Option (Loc-Value loc) × Regs × Memory ℕ)
+    rhs = some (a, r', m')
+
+    go : (f : FetchAction)
+        → elim f [
+          | fetchFresh ↦
+              elim (stepFetchFresh ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc) [
+                | none ↦ none
+                | some val ↦ some (some val, r, s.mem)
+              ]
+          | fetchPrefetched idx ↦
+              elim (stepFetchPrefetched ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem
+                (Agent-thread i)
+                loc idx) [ none ↦ none | some val ↦ some (some val, r, s.mem) ]
+          | fetchStale ↦
+              cond
+                (stepFetchStale ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc)
+                (some (none, r, s.mem))
+                none
+        ]
+          ≡ rhs
+        → UserAnswer h K s i r (reqFetch loc) a r' m'
+    go fetchFresh eq' =
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some val ↦ some (some val, r, s.mem) ] ≡ rhs
+            → UserAnswer h K s i r (reqFetch loc) a r' m'}
+          (stepFetchFresh ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc)
+          (λ _ h1. absurd (cc h1))
+          (λ val eqF h1.
+            subst (λ p. UserAnswer h K s i r (reqFetch loc) p.0 p.1 p.2) (some_eq h1)
+              (UserAnswer.fetch (serveFetchFresh eqF)))
+          eq'
+    go (fetchPrefetched idx) eq' =
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some val ↦ some (some val, r, s.mem) ] ≡ rhs
+            → UserAnswer h K s i r (reqFetch loc) a r' m'}
+          (stepFetchPrefetched ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc idx)
+          (λ _ h1. absurd (cc h1))
+          (λ val eqP h1.
+            subst (λ p. UserAnswer h K s i r (reqFetch loc) p.0 p.1 p.2) (some_eq h1)
+              (UserAnswer.fetch (serveFetchPrefetched idx eqP)))
+          eq'
+    go fetchStale eq' =
+        let pr =
+          cond_none_some (stepFetchStale ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc)
+            (none, r, s.mem) (a, r', m') eq' in
+        subst (λ p. UserAnswer h K s i r (reqFetch loc) p.0 p.1 p.2) pr.1
+          (UserAnswer.fetch (serveFetchStale pr.0))
+answer_sound h K s i r r' (reqLoad loc ord excl av cv) a m' o eq =
+    let rhs : Option ((Loc-Value loc × View) × Regs × Memory ℕ) = some (a, r', m') in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some res ↦ some ((res.0, res.1), r, res.2) ] ≡ rhs
+        → UserAnswer h K s i r (reqLoad loc ord excl av cv) a r' m'}
+      (stepLoad ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord excl av cv o.tread)
+      (λ _ h1. absurd (cc h1))
+      (λ res eqL h1.
+        subst (λ p. UserAnswer h K s i r (reqLoad loc ord excl av cv) p.0 p.1 p.2) (some_eq h1)
+          (UserAnswer.load [] (λ _ m. elim m [ ]) (serveLoad o.tread eqL)
+            (bytesAgreeOutside_refl [] (Loc-place loc res.0))))
+      eq
+answer_sound h K s i r r' (reqStore bs ord av dv cv) a m' o eq =
+    let rhs : Option (Unit {0} × Regs × Memory ℕ) = some (a, r', m') in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some m1 ↦ some (tt, r, m1) ] ≡ rhs
+        → UserAnswer h K s i r (reqStore bs ord av dv cv) a r' m'}
+      (stepStore ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bs ord av dv cv o.mode)
+      (λ _ h1. absurd (cc h1))
+      (λ m1 eqS h1.
+        subst (λ p. UserAnswer h K s i r (reqStore bs ord av dv cv) p.0 p.1 p.2) (some_eq h1)
+          (UserAnswer.store (serveStore o.mode eqS)))
+      eq
+answer_sound h K s i r r' (reqStoreExcl bs ord av dv cv) a m' o eq = go o.exclOk eq
+  where
+    rhs : Option ((Bool × View) × Regs × Memory ℕ)
+    rhs = some (a, r', m')
+
+    go : (b : Bool)
+        → cond b
+            (elim (stepStoreExclOk ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem
+              (Agent-thread i)
+              bs ord av dv cv o.mode) [ none ↦ none | some res ↦ some ((true, res.0), r, res.1) ])
+            (elim (stepStoreExclFail ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem
+              (Agent-thread i)
+              bs av cv) [ none ↦ none | some res ↦ some ((false, res.0), r, res.1) ])
+          ≡ rhs
+        → UserAnswer h K s i r (reqStoreExcl bs ord av dv cv) a r' m'
+    go true eq' =
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some res ↦ some ((true, res.0), r, res.1) ] ≡ rhs
+            → UserAnswer h K s i r (reqStoreExcl bs ord av dv cv) a r' m'}
+          (stepStoreExclOk ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) bs ord av dv cv
+            o.mode)
+          (λ _ h1. absurd (cc h1))
+          (λ res eqOk h1.
+            subst (λ p. UserAnswer h K s i r (reqStoreExcl bs ord av dv cv) p.0 p.1 p.2)
+              (some_eq h1) (UserAnswer.storeExcl (serveStoreExclOk o.mode eqOk)))
+          eq'
+    go false eq' =
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some res ↦ some ((false, res.0), r, res.1) ] ≡ rhs
+            → UserAnswer h K s i r (reqStoreExcl bs ord av dv cv) a r' m'}
+          (stepStoreExclFail ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) bs av cv)
+          (λ _ h1. absurd (cc h1))
+          (λ res eqF h1.
+            subst (λ p. UserAnswer h K s i r (reqStoreExcl bs ord av dv cv) p.0 p.1 p.2)
+              (some_eq h1) (UserAnswer.storeExcl (serveStoreExclFail eqF)))
+          eq'
+answer_sound h K s i r r' reqClearExcl a m' _ eq =
+    subst (λ p. UserAnswer h K s i r reqClearExcl p.0 p.1 p.2) (some_eq eq)
+      (UserAnswer.clearExcl serveClearExcl)
+answer_sound h K s i r r' (reqRmw loc ord rdd av dv cv upd) a m' o eq =
+    let rhs : Option ((Loc-Value loc × View) × Regs × Memory ℕ) = some (a, r', m') in
+    let tv = get s.mem.local (Agent-thread i) in
+    let ov = (read_from s.mem.initial s.mem.log tv.fwdb tv.coh ord loc o.tread).0 in
+    by_option
+      {P = λ u.
+        elim u [
+          | none ↦
+              elim (stepRmwReadOnly ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord av cv o.tread) [
+                | none ↦ none
+                | some res ↦ some ((res.0, res.1), r, res.2)
+              ]
+          | some newVal ↦
+              elim (stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord rdd av dv cv
+                newVal o.tread o.mode) [ none ↦ none | some res ↦ some ((res.0, res.1), r, res.2) ]
+        ]
+          ≡ rhs
+        → UserAnswer h K s i r (reqRmw loc ord rdd av dv cv upd) a r' m'}
+      (upd ov)
+      (λ eqU h1.
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some res ↦ some ((res.0, res.1), r, res.2) ] ≡ rhs
+            → UserAnswer h K s i r (reqRmw loc ord rdd av dv cv upd) a r' m'}
+          (stepRmwReadOnly ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord av cv o.tread)
+          (λ _ h2. absurd (cc h2))
+          (λ res eqR h2.
+            let hOld = stepRmwReadOnly_oldVal s.mem res.2 i loc ord av cv res.0 o.tread res.1 eqR in
+            let eqUpd : upd res.0 ≡ none = ap upd hOld ∙ eqU in
+            subst (λ p. UserAnswer h K s i r (reqRmw loc ord rdd av dv cv upd) p.0 p.1 p.2)
+              (some_eq h2)
+              (UserAnswer.rmwReadOnly [] (λ _ m. elim m [ ]) eqUpd (serveRmwReadOnly o.tread eqR)
+                (bytesAgreeOutside_refl [] (Loc-place loc res.0))))
+          h1)
+      (λ newVal eqU h1.
+        by_option
+          {P = λ opt.
+            elim opt [ none ↦ none | some res ↦ some ((res.0, res.1), r, res.2) ] ≡ rhs
+            → UserAnswer h K s i r (reqRmw loc ord rdd av dv cv upd) a r' m'}
+          (stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord rdd av dv cv newVal o.tread
+            o.mode)
+          (λ _ h2. absurd (cc h2))
+          (λ res eqS h2.
+            let hOld =
+              stepRmwUpdate_oldVal s.mem res.2 i loc ord rdd av dv cv newVal res.0 o.tread res.1
+                o.mode eqS in
+            let eqUpd : upd res.0 ≡ some newVal = ap upd hOld ∙ eqU in
+            subst (λ p. UserAnswer h K s i r (reqRmw loc ord rdd av dv cv upd) p.0 p.1 p.2)
+              (some_eq h2)
+              (UserAnswer.rmwUpdate [] (λ _ m. elim m [ ]) eqUpd (serveRmwUpdate o.tread o.mode eqS)
+                (bytesAgreeOutside_refl [] (Loc-place loc res.0))))
+          h1)
+      eq
+answer_sound h K s i r r' (reqBarrier b) a m' _ eq =
+    let rhs : Option (Unit {0} × Regs × Memory ℕ) = some (a, r', m') in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some m1 ↦ some (tt, r, m1) ] ≡ rhs
+        → UserAnswer h K s i r (reqBarrier b) a r' m'}
+      (stepBarrier ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) b) (λ _ h1. absurd (cc h1))
+      (λ m1 eqB h1.
+        subst (λ p. UserAnswer h K s i r (reqBarrier b) p.0 p.1 p.2) (some_eq h1)
+          (UserAnswer.barrier (serveBarrier eqB)))
+      eq
+answer_sound h K s i r r' (reqBranch cv) a m' _ eq =
+    let rhs : Option (Unit {0} × Regs × Memory ℕ) = some (a, r', m') in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some m1 ↦ some (tt, r, m1) ] ≡ rhs
+        → UserAnswer h K s i r (reqBranch cv) a r' m'}
+      (stepBranch ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) cv) (λ _ h1. absurd (cc h1))
+      (λ m1 eqB h1.
+        subst (λ p. UserAnswer h K s i r (reqBranch cv) p.0 p.1 p.2) (some_eq h1)
+          (UserAnswer.branch (serveBranch eqB)))
+      eq
+answer_sound h K s i r r' (reqCacheOp op av) a m' _ eq =
+    let rhs : Option (Unit {0} × Regs × Memory ℕ) = some (a, r', m') in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some m1 ↦ some (tt, r, m1) ] ≡ rhs
+        → UserAnswer h K s i r (reqCacheOp op av) a r' m'}
+      (stepCacheOp ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) op av) (λ _ h1. absurd (cc h1))
+      (λ m1 eqC h1.
+        subst (λ p. UserAnswer h K s i r (reqCacheOp op av) p.0 p.1 p.2) (some_eq h1)
+          (UserAnswer.cacheOp (serveCacheOp eqC)))
+      eq
+answer_sound h K s i r r' (platform (prReadSysReg index)) a m' o eq =
+    let pr = cond_none_some (admitsSysReg h index o.sysReg) (o.sysReg, r, s.mem) (a, r', m') eq in
+    subst (λ p. UserAnswer h K s i r (platform (prReadSysReg index)) p.0 p.1 p.2) pr.1
+      (UserAnswer.readSysReg pr.0)
+answer_sound _ _ _ _ _ _ (platform prCounter) _ _ _ eq = absurd (cc eq)
+answer_sound _ _ _ _ _ _ (platform prRandom) _ _ _ eq = absurd (cc eq)
+
+sample_sound :
+    {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : ℕ) (r : Regs) (d : Bool) (q : Req) (k : Resp q → Prog Regs) (o : UserOracle)
+    (l : StepLabel I) (new : Thread I κ) (m : Memory ℕ)
+    → sample i r d q k s.mem o ≡ some (l, new, m)
+    → UserStep isa h K s i (running r d (step q k)) l new m
+unfolding sample SampleSource-req SampleSource-value
+sample_sound isa h K s i r d (platform prCounter) k o l new m eq =
+    subst (λ p. UserStep isa h K s i (running r d (step (platform prCounter) k)) p.0 p.1 p.2)
+      (some_eq eq) (UserStep.sample {x = SampleSource.counter} o.sample)
+sample_sound isa h K s i r d (platform prRandom) k o l new m eq =
+    subst (λ p. UserStep isa h K s i (running r d (step (platform prRandom) k)) p.0 p.1 p.2)
+      (some_eq eq) (UserStep.sample {x = SampleSource.random} o.sample)
+sample_sound _ _ _ _ _ _ _ (platform (prReadSysReg _)) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (Req.any _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqChoice _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqTranslate _ _ _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqFetch _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqLoad _ _ _ _ _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqStore _ _ _ _ _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqStoreExcl _ _ _ _ _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ reqClearExcl _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqRmw _ _ _ _ _ _ _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqBarrier _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqBranch _) _ _ _ _ _ eq = absurd (cc eq)
+sample_sound _ _ _ _ _ _ _ (reqCacheOp _ _) _ _ _ _ _ eq = absurd (cc eq)
+
+pub execute_sound :
+    {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : ℕ) (t new : Thread I κ) (l : StepLabel I) (m : Memory ℕ) (o : UserOracle)
+    → userStep h K s i t o ≡ some (l, new, m)
+    → UserStep isa h K s i t l new m
+unfolding userStep
+execute_sound _ _ _ _ _ absent _ _ _ _ eq = absurd (cc eq)
+execute_sound _ _ _ _ _ (ready _ _) _ _ _ _ eq = absurd (cc eq)
+execute_sound _ _ _ _ _ (inKernel _ _ _) _ _ _ _ eq = absurd (cc eq)
+execute_sound {I} {κ} isa h K s i (running r d (step q k)) new l m o eq =
+    let rhs : Option (StepLabel I × Thread I κ × Memory ℕ) = some (l, new, m) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | some res ↦ some res
+          | none ↦ elim (answer h K s i r q o) [
+            | none ↦ none
+            | some res ↦ some ((Activity.progress i, none), running res.1 d (k res.0), res.2)
+          ]
+        ]
+          ≡ rhs
+        → UserStep isa h K s i (running r d (step q k)) l new m}
+      (sample i r d q k s.mem o)
+      (λ _ h1.
+        by_option
+          {P = λ optA.
+            elim optA [
+              | none ↦ none
+              | some res ↦ some ((Activity.progress i, none), running res.1 d (k res.0), res.2)
+            ]
+              ≡ rhs
+            → UserStep isa h K s i (running r d (step q k)) l new m}
+          (answer h K s i r q o) (λ _ h2. absurd (cc h2))
+          (λ res eqA h2.
+            let hAns = answer_sound h K s i r res.1 q res.0 res.2 o eqA in
+            subst (λ p. UserStep isa h K s i (running r d (step q k)) p.0 p.1 p.2) (some_eq h2)
+              (UserStep.answer hAns))
+          h1)
+      (λ res eqS h1.
+        subst (λ p. UserStep isa h K s i (running r d (step q k)) p.0 p.1 p.2) (some_eq h1)
+          (sample_sound isa h K s i r d q k o res.0 res.1 res.2 eqS))
+      eq
+execute_sound isa h K s i (running saved d (done r)) new l m _ eq =
+    subst (λ p. UserStep isa h K s i (running saved d (done r)) p.0 p.1 p.2) (some_eq eq)
+      UserStep.commit
+execute_sound isa h K s i (running saved d (exit (Exit.stop Stop.wfe))) new l m _ eq =
+    subst (λ p. UserStep isa h K s i (running saved d (exit (Exit.stop Stop.wfe))) p.0 p.1 p.2)
+      (some_eq eq) UserStep.wfe
+execute_sound _ _ _ _ _ (running _ _ (exit (Exit.stop Stop.wfi))) _ _ _ _ eq = absurd (cc eq)
+execute_sound _ _ _ _ _ (running _ _ (exit (Exit.stuck _))) _ _ _ _ eq = absurd (cc eq)
+execute_sound {I} {κ} isa h K s i (running saved d (exit (Exit.raise e))) new l m _ eq =
+    let rhs : Option (StepLabel I × Thread I κ × Memory ℕ) = some (l, new, m) in
+    by_cases {P = λ _. UserStep isa h K s i (running saved d (exit (Exit.raise e))) l new m}
+      (isSvc e)
+      (λ hSvc.
+        let eq1 : cond (promEmpty s.mem i)
+              (some ((Activity.commit i, none),
+                Thread-entering K i (svcContext saved) (svcViews saved.views) KernelEntry.syscall,
+                Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)))
+              none
+            ≡ rhs =
+          rw hSvc at eq in
+        let pr = cond_none_some (promEmpty s.mem i) _ (l, new, m) eq1 in
+        let hClean = promEmpty_to_nil s.mem i pr.0 in
+        let sv = isSvc_true_eq e hSvc in
+        subst (λ ex. UserStep isa h K s i (running saved d (exit (Exit.raise ex))) l new m)
+          (sym sv.1)
+          (subst
+            (λ p.
+              UserStep isa h K s i (running saved d (exit (Exit.raise (excSvc sv.0)))) p.0 p.1 p.2)
+            pr.1 (UserStep.svc hClean)))
+      λ hNotSvc.
+        let eq1 : cond (promEmpty s.mem i)
+              (some ((cond d (Activity.delay i) (Activity.commit i), none),
+                Thread-entering K i saved.user saved.views (KernelEntry.fault e),
+                Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)))
+              none
+            ≡ rhs =
+          rw hNotSvc at eq in
+        let pr = cond_none_some (promEmpty s.mem i) _ (l, new, m) eq1 in
+        let hClean = promEmpty_to_nil s.mem i pr.0 in goDelay d hNotSvc hClean pr.1
+  where
+    goDelay : (b : Bool)
+        → isSvc e ≡ false
+        → (get s.mem.local (Agent-thread i)).prom ≡ []
+        → ◌≡◌ {A = StepLabel I × Thread I κ × Memory ℕ}
+            ((cond b (Activity.delay i) (Activity.commit i), none),
+              Thread-entering K i saved.user saved.views (KernelEntry.fault e),
+              Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+            (l, new, m)
+        → UserStep isa h K s i (running saved b (exit (Exit.raise e))) l new m
+    goDelay false hNotSvc hClean eqP =
+        subst (λ p. UserStep isa h K s i (running saved false (exit (Exit.raise e))) p.0 p.1 p.2)
+          eqP (UserStep.fault hNotSvc hClean)
+    goDelay true hNotSvc hClean eqP =
+        subst (λ p. UserStep isa h K s i (running saved true (exit (Exit.raise e))) p.0 p.1 p.2) eqP
+          (UserStep.delayedFault hNotSvc hClean)
+
+stepLoadUnknown_sound :
+    {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : ℕ) (t new : Thread I κ) (l : StepLabel I) (m : Memory ℕ) (tread : View) (free : Loc)
+    (val : ℕ)
+    → ((a : PAddr) → Memᴰ a free → AArch64User.Machine.Pins.UserMachine-Unknown K s a)
+    → stepLoadUnknown s i t tread free val ≡ some (l, new, m)
+    → UserStep isa h K s i t l new m
+unfolding stepLoadUnknown
+stepLoadUnknown_sound _ _ _ _ _ absent _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (ready _ _) _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (inKernel _ _ _) _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (done _)) _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (exit _)) _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound {I} {κ} isa h K s i (running r d (step (reqLoad loc ord excl av cv) k)) new l
+      m tread free val anyFree eq =
+    let rhs : Option (StepLabel I × Thread I κ × Memory ℕ) = some (l, new, m) in
+    let v : Loc-Value loc = ofNat (8 * length loc) val in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ none
+          | some res ↦
+              cond (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                (some ((Activity.progress i, none), running r d (k (v, res.1)), res.2)) none
+        ]
+          ≡ rhs
+        → UserStep isa h K s i (running r d (step (reqLoad loc ord excl av cv) k)) l new m}
+      (stepLoad ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord excl av cv tread)
+      (λ _ h1. absurd (cc h1))
+      (λ res eqL h1.
+        let pr =
+          cond_none_some (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+            ((Activity.progress i, none), running r d (k (v, res.1)), res.2) (l, new, m) h1 in
+        subst
+          (λ p.
+            UserStep isa h K s i (running r d (step (reqLoad loc ord excl av cv) k)) p.0 p.1 p.2)
+          pr.1 (UserStep.answer (UserAnswer.load free anyFree (serveLoad tread eqL) pr.0)))
+      eq
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (Req.any _) _)) _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqChoice _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqTranslate _ _ _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqFetch _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqStore _ _ _ _ _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqStoreExcl _ _ _ _ _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step reqClearExcl _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqRmw _ _ _ _ _ _ _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqBarrier _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqBranch _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (reqCacheOp _ _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepLoadUnknown_sound _ _ _ _ _ (running _ _ (step (platform _) _)) _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+
+stepRmwUnknown_sound :
+    {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : ℕ) (t new : Thread I κ) (l : StepLabel I) (m : Memory ℕ) (tread : View) (mode : WriteMode)
+    (free : Loc) (val : ℕ)
+    → ((a : PAddr) → Memᴰ a free → AArch64User.Machine.Pins.UserMachine-Unknown K s a)
+    → stepRmwUnknown s i t tread mode free val ≡ some (l, new, m)
+    → UserStep isa h K s i t l new m
+unfolding stepRmwUnknown
+stepRmwUnknown_sound _ _ _ _ _ absent _ _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (ready _ _) _ _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (inKernel _ _ _) _ _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (done _)) _ _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (exit _)) _ _ _ _ _ _ _ _ eq = absurd (cc eq)
+stepRmwUnknown_sound {I} {κ} isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k))
+      new l m tread mode free val anyFree eq =
+    let rhs : Option (StepLabel I × Thread I κ × Memory ℕ) = some (l, new, m) in
+    let v : Loc-Value loc = ofNat (8 * length loc) val in
+    let tv = get s.mem.local (Agent-thread i) in
+    let ov = (read_from s.mem.initial s.mem.log tv.fwdb tv.coh ord loc tread).0 in
+    by_option
+      {P = λ u.
+        elim u [
+          | none ↦
+              elim (stepRmwReadOnly ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord av cv tread) [
+                | none ↦ none
+                | some res ↦
+                    cond (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                      (some ((Activity.progress i, none), running r d (k (v, res.1)), res.2)) none
+              ]
+          | some newVal ↦
+              elim (stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord rdd av dv cv
+                newVal tread mode) [
+                  | none ↦ none
+                  | some res ↦
+                      cond (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                        (some ((Activity.progress i, none), running r d (k (v, res.1)), res.2)) none
+                ]
+        ]
+          ≡ rhs
+        → UserStep isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k)) l new m}
+      (upd ov)
+      (λ eqU h1.
+        by_option
+          {P = λ opt.
+            elim opt [
+              | none ↦ none
+              | some res ↦
+                  cond (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                    (some ((Activity.progress i, none), running r d (k (v, res.1)), res.2)) none
+            ]
+              ≡ rhs
+            → UserStep isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k)) l new m}
+          (stepRmwReadOnly ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord av cv tread)
+          (λ _ h2. absurd (cc h2))
+          (λ res eqR h2.
+            let pr =
+              cond_none_some (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                ((Activity.progress i, none), running r d (k (v, res.1)), res.2) (l, new, m) h2 in
+            let hOld = stepRmwReadOnly_oldVal s.mem res.2 i loc ord av cv res.0 tread res.1 eqR in
+            let eqUpd : upd res.0 ≡ none = ap upd hOld ∙ eqU in
+            subst
+              (λ p.
+                UserStep isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k)) p.0
+                  p.1 p.2)
+              pr.1
+              (UserStep.answer
+                (UserAnswer.rmwReadOnly free anyFree eqUpd (serveRmwReadOnly tread eqR) pr.0)))
+          h1)
+      (λ newVal eqU h1.
+        by_option
+          {P = λ opt.
+            elim opt [
+              | none ↦ none
+              | some res ↦
+                  cond (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                    (some ((Activity.progress i, none), running r d (k (v, res.1)), res.2)) none
+            ]
+              ≡ rhs
+            → UserStep isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k)) l new m}
+          (stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc ord rdd av dv cv newVal tread
+            mode)
+          (λ _ h2. absurd (cc h2))
+          (λ res eqS h2.
+            let pr =
+              cond_none_some (bytesAgreeOutside free (Loc-place loc res.0) (Loc-place loc v))
+                ((Activity.progress i, none), running r d (k (v, res.1)), res.2) (l, new, m) h2 in
+            let hOld =
+              stepRmwUpdate_oldVal s.mem res.2 i loc ord rdd av dv cv newVal res.0 tread res.1 mode
+                eqS in
+            let eqUpd : upd res.0 ≡ some newVal = ap upd hOld ∙ eqU in
+            subst
+              (λ p.
+                UserStep isa h K s i (running r d (step (reqRmw loc ord rdd av dv cv upd) k)) p.0
+                  p.1 p.2)
+              pr.1
+              (UserStep.answer
+                (UserAnswer.rmwUpdate free anyFree eqUpd (serveRmwUpdate tread mode eqS) pr.0)))
+          h1)
+      eq
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (Req.any _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqChoice _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqTranslate _ _ _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqFetch _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqLoad _ _ _ _ _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqStore _ _ _ _ _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqStoreExcl _ _ _ _ _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step reqClearExcl _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqBarrier _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqBranch _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (reqCacheOp _ _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+stepRmwUnknown_sound _ _ _ _ _ (running _ _ (step (platform _) _)) _ _ _ _ _ _ _ _ eq =
+    absurd (cc eq)
+
+-- ---------------------------------------------------------------------------
+-- Kernel-mode soundness (`answerKernel_sound`, `work_sound`)
+-- ---------------------------------------------------------------------------
+
+pub answerKernel_sound :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (q : KernelReq I κ)
+    (a : KernelReq-Ans q) (e : Option (Event I)) (t : UserMachine I κ) (o : KernelOracle I)
+    → KernelReq-Valid K s i o t q
+    → answerKernel ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K s i q o ≡ some (a, e, t)
+    → KernelAnswer h K s i q a e t
+unfolding answerKernel spawn fork UserMachine-afterFork ForkChild-join
+answerKernel_sound {I} ⦃dChoice = dChoice⦄ {κ} h K s i (KernelReq.choose x) a e t o _ eq =
+    let rhs : Option (I.Answer x × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ none
+          | some ca ↦ elim (dChoice ca.0 x) [
+            | no _ ↦ none
+            | yes eqC ↦
+                let v = subst I.Answer eqC ca.1 in cond (I.allows x v) (some (v, none, s)) none
+          ]
+        ]
+          ≡ rhs
+        → KernelAnswer h K s i (KernelReq.choose x) a e t}
+      o.choice (λ _ h1. absurd (cc h1)) (λ ca _ h1. goDec ca (dChoice ca.0 x) h1) eq
+  where
+    goDec : (ca : (c : I.Choice) × I.Answer c) (d : Dec (ca.0 ≡ x))
+        → ◌≡◌ {A = Option (I.Answer x × Option (Event I) × UserMachine I κ)}
+            (elim d [
+              | no _ ↦ none
+              | yes eqC ↦
+                  let v = subst I.Answer eqC ca.1 in cond (I.allows x v) (some (v, none, s)) none
+            ])
+            (some (a, e, t))
+        → KernelAnswer h K s i (KernelReq.choose x) a e t
+    goDec _ (no _) h1 = absurd (cc h1)
+    goDec ca (yes eqC) h1 =
+        let v = subst I.Answer eqC ca.1 in
+        let pr = cond_none_some (I.allows x v) (v, none, s) (a, e, t) h1 in
+        subst (λ p. KernelAnswer h K s i (KernelReq.choose x) p.0 p.1 p.2) pr.1
+          (KernelAnswer.choose pr.0)
+answerKernel_sound h K s i (KernelReq.getModify f) a e t _ hValid eq =
+    let p = some_eq eq in
+    let hNoDang : NoDanglingPromises K s (f s.kernel) =
+      subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+    subst (λ z. KernelAnswer h K s i (KernelReq.getModify f) z.0 z.1 z.2) p
+      (KernelAnswer.getModify hNoDang)
+answerKernel_sound h K s i (KernelReq.scanNonzero f) a e t o hValid eq =
+    let p = some_eq eq in
+    let hNoDang : NoDanglingPromises K s (f (UserMachine-nonzero s o.ts) s.kernel) =
+      subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid.1 in
+    subst (λ z. KernelAnswer h K s i (KernelReq.scanNonzero f) z.0 z.1 z.2) p
+      (KernelAnswer.scanNonzero o.ts hValid.0 hNoDang)
+answerKernel_sound h K s i (KernelReq.pinRead buffer) a e t o hValid eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.pinRead buffer) z.0 z.1 z.2) (some_eq eq)
+      (KernelAnswer.pinRead o.ts hValid)
+answerKernel_sound h K s i (KernelReq.pin buffer) a e t _ _ eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.pin buffer) z.0 z.1 z.2) (some_eq eq)
+      KernelAnswer.pin
+answerKernel_sound h K s i (KernelReq.pinLoose buffer) a e t o hValid eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.pinLoose buffer) z.0 z.1 z.2) (some_eq eq)
+      (KernelAnswer.pinLoose o.ts hValid o.junk)
+answerKernel_sound h K s i (KernelReq.unpin kept) a e t _ _ eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.unpin kept) z.0 z.1 z.2) (some_eq eq)
+      KernelAnswer.unpin
+answerKernel_sound h K s i (KernelReq.peek buffer) a e t o hValid eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.peek buffer) z.0 z.1 z.2) (some_eq eq)
+      (KernelAnswer.peek o.ts hValid)
+answerKernel_sound {I} {κ} h K s i (KernelReq.load addr f) a e t o hValid eq =
+    let rhs : Option (Bits 32 × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ none
+          | some res ↦
+              let w = ofNat32 res.0.val in
+              some (w, none, record s { kernel = f w s.kernel; mem = res.2 })
+        ]
+          ≡ rhs
+        → KernelAnswer h K s i (KernelReq.load addr f) a e t}
+      (stepLoad ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) (machineLoc K s (Buffer-word32 addr read))
+        plain false zeroView zeroView o.tread)
+      (λ _ h1. absurd (cc h1))
+      (λ res eqL h1.
+        let p = some_eq h1 in
+        let w = ofNat32 res.0.val in
+        let hNoDang : NoDanglingPromises K s (f w s.kernel) =
+          subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+        subst (λ z. KernelAnswer h K s i (KernelReq.load addr f) z.0 z.1 z.2) p
+          (KernelAnswer.load (serveLoad o.tread eqL) hNoDang))
+      eq
+answerKernel_sound {I} {κ} h K s i (KernelReq.store addr bytes) a e t o _ eq =
+    let rhs : Option (Unit {0} × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ none | some m' ↦ some (tt, none, record s { mem = m' }) ] ≡ rhs
+        → KernelAnswer h K s i (KernelReq.store addr bytes) a e t}
+      (stepStore ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)
+        (zipLocBytes (machineLoc K s (Buffer-forStore addr bytes)) bytes) plain zeroView zeroView
+        zeroView o.mode)
+      (λ _ h1. absurd (cc h1))
+      (λ m' eqS h1.
+        subst (λ z. KernelAnswer h K s i (KernelReq.store addr bytes) z.0 z.1 z.2) (some_eq h1)
+          (KernelAnswer.store (serveStore o.mode eqS)))
+      eq
+answerKernel_sound {I} {κ} h K s i (KernelReq.rmw addr f) a e t o hValid eq =
+    let rhs : Option ((Bits 32 × κ) × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    let loc = machineLoc K s (Buffer-word32 addr trWrite) in
+    let tv = get s.mem.local (Agent-thread i) in
+    let oldVal = (read_from s.mem.initial s.mem.log tv.fwdb tv.coh acqRel loc o.tread).0 in
+    let newVal = ofNat (8 * length loc) (f (ofNat32 oldVal.val, s.kernel)).0.val in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ none
+          | some res ↦ some ((ofNat32 res.0.val, s.kernel), none,
+              record s { kernel = (f (ofNat32 res.0.val, s.kernel)).1; mem = res.2 })
+        ]
+          ≡ rhs
+        → KernelAnswer h K s i (KernelReq.rmw addr f) a e t}
+      (stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc acqRel true zeroView zeroView
+        zeroView newVal o.tread o.mode)
+      (λ _ h1. absurd (cc h1))
+      (λ res eqS h1.
+        let p = some_eq h1 in
+        let hOld =
+          stepRmwUpdate_oldVal s.mem res.2 i loc acqRel true zeroView zeroView zeroView newVal res.0
+            o.tread res.1 o.mode eqS in
+        let eqS' : stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc acqRel true zeroView
+              zeroView zeroView (ofNat (8 * length loc) (f (ofNat32 res.0.val, s.kernel)).0.val)
+              o.tread o.mode
+            ≡ some (res.0, res.1, res.2) =
+          subst
+            (λ ov.
+              stepRmwUpdate ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) loc acqRel true zeroView
+                zeroView zeroView (ofNat (8 * length loc) (f (ofNat32 ov.val, s.kernel)).0.val)
+                o.tread o.mode
+              ≡ some (res.0, res.1, res.2))
+            (sym hOld) eqS in
+        let hNoDang : NoDanglingPromises K s (f (ofNat32 res.0.val, s.kernel)).1 =
+          subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+        subst (λ z. KernelAnswer h K s i (KernelReq.rmw addr f) z.0 z.1 z.2) p
+          (KernelAnswer.rmw (serveRmwUpdate o.tread o.mode eqS') hNoDang))
+      eq
+answerKernel_sound h K s i KernelReq.drain a e t _ _ eq =
+    let pr =
+      cond_none_some (promEmpty s.mem i) (tt, none, record s { mem = drainMem s.mem i }) (a, e, t)
+        eq in
+    subst (λ z. KernelAnswer h K s i KernelReq.drain z.0 z.1 z.2) pr.1
+      (KernelAnswer.drain (promEmpty_to_nil s.mem i pr.0))
+answerKernel_sound h K s i (KernelReq.drainOther thread) a e t _ _ eq =
+    let pr =
+      cond_none_some
+        (not (Thread-isRunning (Threads-get s.threads thread)) && promEmpty s.mem thread)
+        (tt, none, record s { mem = drainMem s.mem thread }) (a, e, t) eq in
+    let ab = and_eq_true _ _ pr.0 in
+    subst (λ z. KernelAnswer h K s i (KernelReq.drainOther thread) z.0 z.1 z.2) pr.1
+      (KernelAnswer.drainOther (not_eq_true _ ab.0) (promEmpty_to_nil s.mem thread ab.1))
+answerKernel_sound h K s i (KernelReq.flushCode drops) a e t _ _ eq =
+    let pr =
+      cond_none_some (promEmpty s.mem i)
+        (tt, none, record s { mem = flushCodeMem s.mem i (drops s.kernel) }) (a, e, t) eq in
+    subst (λ z. KernelAnswer h K s i (KernelReq.flushCode drops) z.0 z.1 z.2) pr.1
+      (KernelAnswer.flushCode (promEmpty_to_nil s.mem i pr.0))
+answerKernel_sound h K s i KernelReq.resetViews a e t _ _ eq =
+    subst (λ z. KernelAnswer h K s i KernelReq.resetViews z.0 z.1 z.2) (some_eq eq)
+      KernelAnswer.resetViews
+answerKernel_sound h K s i (KernelReq.block isReady) a e t _ _ eq =
+    let pr = cond_none_some (isReady s.kernel) (tt, none, s) (a, e, t) eq in
+    subst (λ z. KernelAnswer h K s i (KernelReq.block isReady) z.0 z.1 z.2) pr.1
+      (KernelAnswer.wake pr.0)
+answerKernel_sound {I} {κ} h K s i (KernelReq.spawn n admit child hold) a e t _ hValid eq =
+    let rhs : Option (Bool × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    let j = length s.threads in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ some (false, none, s)
+          | some x ↦ some (true, some (notice i (n j)),
+              record (setThread s j (Thread-born child hold)) {
+                kernel = x;
+                mem = clearPrefetched (drainMem s.mem j) (Agent-thread j);
+              })
+        ]
+          ≡ rhs
+        → KernelAnswer h K s i (KernelReq.spawn n admit child hold) a e t}
+      (admit j s.kernel)
+      (λ eqNone h1.
+        subst (λ z. KernelAnswer h K s i (KernelReq.spawn n admit child hold) z.0 z.1 z.2)
+          (some_eq h1) (KernelAnswer.noSpawn eqNone))
+      (λ x eqSome h1.
+        let p = some_eq h1 in
+        let can : CanStart s admit j x = record { next = refl; admitted = eqSome } in
+        let hNoDang : NoDanglingPromises K s x =
+          subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+        subst (λ z. KernelAnswer h K s i (KernelReq.spawn n admit child hold) z.0 z.1 z.2) p
+          (KernelAnswer.spawn can hNoDang))
+      eq
+answerKernel_sound {I} {κ} h K s i (KernelReq.fork child) a e t o hValid eq =
+    let rhs : Option (Bool × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    by_cases {P = λ _. KernelAnswer h K s i (KernelReq.fork child) a e t} child.inModel
+      (λ hIn.
+        let j = length s.threads in
+        let eq1 : elim (ForkChild-join child j s.kernel) [
+          | none ↦ some (false, none, s)
+          | some x ↦
+              cond
+                (all (Bytes-loc o.junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s)))
+                (some (true, some (notice i (child.notice (some j) s.kernel)),
+                  UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) o.junk)))
+                none
+        ]
+            ≡ rhs =
+          rw hIn at eq in
+        by_option
+          {P = λ opt.
+            elim opt [
+              | none ↦ some (false, none, s)
+              | some x ↦
+                  cond
+                    (all (Bytes-loc o.junk)
+                      (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s)))
+                    (some (true, some (notice i (child.notice (some j) s.kernel)),
+                      UserMachine-afterFork K s child j x
+                        (Contents-write (memContents s.mem) o.junk)))
+                    none
+            ]
+              ≡ rhs
+            → KernelAnswer h K s i (KernelReq.fork child) a e t}
+          (ForkChild-join child j s.kernel)
+          (λ eqNone h1.
+            subst (λ z. KernelAnswer h K s i (KernelReq.fork child) z.0 z.1 z.2) (some_eq h1)
+              (KernelAnswer.noFork hIn eqNone))
+          (λ x eqSome h1.
+            let pr =
+              cond_none_some
+                (all (Bytes-loc o.junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s)))
+                (true, some (notice i (child.notice (some j) s.kernel)),
+                  UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) o.junk))
+                (a, e, t) h1 in
+            let can : CanStart s (ForkChild-join child) j x = record {
+              next = refl;
+              admitted = eqSome;
+            } in
+            let hNoDang : NoDanglingPromises K s x =
+              subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) pr.1)) hValid in
+            subst (λ z. KernelAnswer h K s i (KernelReq.fork child) z.0 z.1 z.2) pr.1
+              (KernelAnswer.fork o.junk hIn can pr.0 hNoDang))
+          eq1)
+      λ hOut.
+        let eq1 : some (true, some (notice i (child.notice none s.kernel)), s) ≡ rhs =
+          rw hOut at eq in
+        subst (λ z. KernelAnswer h K s i (KernelReq.fork child) z.0 z.1 z.2) (some_eq eq1)
+          (KernelAnswer.forkOutside hOut)
+answerKernel_sound _ _ _ _ (KernelReq.exec _ _) _ _ _ _ _ eq = absurd (cc eq)
+answerKernel_sound h K s i (KernelReq.notify what) a e t _ _ eq =
+    subst (λ z. KernelAnswer h K s i (KernelReq.notify what) z.0 z.1 z.2) (some_eq eq)
+      KernelAnswer.notify
+answerKernel_sound h K s i (KernelReq.send q f) a e t _ hValid eq =
+    let p = some_eq eq in
+    let hNoDang : NoDanglingPromises K s (f s.kernel) =
+      subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+    subst (λ z. KernelAnswer h K s i (KernelReq.send q f) z.0 z.1 z.2) p (KernelAnswer.send hNoDang)
+answerKernel_sound {I} ⦃dReq = dReq⦄ {κ} h K s i (KernelReq.receive q admit isReady) a e t o hValid
+      eq =
+    let rhs : Option (Option (I.Reply q) × Option (Event I) × UserMachine I κ) = some (a, e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ cond (isReady s.kernel) (some (none, none, s)) none
+          | some qa ↦ elim (dReq qa.0 q) [
+            | no _ ↦ none
+            | yes eqR ↦
+                let v = subst I.Reply eqR qa.1 in
+                elim (admit v s.kernel) [
+                  | none ↦ none
+                  | some x ↦ some (some v, some (reply i q v), record s { kernel = x })
+                ]
+          ]
+        ]
+          ≡ rhs
+        → KernelAnswer h K s i (KernelReq.receive q admit isReady) a e t}
+      o.reply
+      (λ _ h1.
+        let pr = cond_none_some (isReady s.kernel) (none, none, s) (a, e, t) h1 in
+        subst (λ z. KernelAnswer h K s i (KernelReq.receive q admit isReady) z.0 z.1 z.2) pr.1
+          (KernelAnswer.noReply pr.0))
+      (λ qa _ h1. goDec qa (dReq qa.0 q) h1) eq
+  where
+    goDec : (qa : (q' : I.Request) × I.Reply q') (d : Dec (qa.0 ≡ q))
+        → ◌≡◌ {A = Option (Option (I.Reply q) × Option (Event I) × UserMachine I κ)}
+            (elim d [
+              | no _ ↦ none
+              | yes eqR ↦
+                  let v = subst I.Reply eqR qa.1 in
+                  elim (admit v s.kernel) [
+                    | none ↦ none
+                    | some x ↦ some (some v, some (reply i q v), record s { kernel = x })
+                  ]
+            ])
+            (some (a, e, t))
+        → KernelAnswer h K s i (KernelReq.receive q admit isReady) a e t
+    goDec _ (no _) h1 = absurd (cc h1)
+    goDec qa (yes eqR) h1 =
+        let v = subst I.Reply eqR qa.1 in
+        let rhs : Option (Option (I.Reply q) × Option (Event I) × UserMachine I κ) =
+          some (a, e, t) in
+        by_option
+          {P = λ opt.
+            elim opt [
+              | none ↦ none
+              | some x ↦ some (some v, some (reply i q v), record s { kernel = x })
+            ]
+              ≡ rhs
+            → KernelAnswer h K s i (KernelReq.receive q admit isReady) a e t}
+          (admit v s.kernel) (λ _ h2. absurd (cc h2))
+          (λ x eqA h2.
+            let p = some_eq h2 in
+            let hNoDang : NoDanglingPromises K s x =
+              subst (NoDanglingPromises K s) (sym (ap (λ z. z.2.kernel) p)) hValid in
+            subst (λ z. KernelAnswer h K s i (KernelReq.receive q admit isReady) z.0 z.1 z.2) p
+              (KernelAnswer.receive eqA hNoDang))
+          h1
+
+KernelReq-Valid_setThread :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (si t : UserMachine I κ) (i j : ℕ)
+    (th : Thread I κ) (o : KernelOracle I) (q : KernelReq I κ)
+    → KernelReq-Valid K si i o (setThread t j th) q
+    → KernelReq-Valid K si i o t q
+unfolding setThread
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.choose _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.getModify _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.scanNonzero _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.pinRead _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.pin _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.pinLoose _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.unpin _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.peek _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.load _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.store _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.rmw _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ KernelReq.drain h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.drainOther _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.flushCode _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ KernelReq.resetViews h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.block _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.spawn _ _ _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.fork _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.exec _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.notify _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.send _ _) h = h
+KernelReq-Valid_setThread _ _ _ _ _ _ _ (KernelReq.receive _ _ _) h = h
+
+tryCopyOut_sound :
+    {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
+    (pins : Pins) (views : RegViews) (q : KernelReq I κ)
+    (k : KernelReq-Ans q → KernelProg I κ UserRegs) (pieces : List Bytes) (e : Option (Event I))
+    (t : UserMachine I κ)
+    → tryCopyOut K s i pins views q k pieces ≡ some (e, t)
+    → KernelStep h K s i pins views (ask q k) e t
+unfolding tryCopyOut copyOut
+tryCopyOut_sound h K s i pins views (KernelReq.store addr bytes) k pieces e t eq =
+    let loc = machineLoc K s (Buffer-forStore addr bytes) in
+    let pr =
+      cond_none_some
+        (UserMachine-copyingTo s i (loc ++ pins.written) (zipLocBytes loc bytes)
+          (flat_map (λ x. x) pieces))
+        (none,
+          record (setThread s i
+            (inKernel (record pins { written = loc ++ pins.written }) views (k tt))) {
+              mem = applyCopyOut s.mem (Agent-thread i) pieces;
+            })
+        (e, t) eq in
+    subst (λ z. KernelStep h K s i pins views (ask (KernelReq.store addr bytes) k) z.0 z.1) pr.1
+      (KernelStep.copyOut pieces refl pr.0)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.choose _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.getModify _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.scanNonzero _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.pinRead _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.pin _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.pinLoose _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.unpin _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.peek _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.load _ _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.rmw _ _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ KernelReq.drain _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.drainOther _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.flushCode _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ KernelReq.resetViews _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.block _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.spawn _ _ _ _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.fork _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.exec _ _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.notify _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.send _ _) _ _ _ _ eq = absurd (cc eq)
+tryCopyOut_sound _ _ _ _ _ _ (KernelReq.receive _ _ _) _ _ _ _ eq = absurd (cc eq)
+
+pub work_sound :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (pins : Pins) (views : RegViews)
+    (rest : KernelProg I κ UserRegs) (e : Option (Event I)) (t : UserMachine I κ)
+    (o : KernelOracle I)
+    → KernelProg-Valid K s i o t rest
+    → kernelStep ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K s i pins views rest o ≡ some (e, t)
+    → KernelStep h K s i pins views rest e t
+unfolding kernelStep
+work_sound h K s i pins views (ret u) e t _ _ eq =
+    subst (λ z. KernelStep h K s i pins views (ret u) z.0 z.1) (some_eq eq) KernelStep.resume
+work_sound {I} {κ} h K s i pins views (kExit (KernelExit.thread last)) e t _ hValid eq =
+    let end = last s.kernel in
+    let rhs : Option (Option (Event I) × UserMachine I κ) = some (e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦
+              cond (promEmpty s.mem i)
+                (some (optMap (notice i) end.notice,
+                  record (setThread s i Thread.absent) {
+                    kernel = end.state;
+                    mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
+                  }))
+                none
+          | some status ↦
+              cond (all (range (length s.threads)) λ j. promEmpty s.mem j)
+                (some
+                  (optMap (notice i) end.notice, record s { threads = []; status = some status }))
+                none
+        ]
+          ≡ rhs
+        → KernelStep h K s i pins views (kExit (KernelExit.thread last)) e t}
+      end.status
+      (λ eqNone h1.
+        let pr =
+          cond_none_some (promEmpty s.mem i) (optMap (notice i) end.notice,
+              record (setThread s i Thread.absent) {
+                kernel = end.state;
+                mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
+              })
+            (e, t) h1 in
+        let hNoDang : NoDanglingPromises K s end.state =
+          subst (NoDanglingPromises K s) (sym (ap (λ z. z.1.kernel) pr.1)) hValid in
+        subst (λ z. KernelStep h K s i pins views (kExit (KernelExit.thread last)) z.0 z.1) pr.1
+          (KernelStep.endThread eqNone (promEmpty_to_nil s.mem i pr.0) hNoDang))
+      (λ status eqSome h1.
+        let pr =
+          cond_none_some (all (range (length s.threads)) λ j. promEmpty s.mem j)
+            (optMap (notice i) end.notice, record s { threads = []; status = some status }) (e, t)
+            h1 in
+        subst (λ z. KernelStep h K s i pins views (kExit (KernelExit.thread last)) z.0 z.1) pr.1
+          (KernelStep.endAll eqSome pr.0))
+      eq
+work_sound _ _ _ _ _ _ (kExit (KernelExit.fail _)) _ _ _ _ eq = absurd (cc eq)
+work_sound _ _ _ _ _ _ (kExit KernelExit.unmodelled) _ _ _ _ eq = absurd (cc eq)
+work_sound {I} ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ {κ} h K s i pins views (ask q k) e t o hValid eq =
+    let rhs : Option (Option (Event I) × UserMachine I κ) = some (e, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | some pieces ↦ tryCopyOut K s i pins views q k pieces
+          | none ↦ elim (answerKernel ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K s i q o) [
+            | none ↦ none
+            | some res ↦ some (res.1,
+                setThread res.2 i (
+                  inKernel (KernelReq-pinsAfter (machineReach K s) pins q)
+                    (KernelReq-viewsAfter views q) (k res.0)))
+          ]
+        ]
+          ≡ rhs
+        → KernelStep h K s i pins views (ask q k) e t}
+      o.pieces
+      (λ _ h1.
+        by_option
+          {P = λ optA.
+            elim optA [
+              | none ↦ none
+              | some res ↦ some (res.1,
+                  setThread res.2 i (
+                    inKernel (KernelReq-pinsAfter (machineReach K s) pins q)
+                      (KernelReq-viewsAfter views q) (k res.0)))
+            ]
+              ≡ rhs
+            → KernelStep h K s i pins views (ask q k) e t}
+          (answerKernel ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K s i q o) (λ _ h2. absurd (cc h2))
+          (λ res eqA h2.
+            let p = some_eq h2 in
+            let hValid0 : KernelReq-Valid K s i o res.2 q =
+              KernelReq-Valid_setThread K s res.2 i i _ o q
+                (subst (λ m. KernelReq-Valid K s i o m q) (sym (ap (λ z. z.1) p)) hValid) in
+            let hAns =
+              answerKernel_sound ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ h K s i q res.0 res.1 res.2 o
+                hValid0 eqA in
+            subst (λ z. KernelStep h K s i pins views (ask q k) z.0 z.1) p (KernelStep.answer hAns))
+          h1)
+      (λ pieces _ h1. tryCopyOut_sound h K s i pins views q k pieces e t h1) eq
+
+-- ---------------------------------------------------------------------------
+-- Top-level soundness (`next_sound`)
+-- ---------------------------------------------------------------------------
+
+pub next_sound :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (l : StepLabel I)
+    (t : UserMachine I κ) (a : UserMachineAction I κ h)
+    → UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a
+    → next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a ≡ some (l, t)
+    → Step isa h K s l t
+unfolding next seenBy
+next_sound {I} {κ} isa h K s l t (UserMachineAction.start i j sys hidden cert) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → UserMode h sys × NothingPending hidden × elim th [
+          | ready u v ↦
+              let r : Regs = record { user = u; views = v; sys = sys; hidden = hidden } in
+              let new : Thread I κ = running r false (isa (h.cfg.cpu j) r epInstruction) in
+              UserCertify isa h (machineSpace K (seenBy K s i)) i new s.mem cert
+              × SeqCertify isa h K (record (setThread s i new) { mem = s.mem })
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | ready u v ↦
+              let r : Regs = record { user = u; views = v; sys = sys; hidden = hidden } in
+              let new : Thread I κ = running r false (isa (h.cfg.cpu j) r epInstruction) in
+              some ((Activity.progress i, none), record (setThread s i new) { mem = s.mem })
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go absent _ _ eq' = absurd (cc eq')
+    go (running _ _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ _) _ _ eq' = absurd (cc eq')
+    go (ready u v) eqTh hv eq' =
+        let r : Regs = record { user = u; views = v; sys = sys; hidden = hidden } in
+        let new : Thread I κ = running r false (isa (h.cfg.cpu j) r epInstruction) in
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq eq')
+          (Step.user eqTh (UserStep.start {r = r} j hv.0 hv.1) cert hv.2.0 hv.2.1)
+next_sound {I} {κ} isa h K s l t (UserMachineAction.execute i o cert) hValid eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ opt.
+        UserStepValid isa h K s i cert opt
+        → elim opt [
+          | none ↦ none
+          | some res ↦ some (res.0, record (setThread s i res.1) { mem = res.2 })
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      (userStep h K (seenBy K s i) i (Threads-get s.threads i) o) (λ _ _ h1. absurd (cc h1))
+      (λ res eqE hv h1.
+        let hUs =
+          execute_sound isa h K (seenBy K s i) i (Threads-get s.threads i) res.1 res.0 res.2 o
+            eqE in
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq h1) (Step.user refl hUs cert hv.0 hv.1))
+      hValid eq
+next_sound {I} {κ} isa h K s l t (UserMachineAction.pageFault i cause cert) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | running r _ (step (reqTranslate _ _ _) k) ↦
+              let new : Thread I κ = running r true (k (trFault cause)) in
+              UserCertify isa h (machineSpace K (seenBy K s i)) i new s.mem cert
+              × SeqCertify isa h K (record (setThread s i new) { mem = s.mem })
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | running r _ (step (reqTranslate _ _ _) k) ↦
+              let new : Thread I κ = running r true (k (trFault cause)) in
+              some ((Activity.delay i, none), record (setThread s i new) { mem = s.mem })
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go (running r _ (step (reqTranslate _ _ _) k)) eqTh hv eq' =
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq eq')
+          (Step.user eqTh (UserStep.pageFault cause) cert hv.0 hv.1)
+    go absent _ _ eq' = absurd (cc eq')
+    go (ready _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ _) _ _ eq' = absurd (cc eq')
+    go (running _ _ (done _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (exit _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (Req.any _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqChoice _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqFetch _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqLoad _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqStore _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqStoreExcl _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step reqClearExcl _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqRmw _ _ _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqBarrier _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqBranch _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqCacheOp _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (platform _) _)) _ _ eq' = absurd (cc eq')
+next_sound {I} {κ} isa h K s l t (UserMachineAction.unpromised i loc cert) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | running r d (step (reqTranslate la sz acc) k) ↦
+              let new : Thread I κ = running r d (k (ok loc normal)) in
+              AArch64User.Machine.Kernel.MayReachLoc K (seenBy K s i).kernel acc.kind la sz loc
+              × UserCertify isa h (machineSpace K (seenBy K s i)) i new s.mem cert
+              × SeqCertify isa h K (record (setThread s i new) { mem = s.mem })
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | running r d (step (reqTranslate _ _ _) k) ↦
+              let new : Thread I κ = running r d (k (ok loc normal)) in
+              some ((Activity.progress i, none), record (setThread s i new) { mem = s.mem })
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go (running r d (step (reqTranslate _ _ _) k)) eqTh hv eq' =
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq eq')
+          (Step.user eqTh (UserStep.answer (UserAnswer.unpromised hv.0)) cert hv.1 hv.2)
+    go absent _ _ eq' = absurd (cc eq')
+    go (ready _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ _) _ _ eq' = absurd (cc eq')
+    go (running _ _ (done _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (exit _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (Req.any _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqChoice _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqFetch _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqLoad _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqStore _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqStoreExcl _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step reqClearExcl _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqRmw _ _ _ _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqBarrier _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqBranch _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (reqCacheOp _ _) _)) _ _ eq' = absurd (cc eq')
+    go (running _ _ (step (platform _) _)) _ _ eq' = absurd (cc eq')
+next_sound {I} {κ} isa h K s l t (UserMachineAction.loadUnknown i tread free val cert) hValid eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ opt.
+        UserStepValid isa h K s i cert opt
+        → elim opt [
+          | none ↦ none
+          | some res ↦ some (res.0, record (setThread s i res.1) { mem = res.2 })
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      (stepLoadUnknown (seenBy K s i) i (Threads-get s.threads i) tread free val)
+      (λ _ _ h1. absurd (cc h1))
+      (λ res eqL hv h1.
+        let hUs =
+          stepLoadUnknown_sound isa h K (seenBy K s i) i (Threads-get s.threads i) res.1 res.0 res.2
+            tread free val hValid.0 eqL in
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq h1) (Step.user refl hUs cert hv.0 hv.1))
+      hValid.1 eq
+next_sound {I} {κ} isa h K s l t (UserMachineAction.rmwUnknown i tread mode free val cert) hValid
+      eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ opt.
+        UserStepValid isa h K s i cert opt
+        → elim opt [
+          | none ↦ none
+          | some res ↦ some (res.0, record (setThread s i res.1) { mem = res.2 })
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      (stepRmwUnknown (seenBy K s i) i (Threads-get s.threads i) tread mode free val)
+      (λ _ _ h1. absurd (cc h1))
+      (λ res eqR hv h1.
+        let hUs =
+          stepRmwUnknown_sound isa h K (seenBy K s i) i (Threads-get s.threads i) res.1 res.0 res.2
+            tread mode free val hValid.0 eqR in
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq h1) (Step.user refl hUs cert hv.0 hv.1))
+      hValid.1 eq
+next_sound {I} {κ} isa h K s l t (UserMachineAction.interrupt i cert) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | ready u v ↦
+              let new = Thread-entering K i u v KernelEntry.interrupt in
+              let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+              UserCertify isa h (machineSpace K (seenBy K s i)) i new m cert
+              × SeqCertify isa h K (record (setThread s i new) { mem = m })
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | ready u v ↦
+              cond
+                (promEmpty s.mem i)
+                (let new = Thread-entering K i u v KernelEntry.interrupt in
+                  let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+                  some ((Activity.delay i, none), record (setThread s i new) { mem = m }))
+                none
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go absent _ _ eq' = absurd (cc eq')
+    go (running _ _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ _) _ _ eq' = absurd (cc eq')
+    go (ready u v) eqTh hv eq' =
+        let new = Thread-entering K i u v KernelEntry.interrupt in
+        let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+        let pr =
+          cond_none_some (promEmpty s.mem i)
+            ((Activity.delay i, none), record (setThread s i new) { mem = m }) (l, t) eq' in
+        subst (λ z. Step isa h K s z.0 z.1) pr.1
+          (Step.user eqTh (UserStep.interrupt (promEmpty_to_nil s.mem i pr.0)) cert hv.0 hv.1)
+next_sound {I} {κ} isa h K s l t (UserMachineAction.signal i cert) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | ready u v ↦
+              let new = Thread-entering K i u zeroViews KernelEntry.signal in
+              let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+              UserCertify isa h (machineSpace K (seenBy K s i)) i new m cert
+              × SeqCertify isa h K (record (setThread s i new) { mem = m })
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | ready u v ↦
+              cond
+                (K.signalPending (seenBy K s i).kernel i && promEmpty s.mem i)
+                (let new = Thread-entering K i u zeroViews KernelEntry.signal in
+                  let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+                  some ((Activity.signal i, none), record (setThread s i new) { mem = m }))
+                none
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go absent _ _ eq' = absurd (cc eq')
+    go (running _ _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ _) _ _ eq' = absurd (cc eq')
+    go (ready u v) eqTh hv eq' =
+        let new = Thread-entering K i u zeroViews KernelEntry.signal in
+        let m = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) in
+        let pr =
+          cond_none_some (K.signalPending (seenBy K s i).kernel i && promEmpty s.mem i)
+            ((Activity.signal i, none), record (setThread s i new) { mem = m }) (l, t) eq' in
+        let ab = and_eq_true _ _ pr.0 in
+        subst (λ z. Step isa h K s z.0 z.1) pr.1
+          (Step.user eqTh (UserStep.signal ab.0 (promEmpty_to_nil s.mem i ab.1)) cert hv.0 hv.1)
+next_sound {I} ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ {κ} isa h K s l t (UserMachineAction.kernel i o)
+      hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | inKernel pins views rest ↦
+              let si = seenBy K s i in
+              elim (kernelStep ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K si i pins views rest o) [
+                | none ↦ Unit {0}
+                | some res ↦ KernelProg-Valid K si i o res.1 rest × SeqCertify isa h K res.1
+              ]
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | inKernel pins views rest ↦
+              elim (kernelStep ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K
+                (seenBy K s i)
+                i pins views rest o) [
+                  | none ↦ none
+                  | some res ↦ some ((Activity.progress i, res.0), res.1)
+                ]
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go absent _ _ eq' = absurd (cc eq')
+    go (ready _ _) _ _ eq' = absurd (cc eq')
+    go (running _ _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel pins views rest) eqTh hv eq' =
+        let si = seenBy K s i in
+        let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+        by_option
+          {P = λ opt.
+            elim opt [
+              | none ↦ Unit {0}
+              | some res ↦ KernelProg-Valid K si i o res.1 rest × SeqCertify isa h K res.1
+            ]
+            → elim opt [ none ↦ none | some res ↦ some ((Activity.progress i, res.0), res.1) ] ≡ rhs
+            → Step isa h K s l t}
+          (kernelStep ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K si i pins views rest o)
+          (λ _ _ h1. absurd (cc h1))
+          (λ res eqK hv1 h1.
+            let hWork =
+              work_sound ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ h K si i pins views rest res.0 res.1 o
+                hv1.0 eqK in
+            subst (λ z. Step isa h K s z.0 z.1) (some_eq h1) (Step.kernel eqTh hWork hv1.1))
+          hv eq'
+next_sound {I} {κ} isa h K s l t (UserMachineAction.exec i y) hValid eq =
+    go (Threads-get s.threads i) refl hValid eq
+  where
+    rhs : Option (StepLabel I × UserMachine I κ)
+    rhs = some (l, t)
+
+    go : (th : Thread I κ)
+        → Threads-get s.threads i ≡ th
+        → elim th [
+          | inKernel pins views (ask (KernelReq.exec g n) k) ↦
+              let si = seenBy K s i in
+              let t1 = setThread (UserMachine-afterExec si i y) i (
+                inKernel
+                  (KernelReq-pinsAfter {I = I} {κ = κ}
+                    (machineReach K si)
+                    pins
+                    (KernelReq.exec g n))
+                  (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n))
+                  (k y.regs)) in
+              K.Loads si.kernel i g y × NoDanglingPromises K si y.state × SeqCertify isa h K t1
+          | _ ↦ Unit {0}
+        ]
+        → elim th [
+          | inKernel pins views (ask (KernelReq.exec g n) k) ↦
+              let si = seenBy K s i in
+              cond
+                (promEmpty si.mem i)
+                (let t1 = setThread (UserMachine-afterExec si i y) i (
+                    inKernel
+                      (KernelReq-pinsAfter {I = I} {κ = κ}
+                        (machineReach K si)
+                        pins
+                        (KernelReq.exec g n))
+                      (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n))
+                      (k y.regs)) in
+                  some ((Activity.progress i, some (notice i n)), t1))
+                none
+          | _ ↦ none
+        ]
+          ≡ rhs
+        → Step isa h K s l t
+    go (inKernel pins views (ask (KernelReq.exec g n) k)) eqTh hv eq' =
+        let si = seenBy K s i in
+        let t1 = setThread (UserMachine-afterExec si i y) i (
+          inKernel
+            (KernelReq-pinsAfter {I = I} {κ = κ} (machineReach K si) pins (KernelReq.exec g n))
+            (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n)) (k y.regs)) in
+        let pr =
+          cond_none_some (promEmpty si.mem i) ((Activity.progress i, some (notice i n)), t1) (l, t)
+            eq' in
+        let hAns = KernelAnswer.exec y hv.0 (promEmpty_to_nil si.mem i pr.0) hv.1 in
+        subst (λ z. Step isa h K s z.0 z.1) pr.1 (Step.kernel eqTh (KernelStep.answer hAns) hv.2)
+    go absent _ _ eq' = absurd (cc eq')
+    go (ready _ _) _ _ eq' = absurd (cc eq')
+    go (running _ _ _) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ret _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (kExit _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.choose _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.getModify _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.scanNonzero _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.pinRead _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.pin _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.pinLoose _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.unpin _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.peek _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.load _ _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.store _ _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.rmw _ _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask KernelReq.drain _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.drainOther _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.flushCode _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask KernelReq.resetViews _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.block _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.spawn _ _ _ _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.fork _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.notify _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.send _ _) _)) _ _ eq' = absurd (cc eq')
+    go (inKernel _ _ (ask (KernelReq.receive _ _ _) _)) _ _ eq' = absurd (cc eq')
+next_sound {I} {κ} isa h K s l t (UserMachineAction.act actA index hit) hValid eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ optS.
+        elim optS [
+          | some _ ↦ none
+          | none ↦
+              cond (UserMachine-accepts K s actA)
+                (elim (nthOpt (K.effectOf s.kernel actA).next index) [
+                  | none ↦ none
+                  | some x ↦ some ((Activity.background, some (Event.act actA)),
+                      record s {
+                        threads =
+                            map
+                              (Thread-contest (
+                                filterBool
+                                  (contains ⦃d = ℕ_discrete⦄
+                                    (Bytes-loc (K.effectOf s.kernel actA).writes))
+                                  hit))
+                              s.threads;
+                        kernel = x;
+                        mem = appendWorldWrites s.mem (K.effectOf s.kernel actA).writes;
+                      })
+                ])
+                none
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      s.status
+      (λ eqNone h1.
+        by_cases {P = λ _. Step isa h K s l t} (UserMachine-accepts K s actA)
+          (λ hAcc.
+            let eq2 : elim (nthOpt (K.effectOf s.kernel actA).next index) [
+              | none ↦ none
+              | some x ↦ some ((Activity.background, some (Event.act actA)),
+                  record s {
+                    threads =
+                        map
+                          (Thread-contest (
+                            filterBool
+                              (contains ⦃d = ℕ_discrete⦄
+                                (Bytes-loc (K.effectOf s.kernel actA).writes))
+                              hit))
+                          s.threads;
+                    kernel = x;
+                    mem = appendWorldWrites s.mem (K.effectOf s.kernel actA).writes;
+                  })
+            ]
+                ≡ rhs =
+              rw hAcc at h1 in
+            by_option
+              {P = λ optN.
+                elim optN [
+                  | none ↦ Unit {0}
+                  | some x ↦
+                      NoDanglingPromises K s x
+                      × SeqCertify isa h K (record s {
+                        threads =
+                            map
+                              (Thread-contest (
+                                filterBool
+                                  (contains ⦃d = ℕ_discrete⦄
+                                    (Bytes-loc (K.effectOf s.kernel actA).writes))
+                                  hit))
+                              s.threads;
+                        kernel = x;
+                        mem = appendWorldWrites s.mem (K.effectOf s.kernel actA).writes;
+                      })
+                ]
+                → elim optN [
+                  | none ↦ none
+                  | some x ↦ some ((Activity.background, some (Event.act actA)),
+                      record s {
+                        threads =
+                            map
+                              (Thread-contest (
+                                filterBool
+                                  (contains ⦃d = ℕ_discrete⦄
+                                    (Bytes-loc (K.effectOf s.kernel actA).writes))
+                                  hit))
+                              s.threads;
+                        kernel = x;
+                        mem = appendWorldWrites s.mem (K.effectOf s.kernel actA).writes;
+                      })
+                ]
+                  ≡ rhs
+                → Step isa h K s l t}
+              (nthOpt (K.effectOf s.kernel actA).next index) (λ _ _ h2. absurd (cc h2))
+              (λ x eqNth hv h2.
+                subst (λ z. Step isa h K s z.0 z.1) (some_eq h2)
+                  (Step.act (nthOpt_mem _ index x eqNth) eqNone hAcc hit hv.0 hv.1))
+              hValid eq2)
+          λ hNoAcc. absurd (cc (rw hNoAcc at h1)))
+      (λ _ _ h1. absurd (cc h1)) eq
+next_sound isa h K s l t (UserMachineAction.contest i j a) _ eq =
+    let pr =
+      cond_none_some
+        (not (nat_eqb i j)
+          && listAny (Thread-pinned (Threads-get s.threads i)) (UserMachine-contests K s j a))
+        ((Activity.background, none),
+          setThread s i (Thread-contest [ a ] (Threads-get s.threads i)))
+        (l, t) eq in
+    let ab = and_eq_true _ _ pr.0 in
+    subst (λ z. Step isa h K s z.0 z.1) pr.1
+      (Step.contest a (nat_eqb_false_ne i j (not_eq_true _ ab.0)) ab.1)
+next_sound {I} {κ} isa h K s l t (UserMachineAction.reread i ts junk) hValid eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ opt.
+        elim opt [
+          | none ↦ none
+          | some q ↦ some ((Activity.background,
+                some (
+                  request i (
+                    I.changed q (
+                      UserMachine-input s i ts junk
+                        (reverse (Thread-pinned (Threads-get s.threads i))))))),
+              s)
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      (UserMachine-disturbed s i) (λ _ h1. absurd (cc h1))
+      (λ q eqD h1.
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq h1) (Step.reread i ts hValid junk eqD))
+      eq
+next_sound isa h K s l t (UserMachineAction.promise i bytes cert) hValid eq =
+    subst (λ z. Step isa h K s z.0 z.1) (some_eq eq) (Step.promise i bytes cert hValid.0 hValid.1)
+next_sound {I} {κ} isa h K s l t (UserMachineAction.prefetch i loc tread) hValid eq =
+    let rhs : Option (StepLabel I × UserMachine I κ) = some (l, t) in
+    by_option
+      {P = λ opt.
+        elim opt [ none ↦ Unit {0} | some m' ↦ SeqCertify isa h K (record s { mem = m' }) ]
+        → elim opt [
+          | none ↦ none
+          | some m' ↦ some ((Activity.background, none), record s { mem = m' })
+        ]
+          ≡ rhs
+        → Step isa h K s l t}
+      (stepPrefetch ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc tread)
+      (λ _ _ h1. absurd (cc h1))
+      (λ m' eqPf hSeq h1.
+        subst (λ z. Step isa h K s z.0 z.1) (some_eq h1)
+          (Step.prefetch i loc tread hValid.0 eqPf hSeq))
+      hValid.1 eq
+next_sound isa h K s l t (UserMachineAction.forget i) hValid eq =
+    subst (λ z. Step isa h K s z.0 z.1) (some_eq eq) (Step.forget i hValid)
+next_sound isa h K s l t UserMachineAction.stutter _ eq =
+    subst (λ z. Step isa h K s z.0 z.1) (some_eq eq) Step.stutter
+
+-- ---------------------------------------------------------------------------
+-- Completeness (`answer_complete`, `answerKernel_complete`, `work_complete`, `next_complete`)
+-- ---------------------------------------------------------------------------
+
+-- Helper for `UserMachineAction.execute` completeness once `userStep` reduces.
+mkExecuteComplete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (o : UserOracle)
+    (l : StepLabel I) (new : Thread I κ) (m : Memory ℕ) (cert : List CertAction)
+    → userStep h K (seenBy K s i) i (Threads-get s.threads i) o ≡ some (l, new, m)
+    → UserCertify isa h (machineSpace K (seenBy K s i)) i new m cert
+    → SeqCertify isa h K (record (setThread s i new) { mem = m })
+    → (a : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa
+        h K s a
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a
+          ≡ some (l, record (setThread s i new) { mem = m }))
+unfolding next
+mkExecuteComplete isa h K s i o l new m cert hExec hCert hSeq =
+    (UserMachineAction.execute i o cert, rw hExec (hCert, hSeq), rw hExec refl)
+
+pub answer_complete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) {r r' : Regs}
+    {d : Bool} {q : Req} {k : Resp q → Prog Regs} {a : Resp q} {m' : Memory ℕ}
+    → Threads-get s.threads i ≡ running r d (step q k)
+    → UserAnswer h K (seenBy K s i) i r q a r' m'
+    → (cert : List CertAction)
+    → UserCertify {I = I} {κ = κ} isa h
+        (machineSpace K (seenBy K s i))
+        i
+        (running r' d (k a))
+        m' cert
+    → SeqCertify isa h K (record (setThread s i (running r' d (k a))) { mem = m' })
+    → (act : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄
+        isa h K s act
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s act
+          ≡ some ((Activity.progress i, none),
+              record (setThread s i (running r' d (k a))) { mem = m' }))
+unfolding next userStep sample answer stepLoadUnknown stepRmwUnknown seenBy
+answer_complete isa h K s i eqTh (UserAnswer.any v) cert hCert hSeq =
+    let o = record UserOracle-default { any = v.val } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert
+      (rw (eqTh, ofNat_val v) refl) hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.choice {b = b} hAllow) cert hCert hSeq =
+    let o = record UserOracle-default { choice = b } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, hAllow) refl)
+      hCert hSeq
+answer_complete isa h K s i eqTh UserAnswer.translate cert hCert hSeq =
+    mkExecuteComplete isa h K s i UserOracle-default (Activity.progress i, none) _ _ cert
+      (rw eqTh refl) hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.unpromised {loc = loc} strays) cert hCert hSeq =
+    (UserMachineAction.unpromised i loc cert, rw eqTh (strays, hCert, hSeq), rw eqTh refl)
+answer_complete isa h K s i eqTh (UserAnswer.fetch (serveFetchFresh eqF)) cert hCert hSeq =
+    let o = record UserOracle-default { fetch = fetchFresh } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqF) refl) hCert
+      hSeq
+answer_complete isa h K s i eqTh (UserAnswer.fetch (serveFetchPrefetched idx eqP)) cert hCert hSeq =
+    let o = record UserOracle-default { fetch = fetchPrefetched idx } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqP) refl) hCert
+      hSeq
+answer_complete isa h K s i eqTh (UserAnswer.fetch (serveFetchStale eqS)) cert hCert hSeq =
+    let o = record UserOracle-default { fetch = fetchStale } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqS) refl) hCert
+      hSeq
+answer_complete isa h K s i eqTh (UserAnswer.load {v = v} free anyFree (serveLoad tread eqL) agrees)
+      cert hCert hSeq =
+    let hStep : stepLoadUnknown (seenBy K s i) i (Threads-get s.threads i) tread free v.val
+        ≡ some ((Activity.progress i, none), _, _) =
+      rw (eqTh, eqL, ofNat_val v, agrees) refl in
+    (UserMachineAction.loadUnknown i tread free v.val cert, (anyFree, rw hStep (hCert, hSeq)),
+      rw hStep refl)
+answer_complete isa h K s i eqTh (UserAnswer.store (serveStore mode eqS)) cert hCert hSeq =
+    let o = record UserOracle-default { mode = mode } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqS) refl) hCert
+      hSeq
+answer_complete isa h K s i eqTh (UserAnswer.storeExcl (serveStoreExclOk mode eqOk)) cert hCert
+      hSeq =
+    let o = record UserOracle-default { exclOk = true; mode = mode } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqOk) refl)
+      hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.storeExcl (serveStoreExclFail eqF)) cert hCert hSeq =
+    let o = record UserOracle-default { exclOk = false } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, eqF) refl) hCert
+      hSeq
+answer_complete isa h K s i eqTh (UserAnswer.clearExcl serveClearExcl) cert hCert hSeq =
+    mkExecuteComplete isa h K s i UserOracle-default (Activity.progress i, none) _ _ cert
+      (rw eqTh refl) hCert hSeq
+answer_complete isa h K s i eqTh
+      (UserAnswer.rmwReadOnly {loc = loc} {ord = ord} {av = av} {cv = cv} {old = old} {v = v}
+        {pv = pv} {m = m} free anyFree noUpd
+        (serveRmwReadOnly tread eqR)
+        agrees)
+      cert hCert hSeq =
+    let hOld = stepRmwReadOnly_oldVal s.mem m i loc ord av cv old tread pv eqR in
+    let hStep : stepRmwUnknown (seenBy K s i) i (Threads-get s.threads i) tread immediate free v.val
+        ≡ some ((Activity.progress i, none), _, m) =
+      rw (eqTh, sym hOld, noUpd, eqR, ofNat_val v, agrees) refl in
+    (UserMachineAction.rmwUnknown i tread immediate free v.val cert,
+      (anyFree, rw hStep (hCert, hSeq)), rw hStep refl)
+answer_complete isa h K s i eqTh
+      (UserAnswer.rmwUpdate {loc = loc} {ord = ord} {rdd = rdd} {av = av} {dv = dv} {cv = cv}
+        {old = old} {new = new} {v = v} {pv = pv} {m = m} free anyFree doesUpd
+        (serveRmwUpdate tread mode eqS)
+        agrees)
+      cert hCert hSeq =
+    let hOld = stepRmwUpdate_oldVal s.mem m i loc ord rdd av dv cv new old tread pv mode eqS in
+    let hStep : stepRmwUnknown (seenBy K s i) i (Threads-get s.threads i) tread mode free v.val
+        ≡ some ((Activity.progress i, none), _, m) =
+      rw (eqTh, sym hOld, doesUpd, eqS, ofNat_val v, agrees) refl in
+    (UserMachineAction.rmwUnknown i tread mode free v.val cert, (anyFree, rw hStep (hCert, hSeq)),
+      rw hStep refl)
+answer_complete isa h K s i eqTh (UserAnswer.barrier (serveBarrier eqB)) cert hCert hSeq =
+    mkExecuteComplete isa h K s i UserOracle-default (Activity.progress i, none) _ _ cert
+      (rw (eqTh, eqB) refl) hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.branch (serveBranch eqB)) cert hCert hSeq =
+    mkExecuteComplete isa h K s i UserOracle-default (Activity.progress i, none) _ _ cert
+      (rw (eqTh, eqB) refl) hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.cacheOp (serveCacheOp eqC)) cert hCert hSeq =
+    mkExecuteComplete isa h K s i UserOracle-default (Activity.progress i, none) _ _ cert
+      (rw (eqTh, eqC) refl) hCert hSeq
+answer_complete isa h K s i eqTh (UserAnswer.readSysReg {v = v} known) cert hCert hSeq =
+    let o = record UserOracle-default { sysReg = v } in
+    mkExecuteComplete isa h K s i o (Activity.progress i, none) _ _ cert (rw (eqTh, known) refl)
+      hCert hSeq
+
+-- Helper for `UserMachineAction.kernel` completeness once `kernelStep` reduces.
+mkKernelComplete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (pins : Pins)
+    (views : RegViews) (rest : KernelProg I κ UserRegs) (o : KernelOracle I) (e : Option (Event I))
+    (t : UserMachine I κ)
+    → Threads-get s.threads i ≡ inKernel pins views rest
+    → kernelStep ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ K (seenBy K s i) i pins views rest o
+      ≡ some (e, t)
+    → KernelProg-Valid K (seenBy K s i) i o t rest
+    → SeqCertify isa h K t
+    → (a : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa
+        h K s a
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a ≡ some ((Activity.progress i, e), t))
+unfolding next
+mkKernelComplete isa h K s i _ _ _ o _ _ eqTh hK hValid hSeq =
+    (UserMachineAction.kernel i o, rw (eqTh, hK) (hValid, hSeq), rw (eqTh, hK) refl)
+
+pub answerKernel_complete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (pins : Pins)
+    (views : RegViews) {q : KernelReq I κ} {k : KernelReq-Ans q → KernelProg I κ UserRegs}
+    {a : KernelReq-Ans q} {e : Option (Event I)} {t0 : UserMachine I κ}
+    → Threads-get s.threads i ≡ inKernel pins views (ask q k)
+    → KernelAnswer h K (seenBy K s i) i q a e t0
+    → SeqCertify isa h K (
+        setThread t0 i (
+          inKernel
+            (KernelReq-pinsAfter (machineReach K (seenBy K s i)) pins q)
+            (KernelReq-viewsAfter views q)
+            (k a)))
+    → (act : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄
+        isa h K s act
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s act
+          ≡ some ((Activity.progress i, e),
+              setThread t0 i (
+                inKernel
+                  (KernelReq-pinsAfter (machineReach K (seenBy K s i)) pins q)
+                  (KernelReq-viewsAfter views q)
+                  (k a))))
+unfolding next kernelStep answerKernel spawn fork KernelOracle-default seenBy setThread
+    UserMachine-afterFork ForkChild-join clearPrefetched
+answerKernel_complete {I} ⦃dChoice = dChoice⦄ {κ} isa h K s i pins views {k = k} eqTh
+      (KernelAnswer.choose {x = x} {a = a} allowed) hSeq =
+    let o : KernelOracle I = record KernelOracle-default { choice = some (x, a) } in
+    let hAns : answerKernel ⦃dChoice = dChoice⦄ K (seenBy K s i) i (KernelReq.choose x) o
+        ≡ some (a, none, seenBy K s i) =
+      goDec (dChoice x x) in
+    mkKernelComplete isa h K s i pins views (ask (KernelReq.choose x) k) o none _ eqTh
+      (rw hAns refl) tt hSeq
+  where
+    goDec : (d : Dec (x ≡ x))
+        → ◌≡◌ {A = Option (I.Answer x × Option (Event I) × UserMachine I κ)}
+            (elim d [
+              | no _ ↦ none
+              | yes eqC ↦
+                  let v = subst I.Answer eqC a in
+                  cond (I.allows x v) (some (v, none, seenBy K s i)) none
+            ])
+            (some (a, none, seenBy K s i))
+    goDec (no ne) = absurd (ne refl)
+    goDec (yes eqC) = let hSub = subst_eq_self dChoice I.Answer x eqC a in rw (hSub, allowed) refl
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.getModify noDang) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh refl noDang hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.scanNonzero ts hCons noDang) hSeq =
+    let o = record KernelOracle-default { ts = ts } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh refl (hCons, noDang) hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.pinRead ts hCons) hSeq =
+    let o = record KernelOracle-default { ts = ts } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh refl hCons hSeq
+answerKernel_complete isa h K s i pins views eqTh KernelAnswer.pin hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh refl tt hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.pinLoose ts hCons junk) hSeq =
+    let o = record KernelOracle-default { ts = ts; junk = junk } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh refl hCons hSeq
+answerKernel_complete isa h K s i pins views eqTh KernelAnswer.unpin hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh refl tt hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.peek ts hCons) hSeq =
+    let o = record KernelOracle-default { ts = ts } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh refl hCons hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.load (serveLoad tread eqL) noDang)
+      hSeq =
+    let o = record KernelOracle-default { tread = tread } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh (rw eqL refl) noDang hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.store (serveStore mode eqS)) hSeq =
+    let o = record KernelOracle-default { mode = mode } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh (rw eqS refl) tt hSeq
+answerKernel_complete isa h K s i pins views eqTh
+      (KernelAnswer.rmw {a = addr} {f = f} {old = old} {pv = pv} {m = m}
+        (serveRmwUpdate tread mode eqS)
+        noDang)
+      hSeq =
+    let si = seenBy K s i in
+    let loc = machineLoc K si (Buffer-word32 addr trWrite) in
+    let hOld =
+      stepRmwUpdate_oldVal si.mem m i loc acqRel true zeroView zeroView zeroView
+        (ofNat (8 * length loc) (f (ofNat32 old.val, si.kernel)).0.val) old tread pv mode eqS in
+    let o = record KernelOracle-default { tread = tread; mode = mode } in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh (rw (sym hOld, eqS) refl) noDang hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.drain clean) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh
+      (rw (promEmpty_of_nil s.mem i clean) refl) tt hSeq
+answerKernel_complete isa h K s i pins views eqTh
+      (KernelAnswer.drainOther {thread = th} notRun clean) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh
+      (rw (notRun, promEmpty_of_nil s.mem th clean) refl) tt hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.flushCode clean) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh
+      (rw (promEmpty_of_nil s.mem i clean) refl) tt hSeq
+answerKernel_complete isa h K s i pins views eqTh KernelAnswer.resetViews hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh refl tt hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.wake rel) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh (rw rel refl) tt hSeq
+answerKernel_complete isa h K s i pins views eqTh
+      (KernelAnswer.spawn {n = n} {admit = admit} {child = child} {hold = hold} {j = j} {x = x} can
+        noDang)
+      hSeq =
+    let eqAd : admit (length s.threads) (seenBy K s i).kernel ≡ some x =
+      rw can.next at can.admitted in
+    let hK : kernelStep K (seenBy K s i) i pins views (ask (KernelReq.spawn n admit child hold) _)
+          KernelOracle-default
+        ≡ some (some (notice i (n j)),
+            setThread
+              (record (setThread (seenBy K s i) j (Thread-born child hold)) {
+                kernel = x;
+                mem = clearPrefetched (drainMem s.mem j) (Agent-thread j);
+              })
+              i
+              (inKernel
+                (KernelReq-pinsAfter (machineReach K (seenBy K s i)) pins
+                  (KernelReq.spawn n admit child hold))
+                (KernelReq-viewsAfter views (KernelReq.spawn n admit child hold)) _)) =
+      rw (can.next, eqAd) refl in
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default (some (notice i (n j))) _ eqTh hK
+      noDang hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.noSpawn cannot) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh (rw cannot refl)
+      (noDangling_refl K (seenBy K s i)) hSeq
+answerKernel_complete isa h K s i pins views eqTh
+      (KernelAnswer.fork {child = child} {j = j} {x = x} junk inModel can pinned noDang) hSeq =
+    let o = record KernelOracle-default { junk = junk } in
+    let eqAd : ForkChild-join child (length s.threads) (seenBy K s i).kernel ≡ some x =
+      rw can.next at can.admitted in
+    let hK : kernelStep K (seenBy K s i) i pins views (ask (KernelReq.fork child) _) o
+        ≡ some (some (notice i (child.notice (some j) (seenBy K s i).kernel)),
+            setThread
+              (UserMachine-afterFork K (seenBy K s i) child j x
+                (Contents-write (memContents s.mem) junk))
+              i
+              (inKernel
+                (KernelReq-pinsAfter (machineReach K (seenBy K s i)) pins (KernelReq.fork child))
+                (KernelReq-viewsAfter views (KernelReq.fork child)) _)) =
+      rw (inModel, can.next, eqAd, pinned) refl in
+    mkKernelComplete isa h K s i pins views _ o _ _ eqTh hK noDang hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.noFork inModel cannot) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh
+      (rw (inModel, cannot) refl) (noDangling_refl K (seenBy K s i)) hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.forkOutside outside) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default _ _ eqTh (rw outside refl)
+      (noDangling_refl K (seenBy K s i)) hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.exec y loads clean noDang) hSeq =
+    (UserMachineAction.exec i y, rw eqTh (loads, noDang, hSeq),
+      rw (eqTh, promEmpty_of_nil s.mem i clean) refl)
+answerKernel_complete isa h K s i pins views eqTh KernelAnswer.notify hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default _ _ eqTh refl tt hSeq
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.send noDang) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default _ _ eqTh refl noDang hSeq
+answerKernel_complete {I} ⦃dReq = dReq⦄ {κ} isa h K s i pins views {k = k} eqTh
+      (KernelAnswer.receive {q = q} {admit = admit} {isReady = isReady} {a = a} {x = x} admitted
+        noDang)
+      hSeq =
+    let o : KernelOracle I = record KernelOracle-default { reply = some (q, a) } in
+    let hAns : answerKernel ⦃dReq = dReq⦄ K (seenBy K s i) i (KernelReq.receive q admit isReady) o
+        ≡ some (some a, some (reply i q a), record (seenBy K s i) { kernel = x }) =
+      goDec (dReq q q) in
+    mkKernelComplete isa h K s i pins views (ask (KernelReq.receive q admit isReady) k) o
+      (some (reply i q a)) _ eqTh (rw hAns refl) noDang hSeq
+  where
+    goDec : (d : Dec (q ≡ q))
+        → ◌≡◌ {A = Option (Option (I.Reply q) × Option (Event I) × UserMachine I κ)}
+            (elim d [
+              | no _ ↦ none
+              | yes eqR ↦
+                  let v = subst I.Reply eqR a in
+                  elim (admit v (seenBy K s i).kernel) [
+                    | none ↦ none
+                    | some x' ↦
+                        some (some v, some (reply i q v), record (seenBy K s i) { kernel = x' })
+                  ]
+            ])
+            (some (some a, some (reply i q a), record (seenBy K s i) { kernel = x }))
+    goDec (no ne) = absurd (ne refl)
+    goDec (yes eqR) = let hSub = subst_eq_self dReq I.Reply q eqR a in rw (hSub, admitted) refl
+answerKernel_complete isa h K s i pins views eqTh (KernelAnswer.noReply rel) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh (rw rel refl)
+      (noDangling_refl K (seenBy K s i)) hSeq
+
+pub work_complete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ) (pins : Pins)
+    (views : RegViews) {rest : KernelProg I κ UserRegs} {e : Option (Event I)} {t : UserMachine I κ}
+    → Threads-get s.threads i ≡ inKernel pins views rest
+    → KernelStep h K (seenBy K s i) i pins views rest e t
+    → SeqCertify isa h K t
+    → (act : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄
+        isa h K s act
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s act ≡ some ((Activity.progress i, e), t))
+unfolding next kernelStep tryCopyOut copyOut KernelOracle-default seenBy
+work_complete isa h K s i pins views eqTh KernelStep.resume hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default none _ eqTh refl tt hSeq
+work_complete isa h K s i pins views eqTh (KernelStep.endThread goesOn clean noDang) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default _ _ eqTh
+      (rw (goesOn, promEmpty_of_nil s.mem i clean) refl) noDang hSeq
+work_complete isa h K s i pins views eqTh (KernelStep.endAll over clean) hSeq =
+    mkKernelComplete isa h K s i pins views _ KernelOracle-default _ _ eqTh (rw (over, clean) refl)
+      (noDangling_refl K (seenBy K s i)) hSeq
+work_complete isa h K s i pins views eqTh (KernelStep.answer ans) hSeq =
+    answerKernel_complete isa h K s i pins views eqTh ans hSeq
+work_complete isa h K s i pins views eqTh (KernelStep.copyOut pieces target same) hSeq =
+    let o = record KernelOracle-default { pieces = some pieces } in
+    let same' = rw target at same in
+    mkKernelComplete isa h K s i pins views _ o none _ eqTh (rw (target, same') refl) tt hSeq
+
+act_next_eq :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act) (index : ℕ)
+    (hit : Loc) (x : κ)
+    → s.status ≡ none
+    → UserMachine-accepts K s a ≡ true
+    → nthOpt (K.effectOf s.kernel a).next index ≡ some x
+    → next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s (UserMachineAction.act a index hit)
+      ≡ some ((Activity.background, some (Event.act a)),
+          record s {
+            threads =
+                map
+                  (Thread-contest (
+                    filterBool
+                      (contains ⦃d = ℕ_discrete⦄ (Bytes-loc (K.effectOf s.kernel a).writes))
+                      hit))
+                  s.threads;
+            kernel = x;
+            mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
+          })
+unfolding next
+act_next_eq _ _ K s a index hit _ hNone hAcc hNth =
+    ap
+      (λ st. elim st [
+        | some _ ↦ none
+        | none ↦
+            cond (UserMachine-accepts K s a)
+              (elim (nthOpt (K.effectOf s.kernel a).next index) [
+                | none ↦ none
+                | some x' ↦ some ((Activity.background, some (Event.act a)),
+                    record s {
+                      threads =
+                          map
+                            (Thread-contest (
+                              filterBool
+                                (contains ⦃d = ℕ_discrete⦄
+                                  (Bytes-loc (K.effectOf s.kernel a).writes))
+                                hit))
+                            s.threads;
+                      kernel = x';
+                      mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
+                    })
+              ])
+              none
+      ])
+      hNone
+    ∙ rw (hAcc, hNth) refl
+
+pub next_complete :
+    {I : Interface} ⦃dReq : Discrete I.Request⦄ ⦃dChoice : Discrete I.Choice⦄ {κ : Type 0}
+    (isa : Isa) (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) (l : StepLabel I)
+    (t : UserMachine I κ)
+    → Step isa h K s l t
+    → (a : UserMachineAction I κ h) × UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa
+        h K s a
+      × (next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s a ≡ some (l, t))
+unfolding next userStep sample seenBy SampleSource-req SampleSource-value isSvc
+next_complete isa h K s _ _
+      (Step.user {i = i} eqTh (UserStep.start {r = r} j mode settled) cert hCert hSeq) =
+    (UserMachineAction.start i j r.sys r.hidden cert, (mode, settled, rw eqTh (hCert, hSeq)),
+      rw eqTh refl)
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.answer ans) cert hCert hSeq) =
+    answer_complete isa h K s i eqTh ans cert hCert hSeq
+next_complete isa h K s _ _
+      (Step.user {i = i} eqTh (UserStep.sample {x = SampleSource.counter} a) cert hCert hSeq) =
+    let o = record UserOracle-default { sample = a } in
+    mkExecuteComplete isa h K s i o _ _ _ cert (rw eqTh refl) hCert hSeq
+next_complete isa h K s _ _
+      (Step.user {i = i} eqTh (UserStep.sample {x = SampleSource.random} a) cert hCert hSeq) =
+    let o = record UserOracle-default { sample = a } in
+    mkExecuteComplete isa h K s i o _ _ _ cert (rw eqTh refl) hCert hSeq
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.pageFault cause) cert hCert hSeq) =
+    (UserMachineAction.pageFault i cause cert, rw eqTh (hCert, hSeq), rw eqTh refl)
+next_complete isa h K s _ _ (Step.user {i = i} eqTh UserStep.commit cert hCert hSeq) =
+    mkExecuteComplete isa h K s i UserOracle-default _ _ _ cert (rw eqTh refl) hCert hSeq
+next_complete isa h K s _ _ (Step.user {i = i} eqTh UserStep.wfe cert hCert hSeq) =
+    mkExecuteComplete isa h K s i UserOracle-default _ _ _ cert (rw eqTh refl) hCert hSeq
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.svc clean) cert hCert hSeq) =
+    mkExecuteComplete isa h K s i UserOracle-default _ _ _ cert
+      (rw (eqTh, promEmpty_of_nil s.mem i clean) refl) hCert hSeq
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.fault notSvc clean) cert hCert hSeq) =
+    mkExecuteComplete isa h K s i UserOracle-default _ _ _ cert
+      (rw (eqTh, notSvc, promEmpty_of_nil s.mem i clean) refl) hCert hSeq
+next_complete isa h K s _ _
+      (Step.user {i = i} eqTh (UserStep.delayedFault notSvc clean) cert hCert hSeq) =
+    mkExecuteComplete isa h K s i UserOracle-default _ _ _ cert
+      (rw (eqTh, notSvc, promEmpty_of_nil s.mem i clean) refl) hCert hSeq
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.interrupt clean) cert hCert hSeq) =
+    (UserMachineAction.interrupt i cert, rw eqTh (hCert, hSeq),
+      rw (eqTh, promEmpty_of_nil s.mem i clean) refl)
+next_complete isa h K s _ _ (Step.user {i = i} eqTh (UserStep.signal due clean) cert hCert hSeq) =
+    (UserMachineAction.signal i cert, rw eqTh (hCert, hSeq),
+      rw (eqTh, due, promEmpty_of_nil s.mem i clean) refl)
+next_complete isa h K s _ _ (Step.kernel {i = i} {pins = pins} {views = views} eqTh work hSeq) =
+    work_complete isa h K s i pins views eqTh work hSeq
+next_complete isa h K s _ _ (Step.act {a = a} {x = x} hMem hNone hAcc hit noDang hSeq) =
+    let pr = mem_to_nthOpt hMem in
+    (UserMachineAction.act a pr.0 hit, rw pr.1 (noDang, hSeq),
+      act_next_eq isa h K s a pr.0 hit x hNone hAcc pr.1)
+next_complete isa h K s _ _ (Step.contest {i = i} {j = j} a other race) =
+    (UserMachineAction.contest i j a, tt, rw (nat_eqb_false_of_ne i j other, race) refl)
+next_complete isa h K s _ _ (Step.reread i ts hCons junk hDist) =
+    (UserMachineAction.reread i ts junk, hCons, rw hDist refl)
+next_complete isa h K s _ _ (Step.promise i bytes cert hCert hSeq) =
+    (UserMachineAction.promise i bytes cert, (hCert, hSeq), refl)
+next_complete isa h K s _ _ (Step.prefetch i loc tread code hPf hSeq) =
+    (UserMachineAction.prefetch i loc tread, (code, rw hPf hSeq), rw hPf refl)
+next_complete isa h K s _ _ (Step.forget i hSeq) = (UserMachineAction.forget i, hSeq, refl)
+next_complete isa h K s _ _ Step.stutter = (UserMachineAction.stutter, tt, refl)
+
+-- ---------------------------------------------------------------------------
+-- Headline Theorem: `userInterpreterExact : Theorems.UserInterpreterExact`
+-- ---------------------------------------------------------------------------
+
+pub userInterpreterExact : UserInterpreterExact
+userInterpreterExact _ dReq dChoice _ isa h K s l t =
+    (next_complete ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s l t,
+      λ p. next_sound ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s l t p.0 p.1 p.2)
