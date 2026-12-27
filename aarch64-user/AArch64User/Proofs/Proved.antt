@@ -6854,6 +6854,111 @@ unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecy
     readSliceOrZero defaultChoiceAnswer
 mlock_msync_rlimit_misc_check = (refl, refl, refl, refl)
 
+-- ---------------------------------------------------------------------------
+-- Ticket #85: Spec #22 audit coverage (`External.Sockets` and `Host.Valid.clocks` `cntvct` guard)
+-- ---------------------------------------------------------------------------
+
+-- Concrete `refl` check for `External.Sockets` (`recvfrom` addrlen disjointness guard and
+-- `setsockopt` `SOL_SOCKET`/`SO_ATTACH_FILTER` `attachFilter` sock_fprog unwrapping) and
+-- `Host.Valid.clocks` admitting `__kernel_rt_sigreturn` when `cntvct = false`.
+pub external_sockets_and_cntvct_vdso_guard_check :
+    let st0 = sampleSigState in
+    let replyRecv4 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦ some (record {
+          result = 4 # 64;
+          outputs = [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8 ], native.List.replicate 16 (0 # 8),
+              toBytes (16 # 32) ];
+          signal = none;
+        })
+        | _ ↦ none
+      ] in
+    -- 1. `recvfrom` with `addrlen` overlapping `buf` -> `unmodelled`; disjoint `addrlen` succeeds.
+    let uRecvOverlap =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.recvfrom)
+        [ 3 # 64, 0x200100 # 64, 16 # 64, 0 # 64, 0x200200 # 64, 0x200104 # 64 ] in
+    let uRecvDisjoint =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.recvfrom)
+        [ 3 # 64, 0x200100 # 64, 16 # 64, 0 # 64, 0x200200 # 64, 0x200280 # 64 ] in
+    let recvBufs : List (ℕ × List Byte) = [ (0x200280, toBytes (16 # 32)) ] in
+    let recvfromOk : Bool =
+      (elim (runLifecycleProg 60 st0 recvBufs 0 none none [] [] 1 replyRecv4 (
+        Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uRecvOverlap
+            Sysno.Sysno.recvfrom))) [ LifecycleOutcome.lcUnmod ↦ true | _ ↦ false ])
+      && elim (runLifecycleProg 120 st0 recvBufs 0 none none [] [] 1 replyRecv4 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uRecvDisjoint
+              Sysno.Sysno.recvfrom))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (4 # 64)
+                | _ ↦ false
+              ] in
+    -- 2. `setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fprog, 16)` reads 16-byte `sock_fprog`
+    --    (`len = 1`, `filter = 0x200320`) and forwards filter bytes to `Request.syscall`.
+    let fprogAddr = 0x200300 # 64 in
+    let filterAddr = 0x200320 # 64 in
+    let fprogBytes = toBytes (1 # 64) ++ toBytes filterAddr in
+    let filterBytes = toBytes (bpfInsn Bpf.BPF_RET 0 0 0xFFFF) in
+    let sockBufs : List (ℕ × List Byte) = [ (0x200300, fprogBytes), (0x200320, filterBytes) ] in
+    let uAttach =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.setsockopt)
+        [ 3 # 64, ofNat64 Cmd.SOL_SOCKET, ofNat64 Cmd.SO_ATTACH_FILTER, fprogAddr, 16 # 64 ] in
+    let replyZero : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦
+            some (record { result = 0 # 64; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let attachOk : Bool =
+      elim (runLifecycleProg 120 st0 sockBufs 0 none none [] [] 1 replyZero (
+        Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uAttach
+            Sysno.Sysno.setsockopt))) [
+              | LifecycleOutcome.lcOk r _ _ _ _ reqs _ ↦
+                  let sentFilter : Bool = elim reqs [
+                    | LinuxIface.Request.syscall Sysno.Sysno.setsockopt
+                          (_ ∷ _ ∷ _ ∷ LinuxIface.Arg.input bs ∷ _ ∷ LinuxIface.Arg.value cnt ∷ _) _
+                          ∷ _ ↦
+                        eqb (length bs) 8 && bits_eqb cnt (1 # 64)
+                    | _ ↦ false
+                  ] in
+                  bits_eqb r (0 # 64) && sentFilter
+              | _ ↦ false
+            ] in
+    (recvfromOk ≡ true) × (attachOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs bpfInsn runLifecycleProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+external_sockets_and_cntvct_vdso_guard_check = (refl, refl)
+
+-- Witness `Host.Valid` with `cntvct = false` and a live vDSO exporting `__kernel_rt_sigreturn`:
+-- proves `Host.Valid.clocks` admits `rt_sigreturn` without `CNTVCT_EL0` while excluding clock calls.
+pub host_valid_cntvct_false_sigreturn_vdso :
+    let v : LinuxState.Vdso = record {
+      size = 4096 # 30;
+      byte = (Elf.File-ofList tinyDynElfBytes).byte;
+      entries = [ (0x800, Sysno.Sysno.rt_sigreturn) ];
+      aboveStack = false;
+    } in
+    let h : Host.Host = record {
+      config = sampleConfig52;
+      settings = Settings.usual 0;
+      vdsoFile = some v;
+    } in
+    Host.Valid h
+unfolding all sampleConfig52 tinyDynElfBytes
+host_valid_cntvct_false_sigreturn_vdso = record {
+  config = user_config_valid_52;
+  settings = refl;
+  vdso = refl;
+  clocks = λ _ v y hEq m.
+      let m' : Memᴰ y [ (0x800, Sysno.Sysno.rt_sigreturn) ] =
+        rw (std.Path.ap (λ o. elim o [ none ↦ [] | some w ↦ w.entries ]) hEq) m in
+      elim m' [ Memᴰ.head p ↦ inr (std.Path.ap (λ x. x.1) p) | Memᴰ.tail rest ↦ elim rest [ ] ];
+}
+
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists
 proved = (validHostExists, startExists, answerExists)

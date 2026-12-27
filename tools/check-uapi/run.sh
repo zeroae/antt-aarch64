@@ -23,4 +23,9 @@ if [ ! -f "$KERNEL_UNISTD64" ]; then
   KERNEL_UNISTD64=""
 fi
 
-"$TMP_DIR/check_uapi" "$ABI_DIR" "$KERNEL_UNISTD64"
+KERNEL_PRCTL_H="/usr/src/linux-headers-$(uname -r)/include/uapi/linux/prctl.h"
+if [ ! -f "$KERNEL_PRCTL_H" ]; then
+  KERNEL_PRCTL_H=""
+fi
+
+"$TMP_DIR/check_uapi" "$ABI_DIR" "$KERNEL_UNISTD64" "$KERNEL_PRCTL_H"
