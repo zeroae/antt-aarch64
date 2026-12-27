@@ -565,5 +565,337 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
             self.assertIn(expected_path, res.stdout)
 
 
+class TestExtendedFuzzCorpus(unittest.TestCase):
+    def test_int_and_mem_fuzz_corpora_are_deterministic_and_cover_all_classes(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import (
+            ALL_EL0_CLASSES,
+            ALL_MEM_CLASSES,
+            build_int_fuzz_corpus,
+            build_int_fuzz_snippets,
+            build_mem_fuzz_corpus,
+            build_mem_fuzz_snippets,
+        )
+
+        int_a = build_int_fuzz_corpus(count=100, seed=0x1234)
+        int_b = build_int_fuzz_corpus(count=100, seed=0x1234)
+        int_c = build_int_fuzz_corpus(count=100, seed=0x5678)
+        self.assertEqual(len(int_a), 100)
+        self.assertEqual([c.words for c in int_a], [c.words for c in int_b])
+        self.assertEqual([c.pre.x for c in int_a], [c.pre.x for c in int_b])
+        self.assertNotEqual([c.words for c in int_a], [c.words for c in int_c])
+        self.assertEqual({c.enc_class for c in int_a}, set(ALL_EL0_CLASSES))
+
+        mem_a = build_mem_fuzz_corpus(count=80, seed=0x1234)
+        mem_b = build_mem_fuzz_corpus(count=80, seed=0x1234)
+        mem_c = build_mem_fuzz_corpus(count=80, seed=0x5678)
+        self.assertEqual(len(mem_a), 80)
+        self.assertEqual([c.words for c in mem_a], [c.words for c in mem_b])
+        self.assertNotEqual([c.words for c in mem_a], [c.words for c in mem_c])
+        self.assertEqual({c.enc_class for c in mem_a}, set(ALL_MEM_CLASSES))
+
+        int_snips_a = build_int_fuzz_snippets(count=4, seed=0x1234)
+        int_snips_b = build_int_fuzz_snippets(count=4, seed=0x1234)
+        self.assertEqual(len(int_snips_a), 4)
+        self.assertEqual([c.words for c in int_snips_a], [c.words for c in int_snips_b])
+        self.assertTrue(all(len(c.words) >= 8 for c in int_snips_a))
+
+        mem_snips_a = build_mem_fuzz_snippets(count=4, seed=0x1234)
+        mem_snips_b = build_mem_fuzz_snippets(count=4, seed=0x1234)
+        self.assertEqual(len(mem_snips_a), 4)
+        self.assertEqual([c.words for c in mem_snips_a], [c.words for c in mem_snips_b])
+        self.assertTrue(all(c.uses_mem and len(c.words) >= 8 for c in mem_snips_a))
+
+    def test_fpsimd_fuzz_corpora_and_snippets_are_deterministic_and_cover_all_classes(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus_fpsimd import (
+            ALL_FPSIMD_DP_CLASSES,
+            ALL_FPSIMD_MEM_CLASSES,
+            FP16_ONLY_CLASSES,
+            build_fpsimd_fuzz_corpus,
+            build_fpsimd_fuzz_snippets,
+            build_fpsimd_mem_fuzz_corpus,
+            detect_host_features,
+        )
+
+        has_fp16 = detect_host_features()["fp16"]
+        expected_dp = set(ALL_FPSIMD_DP_CLASSES) - (set() if has_fp16 else set(FP16_ONLY_CLASSES))
+
+        dp_a = build_fpsimd_fuzz_corpus(count=100, seed=0x2222, has_fp16=has_fp16)
+        dp_b = build_fpsimd_fuzz_corpus(count=100, seed=0x2222, has_fp16=has_fp16)
+        dp_c = build_fpsimd_fuzz_corpus(count=100, seed=0x3333, has_fp16=has_fp16)
+        self.assertEqual(len(dp_a), 100)
+        self.assertEqual([c.words for c in dp_a], [c.words for c in dp_b])
+        self.assertEqual([c.pre.v for c in dp_a], [c.pre.v for c in dp_b])
+        self.assertNotEqual([c.words for c in dp_a], [c.words for c in dp_c])
+        self.assertEqual({c.enc_class for c in dp_a}, expected_dp)
+
+        # Also verify has_fp16=False omits FP16-only classes cleanly
+        dp_no16 = build_fpsimd_fuzz_corpus(count=60, seed=0x2222, has_fp16=False)
+        self.assertEqual({c.enc_class for c in dp_no16}, set(ALL_FPSIMD_DP_CLASSES) - set(FP16_ONLY_CLASSES))
+
+        fm_a = build_fpsimd_mem_fuzz_corpus(count=50, seed=0x2222)
+        fm_b = build_fpsimd_mem_fuzz_corpus(count=50, seed=0x2222)
+        fm_c = build_fpsimd_mem_fuzz_corpus(count=50, seed=0x3333)
+        self.assertEqual(len(fm_a), 50)
+        self.assertEqual([c.words for c in fm_a], [c.words for c in fm_b])
+        self.assertNotEqual([c.words for c in fm_a], [c.words for c in fm_c])
+        self.assertEqual({c.enc_class for c in fm_a}, set(ALL_FPSIMD_MEM_CLASSES))
+
+        snips_a = build_fpsimd_fuzz_snippets(count=4, seed=0x2222, has_fp16=has_fp16)
+        snips_b = build_fpsimd_fuzz_snippets(count=4, seed=0x2222, has_fp16=has_fp16)
+        self.assertEqual(len(snips_a), 4)
+        self.assertEqual([c.words for c in snips_a], [c.words for c in snips_b])
+        self.assertTrue(all(c.uses_fp and c.uses_mem and len(c.words) >= 8 for c in snips_a))
+
+    def test_partition_fuzz_counts_and_cli_chunked_fuzz_mode(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from run import DEFAULT_NIGHTLY_SNIPPETS, DEFAULT_NIGHTLY_VECTORS, partition_fuzz_counts
+
+        self.assertGreaterEqual(DEFAULT_NIGHTLY_VECTORS, 25_000)
+        self.assertLessEqual(DEFAULT_NIGHTLY_VECTORS, 50_000)
+        self.assertGreaterEqual(DEFAULT_NIGHTLY_SNIPPETS, 3)
+
+        for total in (4, 17, 120, DEFAULT_NIGHTLY_VECTORS, 50_000):
+            counts = partition_fuzz_counts(total)
+            self.assertEqual(sum(counts), total)
+            self.assertTrue(all(n >= 1 for n in counts), f"expected non-zero split for {total}: {counts}")
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "run.py"),
+                "--fuzz-vectors",
+                "120",
+                "--fuzz-snippets",
+                "6",
+                "--chunk-size",
+                "25",
+                "--seed",
+                "0xBEEF",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        self.assertIn("Unfold.Int", res.stdout)
+        self.assertIn("Unfold.Mem", res.stdout)
+        self.assertIn("Unfold.FpSimd", res.stdout)
+        # 120 vectors splits into (61 int, 30 mem, 21 fp_dp, 8 fp_mem); with --chunk-size 25
+        # that requires 3 chunks for int and 2 chunks for mem.
+        self.assertRegex(res.stdout, r"Fuzz Int\s+: 61 vectors .*\(3 chunks, Unfold\.Int\)")
+        self.assertRegex(res.stdout, r"Fuzz Mem\s+: 30 vectors .*\(2 chunks, Unfold\.Mem\)")
+        self.assertIn("120 fuzz vectors", res.stdout)
+        self.assertIn("generator groups:", res.stdout)
+        self.assertIn("6 randomized multi-instruction snippets", res.stdout)
+        self.assertIn("0 mismatches", res.stdout)
+
+    def test_advsimd_fuzz_opcode_diversity_and_cache_maint_fuzz_ops(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import random
+        from corpus import _rand_mem_case_for_class
+        from corpus_fpsimd import (
+            FP16_ONLY_CLASSES,
+            _rand_fpsimd_dp_word,
+            _template_opcode_key,
+            detect_host_features,
+        )
+
+        has_fp16 = detect_host_features()["fp16"]
+        rng = random.Random(0xA64_D17E)
+
+        min_forms_by_class = {
+            "asimdsame": 6,
+            "asimdmisc": 8,
+            "asimdmiscfp16": 5,
+            "asimdshf": 5,
+            "asimddiff": 5,
+            "asimdelem": 5,
+            "asisdshf": 5,
+            "asisdmiscfp16": 5,
+            "asimdimm": 5,
+            "asimdall": 5,
+            "asisdelem": 5,
+            "asisdpair": 5,
+            "asisddiff": 3,
+        }
+        for enc_class, min_forms in min_forms_by_class.items():
+            if not has_fp16 and enc_class in FP16_ONLY_CLASSES:
+                continue
+            words = [_rand_fpsimd_dp_word(rng, enc_class, has_fp16=has_fp16) for _ in range(150)]
+            opcodes = {_template_opcode_key(enc_class, w) for w in words}
+            self.assertGreaterEqual(
+                len(opcodes),
+                min_forms,
+                f"expected >= {min_forms} distinct forms for {enc_class}, got {len(opcodes)}",
+            )
+            if enc_class == "asisddiff":
+                self.assertEqual(
+                    {(w >> 12) & 0xF for w in words},
+                    {9, 11, 13},
+                    "asisddiff must exercise all 3 forms (SQDMLAL, SQDMLSL, SQDMULL)",
+                )
+            if enc_class == "asimdimm":
+                imm8s = {(((w >> 16) & 0x7) << 5) | ((w >> 5) & 0x1F) for w in words}
+                self.assertGreaterEqual(len(imm8s), 20, "asimdimm must randomize 8-bit immediate abc:defgh")
+            if enc_class in ("asimdshf", "asisdshf"):
+                immbs = {(w >> 16) & 0x7 for w in words}
+                self.assertGreaterEqual(len(immbs), 6, f"{enc_class} must randomize shift immb")
+            if enc_class in ("asimdelem", "asisdelem"):
+                lanes = {(((w >> 11) & 1) << 2) | (((w >> 21) & 1) << 1) | ((w >> 20) & 1) for w in words}
+                self.assertGreaterEqual(len(lanes), 6, f"{enc_class} must randomize lane index H:L:M")
+
+        # Also confirm `asisdone` (`DUP` scalar element) varies `imm5` across valid sizes/lanes.
+        asisdone_imm5s = {
+            (_rand_fpsimd_dp_word(rng, "asisdone", has_fp16=has_fp16) >> 16) & 0x1F
+            for _ in range(150)
+        }
+        self.assertGreaterEqual(
+            len(asisdone_imm5s),
+            4,
+            f"expected >= 4 distinct imm5 values for asisdone, got {len(asisdone_imm5s)}",
+        )
+        self.assertTrue(all((imm5 & 0xF) != 0 for imm5 in asisdone_imm5s))
+
+        # Verify `has_fp16=False` still provides full diversity across non-FP16 classes too.
+        for enc_class, min_forms in min_forms_by_class.items():
+            if enc_class in FP16_ONLY_CLASSES:
+                continue
+            opcodes_no16 = {
+                _template_opcode_key(enc_class, _rand_fpsimd_dp_word(rng, enc_class, has_fp16=False))
+                for _ in range(150)
+            }
+            self.assertGreaterEqual(
+                len(opcodes_no16),
+                min_forms,
+                f"expected >= {min_forms} distinct forms for {enc_class} (has_fp16=False), got {len(opcodes_no16)}",
+            )
+
+        # Every cache_maint fuzz case must execute a real EL0 cache-maintenance instruction
+        # (DC CVAU = 0xd50b7b20|Rt, IC IVAU = 0xd50b7520|Rt, DC ZVA = 0xd50b7420|Rt).
+        cache_maint_opcodes = {0xD50B7B20, 0xD50B7520, 0xD50B7420}
+        seen_cm = set()
+        for i in range(60):
+            tc = _rand_mem_case_for_class(rng, "cache_maint", i)
+            matched = [w & 0xFFFF_FFE0 for w in tc.words if (w & 0xFFFF_FFE0) in cache_maint_opcodes]
+            self.assertTrue(
+                matched,
+                f"cache_maint fuzz case #{i} lacked a real EL0 cache-maintenance instruction: "
+                f"{[hex(w) for w in tc.words]}",
+            )
+            seen_cm.update(matched)
+        self.assertEqual(seen_cm, cache_maint_opcodes)
+
+    def test_invalid_and_conflicting_fuzz_cli_flags_rejected(self) -> None:
+        bad_invocations = [
+            ["--fuzz-vectors", "-5"],
+            ["--fuzz-vectors", "0"],
+            ["--ci", "--fuzz-vectors", "4"],
+            ["--quick", "--nightly"],
+            ["--xml-vectors", "--fuzz-vectors", "4"],
+            ["--fuzz-snippets", "5"],
+            ["--chunk-size", "50"],
+            ["--fuzz-vectors", "4", "--fuzz-snippets", "-1"],
+            ["--fuzz-vectors", "4", "--chunk-size", "-1"],
+            ["--fuzz-vectors", "4", "--chunk-size", "0"],
+        ]
+        for flags in bad_invocations:
+            with self.subTest(flags=flags):
+                res = subprocess.run(
+                    [sys.executable, str(HERE / "run.py"), *flags],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    2,
+                    f"expected exit 2 for {flags}, got {res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+                )
+
+    def test_run_chunked_batch_wraps_native_crash_with_case_triage_context(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import build_int_fuzz_corpus
+        from run import run_chunked_batch
+
+        cases = build_int_fuzz_corpus(count=10, seed=0x1111)
+        call_count = 0
+
+        def crashing_native(chunk):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise RuntimeError("native_exec failed with exit code 132: native_exec: fatal signal 4 on case 1")
+            return [c.pre for c in chunk], 0.001
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_chunked_batch(
+                label="Fuzz Int",
+                cases=cases,
+                chunk_size=4,
+                native_fn=crashing_native,
+                check_fn=lambda ch, exp: (0, 0.001, ""),
+                dump_fn=lambda ch, exp, out: [],
+            )
+        msg = str(ctx.exception)
+        self.assertIn("Fuzz Int", msg)
+        self.assertIn("chunk 2/3", msg)
+        self.assertIn("global offset 4", msg)
+        self.assertIn(cases[5].name, msg)
+        self.assertIn(f"0x{cases[5].words[0]:08x}", msg)
+
+    def test_chunked_fuzz_execution_aborts_and_dumps_nf_on_mismatch(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import build_int_fuzz_corpus
+        from run import (
+            dump_nf_failures,
+            ensure_native_exec,
+            resolve_antt_binary,
+            resolve_cache_dir,
+            run_chunked_batch,
+            run_native_batch,
+            run_sharded_check,
+        )
+
+        antt_bin, lib_dir = resolve_antt_binary()
+        cache_dir = resolve_cache_dir()
+        ensure_native_exec()
+        cases = build_int_fuzz_corpus(count=12, seed=0xCAFE)
+        chunks_seen: list[int] = []
+        dumped_decls: list[str] = []
+
+        def fake_native(chunk):
+            chunk_idx = len(chunks_seen)
+            chunks_seen.append(len(chunk))
+            expected, dt = run_native_batch(chunk)
+            if chunk_idx == 1:
+                expected[2].x[0] ^= 1
+            return expected, dt
+
+        def check_fn(chunk, expected):
+            return run_sharded_check(antt_bin, lib_dir, cache_dir, chunk, expected, 2, 2)
+
+        def dump_fn(chunk, expected, out):
+            dumped_decls.extend(dump_nf_failures(antt_bin, lib_dir, cache_dir, chunk, expected, out))
+
+        ok, _, _, num_chunks = run_chunked_batch(
+            label="fuzz-int-test",
+            cases=cases,
+            chunk_size=4,
+            native_fn=fake_native,
+            check_fn=check_fn,
+            dump_fn=dump_fn,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(chunks_seen, [4, 4])
+        self.assertEqual(num_chunks, 2)
+        self.assertEqual(dumped_decls, ["f2"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,8 @@ Usage:
     python3 tools/diff-harness/run.py                 # full int+mem+fpsimd classes + snippets + benchmark
     python3 tools/diff-harness/run.py --ci            # CI gate (all 82 classes + 1000-insn + inject-failure)
     python3 tools/diff-harness/run.py --quick         # fast smoke run
+    python3 tools/diff-harness/run.py --nightly       # extended randomized fuzzing (30,000 vectors + snippets)
+    python3 tools/diff-harness/run.py --fuzz-vectors 25000 --seed 0x1234
     python3 tools/diff-harness/run.py --inject-failure  # verify non-zero exit + nf dump
 """
 
@@ -31,7 +33,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Callable, List, Sequence, Tuple, TypeVar
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
@@ -51,7 +53,11 @@ from corpus import (  # noqa: E402
     RegState,
     TestCase,
     build_class_corpus,
+    build_int_fuzz_corpus,
+    build_int_fuzz_snippets,
     build_mem_corpus,
+    build_mem_fuzz_corpus,
+    build_mem_fuzz_snippets,
     build_mem_snippet_case,
     build_snippet_case,
 )
@@ -60,7 +66,10 @@ from corpus_fpsimd import (  # noqa: E402
     ALL_FPSIMD_MEM_CLASSES,
     FP16_ONLY_CLASSES,
     build_fpsimd_corpus,
+    build_fpsimd_fuzz_corpus,
+    build_fpsimd_fuzz_snippets,
     build_fpsimd_mem_corpus,
+    build_fpsimd_mem_fuzz_corpus,
     build_fpsimd_snippet_case,
     build_xml_simd_cases,
     detect_host_features,
@@ -68,6 +77,15 @@ from corpus_fpsimd import (  # noqa: E402
 
 MemDiff = List[Tuple[int, int]]
 MemExpected = Tuple[RegState, MemDiff]
+_TExp = TypeVar("_TExp")
+
+DEFAULT_NIGHTLY_VECTORS = 30_000
+DEFAULT_NIGHTLY_SNIPPETS = 48
+DEFAULT_INT_CHUNK_SIZE = 2000
+DEFAULT_MEM_CHUNK_SIZE = 1000
+DEFAULT_FP_DP_CHUNK_SIZE = 1000
+DEFAULT_FP_MEM_CHUNK_SIZE = 500
+DEFAULT_SNIPPET_CHUNK_SIZE = 16
 
 # ---------------------------------------------------------------------------
 # Direct @zeroae/antt binary & warm cache resolution
@@ -1444,6 +1462,282 @@ def run_report_fp_mem_single(
 
 
 # ---------------------------------------------------------------------------
+# Extended randomized fuzzing (chunked sharded execution)
+# ---------------------------------------------------------------------------
+
+def partition_fuzz_counts(total: int) -> Tuple[int, int, int, int]:
+    """Split `total` fuzz vectors across (int, mem, fp_dp, fp_mem) with exact sum."""
+    if total <= 0:
+        return (0, 0, 0, 0)
+    if total < 4:
+        counts = [0, 0, 0, 0]
+        for i in range(total):
+            counts[i] = 1
+        return (counts[0], counts[1], counts[2], counts[3])
+    # 50% integer/branch/system, 25% memory/atomic/barrier, 18% FP/AdvSIMD DP, 7% FP/AdvSIMD Mem
+    mem_n = max(1, (total * 25) // 100)
+    fp_dp_n = max(1, (total * 18) // 100)
+    fp_mem_n = max(1, (total * 7) // 100)
+    int_n = total - mem_n - fp_dp_n - fp_mem_n
+    assert int_n >= 1
+    return (int_n, mem_n, fp_dp_n, fp_mem_n)
+
+
+def partition_snippet_counts(total: int) -> Tuple[int, int, int]:
+    """Split `total` randomized multi-instruction snippets across (int, mem, fpsimd)."""
+    if total <= 0:
+        return (0, 0, 0)
+    base, rem = divmod(total, 3)
+    return (base + (1 if rem > 0 else 0), base + (1 if rem > 1 else 0), base)
+
+
+def run_chunked_batch(
+    label: str,
+    cases: Sequence[TestCase],
+    chunk_size: int,
+    native_fn: Callable[[Sequence[TestCase]], Tuple[List[_TExp], float]],
+    check_fn: Callable[[Sequence[TestCase], Sequence[_TExp]], Tuple[int, float, str]],
+    dump_fn: Callable[[Sequence[TestCase], Sequence[_TExp], str], List[str]],
+) -> Tuple[bool, float, float, int]:
+    """Execute `cases` in bounded sharded chunks, aborting with `antt nf --whole` on mismatch."""
+    if not cases:
+        return True, 0.0, 0.0, 0
+    step = max(1, chunk_size)
+    total_nat = 0.0
+    total_antt = 0.0
+    chunks_run = 0
+    total_chunks = (len(cases) + step - 1) // step
+
+    for chunk_idx, start in enumerate(range(0, len(cases), step)):
+        chunks_run = chunk_idx + 1
+        chunk = cases[start : start + step]
+        try:
+            expected, dt_nat = native_fn(chunk)
+        except RuntimeError as exc:
+            detail = (
+                f"{label} native execution failed in chunk {chunks_run}/{total_chunks} "
+                f"(global offset {start}, cases [{start}..{start + len(chunk) - 1}])"
+            )
+            m = re.search(r"\bon case (\d+)\b", str(exc))
+            if m:
+                local_idx = int(m.group(1))
+                if 0 <= local_idx < len(chunk):
+                    fc = chunk[local_idx]
+                    hex_words = " ".join(f"0x{w:08x}" for w in fc.words)
+                    detail += (
+                        f"; failing case #{start + local_idx} "
+                        f"(chunk index {local_idx}): {fc.name} [{fc.enc_class}] words=[{hex_words}]"
+                    )
+            raise RuntimeError(f"{detail}: {exc}") from exc
+        total_nat += dt_nat
+        rc, dt_antt, out = check_fn(chunk, expected)
+        total_antt += dt_antt
+        if rc != 0:
+            print(
+                f"FAIL: {label} chunk {chunks_run}/{total_chunks} "
+                f"(cases [{start}..{start + len(chunk) - 1}]) failed with rc={rc}",
+                file=sys.stderr,
+            )
+            dump_fn(chunk, expected, out)
+            return False, total_nat, total_antt, chunks_run
+    return True, total_nat, total_antt, chunks_run
+
+
+def _effective_chunk_size(default_size: int, override: int | None) -> int:
+    if override is not None and override > 0:
+        return override
+    return default_size
+
+
+def run_fuzz_mode(
+    antt_bin: Path,
+    lib_dir: Path,
+    cache_dir: Path,
+    total_vectors: int,
+    total_snippets: int,
+    seed: int,
+    has_fp16: bool,
+    shards: int,
+    jobs: int,
+    chunk_size_override: int | None = None,
+) -> int:
+    """Run extended randomized fuzzing across integer, memory/atomic, FP/AdvSIMD, and snippets."""
+    t_all = time.perf_counter()
+    int_n, mem_n, fp_dp_n, fp_mem_n = partition_fuzz_counts(total_vectors)
+    int_sn, mem_sn, fp_sn = partition_snippet_counts(total_snippets)
+
+    int_chunk = _effective_chunk_size(DEFAULT_INT_CHUNK_SIZE, chunk_size_override)
+    mem_chunk = _effective_chunk_size(DEFAULT_MEM_CHUNK_SIZE, chunk_size_override)
+    fp_dp_chunk = _effective_chunk_size(DEFAULT_FP_DP_CHUNK_SIZE, chunk_size_override)
+    fp_mem_chunk = _effective_chunk_size(DEFAULT_FP_MEM_CHUNK_SIZE, chunk_size_override)
+    snip_chunk = _effective_chunk_size(DEFAULT_SNIPPET_CHUNK_SIZE, chunk_size_override)
+
+    print(
+        f"  Fuzz mode   : {total_vectors:,} vectors ({int_n:,} int, {mem_n:,} mem, "
+        f"{fp_dp_n:,} fp_dp, {fp_mem_n:,} fp_mem) + {total_snippets} snippets "
+        f"| seed={seed:#x} ({seed})"
+    )
+
+    covered_groups: set[str] = set()
+    family_group_counts: List[int] = []
+
+    vector_specs = [
+        (
+            "Fuzz Int",
+            "Fuzz Int",
+            "Encoding Classes",
+            "Unfold.Int",
+            int_n,
+            int_chunk,
+            lambda: build_int_fuzz_corpus(count=int_n, seed=seed),
+            run_native_batch,
+            lambda ch, exp: run_sharded_check(antt_bin, lib_dir, cache_dir, ch, exp, shards, jobs),
+            lambda ch, exp, out: dump_nf_failures(antt_bin, lib_dir, cache_dir, ch, exp, out),
+        ),
+        (
+            "Fuzz Mem",
+            "Fuzz Mem",
+            "Encoding Classes",
+            "Unfold.Mem",
+            mem_n,
+            mem_chunk,
+            lambda: build_mem_fuzz_corpus(count=mem_n, seed=seed ^ 0x5E18),
+            run_native_mem_batch,
+            lambda ch, exp: run_sharded_mem_check(antt_bin, lib_dir, cache_dir, ch, exp, shards, jobs),
+            lambda ch, exp, out: dump_mem_nf_failures(antt_bin, lib_dir, cache_dir, ch, exp, out),
+        ),
+        (
+            "Fuzz FP/SIMD DP",
+            "Fuzz FP DP",
+            "Encoding Classes",
+            "Unfold.FpSimd",
+            fp_dp_n,
+            fp_dp_chunk,
+            lambda: build_fpsimd_fuzz_corpus(count=fp_dp_n, seed=seed ^ 0xF919, has_fp16=has_fp16),
+            run_native_batch,
+            lambda ch, exp: run_sharded_fp_check(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, shards, jobs
+            ),
+            lambda ch, exp, out: dump_fp_nf_failures(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, out
+            ),
+        ),
+        (
+            "Fuzz FP/SIMD Mem",
+            "Fuzz FP Mem",
+            "generator groups",
+            "Unfold.FpSimd",
+            fp_mem_n,
+            fp_mem_chunk,
+            lambda: build_fpsimd_mem_fuzz_corpus(count=fp_mem_n, seed=seed ^ 0xF950, has_fp16=has_fp16),
+            run_native_mem_batch,
+            lambda ch, exp: run_sharded_fp_mem_check(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, shards, jobs
+            ),
+            lambda ch, exp, out: dump_fp_mem_nf_failures(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, out
+            ),
+        ),
+    ]
+
+    for label, col, unit, unfold, count, chunk_sz, build_fn, nat_fn, chk_fn, dmp_fn in vector_specs:
+        if count <= 0:
+            family_group_counts.append(0)
+            continue
+        cases = build_fn()
+        groups = {c.enc_class for c in cases}
+        covered_groups.update(groups)
+        family_group_counts.append(len(groups))
+        ok, dt_nat, dt_antt, n_chunks = run_chunked_batch(
+            label=label,
+            cases=cases,
+            chunk_size=chunk_sz,
+            native_fn=nat_fn,
+            check_fn=chk_fn,
+            dump_fn=dmp_fn,
+        )
+        if not ok:
+            return 1
+        print(
+            f"  {col:<12}: {len(cases):,} vectors across {len(groups)} {unit} "
+            f"({n_chunks} chunks, {unfold}) | native {dt_nat*1000:.1f} ms | "
+            f"antt {dt_antt*1000:.1f} ms ({len(cases)/max(dt_antt, 1e-6):,.0f} cases/s) | 0 mismatches"
+        )
+
+    snippet_specs = [
+        (
+            "Fuzz Int Snippets",
+            "Fuzz Snips I",
+            "int snippets",
+            "Unfold.Int",
+            int_sn,
+            lambda: build_int_fuzz_snippets(count=int_sn, seed=seed),
+            run_native_batch,
+            lambda ch, exp: run_sharded_check(antt_bin, lib_dir, cache_dir, ch, exp, shards, jobs),
+            lambda ch, exp, out: dump_nf_failures(antt_bin, lib_dir, cache_dir, ch, exp, out),
+        ),
+        (
+            "Fuzz Mem Snippets",
+            "Fuzz Snips M",
+            "mem snippets",
+            "Unfold.Mem",
+            mem_sn,
+            lambda: build_mem_fuzz_snippets(count=mem_sn, seed=seed ^ 0x5E18),
+            run_native_mem_batch,
+            lambda ch, exp: run_sharded_mem_check(antt_bin, lib_dir, cache_dir, ch, exp, shards, jobs),
+            lambda ch, exp, out: dump_mem_nf_failures(antt_bin, lib_dir, cache_dir, ch, exp, out),
+        ),
+        (
+            "Fuzz FP Snippets",
+            "Fuzz Snips F",
+            "fp/simd snippets",
+            "Unfold.FpSimd",
+            fp_sn,
+            lambda: build_fpsimd_fuzz_snippets(count=fp_sn, seed=seed ^ 0xF919, has_fp16=has_fp16),
+            run_native_mem_batch,
+            lambda ch, exp: run_sharded_fp_mem_check(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, shards, jobs
+            ),
+            lambda ch, exp, out: dump_fp_mem_nf_failures(
+                antt_bin, lib_dir, cache_dir, ch, exp, has_fp16, out
+            ),
+        ),
+    ]
+
+    total_snip_insns = 0
+    for label, col, kind_desc, unfold, count, build_fn, nat_fn, chk_fn, dmp_fn in snippet_specs:
+        if count <= 0:
+            continue
+        snips = build_fn()
+        insns = sum(len(c.words) for c in snips)
+        total_snip_insns += insns
+        ok, dt_nat, dt_antt, n_chunks = run_chunked_batch(
+            label=label,
+            cases=snips,
+            chunk_size=snip_chunk,
+            native_fn=nat_fn,
+            check_fn=chk_fn,
+            dump_fn=dmp_fn,
+        )
+        if not ok:
+            return 1
+        print(
+            f"  {col:<12}: {len(snips)} {kind_desc} ({insns} insns, {n_chunks} chunks, {unfold}) "
+            f"| native {dt_nat*1000:.1f} ms | antt {dt_antt*1000:.1f} ms | 0 mismatches"
+        )
+
+    n_int, n_mem, n_fp, n_fpmem = family_group_counts
+    elapsed = time.perf_counter() - t_all
+    print(
+        f"\nPASS: 0 mismatches across {total_vectors} fuzz vectors "
+        f"({len(covered_groups)} generator groups: {n_int} int, {n_mem} mem, {n_fp} fp-dp, {n_fpmem} fp-mem) "
+        f"and {total_snippets} randomized multi-instruction snippets "
+        f"({total_snip_insns} snippet insns, seed={seed:#x}) in {elapsed:.2f} s."
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Main CLI
 # ---------------------------------------------------------------------------
 
@@ -1456,11 +1750,42 @@ def main() -> int:
     )
     parser.add_argument("--quick", action="store_true", help="Fast smoke mode (reduced vectors, snippets up to 100)")
     parser.add_argument(
+        "--nightly",
+        action="store_true",
+        help=(
+            f"Extended randomized fuzzing mode (defaults to {DEFAULT_NIGHTLY_VECTORS:,} vectors "
+            f"plus {DEFAULT_NIGHTLY_SNIPPETS} randomized multi-instruction snippets in bounded chunks)"
+        ),
+    )
+    parser.add_argument(
+        "--fuzz-vectors",
+        type=int,
+        default=None,
+        help="Run extended randomized fuzzing with N total vectors across int, mem, and FP/AdvSIMD classes",
+    )
+    parser.add_argument(
+        "--fuzz-snippets",
+        type=int,
+        default=None,
+        help="Number of randomized multi-instruction snippets (int, mem, FP/AdvSIMD) to run in fuzz mode",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Override max vectors per sharded `antt check` chunk in fuzz mode (omit for per-family defaults)",
+    )
+    parser.add_argument(
         "--xml-vectors",
         action="store_true",
         help="Also validate ALL valid simd_dp encodings from tools/a64-spec/emit_vectors.py (requires cached XML)",
     )
-    parser.add_argument("--seed", type=int, default=0xA64_2026, help="Deterministic PRNG seed")
+    parser.add_argument(
+        "--seed",
+        type=lambda s: int(s, 0),
+        default=0xA64_2026,
+        help="Deterministic PRNG seed (decimal or 0x hex)",
+    )
     parser.add_argument("--shards", type=int, default=0, help="Shard count (default: min(nproc, 16))")
     parser.add_argument("--jobs", type=int, default=0, help="Parallel antt jobs (default: nproc)")
     parser.add_argument("--no-benchmark", action="store_true", help="Skip `antt report` snippet scaling table")
@@ -1470,6 +1795,32 @@ def main() -> int:
         help="Inject a deliberate mismatch to verify `antt nf --whole` dump and non-zero exit",
     )
     args = parser.parse_args()
+
+    fuzz_mode = args.nightly or (args.fuzz_vectors is not None)
+    if args.fuzz_vectors is not None and args.fuzz_vectors <= 0:
+        parser.error("--fuzz-vectors must be a positive integer")
+    if args.fuzz_snippets is not None and args.fuzz_snippets < 0:
+        parser.error("--fuzz-snippets must be a non-negative integer")
+    if args.chunk_size is not None and args.chunk_size <= 0:
+        parser.error("--chunk-size must be a positive integer")
+    if args.fuzz_snippets is not None and not fuzz_mode:
+        parser.error("--fuzz-snippets requires --nightly or --fuzz-vectors")
+    if args.chunk_size is not None and not fuzz_mode:
+        parser.error("--chunk-size requires --nightly or --fuzz-vectors")
+    if fuzz_mode:
+        conflicts = [
+            flag
+            for flag, active in (
+                ("--ci", args.ci),
+                ("--quick", args.quick),
+                ("--xml-vectors", args.xml_vectors),
+            )
+            if active
+        ]
+        if conflicts:
+            parser.error(
+                f"fuzz mode (--nightly/--fuzz-vectors) cannot be combined with {', '.join(conflicts)}"
+            )
 
     nproc = os.cpu_count() or 4
     jobs = args.jobs or nproc
@@ -1497,6 +1848,27 @@ def main() -> int:
         if not ok:
             return 2
         return 1
+
+    if fuzz_mode:
+        total_vectors = args.fuzz_vectors if args.fuzz_vectors is not None else DEFAULT_NIGHTLY_VECTORS
+        if args.fuzz_snippets is not None:
+            total_snippets = args.fuzz_snippets
+        elif args.nightly:
+            total_snippets = DEFAULT_NIGHTLY_SNIPPETS
+        else:
+            total_snippets = min(DEFAULT_NIGHTLY_SNIPPETS, max(3, total_vectors // 100))
+        return run_fuzz_mode(
+            antt_bin=antt_bin,
+            lib_dir=lib_dir,
+            cache_dir=cache_dir,
+            total_vectors=total_vectors,
+            total_snippets=total_snippets,
+            seed=args.seed,
+            has_fp16=has_fp16,
+            shards=shards,
+            jobs=jobs,
+            chunk_size_override=args.chunk_size,
+        )
 
     # 1. Deterministic pure-integer/branch/system corpus (Unfold.Int)
     cases = build_class_corpus(seed=args.seed, quick=args.quick)
