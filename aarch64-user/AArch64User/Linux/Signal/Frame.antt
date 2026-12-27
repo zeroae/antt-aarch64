@@ -9,7 +9,8 @@ from AArch64.Base.Bits use
     Bits, Byte, add as bits_add, eqb as bits_eqb, ofBytes, ofNat, ofNat64, slice, sub as bits_sub,
     toBytes, toNat, ule, ult, zext, ~~~◌, ◌#◌, ◌&&&◌, ◌|||◌
 from AArch64.Base.List use filterBool, find?
-from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV, zeroFlags
+from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
+from AArch64.State.FpControl use Fpsr-maskBits64
 from AArch64.State.RegFile use Gpr, GprFile, GprMap-get, GprMap-set, VecFile, x0, x1, x2, x29, x30
 from AArch64.State.Regs use UserRegs
 from AArch64.State.Translation use AccessKind
@@ -28,18 +29,18 @@ from AArch64User.Linux.Mm.Pages use MmState-bufferMustFault, State-isUserAddress
 from AArch64User.Linux.Mm.Stack use growToRefused
 from AArch64User.Linux.Mm.UserCopy use splitByPage
 from AArch64User.Linux.Monad use
-    M, copyOutAny, demand, forM, modifyState, orUnmodelled, pin, pinRead, resetViews, u64At
+    M, anyBits, copyOutAny, demand, forM, modifyState, orUnmodelled, pin, pinRead, resetViews, u64At
 from AArch64User.Linux.Signal.Pending use KernelTask-setBlocked, changeMask, siginfoBytes, sigset
 from AArch64User.Linux.State use
     AltStack, AltStack-disabled, KernelTask, Restart, Sigaction, State, task, updateTask
 from AArch64User.Machine.AddressSpace use Buffer, optIsSome
 from AArch64User.Machine.Interface use U64
-from AArch64User.Machine.KernelOps use get, getModifyState, store
+from AArch64User.Machine.KernelOps use get, store
 from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌
 from native.Bool use eqb as nat_eqb, leb, ltb
 from native.List use drop, length, take
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], all, flat_map, foldl, ◌++◌, ◌∷◌
 from std.Option use Option, get_or as optGetOr, map as optMap, none, some
 
@@ -86,12 +87,23 @@ setAltStack i new sp x =
 
 -- ## Fault metadata recorded in `sigcontext` (`fault_address` + optional `esr_context`)
 
+pub data EsrInfo : Type 0 where
+  exact : (esr : U64) → EsrInfo
+  absent : EsrInfo
+  unspecified : EsrInfo
+
 pub record FaultFrame : Type 0 where
-  pub faultAddress : U64
-  pub esr : Option U64
+  pub faultAddress : Option U64
+  pub esr : EsrInfo
 
 unfoldable pub FaultFrame-none : FaultFrame
-FaultFrame-none = record { faultAddress = 0 # 64; esr = none }
+FaultFrame-none = record { faultAddress = none; esr = EsrInfo.unspecified }
+
+unfoldable pub resolveEsr : EsrInfo → M (Option U64)
+resolveEsr (EsrInfo.exact e) = pure (some e)
+resolveEsr EsrInfo.absent = pure none
+resolveEsr EsrInfo.unspecified = choose (KernelChoice.upTo 1) >>= λ k.
+    cond (nat_eqb k 0) (pure none) (anyBits 64 >>= λ e. pure (some e))
 
 -- ## Register and `fpsimd_context` / `esr_context` serialization
 
@@ -301,14 +313,18 @@ parseFpsimdAux rem avail found (suc fuel) =
               none))
 
 unfoldable pub parseFpsimd : (reserved : List Byte) → Option (List Byte)
-parseFpsimd reserved = parseFpsimdAux reserved Sigframe.reservedSize none 16
+parseFpsimd reserved =
+    parseFpsimdAux reserved Sigframe.reservedSize none (Sigframe.reservedSize / 16)
 
 -- ## The AArch64 `rt_sigframe`
 
 -- Contiguous described fields of `rt_sigframe` + `{fp, lr}` frame record, by byte offset.
+-- When `faultAddr` is `none` (non-fault signal), `Sigframe.faultAddress` is omitted from the
+-- overlay so those 8 bytes remain arbitrary from `base` (stale `thread.fault_address`).
 unfoldable pub sigframeImage :
-    (t : KernelTask) (a : Sigaction) (g : SigInfo) (u : UserRegs) (trap : FaultFrame) → Overlay
-sigframeImage t a g u trap =
+    (t : KernelTask) (a : Sigaction) (g : SigInfo) (u : UserRegs) (faultAddr esr : Option U64)
+    → Overlay
+sigframeImage t a g u faultAddr esr =
     let mask = optGetOr t.savedMask t.blocked in
     [
       (Sigframe.info, cond (has a.flags SA_SIGINFO) (siginfoBytes g) []),
@@ -318,14 +334,11 @@ sigframeImage t a g u trap =
             ++ toBytes t.altStack.base
             ++ toBytes t.altStack.flags),
       (Sigframe.stack + 16, toBytes t.altStack.size ++ toBytes mask),
-      (Sigframe.faultAddress,
-          toBytes trap.faultAddress
-            ++ gprToBytes u.gpr
-            ++ toBytes u.sp
-            ++ toBytes u.pc
-            ++ toBytes (Flags-toNZCV u.flags)),
-      (Sigframe.reserved, reservedBytes u trap.esr),
-      (Sigframe.frameRecord, toBytes (GprMap-get u.gpr x29) ++ toBytes u.pc),
+      (Sigframe.faultAddress, elim faultAddr [ none ↦ [] | some addr ↦ toBytes addr ]),
+      (Sigframe.regs,
+          gprToBytes u.gpr ++ toBytes u.sp ++ toBytes u.pc ++ toBytes (Flags-toNZCV u.flags)),
+      (Sigframe.reserved, reservedBytes u esr),
+      (Sigframe.frameRecord, toBytes (GprMap-get u.gpr x29) ++ toBytes (GprMap-get u.gpr x30)),
     ]
 
 -- Look up the vDSO `__kernel_rt_sigreturn` trampoline address, if mapped.
@@ -359,22 +372,18 @@ State-sigframeRoom x i a sp = record {
 }
 
 -- Registers with which the AArch64 signal handler begins (`setup_return` in `arch/arm64/kernel/signal.c`).
+-- Preserves `NZCV` (`u.flags`), and sets `x1`/`x2` only when `SA_SIGINFO` is set.
 unfoldable pub handlerRegs :
     (a : Sigaction) (g : SigInfo) (frame lr : U64) (u : UserRegs) → UserRegs
 handlerRegs a g frame lr u =
-    let args : List (Gpr × U64) = [
-      (x0, ofNat64 g.signo),
-      (x1, bits_add frame (ofNat64 Sigframe.info)),
-      (x2, bits_add frame (ofNat64 Sigframe.uc)),
-      (x29, bits_add frame (ofNat64 Sigframe.frameRecord)),
-      (x30, lr),
-    ] in
-    record u {
-      flags = zeroFlags;
-      pc = a.handler;
-      sp = frame;
-      gpr = foldl (λ t p. GprMap-set t p.0 p.1) u.gpr args;
-    }
+    let siginfoArgs : List (Gpr × U64) =
+      cond (has a.flags SA_SIGINFO)
+        [ (x1, bits_add frame (ofNat64 Sigframe.info)), (x2, bits_add frame (ofNat64 Sigframe.uc)) ]
+        [] in
+    let args : List (Gpr × U64) =
+      (x0, ofNat64 g.signo) ∷ siginfoArgs
+      ++ [ (x29, bits_add frame (ofNat64 Sigframe.frameRecord)), (x30, lr) ] in
+    record u { pc = a.handler; sp = frame; gpr = foldl (λ t p. GprMap-set t p.0 p.1) u.gpr args }
 
 unfoldable pub KernelTask-enterHandler :
     (t : KernelTask) (a : Sigaction) (signo : Signo) → KernelTask
@@ -396,27 +405,22 @@ setupSigframe i a g trap u = get >>= λ x.
     orUnmodelled (restorerAddress x a) >>= λ lr.
     demand (State-isUserAddress x a.handler)
     >> pin frame.start frame.size
-    >> choose (KernelChoice.bytes Sigframe.sigframeBytes)
-    >>= λ base.
-        let bytes = overlay base (sigframeImage t a g u trap) in
+    >> resolveEsr trap.esr
+    >>= λ esr. choose (KernelChoice.bytes Sigframe.sigframeBytes) >>= λ base.
+        let bytes = overlay base (sigframeImage t a g u trap.faultAddress esr) in
         store frame.start bytes
         >> modifyState (updateTask i λ tk. KernelTask-enterHandler tk a g.signo)
         >> resetViews
         >> pure (handlerRegs a g frame.start lr u)
 
 -- False if neither `SA_RESTORER` nor vDSO `__kernel_rt_sigreturn` is available, or the frame
--- leaves the alternate stack or meets a page that refuses.
+-- meets a page that refuses.
 unfoldable pub findsRoom : (i : ℕ) (a : Sigaction) (sp : U64) → M Bool
 findsRoom i a sp = get >>= λ x.
-    let t = task x i in
     let room = State-sigframeRoom x i a sp in
-    let frame = room.start in
     let parts = splitByPage room in
     let written = filterBool (λ y. not (MmState-bufferMustFault x.mm y)) parts in
-    let leaves =
-      (usesAltStack t a sp || AltStack-inUse t.altStack sp)
-      && not (AltStack-contains t.altStack frame) in
-    cond (optIsNone (restorerAddress x a) || leaves) (pure false) (
+    cond (optIsNone (restorerAddress x a)) (pure false) (
       cond (nat_eqb (length written) (length parts)) (pure true) (
         growToRefused x.mm parts >> forM (λ r. copyOutAny r.start r.size) written >> get >>= λ y.
         demand
@@ -427,7 +431,7 @@ findsRoom i a sp = get >>= λ x.
 unfoldable pub validUserPstate : (pstate : U64) → Bool
 validUserPstate pstate = bits_eqb (pstate &&& ~~~ Sigframe.PSR_NZCV_MASK) Sigframe.PSR_MODE_EL0t
 
--- Restore `x0`..`x30`, `sp`, `pc`, `pstate` (NZCV), `v0`..`v31`, `fpsr`, and `fpcr` from
+-- Restore `x0`..`x30`, `sp`, `pc`, `pstate` (NZCV), `v0`..`v31`, masked `fpsr`, and `fpcr` from
 -- `rt_sigframe` and its parsed `fpsimd_context` (preserving `tpidr_el0` from `u`).
 unfoldable pub restoreSigcontext : (frame fpsimd : List Byte) (u : UserRegs) → UserRegs
 restoreSigcontext frame fpsimd u = record u {
@@ -436,25 +440,38 @@ restoreSigcontext frame fpsimd u = record u {
   sp = u64At frame Sigframe.sp;
   gpr = gprOfBytes (take 248 (drop Sigframe.regs frame));
   vec = vecOfBytes (take 512 (drop Sigframe.fpsimdVregs fpsimd));
-  fpsr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpsr fpsimd)));
+  fpsr = Fpsr-maskBits64 (zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpsr fpsimd))));
   fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd)));
 }
 
--- `rt_sigreturn`: reads `rt_sigframe` directly at `sp` (without subtracting 8), restores mask,
--- alternate stack, GPRs, `sp`, `pc`, `pstate` (validating EL0t mode and user address), and
--- `fpsimd_context`, and unconditionally zeroes Dependency Views via `KernelReq.resetViews`.
-unfoldable pub restoreSigframe : (i : ℕ) (u : UserRegs) → M UserRegs
+-- `rt_sigreturn`: checks 16-byte `sp` alignment, reads `rt_sigframe` directly at `sp`, validates
+-- `pstate`, user `pc`, `fpsimd_context`, and baseline `fpcr` bits before committing mask and
+-- `uc_stack` (against restored `sp`), and unconditionally zeroes Dependency Views via
+-- `KernelReq.resetViews`. Returns `none` on badframe so `Signal.Calls.sigreturn` delivers `SIGSEGV`
+-- without mutating `blocked` or `altStack`.
+unfoldable pub restoreSigframe : (i : ℕ) (u : UserRegs) → M (Option UserRegs)
 restoreSigframe i u =
     let sp = u.sp in
-    pinRead sp Sigframe.rtSigframeSize >>= λ frame.
-    let mask = u64At frame Sigframe.sigmask in
-    let back : KernelTask → KernelTask =
-      λ t. record (KernelTask-setBlocked t mask) { restartBlock = Restart.interrupted } in
-    getModifyState (λ y.
-      setAltStack i (AltStack-read (take 24 (drop Sigframe.stack frame))) sp (changeMask i back y))
-    >>= λ x.
+    modifyState (updateTask i λ t. record t { restartBlock = Restart.interrupted })
+    >> cond (not (nat_eqb (toNat (slice 0 4 sp)) 0)) (pure none) (
+        pinRead sp Sigframe.rtSigframeSize >>= λ frame. get >>= λ x.
         let pstate = u64At frame Sigframe.pstate in
         let pc = u64At frame Sigframe.pc in
-        demand (validUserPstate pstate && State-isUserAddress x pc)
-        >> orUnmodelled (parseFpsimd (drop Sigframe.reserved frame))
-        >>= λ fpsimd. resetViews >> pure (restoreSigcontext frame fpsimd u)
+        cond (not (validUserPstate pstate && State-isUserAddress x pc)) (pure none)
+          (elim (parseFpsimd (drop Sigframe.reserved frame)) [
+            | none ↦ pure none
+            | some fpsimd ↦
+                let fpcr = zext 64 (ofBytes 32 (take 4 (drop Sigframe.fpsimdFpcr fpsimd))) in
+                let mask = u64At frame Sigframe.sigmask in
+                let restoredSp = u64At frame Sigframe.sp in
+                let back : KernelTask → KernelTask = λ t. record (KernelTask-setBlocked t mask) {
+                  restartBlock = Restart.interrupted;
+                } in
+                demand
+                  (bits_eqb (fpcr &&& ~~~ (0x07C00000 # 64)) (u.fpcr &&& ~~~ (0x07C00000 # 64)))
+                >> modifyState (λ y.
+                  setAltStack i (AltStack-read (take 24 (drop Sigframe.stack frame))) restoredSp
+                    (changeMask i back y))
+                >> resetViews
+                >> pure (some (restoreSigcontext frame fpsimd u))
+          ]))

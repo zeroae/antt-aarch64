@@ -1578,7 +1578,7 @@ pub kernel_core_io_check :
                     [ LinuxIface.Arg.value fd, LinuxIface.Arg.input bs, LinuxIface.Arg.value n ]
                     false ] ↦
                 bits_eqb fd (1 # 64)
-                && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+                && Elf.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
                 && bits_eqb n (3 # 64)
             | _ ↦ false
           ]
@@ -1587,7 +1587,7 @@ pub kernel_core_io_check :
     let readOk : Bool = elim (stepSvcCall s0 m0 63 [ 0 # 64, 0x200200 # 64, 4 # 64 ]) [
       | KernelOutcome.returned u _ m1 sent ↦
           bits_eqb (GprMap-get u.gpr x0) (3 # 64)
-          && ExtMarshal.bytesEqb (readMemBytes m1 0x200200 3) [ 0x4F # 8, 0x4B # 8, 0x0A # 8 ]
+          && Elf.bytesEqb (readMemBytes m1 0x200200 3) [ 0x4F # 8, 0x4B # 8, 0x0A # 8 ]
           && elim sent [
             | [ LinuxIface.Request.syscall Sysno.Sysno.read
                     [ LinuxIface.Arg.value fd, LinuxIface.Arg.output sz, LinuxIface.Arg.value n ]
@@ -1603,8 +1603,8 @@ pub kernel_core_io_check :
                 [ LinuxIface.Arg.value fd, LinuxIface.Arg.input bs, LinuxIface.Arg.input lens ]
                 false ] ↦
             bits_eqb fd (1 # 64)
-            && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
-            && ExtMarshal.bytesEqb lens (toBytes (2 # 64) ++ toBytes (1 # 64))
+            && Elf.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+            && Elf.bytesEqb lens (toBytes (2 # 64) ++ toBytes (1 # 64))
         | _ ↦ false
       ]
       | _ ↦ false
@@ -1620,7 +1620,7 @@ pub kernel_core_io_check :
                           LinuxIface.Arg.value fl ]
                         false ] ↦
                     bits_eqb fd (1 # 64)
-                    && ExtMarshal.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
+                    && Elf.bytesEqb bs [ 0x68 # 8, 0x69 # 8, 0x0A # 8 ]
                     && bits_eqb posL (16 # 64)
                     && bits_eqb posH (0 # 64)
                     && bits_eqb fl (0 # 64)
@@ -3341,9 +3341,12 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
           (GprMap-set
             (GprMap-set
               (GprMap-set
-                (GprMap-set zeroUserRegs.gpr x0 (0x1122334455667788 # 64))
-                x1
-                (0x99AABBCCDDEEFF00 # 64))
+                (GprMap-set
+                  (GprMap-set zeroUserRegs.gpr x0 (0x1122334455667788 # 64))
+                  x1
+                  (0x99AABBCCDDEEFF00 # 64))
+                x2
+                (0x2222333344445555 # 64))
               x8
               (0x42 # 64))
             x19
@@ -3385,8 +3388,8 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
       queued = none;
     } in
     let trap : SigFrame.FaultFrame = record {
-      faultAddress = 0x404040 # 64;
-      esr = some (0x92000006 # 64);
+      faultAddress = some (0x404040 # 64);
+      esr = SigFrame.EsrInfo.exact (0x92000006 # 64);
     } in
     let st0 =
       LinuxState.updateTask 0
@@ -3407,7 +3410,8 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
             && bits_eqb (GprMap-get uH.gpr x2) (ofNat64 (expectedFrame + 128))
             && bits_eqb (GprMap-get uH.gpr x29) (ofNat64 (expectedFrame + 4688))
             && bits_eqb (GprMap-get uH.gpr x30) (0x7FFF0800 # 64)
-            && AArch64.State.Flags.Flags-eqb uH.flags AArch64.State.Flags.zeroFlags
+            -- NZCV is preserved on baseline ARMv8.2-A signal handler entry
+            && AArch64.State.Flags.Flags-eqb uH.flags uOrig.flags
             -- `KernelReq.resetViews` zeroed all Dependency Views
             && eqb v1.flags 0
             && eqb v1.pc 0
@@ -3430,7 +3434,20 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
             && bits_eqb (Monad.u64At frameBytes (Sigframe.reserved + 536)) (0x92000006 # 64)
             && bits_eqb (Monad.u64At frameBytes (Sigframe.reserved + 544)) (0 # 64)
             && bits_eqb (Monad.u64At frameBytes Sigframe.frameRecord) (0x202F80 # 64)
-            && bits_eqb (Monad.u64At frameBytes (Sigframe.frameRecord + 8)) (0x401234 # 64) in
+            -- `{fp, lr}` saves `x30` (`0x401000`), NOT `pc` (`0x401234`)
+            && bits_eqb (Monad.u64At frameBytes (Sigframe.frameRecord + 8)) (0x401000 # 64) in
+          -- When `SA_SIGINFO` is unset, `x1`, `x2`, and `NZCV` are preserved on handler entry.
+          let actNoSiginfo = record act { flags = 0 # 64 } in
+          let noSiginfoOk : Bool =
+            elim (runSigProg 30 st0 vDirty []
+              (SigFrame.setupSigframe 0 actNoSiginfo info SigFrame.FaultFrame-none uOrig)) [
+                | SigOutcome.sigOk uH2 _ _ _ ↦
+                    bits_eqb (GprMap-get uH2.gpr x0) (ofNat64 Sig.SIGSEGV)
+                    && bits_eqb (GprMap-get uH2.gpr x1) (GprMap-get uOrig.gpr x1)
+                    && bits_eqb (GprMap-get uH2.gpr x2) (GprMap-get uOrig.gpr x2)
+                    && AArch64.State.Flags.Flags-eqb uH2.flags uOrig.flags
+                | _ ↦ false
+              ] in
           -- Clobber all handler registers except `sp = expectedFrame` & `tpidr_el0`; invoke `rt_sigreturn` (139).
           let uRetCall : UserRegs = record zeroUserRegs {
             sp = ofNat64 expectedFrame;
@@ -3448,6 +3465,7 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
                     && bits_eqb uBack.sp uOrig.sp
                     && bits_eqb (GprMap-get uBack.gpr x0) (GprMap-get uOrig.gpr x0)
                     && bits_eqb (GprMap-get uBack.gpr x1) (GprMap-get uOrig.gpr x1)
+                    && bits_eqb (GprMap-get uBack.gpr x2) (GprMap-get uOrig.gpr x2)
                     && bits_eqb (GprMap-get uBack.gpr x8) (GprMap-get uOrig.gpr x8)
                     && bits_eqb (GprMap-get uBack.gpr x19) (GprMap-get uOrig.gpr x19)
                     && bits_eqb (GprMap-get uBack.gpr x29) (GprMap-get uOrig.gpr x29)
@@ -3471,28 +3489,102 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
                     ]
                 | _ ↦ false
               ] in
-          -- Verify `restoreSigframe` rejects corrupted non-EL0t `pstate` (EL1t = 0x4)
+          -- Verify `rt_sigreturn` delivers `badframe` `SIGSEGV` without mutating `blocked`/`altStack`:
+          -- (a) corrupted non-EL0t `pstate` (EL1t = 0x4)
+          let stBlocked1 = (LinuxState.task st1 0).blocked in
+          let stAlt1 = (LinuxState.task st1 0).altStack.base in
           let badPstateBuf =
             SigFrame.overlay frameBytes [ (Sigframe.pstate, toBytes (0x4 # 64)) ] in
-          let badPstateUnmod : Bool =
-            elim (runSigProg 30 st1 vDirty
+          let badPstateSegv : Bool =
+            (elim (runSigProg 50 st1 vDirty
               [ (expectedFrame, badPstateBuf) ]
-              (SigFrame.restoreSigframe 0 uRetCall)) [ SigOutcome.sigUnmod ↦ true | _ ↦ false ] in
-          -- Verify `restoreSigframe` rejects non-user `pc` (`0xFFFF000000000000`)
+              (SigFrame.restoreSigframe 0 uRetCall)) [
+                | SigOutcome.sigOk none stNoMut _ _ ↦
+                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
+                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
+                | _ ↦ false
+              ])
+            && elim (runSigProg 50 st1 vDirty
+                [ (expectedFrame, badPstateBuf) ]
+                (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
+                  | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
+                      eqb signo Sig.SIGSEGV
+                  | _ ↦ false
+                ] in
+          -- (b) non-user `pc` (`0xFFFF000000000000`)
           let badPcBuf =
             SigFrame.overlay frameBytes [ (Sigframe.pc, toBytes (0xFFFF000000000000 # 64)) ] in
-          let badPcUnmod : Bool =
-            elim (runSigProg 30 st1 vDirty
+          let badPcSegv : Bool =
+            (elim (runSigProg 50 st1 vDirty
               [ (expectedFrame, badPcBuf) ]
-              (SigFrame.restoreSigframe 0 uRetCall)) [ SigOutcome.sigUnmod ↦ true | _ ↦ false ] in
-          -- Verify reading at `sp + 8` misses the frame (no x86 `sp - 8` adjustment)
-          let spPlus8Unmod : Bool =
-            elim (runSigProg 30 st1 vDirty bufs1
+              (SigFrame.restoreSigframe 0 uRetCall)) [
+                | SigOutcome.sigOk none stNoMut _ _ ↦
+                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
+                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
+                | _ ↦ false
+              ])
+            && elim (runSigProg 50 st1 vDirty
+                [ (expectedFrame, badPcBuf) ]
+                (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
+                  | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
+                      eqb signo Sig.SIGSEGV
+                  | _ ↦ false
+                ] in
+          -- (c) misaligned `sp = expectedFrame + 8` WITH a valid 4688-byte `rt_sigframe` placed at `expectedFrame + 8`
+          let misalignSegv : Bool =
+            (elim (runSigProg 50 st1 vDirty
+              [ (expectedFrame + 8, frameBytes) ]
               (SigFrame.restoreSigframe 0 (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
+                | SigOutcome.sigOk none stNoMut _ _ ↦
+                    bits_eqb (LinuxState.task stNoMut 0).blocked stBlocked1
+                    && bits_eqb (LinuxState.task stNoMut 0).altStack.base stAlt1
+                | _ ↦ false
+              ])
+            && elim (runSigProg 50 st1 vDirty [ (expectedFrame + 8, frameBytes) ] (
+                AArch64User.Linux.Signal.Calls.sigreturn 0
+                  (record uRetCall { sp = ofNat64 (expectedFrame + 8) }))) [
+                    | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦
+                        eqb signo Sig.SIGSEGV
+                    | _ ↦ false
+                  ] in
+          -- (d) `uc_stack` restored against restored `sp` (`uOrig.sp = 0x202F08`, off altstack)
+          --     even when handler `u.sp = 0x301000` IS inside the current altstack `[0x300000, 0x302000)`.
+          let altFrameBuf = SigFrame.overlay frameBytes [
+            (Sigframe.stack, toBytes (0x310000 # 64) ++ toBytes (0 # 64) ++ toBytes (8192 # 64)),
+          ] in
+          let ucStackRestoredSpOk : Bool =
+            elim (runSigProg 50 st1 vDirty [ (0x301000, altFrameBuf) ] (
+              AArch64User.Linux.Signal.Calls.sigreturn 0
+                (record uRetCall { sp = 0x301000 # 64 }))) [
+                  | SigOutcome.sigOk _ stAlt _ _ ↦
+                      bits_eqb (LinuxState.task stAlt 0).altStack.base (0x310000 # 64)
+                  | _ ↦ false
+                ] in
+          -- (e) `fpsr` masking (`0xFFFFFFFF` masked by `Fpsr-maskBits64`) and `fpcr = 0xFFFFFFFF` -> `unmodelled`
+          let maskedFpsrBuf =
+            SigFrame.overlay frameBytes
+              [ (Sigframe.reserved + Sigframe.fpsimdFpsr, toBytes (0xFFFFFFFF # 32)) ] in
+          let fpsrMaskOk : Bool =
+            elim (runSigProg 50 st1 vDirty
+              [ (expectedFrame, maskedFpsrBuf) ]
+              (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
+                | SigOutcome.sigOk uBack _ _ _ ↦
+                    bits_eqb uBack.fpsr (AArch64.State.FpControl.Fpsr-maskBits64 (0xFFFFFFFF # 64))
+                    && not (bits_eqb uBack.fpsr (0xFFFFFFFF # 64))
+                | _ ↦ false
+              ] in
+          let badFpcrBuf =
+            SigFrame.overlay frameBytes
+              [ (Sigframe.reserved + Sigframe.fpsimdFpcr, toBytes (0xFFFFFFFF # 32)) ] in
+          let badFpcrUnmod : Bool =
+            elim (runSigProg 50 st1 vDirty
+              [ (expectedFrame, badFpcrBuf) ]
+              (AArch64User.Linux.Signal.Calls.sigreturn 0 uRetCall)) [
                 | SigOutcome.sigUnmod ↦ true
                 | _ ↦ false
               ] in
-          setupOk && retOk && badPstateUnmod && badPcUnmod && spPlus8Unmod
+          setupOk && noSiginfoOk && retOk && badPstateSegv && badPcSegv && misalignSegv
+          && ucStackRestoredSpOk && fpsrMaskOk && badFpcrUnmod
       | _ ↦ false
     ]
     ≡ true
@@ -4714,7 +4806,13 @@ pub futex_wait_wake_pi_requeue_check :
       && elim (runCall 0 st0 bufs0 uYield) [
         | SyncOutcome.syncOk r _ _ _ _ _ _ ns ↦ bits_eqb r (0 # 64) && eqb (length ns) 1
         | _ ↦ false
-      ] in
+      ]
+      -- External `futex_waitv` result bound (`count = 1`): reply `0` allowed, reply `7` rejected.
+      && ExtMarshal.Result-allows [] (0 # 64) (ExtSig.Result.passing (ExtSig.Check.range 0 0))
+      && not (ExtMarshal.Result-allows [] (7 # 64) (ExtSig.Result.passing (ExtSig.Check.range 0 0)))
+      && ExtMarshal.Result-allows []
+          (Monad.negErrno Errno.EAGAIN)
+          (ExtSig.Result.passing (ExtSig.Check.range 0 0)) in
     (waitWakeOk && bitsetOk && requeueOk && wakeOpOk && piOk && miscOk) ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
     readSlice readSliceOrZero defaultChoiceAnswer
@@ -5030,7 +5128,8 @@ pub fault_to_signal_check :
                   Sig.TRAP_BRKPT
           | _ ↦ false
         ] in
-    -- 2. `unknown` & `trappedSys` -> `SIGILL` (`ILL_ILLOPC`) at `pc`.
+    -- 2. `unknown` & truly illegal EL1 `trappedSys` (`MRS x0, SCTLR_EL1`) -> `SIGILL` (`ILL_ILLOPC`);
+    --    Linux `sys64_hooks`-emulated `trappedSys` (`CNTVCT_EL0`, `ID_AA64MMFR3_EL1`, `DC CVAU`) -> `unmodelled`.
     let illOk : Bool =
       elim (runSigProg 50 stFault zeroViews []
         (LinuxKernel.fault MmAlloc.any 0 u0 (excUnknown (0x00000000 # 32)))) [
@@ -5045,13 +5144,29 @@ pub fault_to_signal_check :
           | _ ↦ false
         ]
       && elim (runSigProg 50 stFault zeroViews []
-          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5300000 # 32)))) [
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5381000 # 32)))) [
             | SigOutcome.sigOk uH _ _ _ ↦
                 bits_eqb uH.pc (0x402200 # 64)
                 && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
             | _ ↦ false
+          ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD53BE040 # 32)))) [
+            | SigOutcome.sigUnmod ↦ true
+            | _ ↦ false
+          ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5380760 # 32)))) [
+            | SigOutcome.sigUnmod ↦ true
+            | _ ↦ false
+          ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD50B7B20 # 32)))) [
+            | SigOutcome.sigUnmod ↦ true
+            | _ ↦ false
           ] in
-    -- 3. `spAlignment`, `pcAlignment`, and `dataAbort _ alignment _` -> `SIGBUS` (`BUS_ADRALN`).
+    -- 3. `spAlignment`, `pcAlignment` (`fault_address = 0`, `si_addr = addr`), and
+    --    `dataAbort _ alignment _` (`fault_address = addr`) -> `SIGBUS` (`BUS_ADRALN`).
     let busOk : Bool =
       elim (runSigProg 50 stFault zeroViews []
         (LinuxKernel.fault MmAlloc.any 0 u0 (excSpAlignment (0x202F04 # 64)))) [
@@ -5062,7 +5177,8 @@ pub fault_to_signal_check :
               && bits_eqb
                   (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
                   Sig.BUS_ADRALN
-              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x202F04 # 64)
+              && bits_eqb (Monad.u64At fb 16) (0x202F04 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0 # 64)
           | _ ↦ false
         ]
       && elim (runSigProg 50 stFault zeroViews []
@@ -5071,7 +5187,8 @@ pub fault_to_signal_check :
                 let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
                 bits_eqb uH.pc (0x402300 # 64)
                 && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
-                && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x401002 # 64)
+                && bits_eqb (Monad.u64At fb 16) (0x401002 # 64)
+                && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0 # 64)
             | _ ↦ false
           ]
       && elim (runSigProg 50 stFault zeroViews [] (
@@ -5103,8 +5220,13 @@ pub fault_to_signal_check :
               && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) (0x92000047 # 64)
           | _ ↦ false
         ] in
-    -- 5. `softwareStep` -> `SIGTRAP` (`TRAP_TRACE`), `fpTrap` (TFV=1, DZF=1) -> `SIGFPE` (`FPE_FLTDIV`),
-    --    and `trappedWfx` -> `SIGILL` (`ILL_ILLOPC`).
+    -- 5. `softwareStep` -> `SIGTRAP` (`TRAP_TRACE`), `fpTrap` (`TFV=0` / `IDF`-only -> `FPE_FLTUNK`,
+    --    `TFV=1` + `IOF..IXF` -> `FPE_FLTINV..RES`, blocked `SIGFPE` stays pending instead of forcing),
+    --    and `trappedWfx` advances `pc += 4` (no `SIGILL`).
+    let stBlockedFpe =
+      LinuxState.updateTask 0
+        (λ t. record t { blocked = SigPending.sigset [ Sig.SIGFPE ] })
+        sampleSigState in
     let stepAndFpOk : Bool =
       elim (runSigProg 50 stFault zeroViews []
         (LinuxKernel.fault MmAlloc.any 0 u0 excSoftwareStep)) [
@@ -5127,22 +5249,19 @@ pub fault_to_signal_check :
                     Sig.FPE_FLTDIV
             | _ ↦ false
           ]
-      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800001 # 25)) [
-        | some c ↦ bits_eqb c Sig.FPE_FLTINV
-        | none ↦ false
-      ]
-      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800004 # 25)) [
-        | some c ↦ bits_eqb c Sig.FPE_FLTOVF
-        | none ↦ false
-      ]
-      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800008 # 25)) [
-        | some c ↦ bits_eqb c Sig.FPE_FLTUND
-        | none ↦ false
-      ]
-      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800010 # 25)) [
-        | some c ↦ bits_eqb c Sig.FPE_FLTRES
-        | none ↦ false
-      ]
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x000001 # 25)) Sig.FPE_FLTUNK
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800080 # 25)) Sig.FPE_FLTUNK
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800001 # 25)) Sig.FPE_FLTINV
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800004 # 25)) Sig.FPE_FLTOVF
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800008 # 25)) Sig.FPE_FLTUND
+      && bits_eqb (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800010 # 25)) Sig.FPE_FLTRES
+      -- Blocked `SIGFPE` stays pending instead of forcing death (`send_sig_fault` semantics)
+      && elim (runSigProg 50 stBlockedFpe zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excFpTrap (0x800002 # 25)))) [
+            | SigOutcome.sigOk uBack stAfter _ _ ↦
+                bits_eqb uBack.pc u0.pc && std.List.any stAfter.pending λ g. eqb g.signo Sig.SIGFPE
+            | _ ↦ false
+          ]
       -- Promised page fault (RW page 512 at `0x200000`) retries instruction cleanly via `faultIn`
       && elim (runSigProg 50 stFault zeroViews [] (
           LinuxKernel.fault MmAlloc.any 0 u0
@@ -5150,11 +5269,10 @@ pub fault_to_signal_check :
               | SigOutcome.sigOk uRetry _ _ _ ↦ bits_eqb uRetry.pc u0.pc
               | _ ↦ false
             ]
+      -- `trappedWfx` skips the 4-byte instruction (`pc += 4`, matching Linux `wfi_handler`)
       && elim (runSigProg 50 stFault zeroViews []
           (LinuxKernel.fault MmAlloc.any 0 u0 (trappedWfx (0xD503207F # 32)))) [
-            | SigOutcome.sigOk uH _ _ _ ↦
-                bits_eqb uH.pc (0x402200 # 64)
-                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+            | SigOutcome.sigOk uNext _ _ _ ↦ bits_eqb uNext.pc (0x401004 # 64)
             | _ ↦ false
           ] in
     -- 6. `dataAbort` on mapped read-only page -> `SIGSEGV` (`SEGV_ACCERR`) with `esr_context`;
@@ -5244,7 +5362,7 @@ vdsoChoiceAnswer _ (LinuxIface.KernelChoice.chance _) = false
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.errno usual _) = usual
 vdsoChoiceAnswer _ LinuxIface.KernelChoice.anyErrno = Errno.EINVAL
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.verdict hint _ _) = LinuxIface.AllocVerdict.allow hint
-vdsoChoiceAnswer _ (LinuxIface.KernelChoice.upTo most) = cond (eqb most 4095) 0x100 0
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.upTo most) = cond (eqb most 1023) 0x40 0
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.cpu _) = 0
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.index _) = 0
 vdsoChoiceAnswer _ LinuxIface.KernelChoice.retries = 1
@@ -5254,6 +5372,11 @@ vdsoChoiceAnswer _ (LinuxIface.KernelChoice.faultCode _) = 0 # 64
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.bits w) =
     AArch64.Base.Bits.ofNat w 0xA5A5A5A5A5A5A5A55A5A5A5A5A5A5A5A
 vdsoChoiceAnswer _ (LinuxIface.KernelChoice.bytes n) = native.List.replicate n (0 # 8)
+
+-- Choice oracle returning `1` for `upTo 1023` (to test 4-byte aligned `interruptVdso` offset).
+pub vdsoChoiceOne : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+vdsoChoiceOne (LinuxIface.KernelChoice.upTo most) = cond (eqb most 1023) 1 0
+vdsoChoiceOne c = defaultChoiceAnswer c
 
 -- Mock world reply for vDSO data calls (`clock_gettime`, `clock_getres`, `gettimeofday`, `getrandom`).
 pub vdsoWorldReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
@@ -5431,14 +5554,24 @@ pub vdso_aapcs64_and_sigreturn_check :
       fpsr = 0x00000010 # 64;
       tpidr_el0 = 0xFACEB00C12345678 # 64;
     } in
-    -- 1. `__kernel_clock_gettime` via `LinuxKernel.fault` (`instAbort` at `0x7FFF0000`)
+    -- 1. `__kernel_clock_gettime` via `LinuxKernel.fault` (`instAbort` at `0x7FFF0000`), verifying
+    --    `vdsoReturn` emits `KernelReq.resetViews` zeroing dirty `RegViews`.
+    let vDirtyClk : RegViews = record zeroViews {
+      pc = 13;
+      sp = 17;
+      gpr = GprMap-set zeroViews.gpr x0 19;
+    } in
     let clkOk : Bool =
-      elim (runVdsoProg 120 false st0 zeroViews []
+      elim (runVdsoProg 120 false st0 vDirtyClk []
         (LinuxKernel.fault MmAlloc.any 0 uClk (excInstAbort (0x7FFF0000 # 64) (permission 3)))) [
-          | SigOutcome.sigOk uRet _ _ bufs ↦
+          | SigOutcome.sigOk uRet _ vRet bufs ↦
               let ts = readSliceOrZero bufs 0x200100 16 in
+              -- `vdsoReturn` zeroed dirty `RegViews` via `KernelReq.resetViews`
+              eqb vRet.pc 0
+              && eqb vRet.sp 0
+              && eqb (GprMap-get vRet.gpr x0) 0
               -- Return value `w0 == 0` (upper 32 bits clobbered by `asInt`), `pc == x30`, `sp` unchanged
-              bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uRet.gpr x0)) (0 # 32)
+              && bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uRet.gpr x0)) (0 # 32)
               && bits_eqb uRet.pc lrVal
               && bits_eqb uRet.sp spVal
               && bits_eqb (GprMap-get uRet.gpr x30) lrVal
@@ -5656,9 +5789,88 @@ pub vdso_aapcs64_and_sigreturn_check :
                     ]
           | _ ↦ false
         ] in
-    (clkOk && resAndTodOk && getrandomOk && sigretOk && interruptedResumeOk) ≡ true
+    -- 6. Round 1 vDSO security & alignment checks:
+    --    (a) seccomp-filtered `__kernel_rt_sigreturn` returns `unmodelled` (cannot bypass seccomp)
+    --    (b) same-page `lazyFree` computes `above = 0` (no clobber of lower bytes on that page)
+    --    (c) `interruptVdso` produces 4-byte aligned `pc` (`0x7FFF0004`) when oracle returns `1`
+    let stSeccomp =
+      LinuxState.updateTask 0
+        (λ t. record t {
+          seccomp = λ nr _.
+              cond
+                (eqb nr (Sysno.number Sysno.Sysno.rt_sigreturn))
+                (some (LinuxState.SeccompAction.errno 1))
+                none;
+        })
+        st0 in
+    let uTrampSeccomp = record zeroUserRegs { pc = 0x7FFF0800 # 64; sp = spVal } in
+    let seccompSigretOk : Bool =
+      elim (runVdsoProg 60 false stSeccomp zeroViews [] (
+        LinuxKernel.fault MmAlloc.any 0 uTrampSeccomp
+          (excInstAbort (0x7FFF0800 # 64) (permission 3)))) [
+            | SigOutcome.sigUnmod ↦ true
+            | _ ↦ false
+          ] in
+    let lazyStackPage : LinuxState.UserPage = record {
+      frame = 524;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let stLazySp = record st0 {
+      mm = record st0.mm {
+        vm = record st0.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ st0.mm.vm.pages 524 (some lazyStackPage);
+        };
+      };
+    } in
+    let uClkLazy = record uClk { sp = 0x20C100 # 64 } in
+    let samePageAboveZeroOk : Bool =
+      elim (runVdsoProg 120 false stLazySp zeroViews [] (
+        LinuxKernel.fault MmAlloc.any 0 uClkLazy (excInstAbort (0x7FFF0000 # 64) (permission 3)))) [
+          | SigOutcome.sigOk _ _ _ bufs ↦
+              -- Every store touching page 524 (`0x20C000..0x20CFFF`) wrote 0 bytes (`above = 0`)
+              list_all bufs λ b.
+                not (eqb (AArch64User.Linux.Mm.PageRange.pageOf (ofNat64 b.0)) 524)
+                || eqb (length b.1) 0
+          | _ ↦ false
+        ] in
+    let runChoiceOne : ℕ
+        → KernelProg LinuxIface.interface LinuxState.State UserRegs
+        → Option UserRegs =
+      elim [
+        | zero ↦ λ _. none
+        | suc (_ → ih) ↦ λ p. elim p [
+          | ret u ↦ some u
+          | kProgExit _ ↦ none
+          | ask q k ↦
+              elim q
+                  as (λ r.
+                    (AArch64User.Machine.KernelProg.KernelReq-Ans r
+                      → KernelProg LinuxIface.interface LinuxState.State UserRegs)
+                    → Option UserRegs) [
+                      | KernelReq.choose c ↦ λ cont. ih (cont (vdsoChoiceOne c))
+                      | KernelReq.getModify _ ↦ λ cont. ih (cont st0)
+                      | KernelReq.notify _ ↦ λ cont. ih (cont tt)
+                      | KernelReq.pinRead _ ↦ λ cont. ih (cont [])
+                      | _ ↦ λ _. none
+                    ]
+                k
+        ]
+      ] in
+    let interruptAlignOk : Bool =
+      elim (runChoiceOne 120 (
+        AArch64User.Linux.Vdso.interruptVdso uClk Sysno.Sysno.clock_gettime [] 0 [] st0
+          λ v. AArch64User.Machine.KernelProg.pure v)) [
+            | some v ↦ bits_eqb v.pc (0x7FFF0004 # 64)
+            | none ↦ false
+          ] in
+    (clkOk && resAndTodOk && getrandomOk && sigretOk && interruptedResumeOk && seccompSigretOk
+      && samePageAboveZeroOk && interruptAlignOk)
+    ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProg readSlice
-    readSliceOrZero vdsoChoiceAnswer vdsoWorldReply mockWorldReply
+    readSliceOrZero vdsoChoiceAnswer vdsoChoiceOne defaultChoiceAnswer vdsoWorldReply mockWorldReply
 vdso_aapcs64_and_sigreturn_check = refl
 
 -- ---------------------------------------------------------------------------
@@ -6237,7 +6449,18 @@ pub clone_aarch64_swap_tls_and_clone3_check :
       && eqb (length sParent.mem.log) 1
       && eqb tvFork.vrd 1
       && eqb (get tvFork.coh 8192) 1 in
-    (cloneSwapOk && forkProcOk && clone3Ok && pidTidOk && afterForkOk) ≡ true
+    let retFromForkDrainOk : Bool =
+      elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+        (λ _. none)
+        (AArch64User.Linux.Fork.retFromFork 0 zeroUserRegs)) [
+          | LifecycleOutcome.lcOk _ _ _ _ _ _ _ ↦ true
+          | _ ↦ false
+        ]
+      && elim (AArch64User.Linux.Fork.retFromFork 0 zeroUserRegs) [
+        | ask (KernelReq.block _) k1 ↦ elim (k1 tt) [ ask KernelReq.drain _ ↦ true | _ ↦ false ]
+        | _ ↦ false
+      ] in
+    (cloneSwapOk && forkProcOk && clone3Ok && pidTidOk && afterForkOk && retFromForkDrainOk) ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs
     runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer
 clone_aarch64_swap_tls_and_clone3_check = refl
@@ -6325,8 +6548,8 @@ pub execve_execveat_and_loads_check :
       keepsIds = false;
     } in
     let auxvPathOk : Bool =
-      ExtMarshal.bytesEqb (ExecveCall.execPath pathNoNul [ 7 # 64, 0 # 64 ]) expectedDevFd
-      && ExtMarshal.bytesEqb (ExecveCall.execPath pathNoNul [ Flags.AT_FDCWD, 0 # 64 ]) pathNoNul
+      Elf.bytesEqb (ExecveCall.execPath pathNoNul [ 7 # 64, 0 # 64 ]) expectedDevFd
+      && Elf.bytesEqb (ExecveCall.execPath pathNoNul [ Flags.AT_FDCWD, 0 # 64 ]) pathNoNul
       && ExecveCall.Launch-usualAuxv (mkLaunch baseAuxv)
       && not (ExecveCall.Launch-usualAuxv (mkLaunch badAuxv)) in
     -- 2. `execve` error path via `LinuxKernel.dispatch`: returns `-ENOENT` in `x0`.
@@ -6343,7 +6566,7 @@ pub execve_execveat_and_loads_check :
           | LifecycleOutcome.lcOk uRet _ _ _ _ reqs _ ↦
               let sentOk : Bool = elim reqs [
                 | LinuxIface.Request.execve p args env more false ∷ _ ↦
-                    ExtMarshal.bytesEqb p pathNoNul
+                    Elf.bytesEqb p pathNoNul
                     && eqb (length args) 1
                     && eqb (length env) 0
                     && eqb (length more) 0
@@ -6381,8 +6604,7 @@ pub execve_execveat_and_loads_check :
     let execveatOk : Bool =
       (elim (runLifecycleProg 160 st0 bufs 0 none none [] [] 1 replyOkExec
         (LinuxKernel.dispatch MmAlloc.any execScope 0 uExecveat)) [
-          | LifecycleOutcome.lcExec g _ drains ↦
-              ExtMarshal.bytesEqb g.path expectedDevFd && ltb 0 drains
+          | LifecycleOutcome.lcExec g _ drains ↦ Elf.bytesEqb g.path expectedDevFd && ltb 0 drains
           | _ ↦ false
         ])
       && elim (runLifecycleProg 40 st0 bufs 0 none none [] [] 1 replyOkExec
@@ -6495,7 +6717,7 @@ pub prctl_aarch64_extensions_and_tsc_check :
       && not (Prctl.foreignOption Cmd.PR_SET_VMA)
       && not (Prctl.foreignOption Cmd.PR_SET_PTRACER)
       && list_all arm64ExtPrctls (λ opt. not (Prctl.foreignOption opt))
-      && elim (ExtRows.Signature-find Sysno.Sysno.prctl [ 25 # 64, 0x200100 # 64 ]) [
+      && elim (ExtMarshal.Signature-find Sysno.Sysno.prctl [ 25 # 64, 0x200100 # 64 ]) [
         | none ↦ true
         | some _ ↦ false
       ] in
@@ -6578,63 +6800,63 @@ pub rows_uapi_sizes_and_284_dispatch_check :
     -- 1. `fstat` and `newfstatat`: 128B `struct stat`.
     let statOk : Bool =
       isOutStruct 128
-        (nthParam (ExtRows.Signature-find Sysno.Sysno.fstat [ 3 # 64, 0x200100 # 64 ]) 1)
+        (nthParam (ExtMarshal.Signature-find Sysno.Sysno.fstat [ 3 # 64, 0x200100 # 64 ]) 1)
       && isOutStruct 128 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.newfstatat
+            (ExtMarshal.Signature-find Sysno.Sysno.newfstatat
               [ Flags.AT_FDCWD, 0x200100 # 64, 0x200200 # 64, 0 # 64 ])
             2) in
     -- 2. `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`: 16B unpacked `struct epoll_event`.
     let epollOk : Bool =
       isInStruct 16 (
         nthParam
-          (ExtRows.Signature-find Sysno.Sysno.epoll_ctl
+          (ExtMarshal.Signature-find Sysno.Sysno.epoll_ctl
             [ 3 # 64, ofNat64 Cmd.EPOLL_CTL_ADD, 4 # 64, 0x200100 # 64 ])
           3)
       && isOutCounted 2 16 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.epoll_pwait
+            (ExtMarshal.Signature-find Sysno.Sysno.epoll_pwait
               [ 3 # 64, 0x200100 # 64, 8 # 64, 0 # 64, 0 # 64 ])
             1)
       && isOutCounted 2 16 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.epoll_pwait2
+            (ExtMarshal.Signature-find Sysno.Sysno.epoll_pwait2
               [ 3 # 64, 0x200100 # 64, 8 # 64, 0 # 64, 0 # 64 ])
             1) in
     -- 3. `semctl`: 88B `struct semid64_ds` (`IPC_SET`, `IPC_STAT`, `SEM_STAT`, `SEM_STAT_ANY`).
     let semctlOk : Bool =
       isInStruct 88 (
         nthParam
-          (ExtRows.Signature-find Sysno.Sysno.semctl
+          (ExtMarshal.Signature-find Sysno.Sysno.semctl
             [ 1 # 64, 0 # 64, ofNat64 Cmd.IPC_SET, 0x200100 # 64 ])
           3)
       && isOutStruct 88 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.semctl
+            (ExtMarshal.Signature-find Sysno.Sysno.semctl
               [ 1 # 64, 0 # 64, ofNat64 Cmd.IPC_STAT, 0x200100 # 64 ])
             3)
       && isOutStruct 88 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.semctl
+            (ExtMarshal.Signature-find Sysno.Sysno.semctl
               [ 1 # 64, 0 # 64, ofNat64 Cmd.SEM_STAT, 0x200100 # 64 ])
             3)
       && isOutStruct 88 (
           nthParam
-            (ExtRows.Signature-find Sysno.Sysno.semctl
+            (ExtMarshal.Signature-find Sysno.Sysno.semctl
               [ 1 # 64, 0 # 64, ofNat64 Cmd.SEM_STAT_ANY, 0x200100 # 64 ])
             3) in
     -- 4. `pselect6` synthetic count probe rows (`const 1` writable, `const 3` read-only).
     let isConst : ℕ → Option ExtSig.Param → Bool =
       λ want p. elim p [ some (ExtSig.Param.const v) ↦ eqb v want | _ ↦ false ] in
     let pselectProbeRowsOk : Bool =
-      (elim (ExtRows.Signature-find Sysno.Sysno.pselect6
+      (elim (ExtMarshal.Signature-find Sysno.Sysno.pselect6
         [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 1 # 64 ]) [
           | some s ↦
               elim (ExtMarshal.get? s.params 0) [ some ExtSig.Param.maxCount ↦ true | _ ↦ false ]
               && isConst 1 (ExtMarshal.get? s.params 5)
           | none ↦ false
         ])
-      && elim (ExtRows.Signature-find Sysno.Sysno.pselect6
+      && elim (ExtMarshal.Signature-find Sysno.Sysno.pselect6
           [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200100 # 64, 3 # 64 ]) [
             | some s ↦
                 elim (ExtMarshal.get? s.params 0) [ some ExtSig.Param.maxCount ↦ true | _ ↦ false ]
@@ -6834,6 +7056,28 @@ pub mlock_msync_rlimit_misc_check :
                     && sentZeroPid
                     && bits_eqb st1.mm.stack.limit (0x400000 # 64)
                 | _ ↦ false
+              ]
+      -- Sibling TID (`101`, thread 1 in `sampleSyncState`) recognized as same thread group -> sends `0` and returns `st.mm.stack.limit`
+      && elim (runLifecycleProg 80 sampleSyncState [] 0 none none [] [] 2 replyRlim16 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0
+              (mkSvcRegs
+                (Sysno.number Sysno.Sysno.prlimit64)
+                [ 101 # 64, ofNat64 Cmd.RLIMIT_STACK, 0 # 64, rlimBuf ])
+              Sysno.Sysno.prlimit64))) [
+                | LifecycleOutcome.lcOk r _ bufs _ _ reqs _ ↦
+                    let sentZeroPid : Bool = elim reqs [
+                      | LinuxIface.Request.syscall Sysno.Sysno.prlimit64
+                            (LinuxIface.Arg.value pidSent ∷ _) _ ∷ _ ↦
+                          bits_eqb pidSent (0 # 64)
+                      | _ ↦ false
+                    ] in
+                    bits_eqb r (0 # 64)
+                    && sentZeroPid
+                    && bits_eqb
+                        (AArch64.Base.Bits.ofBytes 64 (readSliceOrZero bufs 0x200100 8))
+                        sampleSyncState.mm.stack.limit
+                | _ ↦ false
               ] in
     let uGetuid = mkSvcRegs (Sysno.number Sysno.Sysno.getuid) [] in
     let uSockBad = mkSvcRegs (Sysno.number Sysno.Sysno.socket) [ 999 # 64, 1 # 64, 0 # 64 ] in
@@ -6880,9 +7124,77 @@ pub mlock_msync_rlimit_misc_check :
               | _ ↦ false
             ] in
     (mlockOk ≡ true) × (msyncOk ≡ true) × (rlimitOk ≡ true) × (miscOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer
+mlock_msync_rlimit_misc_check = (refl, refl, refl, refl)
+
+-- End-to-end check that external `futex_waitv` with `count = 1` rejects a world reply of `7`
+-- (`lcRejectedReply`) while accepting `0` (`lcOk 0`).
+pub futex_waitv_external_bound_check :
+    let sharedFrame : ℕ = 700 in
+    let sharedPage : LinuxState.UserPage = record {
+      frame = sharedFrame;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let fm : LinuxState.FileMap = record {
+      number = 1;
+      file = 10 # 64;
+      pages = record { first = 530; count = 1 };
+      offset = 0;
+      frame = sharedFrame;
+      shared = true;
+      segment = false;
+      neverWritable = false;
+    } in
+    let base = sampleSigState in
+    let stShared : LinuxState.State = record base {
+      mm = record base.mm {
+        vm = record base.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 530 (some sharedPage);
+          files = [ fm ];
+        };
+        frames = record base.mm.frames { pageCache = [ fm ] };
+      };
+    } in
+    -- Single `futex_waitv` entry at `0x200200`: val=0, uaddr=0x212000 (page 530, shared), flags=FUTEX2_SIZE_U32 (2)
+    let entryBytes : List Byte = toBytes (0 # 64) ++ toBytes (0x212000 # 64) ++ toBytes (2 # 64) in
+    let uWaitv =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.futex_waitv)
+        [ 0x200200 # 64, 1 # 64, 0 # 64, 0 # 64, 1 # 64 ] in
+    let replyVal : AArch64.Base.Bits.Bits 64
+        → (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) =
+      λ v q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦
+            some (record { result = v; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let reject7 : Bool =
+      elim (runLifecycleProg 80 stShared
+        [ (0x200200, entryBytes) ]
+        0 none none [] [] 1
+        (replyVal (7 # 64))
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWaitv
+            Sysno.Sysno.futex_waitv))) [ LifecycleOutcome.lcRejectedReply _ ↦ true | _ ↦ false ] in
+    let accept0 : Bool =
+      elim (runLifecycleProg 80 stShared
+        [ (0x200200, entryBytes) ]
+        0 none none [] [] 1
+        (replyVal (0 # 64))
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWaitv
+            Sysno.Sysno.futex_waitv))) [
+              | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (0 # 64)
+              | _ ↦ false
+            ] in
+    (reject7 && accept0) ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
     readSliceOrZero defaultChoiceAnswer
-mlock_msync_rlimit_misc_check = (refl, refl, refl, refl)
+futex_waitv_external_bound_check = refl
 
 -- ---------------------------------------------------------------------------
 -- Ticket #85: Spec #22 audit coverage (`External.Sockets` and `Host.Valid.clocks` `cntvct` guard)
