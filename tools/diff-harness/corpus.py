@@ -2036,3 +2036,652 @@ def build_mem_snippet_case(seed: int = 0xA64_5E18) -> TestCase:
         uses_mem=True,
         arena_regs=[(0, 512), (31, 1024)],
     )
+
+
+# ---------------------------------------------------------------------------
+# Extended Randomized Fuzz Generators (Integer/Branch/System + Memory/Atomic)
+# ---------------------------------------------------------------------------
+
+_LOG_IMM_INVALID_N0 = frozenset({31, 47, 55, 59, 61, 62, 63})
+_LOG_IMM_VALID_IMMS_N0 = tuple(i for i in range(61) if i not in _LOG_IMM_INVALID_N0)
+
+_FUZZ_HINT_IMM7S = (0, 1, 4, 5, 6, 127)
+_FUZZ_BARRIER_SPECS = (
+    (5, 15, "DMB SY"),
+    (5, 11, "DMB ISH"),
+    (5, 9, "DMB ISHLD"),
+    (5, 10, "DMB ISHST"),
+    (5, 0, "DMB #0"),
+    (4, 15, "DSB SY"),
+    (4, 11, "DSB ISH"),
+    (4, 1, "DSB OSHLD"),
+    (6, 15, "ISB"),
+    (2, 15, "CLREX"),
+)
+_FUZZ_DP3_SPECS = (
+    (0, 0, 0),
+    (0, 0, 1),
+    (1, 0, 0),
+    (1, 0, 1),
+    (1, 1, 0),
+    (1, 1, 1),
+    (1, 2, 0),
+    (1, 5, 0),
+    (1, 5, 1),
+    (1, 6, 0),
+)
+_FPCR_BASELINE_WRITABLE = 0x07C0_0000
+_FPCR_SAFE_RES0_NOISE = 0xDEAD_BEEF_F800_DFF8
+_FPSR_WRITABLE = 0x0800_009F
+_FPSR_SAFE_RES0_NOISE = 0xFFFF_FFFF_07FF_FF60
+
+
+def _rand_nonzero_branch_delta(rng: random.Random, max_abs: int = 65536) -> int:
+    """Return a non-zero 4-byte-aligned branch delta within [-max_abs, max_abs]."""
+    max_words = max(1, max_abs // 4)
+    w = rng.randint(1, max_words)
+    if rng.randrange(2) == 0:
+        return w * 4
+    return -w * 4
+
+
+def _rand_int_case_for_class(rng: random.Random, enc_class: str, idx: int) -> TestCase:
+    """Synthesize one valid, silicon-safe randomized vector for `enc_class`."""
+    st = det_state(rng)
+    sf = rng.randrange(2)
+    rn = rng.randrange(32)
+    rm = rng.randrange(32)
+    rd = rng.randrange(32)
+    ra = rng.randrange(32)
+    branch_delta = 0
+    patch_reg = -1
+    pc_align = 0
+
+    if enc_class == "pcreladdr":
+        op = rng.randrange(2)
+        imm21 = rng.randint(-0x100000, 0xFFFFF)
+        pc_align = rng.choice((0, 4, 0x124, 0xFFC))
+        word = enc_pcreladdr(op, imm21, rd)
+    elif enc_class == "addsub_imm":
+        word = enc_add_sub_imm(
+            sf, rng.randrange(2), rng.randrange(2), rng.randrange(2), rng.randrange(4096), rn, rd
+        )
+    elif enc_class == "log_imm":
+        if sf == 1 and rng.randrange(2) == 0:
+            nbit = 1
+            imms = rng.randrange(63)
+            immr = rng.randrange(64)
+        else:
+            nbit = 0
+            imms = rng.choice(_LOG_IMM_VALID_IMMS_N0)
+            immr = rng.randrange(64 if sf else 32)
+        word = enc_log_imm(sf, rng.randrange(4), nbit, immr, imms, rn, rd)
+    elif enc_class == "movewide":
+        opc = rng.choice((0, 2, 3))
+        hw = rng.randrange(4 if sf else 2)
+        word = enc_move_wide(sf, opc, hw, rng.randrange(65536), rd)
+    elif enc_class == "bitfield":
+        lim = 64 if sf else 32
+        word = enc_bitfield(sf, rng.randrange(3), rng.randrange(lim), rng.randrange(lim), rn, rd)
+    elif enc_class == "extract":
+        lim = 64 if sf else 32
+        word = enc_extract(sf, rm, rng.randrange(lim), rn, rd)
+    elif enc_class == "log_shift":
+        lim = 64 if sf else 32
+        word = enc_log_shift(
+            sf, rng.randrange(4), rng.randrange(4), rng.randrange(2), rng.randrange(lim), rm, rn, rd
+        )
+    elif enc_class == "addsub_shift":
+        lim = 64 if sf else 32
+        word = enc_add_sub_shift(
+            sf, rng.randrange(2), rng.randrange(2), rng.randrange(3), rng.randrange(lim), rm, rn, rd
+        )
+    elif enc_class == "addsub_ext":
+        word = enc_add_sub_ext(
+            sf, rng.randrange(2), rng.randrange(2), rm, rng.randrange(8), rng.randrange(5), rn, rd
+        )
+    elif enc_class == "addsub_carry":
+        word = enc_add_sub_carry(sf, rng.randrange(2), rng.randrange(2), rm, rn, rd)
+    elif enc_class == "condcmp_reg":
+        word = enc_cond_cmp_reg(
+            sf, rng.randrange(2), rm, rng.randrange(16), rn, rng.randrange(16)
+        )
+    elif enc_class == "condcmp_imm":
+        word = enc_cond_cmp_imm(
+            sf, rng.randrange(2), rng.randrange(32), rng.randrange(16), rn, rng.randrange(16)
+        )
+    elif enc_class == "condsel":
+        word = enc_cond_select(
+            sf, rng.randrange(2), rm, rng.randrange(16), rng.randrange(2), rn, rd
+        )
+    elif enc_class == "dp_1src":
+        ops = (0, 1, 2, 3, 4, 5) if sf else (0, 1, 2, 4, 5)
+        word = enc_dp1src(sf, rng.choice(ops), rn, rd)
+    elif enc_class == "dp_2src":
+        word = enc_dp2src(sf, rng.choice((2, 3, 8, 9, 10, 11)), rm, rn, rd)
+    elif enc_class == "crc32":
+        sz = rng.randrange(4)
+        word = enc_crc32(1 if sz == 3 else 0, rng.randrange(2), sz, rm, rn, rd)
+    elif enc_class == "dp_3src":
+        sf3, op31, o0 = rng.choice(_FUZZ_DP3_SPECS)
+        word = enc_dp3src(sf3, op31, rm, o0, ra, rn, rd)
+    elif enc_class == "branch_imm":
+        branch_delta = _rand_nonzero_branch_delta(rng, 65536)
+        word = enc_branch_imm(rng.randrange(2), branch_delta)
+    elif enc_class == "branch_reg":
+        opc = rng.randrange(3)
+        rn_br = rng.randrange(31)
+        branch_delta = _rand_nonzero_branch_delta(rng, 65536)
+        patch_reg = rn_br
+        word = enc_branch_reg(opc, rn_br)
+    elif enc_class == "condbranch":
+        branch_delta = _rand_nonzero_branch_delta(rng, 65536)
+        word = enc_branch_cond(branch_delta, rng.randrange(16))
+    elif enc_class == "compbranch":
+        rt_cb = rng.randrange(32)
+        if rt_cb < 31 and rng.randrange(2) == 0:
+            st.x[rt_cb] = 0 if sf else (rng.getrandbits(32) << 32)
+        branch_delta = _rand_nonzero_branch_delta(rng, 65536)
+        word = enc_comp_branch(sf, rng.randrange(2), branch_delta, rt_cb)
+    elif enc_class == "testbranch":
+        rt_tb = rng.randrange(32)
+        bnum = rng.randrange(64)
+        branch_delta = _rand_nonzero_branch_delta(rng, 32764)
+        word = enc_test_branch(rng.randrange(2), bnum, branch_delta, rt_tb)
+    elif enc_class == "hints":
+        word = enc_hint(rng.choice(_FUZZ_HINT_IMM7S))
+    elif enc_class == "barriers":
+        op2, crm, _ = rng.choice(_FUZZ_BARRIER_SPECS)
+        word = enc_barrier(op2, crm)
+    elif enc_class == "systemmove":
+        sub = rng.randrange(8)
+        if sub == 0:
+            word = enc_mrs(SYSREG_NZCV, rd)
+        elif sub == 1:
+            word = enc_msr_reg(SYSREG_NZCV, rn)
+        elif sub == 2:
+            st.fpcr = rng.getrandbits(32) & _FPCR_BASELINE_WRITABLE
+            word = enc_mrs(SYSREG_FPCR, rd)
+        elif sub == 3:
+            st.fpcr = rng.getrandbits(32) & _FPCR_BASELINE_WRITABLE
+            rt_sr = rng.randrange(32)
+            if rt_sr < 31:
+                st.x[rt_sr] = (rng.getrandbits(32) & _FPCR_BASELINE_WRITABLE) | (
+                    rng.getrandbits(64) & _FPCR_SAFE_RES0_NOISE
+                )
+            word = enc_msr_reg(SYSREG_FPCR, rt_sr)
+        elif sub == 4:
+            st.fpsr = rng.getrandbits(32) & _FPSR_WRITABLE
+            word = enc_mrs(SYSREG_FPSR, rd)
+        elif sub == 5:
+            st.fpsr = rng.getrandbits(32) & _FPSR_WRITABLE
+            rt_sr = rng.randrange(32)
+            if rt_sr < 31:
+                st.x[rt_sr] = (rng.getrandbits(32) & _FPSR_WRITABLE) | (
+                    rng.getrandbits(64) & _FPSR_SAFE_RES0_NOISE
+                )
+            word = enc_msr_reg(SYSREG_FPSR, rt_sr)
+        elif sub == 6:
+            word = enc_mrs(SYSREG_TPIDR_EL0, rd)
+        else:
+            word = enc_msr_reg(SYSREG_TPIDR_EL0, rn)
+    else:
+        raise ValueError(f"Unknown EL0 Encoding Class: {enc_class}")
+
+    return TestCase(
+        name=f"fuzz_int_{idx:05d}_{enc_class}",
+        enc_class=enc_class,
+        desc=f"fuzz {enc_class} 0x{word:08x}",
+        words=[word],
+        pre=st,
+        branch_delta=branch_delta,
+        patch_reg=patch_reg,
+        pc_align=pc_align,
+    )
+
+
+def build_int_fuzz_corpus(count: int, seed: int = 0xA64_2026) -> List[TestCase]:
+    """Generate `count` deterministic randomized vectors spanning ALL 25 EL0 Encoding Classes."""
+    if count <= 0:
+        return []
+    rng = random.Random(seed ^ 0x1A7F_0001)
+    cases: List[TestCase] = []
+    # Guarantee every EL0 Encoding Class is covered first (whenever count >= 25),
+    # then sample uniformly across all 25 classes.
+    class_order = list(ALL_EL0_CLASSES)
+    rng.shuffle(class_order)
+    for idx in range(count):
+        enc_class = class_order[idx] if idx < len(class_order) else rng.choice(ALL_EL0_CLASSES)
+        cases.append(_rand_int_case_for_class(rng, enc_class, idx))
+    return cases
+
+
+def _pick_distinct_gprs(rng: random.Random, k: int, allow_31: bool = False) -> List[int]:
+    pool = list(range(32 if allow_31 else 31))
+    return rng.sample(pool, k)
+
+
+def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> TestCase:
+    """Synthesize one valid, scratch-arena-safe randomized memory/atomic vector."""
+    st = det_state(rng)
+    words: List[int]
+    arena_regs: List[Tuple[int, int]] = []
+    mem_init: List[Tuple[int, int]] = []
+    lit_delta = 0
+    lit_val = 0
+    pc_align = 0
+
+    if enc_class == "ldst_pos":
+        sz, opc, _, nbytes, is_store, is_prfm = rng.choice(LDST_SINGLE_OPS)
+        rn = 31 if rng.randrange(5) == 0 else rng.randrange(31)
+        rt = rng.randrange(32)
+        if rn == 31 and not is_prfm:
+            base_off = rng.randrange(0, 2048, 16)
+        else:
+            base_off = rng.randrange(0, 2048)
+        max_imm12 = min(4095, (4096 - nbytes - base_off) >> sz)
+        imm12 = rng.randint(0, max(0, max_imm12))
+        eff_off = base_off + (imm12 << sz)
+        if not is_store and not is_prfm and rng.randrange(2) == 0:
+            mem_init = le_bytes_init(eff_off, rng.getrandbits(8 * nbytes), nbytes)
+        words = [enc_ldst_pos(sz, opc, imm12, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class in ("ldst_unscaled", "ldst_immpost", "ldst_unpriv", "ldst_immpre"):
+        mode_map = {
+            "ldst_unscaled": 0,
+            "ldst_immpost": 1,
+            "ldst_unpriv": 2,
+            "ldst_immpre": 3,
+        }
+        mode = mode_map[enc_class]
+        ops = LDST_SINGLE_OPS if mode == 0 else [o for o in LDST_SINGLE_OPS if not o[5]]
+        sz, opc, _, nbytes, is_store, is_prfm = rng.choice(ops)
+        use_sp = (rng.randrange(5) == 0) and not is_prfm
+        rn = 31 if use_sp else rng.randrange(31)
+        if mode in (1, 3):
+            # Avoid CONSTRAINED UNPREDICTABLE Rn == Rt on writeback
+            rt_candidates = [r for r in range(32) if r != rn]
+            rt = rng.choice(rt_candidates)
+        else:
+            rt = rng.randrange(32)
+        base_off = rng.randrange(512, 3584, 16) if use_sp else rng.randrange(512, 3584)
+        imm9 = rng.randint(-256, 255)
+        eff_off = base_off if mode == 1 else (base_off + imm9)
+        if not is_store and not is_prfm and rng.randrange(2) == 0:
+            mem_init = le_bytes_init(eff_off, rng.getrandbits(8 * nbytes), nbytes)
+        words = [enc_ldst_imm(sz, opc, imm9, mode, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "ldst_regoff":
+        sz, opc, _, nbytes, is_store, is_prfm = rng.choice(LDST_SINGLE_OPS)
+        opt = rng.choice((2, 3, 6, 7))
+        sc = rng.randrange(2)
+        use_sp = (rng.randrange(5) == 0) and not is_prfm
+        rn = 31 if use_sp else rng.randrange(31)
+        rm_pool = [r for r in range(32) if r != rn]
+        rm = rng.choice(rm_pool)
+        rt = rng.randrange(32)
+        base_off = rng.randrange(1024, 3072, 16) if use_sp else rng.randrange(1024, 3072)
+        if rm == 31:
+            iv = 0
+        elif opt == 2:  # UXTW
+            iv = rng.randint(0, 63)
+            st.x[rm] = (iv & MASK32) | (rng.getrandbits(32) << 32)
+        elif opt == 6:  # SXTW
+            iv = rng.randint(-64, 63)
+            st.x[rm] = (iv & MASK32) | (rng.getrandbits(32) << 32)
+        else:  # LSL / SXTX
+            iv = rng.randint(-64, 63)
+            st.x[rm] = iv & MASK64
+        eff_off = base_off + (iv << (sz if sc else 0))
+        if not is_store and not is_prfm and rng.randrange(2) == 0:
+            mem_init = le_bytes_init(eff_off, rng.getrandbits(8 * nbytes), nbytes)
+        words = [enc_ldst_reg(sz, opc, rm, opt, sc, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "loadlit":
+        opc = rng.randrange(4)
+        rt = rng.randrange(32)
+        lit_delta = rng.choice((-4096, -256, -64, -16, -8, 16, 64, 256, 4096))
+        lit_val = rng.getrandbits(64)
+        pc_align = rng.choice((0, 4))
+        words = [enc_load_lit(opc, lit_delta, rt)]
+    elif enc_class in ("ldstnapair_offs", "ldstpair_post", "ldstpair_off", "ldstpair_pre"):
+        pmode_map = {
+            "ldstnapair_offs": 0,
+            "ldstpair_post": 1,
+            "ldstpair_off": 2,
+            "ldstpair_pre": 3,
+        }
+        mode = pmode_map[enc_class]
+        pops = [p for p in PAIR_OPS if not (mode == 0 and p[0] == 1)]
+        opc, lbit, _, ebytes, is_store = rng.choice(pops)
+        scale = 3 if ebytes == 8 else 2
+        use_sp = rng.randrange(5) == 0
+        if use_sp:
+            rn = 31
+            rt, rt2 = _pick_distinct_gprs(rng, 2, allow_31=False)
+            if rng.randrange(6) == 0:
+                rt2 = 31
+        else:
+            rn, rt, rt2 = _pick_distinct_gprs(rng, 3, allow_31=False)
+            if rng.randrange(6) == 0:
+                rt = 31
+        base_off = rng.randrange(1024, 3072, 16) if use_sp else rng.randrange(1024, 3072)
+        imm7 = rng.randint(-64, 63)
+        eff_off = base_off if mode == 1 else (base_off + (imm7 << scale))
+        if not is_store and rng.randrange(2) == 0:
+            mem_init = le_bytes_init(eff_off, rng.getrandbits(8 * ebytes), ebytes) + le_bytes_init(
+                eff_off + ebytes, rng.getrandbits(8 * ebytes), ebytes
+            )
+        words = [enc_ldst_pair(opc, mode, lbit, imm7, rt2, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "ldxr_stxr":
+        sz = rng.randrange(4)
+        ord_bit = rng.randrange(2)
+        use_sp = rng.randrange(5) == 0
+        if use_sp:
+            rn = 31
+            rs, rt, rt_ld = _pick_distinct_gprs(rng, 3, allow_31=False)
+        else:
+            rn, rs, rt, rt_ld = _pick_distinct_gprs(rng, 4, allow_31=False)
+        base_off = rng.randrange(256, 3584, 16)
+        sub = rng.randrange(4)
+        if sub == 0:
+            words = [enc_ldxr(sz, ord_bit, rn, rt)]
+        elif sub == 1:
+            words = [enc_stxr(sz, ord_bit, rs, rn, rt)]
+        elif sub == 2:
+            words = [
+                enc_ldxr(sz, ord_bit, rn, rt_ld),
+                enc_stxr(sz, ord_bit, rs, rn, rt),
+                enc_comp_branch(0, 1, -8, rs),
+            ]
+        else:
+            words = [enc_ldxr(sz, ord_bit, rn, rt_ld), enc_barrier(2, 15), enc_stxr(sz, ord_bit, rs, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "ldxp_stxp":
+        sf = rng.randrange(2)
+        ord_bit = rng.randrange(2)
+        use_sp = rng.randrange(5) == 0
+        if use_sp:
+            rn = 31
+            rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 5, allow_31=False)
+        else:
+            rn, rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 6, allow_31=False)
+        base_off = rng.randrange(256, 3584, 16)
+        sub = rng.randrange(4)
+        if sub == 0:
+            words = [enc_ldxp(sf, ord_bit, rt2, rn, rt)]
+        elif sub == 1:
+            words = [enc_stxp(sf, ord_bit, rs, rt2, rn, rt)]
+        elif sub == 2:
+            words = [
+                enc_ldxp(sf, ord_bit, l2, rn, l1),
+                enc_stxp(sf, ord_bit, rs, rt2, rn, rt),
+                enc_comp_branch(0, 1, -8, rs),
+            ]
+        else:
+            words = [
+                enc_ldxp(sf, ord_bit, l2, rn, l1),
+                enc_barrier(2, 15),
+                enc_stxp(sf, ord_bit, rs, rt2, rn, rt),
+            ]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "ldar_stlr":
+        sz = rng.randrange(4)
+        rn = 31 if rng.randrange(5) == 0 else rng.randrange(31)
+        rt = rng.randrange(32)
+        base_off = rng.randrange(256, 3584, 16)
+        words = [enc_ldar(sz, rn, rt) if rng.randrange(2) == 0 else enc_stlr(sz, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "cas":
+        sz = rng.randrange(4)
+        nbytes = 1 << sz
+        mask = (1 << (8 * nbytes)) - 1
+        acq, rel = rng.randrange(2), rng.randrange(2)
+        use_sp = rng.randrange(5) == 0
+        if use_sp:
+            rn = 31
+            rs, rt = _pick_distinct_gprs(rng, 2, allow_31=False)
+        else:
+            rn, rs, rt = _pick_distinct_gprs(rng, 3, allow_31=False)
+        base_off = rng.randrange(256, 3584, 16)
+        mem_val = rng.getrandbits(8 * nbytes) & mask
+        hit = rng.randrange(2) == 0
+        cmp_val = mem_val if hit else ((mem_val ^ (1 << rng.randrange(8 * nbytes))) & mask)
+        st.x[rs] = cmp_val | (rng.getrandbits(64) & (~mask & MASK64))
+        mem_init = le_bytes_init(base_off, mem_val, nbytes)
+        words = [enc_cas(sz, acq, rel, rs, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "casp":
+        sf = rng.randrange(2)
+        ebytes = 8 if sf else 4
+        mask = MASK64 if sf else MASK32
+        acq, rel = rng.randrange(2), rng.randrange(2)
+        evens = list(range(0, 30, 2))
+        rs, rt = rng.sample(evens, 2)
+        if rng.randrange(5) == 0:
+            rn = 31
+        else:
+            forbidden = {rs, rs + 1, rt, rt + 1}
+            rn = rng.choice([r for r in range(31) if r not in forbidden])
+        base_off = rng.randrange(256, 3584, 16)
+        lo0 = rng.getrandbits(8 * ebytes) & mask
+        hi0 = rng.getrandbits(8 * ebytes) & mask
+        mode_hit = rng.randrange(3)  # 0=hit, 1=lo-miss, 2=hi-miss
+        c_lo = lo0 if mode_hit != 1 else ((lo0 ^ 1) & mask)
+        c_hi = hi0 if mode_hit != 2 else ((hi0 ^ 1) & mask)
+        st.x[rs] = c_lo | (0 if sf else (rng.getrandbits(32) << 32))
+        st.x[rs + 1] = c_hi | (0 if sf else (rng.getrandbits(32) << 32))
+        mem_init = le_bytes_init(base_off, lo0, ebytes) + le_bytes_init(base_off + ebytes, hi0, ebytes)
+        words = [enc_casp(sf, acq, rel, rs, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "ldst_memop":
+        op_code, _ = rng.choice(ATOMIC_MEM_OPS)
+        sz = rng.randrange(4)
+        nbytes = 1 << sz
+        acq, rel = rng.randrange(2), rng.randrange(2)
+        rn = 31 if rng.randrange(5) == 0 else rng.randrange(31)
+        rs = rng.randrange(32)
+        rt = 31 if (rng.randrange(5) == 0 and acq == 0) else rng.randrange(31)
+        base_off = rng.randrange(256, 3584, 16)
+        if rng.randrange(2) == 0:
+            mem_init = le_bytes_init(base_off, rng.getrandbits(8 * nbytes), nbytes)
+        words = [enc_atomic_mem(sz, op_code, acq, rel, rs, rn, rt)]
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "cache_maint":
+        rn = rng.randrange(31)
+        sub = rng.randrange(4)
+        base_off = rng.randrange(512, 3584)
+        if sub == 0:
+            words = [enc_sys(3, 7, 11, 1, rn)]  # DC CVAU
+        elif sub == 1:
+            words = [enc_sys(3, 7, 5, 1, rn)]  # IC IVAU
+        elif sub == 2:
+            words = [enc_sys(3, 7, 4, 1, rn)]  # DC ZVA
+        else:
+            rt_s, rt_l = _pick_distinct_gprs(rng, 2, allow_31=False)
+            op2, crm, _ = rng.choice(_FUZZ_BARRIER_SPECS[:9])
+            base_off = rng.randrange(512, 3584, 8)
+            words = [enc_ldst_pos(3, 0, 0, rn, rt_s), enc_barrier(op2, crm), enc_ldst_pos(3, 1, 0, rn, rt_l)]
+        arena_regs = [(rn, base_off)]
+    else:
+        raise ValueError(f"Unknown Memory Encoding Class: {enc_class}")
+
+    return TestCase(
+        name=f"fuzz_mem_{idx:05d}_{enc_class}",
+        enc_class=enc_class,
+        desc=f"fuzz {enc_class} ({len(words)} insns)",
+        words=words,
+        pre=st,
+        pc_align=pc_align,
+        uses_mem=True,
+        lit_delta=lit_delta,
+        lit_val=lit_val,
+        arena_regs=arena_regs,
+        mem_init=mem_init,
+    )
+
+
+def build_mem_fuzz_corpus(count: int, seed: int = 0xA64_5E18) -> List[TestCase]:
+    """Generate `count` deterministic randomized vectors spanning ALL 18 Memory Encoding Classes."""
+    if count <= 0:
+        return []
+    rng = random.Random(seed ^ 0x5E18_0002)
+    cases: List[TestCase] = []
+    class_order = list(ALL_MEM_CLASSES)
+    rng.shuffle(class_order)
+    for idx in range(count):
+        enc_class = class_order[idx] if idx < len(class_order) else rng.choice(ALL_MEM_CLASSES)
+        cases.append(_rand_mem_case_for_class(rng, enc_class, idx))
+    return cases
+
+
+def build_int_fuzz_snippets(
+    count: int,
+    seed: int = 0xA64_2026,
+    min_len: int = 12,
+    max_len: int = 48,
+) -> List[TestCase]:
+    """Generate `count` randomized multi-instruction straight-line integer snippets."""
+    if count <= 0:
+        return []
+    rng = random.Random(seed ^ 0x5A19_0003)
+    cases: List[TestCase] = []
+    for i in range(count):
+        length = rng.randint(min_len, max_len)
+        words = [_random_straight_line_word(rng) for _ in range(length)]
+        cases.append(
+            TestCase(
+                name=f"fuzz_int_snip_{i:03d}_{length}",
+                enc_class="int_fuzz_snippet",
+                desc=f"randomized {length}-insn integer snippet #{i}",
+                words=words,
+                pre=det_state(rng),
+            )
+        )
+    return cases
+
+
+def build_mem_fuzz_snippets(
+    count: int,
+    seed: int = 0xA64_5E18,
+    min_len: int = 10,
+    max_len: int = 24,
+) -> List[TestCase]:
+    """Generate `count` randomized multi-instruction memory/atomic/barrier/ALU snippets.
+
+    Reserves X0 (arena+512), X1 (arena+1024), X29 (arena+2048), and SP (arena+1536) as
+    fixed 16-byte-aligned scratch-arena base registers so every randomized sequence stays
+    strictly in bounds and non-faulting.
+    """
+    if count <= 0:
+        return []
+    rng = random.Random(seed ^ 0x5A19_0004)
+    base_regs = (0, 1, 31)
+    work_regs = list(range(2, 26))  # X2..X25 safe scratch data regs
+    even_work = list(range(2, 24, 2))
+    cases: List[TestCase] = []
+
+    for i in range(count):
+        target_len = rng.randint(min_len, max_len)
+        st = det_state(rng)
+        words: List[int] = []
+        while len(words) < target_len:
+            rem = target_len - len(words)
+            kind = rng.randrange(9)
+            if kind == 0:
+                # Scalar unsigned offset load/store
+                sz, opc, _, _, _, is_prfm = rng.choice(LDST_SINGLE_OPS)
+                rn = rng.choice(base_regs)
+                rt = 0 if is_prfm else rng.choice(work_regs)
+                imm12 = rng.randint(0, 16)
+                words.append(enc_ldst_pos(sz, opc, imm12, rn, rt))
+            elif kind == 1:
+                # Unscaled load/store within [-64, 64]
+                sz, opc, _, _, _, is_prfm = rng.choice(LDST_SINGLE_OPS)
+                rn = rng.choice(base_regs)
+                rt = 0 if is_prfm else rng.choice(work_regs)
+                imm9 = rng.randint(-64, 64)
+                words.append(enc_ldst_imm(sz, opc, imm9, 0, rn, rt))
+            elif kind == 2:
+                # Register pair (off or np, no writeback to keep base fixed)
+                mode = rng.choice((0, 2))
+                pops = [p for p in PAIR_OPS if not (mode == 0 and p[0] == 1)]
+                opc, lbit, _, _, _ = rng.choice(pops)
+                rn = rng.choice(base_regs)
+                rt, rt2 = rng.sample(work_regs, 2)
+                imm7 = rng.randint(-8, 8)
+                words.append(enc_ldst_pair(opc, mode, lbit, imm7, rt2, rn, rt))
+            elif kind == 3:
+                # LDAR / STLR naturally aligned
+                sz = rng.randrange(4)
+                rn = rng.choice(base_regs)
+                rt = rng.choice(work_regs)
+                words.append(enc_ldar(sz, rn, rt) if rng.randrange(2) == 0 else enc_stlr(sz, rn, rt))
+            elif kind == 4:
+                # FEAT_LSE CAS / CASP / LDADD..SWP
+                sub = rng.randrange(3)
+                rn = rng.choice(base_regs)
+                acq, rel = rng.randrange(2), rng.randrange(2)
+                if sub == 0:
+                    rs, rt = rng.sample(work_regs, 2)
+                    words.append(enc_cas(rng.randrange(4), acq, rel, rs, rn, rt))
+                elif sub == 1:
+                    rs, rt = rng.sample(even_work, 2)
+                    words.append(enc_casp(rng.randrange(2), acq, rel, rs, rn, rt))
+                else:
+                    op_code, _ = rng.choice(ATOMIC_MEM_OPS)
+                    rs, rt = rng.sample(work_regs, 2)
+                    words.append(enc_atomic_mem(rng.randrange(4), op_code, acq, rel, rs, rn, rt))
+            elif kind == 5 and rem >= 4:
+                # LL/SC retry block using dedicated scratch regs X26, X27, X28
+                sz = rng.randrange(4)
+                ord_bit = rng.randrange(2)
+                rn = rng.choice(base_regs)
+                words.extend(
+                    [
+                        enc_ldxr(sz, ord_bit, rn, 26),
+                        enc_add_sub_imm(1, 0, 0, 0, rng.randint(1, 31), 26, 27),
+                        enc_stxr(sz, ord_bit, 28, rn, 27),
+                        enc_comp_branch(0, 1, -12, 28),
+                    ]
+                )
+            elif kind == 6:
+                # Barrier
+                op2, crm, _ = rng.choice(_FUZZ_BARRIER_SPECS[:9])
+                words.append(enc_barrier(op2, crm))
+            elif kind == 7:
+                # EL0 cache maintenance (DC CVAU / IC IVAU / DC ZVA on X29)
+                sub = rng.randrange(3)
+                if sub == 0:
+                    words.append(enc_sys(3, 7, 11, 1, rng.choice((0, 1, 29))))
+                elif sub == 1:
+                    words.append(enc_sys(3, 7, 5, 1, rng.choice((0, 1, 29))))
+                else:
+                    words.append(enc_sys(3, 7, 4, 1, 29))
+            else:
+                # Intervening integer ALU operating strictly on work_regs
+                sf = rng.randrange(2)
+                rd = rng.choice(work_regs)
+                rn_a = rng.choice(work_regs)
+                rm_a = rng.choice(work_regs)
+                alu = rng.randrange(3)
+                if alu == 0:
+                    words.append(enc_add_sub_imm(sf, rng.randrange(2), rng.randrange(2), 0, rng.randrange(256), rn_a, rd))
+                elif alu == 1:
+                    words.append(enc_log_shift(sf, rng.randrange(4), rng.randrange(4), rng.randrange(2), rng.randrange(32), rm_a, rn_a, rd))
+                else:
+                    words.append(enc_add_sub_shift(sf, rng.randrange(2), rng.randrange(2), rng.randrange(3), rng.randrange(32), rm_a, rn_a, rd))
+
+        cases.append(
+            TestCase(
+                name=f"fuzz_mem_snip_{i:03d}_{len(words)}",
+                enc_class="mem_fuzz_snippet",
+                desc=f"randomized {len(words)}-insn memory/atomic/barrier snippet #{i}",
+                words=words,
+                pre=st,
+                uses_mem=True,
+                arena_regs=[(0, 512), (1, 1024), (29, 2048), (31, 1536)],
+            )
+        )
+    return cases

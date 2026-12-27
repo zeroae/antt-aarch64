@@ -1491,3 +1491,513 @@ def build_xml_simd_cases(
             )
         )
     return cases
+
+
+# ---------------------------------------------------------------------------
+# Extended Randomized Fuzz Generators (FP/AdvSIMD DP, Mem/Struct, & Snippets)
+# ---------------------------------------------------------------------------
+
+_FUZZ_H_EDGE = (
+    H_PZERO, H_NZERO, H_SUB_MIN, H_SUB_MAX, H_NORM_MIN, H_HALF, H_ONE, H_ONE_HALF,
+    H_TWO, H_THREE, H_NEG_ONE, H_NEG_TWO_HALF, H_BEFORE_TINY_B, H_MAX, H_PINF,
+    H_NINF, H_DEF_NAN, H_QNAN_1, H_QNAN_NEG, H_SNAN_1, H_SNAN_NEG,
+)
+_FUZZ_S_EDGE = (
+    S_PZERO, S_NZERO, S_SUB_MIN, S_SUB_MAX, S_NORM_MIN, S_PT3, S_HALF, S_BEFORE_TINY_B,
+    S_ONE, S_ONE_HALF, S_TWO, S_TWO_HALF, S_THREE, S_NEG_ONE_HALF, S_NEG_TWO_HALF,
+    S_LARGE_65536, S_LARGE_131008, S_LARGE_200000, S_BIG_INT_OVR, S_NEG_BIG,
+    S_MAX, S_PINF, S_NINF, S_DEF_NAN, S_QNAN_1, S_QNAN_2, S_QNAN_NEG, S_SNAN_1, S_SNAN_NEG,
+)
+_FUZZ_D_EDGE = (
+    D_PZERO, D_NZERO, D_SUB_MIN, D_SUB_MAX, D_NORM_MIN, D_PT3, D_HALF, D_BEFORE_TINY_B,
+    D_ONE, D_ONE_HALF, D_TWO, D_TWO_HALF, D_THREE, D_NEG_TWO_HALF, D_ODD_TEST,
+    D_MAX, D_PINF, D_NINF, D_DEF_NAN, D_QNAN_1, D_QNAN_NEG, D_SNAN_1, D_SNAN_NEG,
+)
+
+_XML_BY_CLASS: Dict[str, List[Tuple[str, int, Tuple[str, ...]]]] = {}
+for _cls, _encname, _word, _feats in INDEPENDENT_XML_SIMD_WORDS:
+    _XML_BY_CLASS.setdefault(_cls, []).append((_encname, _word, _feats))
+
+# Valid AdvSIMD multiple-structure (q, opcode, size) tuples (no UNALLOCATED combinations)
+_FUZZ_ASISDLSE_SPECS = (
+    (0, 7, 0), (0, 7, 1), (0, 7, 2), (0, 7, 3),
+    (1, 7, 0), (1, 7, 1), (1, 7, 2), (1, 7, 3),
+    (0, 10, 0), (0, 10, 1), (0, 10, 2), (0, 10, 3),
+    (1, 10, 0), (1, 10, 1), (1, 10, 2), (1, 10, 3),
+    (0, 6, 0), (0, 6, 1), (0, 6, 2), (0, 6, 3),
+    (1, 6, 0), (1, 6, 1), (1, 6, 2), (1, 6, 3),
+    (0, 2, 0), (0, 2, 1), (0, 2, 2), (0, 2, 3),
+    (1, 2, 0), (1, 2, 1), (1, 2, 2), (1, 2, 3),
+    (0, 8, 0), (0, 8, 1), (0, 8, 2),
+    (1, 8, 0), (1, 8, 1), (1, 8, 2), (1, 8, 3),
+    (0, 4, 0), (0, 4, 1), (0, 4, 2),
+    (1, 4, 0), (1, 4, 1), (1, 4, 2), (1, 4, 3),
+    (0, 0, 0), (0, 0, 1), (0, 0, 2),
+    (1, 0, 0), (1, 0, 1), (1, 0, 2), (1, 0, 3),
+)
+
+# Valid AdvSIMD single-lane (q, r, opcode, s, size) tuples (valid for both L=0 ST and L=1 LD)
+_FUZZ_ASISDLSO_LANE_SPECS = (
+    # 8-bit B: opcode 0 (LD1/LD2) or 1 (LD3/LD4), any Q/S/size
+    (0, 0, 0, 0, 0), (1, 0, 0, 1, 2), (0, 1, 0, 1, 3), (1, 1, 0, 0, 1),
+    (0, 0, 1, 1, 0), (1, 0, 1, 0, 3), (0, 1, 1, 0, 2), (1, 1, 1, 1, 1),
+    # 16-bit H: opcode 2 (LD1/LD2) or 3 (LD3/LD4), size in (0, 2)
+    (0, 0, 2, 0, 0), (1, 0, 2, 1, 2), (1, 1, 2, 1, 0), (0, 1, 2, 0, 2),
+    (0, 0, 3, 1, 0), (1, 0, 3, 0, 2), (1, 1, 3, 1, 2), (0, 1, 3, 0, 0),
+    # 32-bit S: opcode 4 (LD1/LD2) or 5 (LD3/LD4), size=0
+    (0, 0, 4, 0, 0), (1, 0, 4, 1, 0), (0, 1, 4, 1, 0), (1, 1, 4, 0, 0),
+    (0, 0, 5, 0, 0), (1, 0, 5, 1, 0), (0, 1, 5, 1, 0), (1, 1, 5, 0, 0),
+    # 64-bit D: opcode 4 (LD1/LD2) or 5 (LD3/LD4), S=0, size=1
+    (0, 0, 4, 0, 1), (1, 0, 4, 0, 1), (0, 1, 4, 0, 1), (1, 1, 4, 0, 1),
+    (0, 0, 5, 0, 1), (1, 0, 5, 0, 1), (0, 1, 5, 0, 1), (1, 1, 5, 0, 1),
+)
+
+# Valid AdvSIMD replicate (q, r, opcode, s=0, size) tuples (L=1 LD1R..LD4R only)
+_FUZZ_ASISDLSO_REP_SPECS = (
+    (0, 0, 6, 0, 0), (1, 0, 6, 0, 0), (0, 0, 6, 0, 1), (1, 0, 6, 0, 1),
+    (0, 0, 6, 0, 2), (1, 0, 6, 0, 2), (1, 0, 6, 0, 3),
+    (0, 1, 6, 0, 0), (1, 1, 6, 0, 1), (1, 1, 6, 0, 2), (1, 1, 6, 0, 3),
+    (0, 0, 7, 0, 0), (1, 0, 7, 0, 1), (1, 0, 7, 0, 2), (1, 0, 7, 0, 3),
+    (0, 1, 7, 0, 0), (1, 1, 7, 0, 1), (1, 1, 7, 0, 2), (1, 1, 7, 0, 3),
+)
+
+
+def _rand_fpcr(rng: random.Random, has_fp16: bool) -> int:
+    if rng.randrange(3) == 0:
+        return 0
+    rmode = rng.choice((FPCR_RN, FPCR_RP, FPCR_RM, FPCR_RZ))
+    val = rmode
+    if rng.randrange(4) == 0:
+        val |= FPCR_DN
+    if rng.randrange(4) == 0:
+        val |= FPCR_FZ
+    if has_fp16 and rng.randrange(4) == 0:
+        val |= FPCR_FZ16
+    if rng.randrange(6) == 0:
+        val |= FPCR_AHP
+    return val
+
+
+def _rand_fpsr(rng: random.Random) -> int:
+    if rng.randrange(2) == 0:
+        return 0
+    return rng.getrandbits(32) & 0x0800_009F
+
+
+def _rand_fp_state(rng: random.Random, has_fp16: bool) -> RegState:
+    st = det_state(rng)
+    st.fpcr = _rand_fpcr(rng, has_fp16)
+    st.fpsr = _rand_fpsr(rng)
+    vs: List[int] = []
+    for _ in range(32):
+        mode = rng.randrange(4)
+        if mode == 0:
+            vs.append(pack_lanes(32, [rng.choice(_FUZZ_S_EDGE) for _ in range(4)]))
+        elif mode == 1:
+            vs.append(pack_lanes(64, [rng.choice(_FUZZ_D_EDGE) for _ in range(2)]))
+        elif mode == 2:
+            vs.append(pack_lanes(16, [rng.choice(_FUZZ_H_EDGE) for _ in range(8)]))
+        else:
+            vs.append(rng.getrandbits(128) & MASK128)
+    st.v = vs
+    return st
+
+
+def _randomize_xml_template(rng: random.Random, enc_class: str, word: int) -> int:
+    """Randomize architectural register operands on a proven-valid XML SIMD template."""
+    rd = rng.randrange(32)
+    rn = rng.randrange(32)
+    rm = rng.randrange(32)
+    if enc_class == "asimdimm":
+        return (word & ~0x1F) | rd
+    if enc_class in (
+        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdshf", "asimdins",
+        "asisdmisc", "asisdmiscfp16", "asisdone", "asisdpair", "asisdshf",
+    ):
+        return (word & ~0x3FF) | (rn << 5) | rd
+    if enc_class in ("asimdelem", "asisdelem"):
+        # Keep Rm in 0..15 (4-bit field) so both H (4-bit) and S/D (5-bit) forms remain valid.
+        rm4 = rng.randrange(16)
+        return (word & ~(0xF << 16) & ~0x3FF) | (rm4 << 16) | (rn << 5) | rd
+    if enc_class == "asimdext":
+        q = (word >> 30) & 1
+        imm4 = rng.randrange(16 if q else 8)
+        return (word & ~(0x1F << 16) & ~(0xF << 11) & ~0x3FF) | (rm << 16) | (imm4 << 11) | (rn << 5) | rd
+    # 3-register AdvSIMD classes (asimdsame, asimdsame2, asimdsamefp16, asimddiff,
+    # asimdperm, asimdtbl, asisdsame, asisdsame2, asisdsamefp16, asisddiff)
+    return (word & ~(0x1F << 16) & ~0x3FF) | (rm << 16) | (rn << 5) | rd
+
+
+def _rand_fpsimd_dp_word(
+    rng: random.Random,
+    enc_class: str,
+    has_fp16: bool,
+    allow_gpr_write: bool = True,
+) -> int:
+    """Synthesize one valid randomized FP/AdvSIMD DP instruction for `enc_class`."""
+    ftypes = (0, 1, 3) if has_fp16 else (0, 1)
+    ft = rng.choice(ftypes)
+    rd = rng.randrange(32)
+    rn = rng.randrange(32)
+    rm = rng.randrange(32)
+    ra = rng.randrange(32)
+
+    if enc_class == "floatdp1":
+        valid_opcs = [0, 1, 2, 3, 8, 9, 10, 11, 12, 14, 15]
+        for cvt_opc, tgt_ft in ((4, 0), (5, 1), (7, 3)):
+            if tgt_ft != ft:
+                valid_opcs.append(cvt_opc)
+        return enc_floatdp1(ft, rng.choice(valid_opcs), rn, rd)
+    if enc_class == "floatdp2":
+        return enc_floatdp2(ft, rng.randrange(9), rm, rn, rd)
+    if enc_class == "floatdp3":
+        return enc_floatdp3(ft, rng.randrange(2), rm, rng.randrange(2), ra, rn, rd)
+    if enc_class == "floatimm":
+        return enc_floatimm(ft, rng.randrange(256), rd)
+    if enc_class == "floatsel":
+        return enc_floatsel(ft, rm, rng.randrange(16), rn, rd)
+    if enc_class == "floatcmp":
+        opc2 = rng.choice((0x00, 0x08, 0x10, 0x18))
+        rm_c = 0 if (opc2 & 0x08) else rm
+        return enc_floatcmp(ft, rm_c, opc2, rn)
+    if enc_class == "floatccmp":
+        return enc_floatccmp(ft, rm, rng.randrange(16), rn, rng.randrange(2), rng.randrange(16))
+    if enc_class == "float2int":
+        sf = rng.randrange(2)
+        if allow_gpr_write:
+            sub = rng.randrange(4)
+        else:
+            # Restrict to GPR -> FP direction so reserved base GPRs are never overwritten
+            sub = rng.choice((2, 3))
+        if sub == 0:
+            return enc_float2int(sf, ft, rng.randrange(4), rng.randrange(2), rn, rd)
+        if sub == 1:
+            return enc_float2int(sf, ft, 0, rng.choice((4, 5)), rn, rd)
+        if sub == 2:
+            return enc_float2int(sf, ft, 0, rng.choice((2, 3)), rn, rd)
+        # FMOV GPR <-> FP
+        fmov_opts = [(0, 0, 0, 7), (1, 1, 0, 7), (1, 2, 1, 7)]
+        if allow_gpr_write:
+            fmov_opts.extend([(0, 0, 0, 6), (1, 1, 0, 6), (1, 2, 1, 6)])
+        if has_fp16:
+            fmov_opts.extend([(0, 3, 0, 7), (1, 3, 0, 7)])
+            if allow_gpr_write:
+                fmov_opts.extend([(0, 3, 0, 6), (1, 3, 0, 6)])
+        sf_m, ft_m, rm_m, opc_m = rng.choice(fmov_opts)
+        return enc_float2int(sf_m, ft_m, rm_m, opc_m, rn, rd)
+    if enc_class == "float2fix":
+        sf = rng.randrange(2)
+        scale = rng.randint(0, 63) if sf else rng.randint(32, 63)
+        if allow_gpr_write and rng.randrange(2) == 0:
+            return enc_float2fix(sf, ft, 3, rng.randrange(2), scale, rn, rd)
+        return enc_float2fix(sf, ft, 0, rng.choice((2, 3)), scale, rn, rd)
+    if enc_class == "asimdperm":
+        q = rng.randrange(2)
+        sz = rng.randrange(4 if q else 3)
+        opc = rng.choice((1, 2, 3, 5, 6, 7))
+        return enc_asimdperm(q, sz, rm, opc, rn, rd)
+    if enc_class == "asimdext":
+        q = rng.randrange(2)
+        return enc_asimdext(q, rm, rng.randrange(16 if q else 8), rn, rd)
+    if enc_class == "asimdtbl":
+        return enc_asimdtbl(rng.randrange(2), rm, rng.randrange(4), rng.randrange(2), rn, rd)
+    if enc_class == "asimdsame2":
+        q = rng.randrange(2)
+        sz = rng.choice((1, 2))
+        return enc_asimdsame2(q, 1, sz, rm, rng.randrange(2), rn, rd)
+    if enc_class == "asisdsame2":
+        sz = rng.choice((1, 2))
+        return enc_asisdsame2(1, sz, rm, rng.randrange(2), rn, rd)
+
+    # All remaining AdvSIMD classes (and fallback): randomize register fields on XML templates.
+    templates = [
+        (en, w)
+        for en, w, feats in _XML_BY_CLASS[enc_class]
+        if ("FEAT_FP16" not in feats or has_fp16)
+    ]
+    _, base_word = rng.choice(templates)
+    return _randomize_xml_template(rng, enc_class, base_word)
+
+
+def build_fpsimd_fuzz_corpus(
+    count: int,
+    seed: int = 0xA64_F919,
+    has_fp16: bool | None = None,
+) -> List[TestCase]:
+    """Generate `count` deterministic randomized vectors spanning all active `simd_dp` classes."""
+    if count <= 0:
+        return []
+    if has_fp16 is None:
+        has_fp16 = detect_host_features()["fp16"]
+
+    active_classes = [
+        c for c in ALL_FPSIMD_DP_CLASSES if (has_fp16 or c not in FP16_ONLY_CLASSES)
+    ]
+    rng = random.Random(seed ^ 0xF919_0005)
+    class_order = list(active_classes)
+    rng.shuffle(class_order)
+
+    cases: List[TestCase] = []
+    for idx in range(count):
+        enc_class = class_order[idx] if idx < len(class_order) else rng.choice(active_classes)
+        word = _rand_fpsimd_dp_word(rng, enc_class, has_fp16=has_fp16)
+        st = _rand_fp_state(rng, has_fp16=has_fp16)
+        cases.append(
+            TestCase(
+                name=f"fuzz_fp_{idx:05d}_{enc_class}",
+                enc_class=enc_class,
+                desc=f"fuzz {enc_class} 0x{word:08x}",
+                words=[word],
+                pre=st,
+                uses_fp=True,
+            )
+        )
+    return cases
+
+
+def _rand_fpsimd_mem_case_for_class(
+    rng: random.Random,
+    enc_class: str,
+    idx: int,
+    has_fp16: bool,
+) -> TestCase:
+    """Synthesize one valid, scratch-arena-safe randomized FP/AdvSIMD load/store vector."""
+    st = _rand_fp_state(rng, has_fp16=has_fp16)
+    arena_regs: List[Tuple[int, int]] = []
+    mem_init: List[Tuple[int, int]] = []
+    lit_delta = 0
+    lit_val = 0
+
+    if enc_class == "fp_ldst_single":
+        single_forms = ((0, 0, 1), (1, 0, 2), (2, 0, 4), (3, 0, 8), (0, 2, 16))
+        sz, st_opc, nbytes = rng.choice(single_forms)
+        is_load = rng.randrange(2) == 1
+        opc = st_opc + (1 if is_load else 0)
+        rt = rng.randrange(32)
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        form = rng.randrange(5)  # 0=pos, 1=unscaled, 2=post, 3=pre, 4=regoff
+        if form == 0:
+            base_off = rng.randrange(0, 2048, 16) if use_sp else rng.randrange(0, 2048)
+            shift = 4 if nbytes == 16 else sz
+            max_imm12 = min(4095, (4096 - nbytes - base_off) >> shift)
+            imm12 = rng.randint(0, max(0, max_imm12))
+            word = enc_fp_ldst_pos(sz, opc, imm12, rn, rt)
+        elif form in (1, 2, 3):
+            mode = (0, 1, 3)[form - 1]
+            base_off = rng.randrange(512, 3584, 16) if use_sp else rng.randrange(512, 3584)
+            imm9 = rng.randint(-256, 255)
+            word = enc_fp_ldst_imm(sz, opc, imm9, mode, rn, rt)
+        else:
+            opt = rng.choice((2, 3, 6, 7))
+            sc = rng.randrange(2)
+            rm = rng.choice([r for r in range(32) if r != rn])
+            base_off = rng.randrange(1024, 3072, 16) if use_sp else rng.randrange(1024, 3072)
+            if rm < 31:
+                if opt == 2:
+                    iv = rng.randint(0, 31)
+                    st.x[rm] = (iv & MASK32) | (rng.getrandbits(32) << 32)
+                elif opt == 6:
+                    iv = rng.randint(-32, 31)
+                    st.x[rm] = (iv & MASK32) | (rng.getrandbits(32) << 32)
+                else:
+                    iv = rng.randint(-32, 31)
+                    st.x[rm] = iv & MASK64
+            word = enc_fp_ldst_regoff(sz, opc, rm, opt, sc, rn, rt)
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "fp_ldst_pair":
+        opc = rng.randrange(3)  # 0=S, 1=D, 2=Q
+        mode = rng.randrange(4)  # 0=NP, 1=post, 2=off, 3=pre
+        lbit = rng.randrange(2)
+        rt, rt2 = rng.sample(range(32), 2)
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        base_off = rng.randrange(1024, 3072, 16) if use_sp else rng.randrange(1024, 3072)
+        imm7 = rng.randint(-32, 31)
+        word = enc_fp_ldst_pair(opc, mode, lbit, imm7, rt2, rn, rt)
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "fp_loadlit":
+        opc = rng.randrange(3)
+        rt = rng.randrange(32)
+        lit_delta = rng.choice((-256, -64, -16, 16, 64, 128, 256))
+        lit_val = rng.getrandbits(128) & MASK128
+        word = enc_fp_loadlit(opc, lit_delta // 4, rt)
+    elif enc_class == "asisdlse":
+        q, opc, sz = rng.choice(_FUZZ_ASISDLSE_SPECS)
+        lbit = rng.randrange(2)
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        rt = rng.randrange(32)
+        base_off = rng.randrange(256, 3584, 16) if use_sp else rng.randrange(256, 3584)
+        word = enc_asisdlse(q, lbit, opc, sz, rn, rt)
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "asisdlsep":
+        q, opc, sz = rng.choice(_FUZZ_ASISDLSE_SPECS)
+        lbit = rng.randrange(2)
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        rt = rng.randrange(32)
+        if rng.randrange(2) == 0:
+            rm = 31  # immediate post-index
+        else:
+            rm = rng.choice([r for r in range(31) if r != rn])
+            st.x[rm] = rng.randint(-64, 64) & MASK64
+        base_off = rng.randrange(256, 3584, 16) if use_sp else rng.randrange(256, 3584)
+        word = enc_asisdlsep(q, lbit, rm, opc, sz, rn, rt)
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "asisdlso":
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        rt = rng.randrange(32)
+        base_off = rng.randrange(256, 3584, 16) if use_sp else rng.randrange(256, 3584)
+        if rng.randrange(3) == 0:
+            q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_REP_SPECS)
+            lbit = 1
+        else:
+            q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_LANE_SPECS)
+            lbit = rng.randrange(2)
+        word = enc_asisdlso(q, lbit, rbit, opc, sbit, sz, rn, rt)
+        arena_regs = [(rn, base_off)]
+    elif enc_class == "asisdlsop":
+        use_sp = rng.randrange(5) == 0
+        rn = 31 if use_sp else rng.randrange(31)
+        rt = rng.randrange(32)
+        if rng.randrange(2) == 0:
+            rm = 31
+        else:
+            rm = rng.choice([r for r in range(31) if r != rn])
+            st.x[rm] = rng.randint(-64, 64) & MASK64
+        base_off = rng.randrange(256, 3584, 16) if use_sp else rng.randrange(256, 3584)
+        if rng.randrange(3) == 0:
+            q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_REP_SPECS)
+            lbit = 1
+        else:
+            q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_LANE_SPECS)
+            lbit = rng.randrange(2)
+        word = enc_asisdlsop(q, lbit, rbit, rm, opc, sbit, sz, rn, rt)
+        arena_regs = [(rn, base_off)]
+    else:
+        raise ValueError(f"Unknown FP/AdvSIMD Memory Class: {enc_class}")
+
+    return TestCase(
+        name=f"fuzz_fpmem_{idx:05d}_{enc_class}",
+        enc_class=enc_class,
+        desc=f"fuzz {enc_class} 0x{word:08x}",
+        words=[word],
+        pre=st,
+        uses_fp=True,
+        uses_mem=True,
+        lit_delta=lit_delta,
+        lit_val=lit_val,
+        arena_regs=arena_regs,
+        mem_init=mem_init,
+    )
+
+
+def build_fpsimd_mem_fuzz_corpus(
+    count: int,
+    seed: int = 0xA64_F950,
+    has_fp16: bool | None = None,
+) -> List[TestCase]:
+    """Generate `count` deterministic randomized vectors spanning all 7 FP/AdvSIMD Mem classes."""
+    if count <= 0:
+        return []
+    if has_fp16 is None:
+        has_fp16 = detect_host_features()["fp16"]
+
+    rng = random.Random(seed ^ 0xF950_0006)
+    class_order = list(ALL_FPSIMD_MEM_CLASSES)
+    rng.shuffle(class_order)
+
+    cases: List[TestCase] = []
+    for idx in range(count):
+        enc_class = class_order[idx] if idx < len(class_order) else rng.choice(ALL_FPSIMD_MEM_CLASSES)
+        cases.append(_rand_fpsimd_mem_case_for_class(rng, enc_class, idx, has_fp16=has_fp16))
+    return cases
+
+
+def build_fpsimd_fuzz_snippets(
+    count: int,
+    seed: int = 0xA64_F919,
+    has_fp16: bool | None = None,
+    min_len: int = 10,
+    max_len: int = 20,
+) -> List[TestCase]:
+    """Generate `count` randomized multi-instruction FP/AdvSIMD + structure load/store snippets.
+
+    Reserves X10 (arena+512) and X11 (arena+1024) as fixed 16-byte-aligned scratch-arena
+    base registers so every randomized sequence stays strictly in bounds and non-faulting.
+    """
+    if count <= 0:
+        return []
+    if has_fp16 is None:
+        has_fp16 = detect_host_features()["fp16"]
+
+    rng = random.Random(seed ^ 0xF919_0007)
+    active_dp = [
+        c
+        for c in ALL_FPSIMD_DP_CLASSES
+        if (has_fp16 or c not in FP16_ONLY_CLASSES)
+    ]
+    base_regs = (10, 11)
+    single_forms = ((0, 0, 1), (1, 0, 2), (2, 0, 4), (3, 0, 8), (0, 2, 16))
+    cases: List[TestCase] = []
+
+    for i in range(count):
+        length = rng.randint(min_len, max_len)
+        st = _rand_fp_state(rng, has_fp16=has_fp16)
+        words: List[int] = []
+        for _ in range(length):
+            kind = rng.randrange(10)
+            if kind < 6:
+                # Randomized FP/AdvSIMD DP instruction (never writes reserved base GPRs X10/X11)
+                dp_cls = rng.choice(active_dp)
+                words.append(
+                    _rand_fpsimd_dp_word(rng, dp_cls, has_fp16=has_fp16, allow_gpr_write=False)
+                )
+            elif kind == 6:
+                # FP single load/store (unsigned offset, no writeback)
+                sz, st_opc, _ = rng.choice(single_forms)
+                opc = st_opc + rng.randrange(2)
+                rn = rng.choice(base_regs)
+                rt = rng.randrange(32)
+                words.append(enc_fp_ldst_pos(sz, opc, rng.randint(0, 8), rn, rt))
+            elif kind == 7:
+                # FP pair load/store (offset or non-temporal, no writeback)
+                opc = rng.randrange(3)
+                mode = rng.choice((0, 2))
+                lbit = rng.randrange(2)
+                rn = rng.choice(base_regs)
+                rt, rt2 = rng.sample(range(32), 2)
+                words.append(enc_fp_ldst_pair(opc, mode, lbit, rng.randint(-4, 4), rt2, rn, rt))
+            elif kind == 8:
+                # AdvSIMD multiple-structure load/store (no writeback)
+                q, opc, sz = rng.choice(_FUZZ_ASISDLSE_SPECS)
+                rn = rng.choice(base_regs)
+                rt = rng.randrange(32)
+                words.append(enc_asisdlse(q, rng.randrange(2), opc, sz, rn, rt))
+            else:
+                # AdvSIMD single-lane or replicate structure load/store (no writeback)
+                rn = rng.choice(base_regs)
+                rt = rng.randrange(32)
+                if rng.randrange(3) == 0:
+                    q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_REP_SPECS)
+                    lbit = 1
+                else:
+                    q, rbit, opc, sbit, sz = rng.choice(_FUZZ_ASISDLSO_LANE_SPECS)
+                    lbit = rng.randrange(2)
+                words.append(enc_asisdlso(q, lbit, rbit, opc, sbit, sz, rn, rt))
+
+        cases.append(
+            TestCase(
+                name=f"fuzz_fp_snip_{i:03d}_{len(words)}",
+                enc_class="fpsimd_fuzz_snippet",
+                desc=f"randomized {len(words)}-insn FP/AdvSIMD + struct mem snippet #{i}",
+                words=words,
+                pre=st,
+                uses_fp=True,
+                uses_mem=True,
+                arena_regs=[(10, 512), (11, 1024)],
+            )
+        )
+    return cases
