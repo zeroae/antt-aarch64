@@ -1,0 +1,281 @@
+-- How the result and the bytes written depend on each other and on the arguments. These rules are
+-- part of the rows. They hold if no buffer faults and those written lie apart in private memory.
+-- AArch64 adaptations: unpacked 16-byte `struct epoll_event` (`events` at offset 0, `data` at
+-- offset 8); drops absent legacy syscalls (`epoll_wait`, `poll`, `select`, `time`) while keeping
+-- `epoll_pwait`, `epoll_pwait2`, `ppoll`, and `pselect6` (exempting synthetic odd-arg5 probes).
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, bit, eqb as bits_eqb, msb, ofNat64, slice, toNat, ~~~◌, ◌#◌, ◌&&&◌,
+    ◌>>>◌, ◌|||◌
+from AArch64.Base.List use contains, countP, filterBool, range, zipIdx
+from AArch64.Base.Table use get as tableGet
+from AArch64User.Abi.Commands use
+    F_GETLK, F_OFD_GETLK, F_UNLCK, F_WRLCK, IFNAMSIZ, NR_OPEN_DEFAULT, POLLERR, POLLHUP, POLLNVAL,
+    SIOCGIFCONF, SIOCGIFNAME, SS_MAXSIZE
+from AArch64User.Abi.Elf use bytesEqb, optAll, optIsNone
+from AArch64User.Abi.Errno use EAGAIN, EFAULT, ENOMEM, ERESTART_RESTARTBLOCK
+from AArch64User.Abi.Flags use has
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Abi.Sysno.Sysno use
+    accept, accept4, clock_nanosleep, copy_file_range, epoll_pwait, epoll_pwait2, fcntl, flistxattr,
+    getcpu, getcwd, getpeername, getsockname, ioctl, listxattr, listxattrat, llistxattr, nanosleep,
+    ppoll, pselect6, recvfrom, recvmmsg, recvmsg, sched_getaffinity, sendfile
+from AArch64User.Linux.Descriptors use State-fdInfo, State-notFound
+from AArch64User.Linux.External.Signature use zipList
+from AArch64User.Linux.Mm.FileMap use getLast?
+from AArch64User.Linux.Monad use errnoOf, isErrno, u64At
+from AArch64User.Linux.State use FdState, FdState-eqb, State, spaceThreads
+from AArch64User.Machine.Interface use U64
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub head? {ℓ} : {A : Type ℓ} → List A → Option A
+head? [] = none
+head? (x ∷ _) = some x
+
+unfoldable pub subsetOf : (x y : Bits 64) → Bool
+subsetOf x y = bits_eqb (x &&& ~~~ y) (0 # 64)
+
+unfoldable pub onePositions : {n : ℕ} (x : Bits n) → List ℕ
+onePositions {n} x = filterBool (bit x) (range n)
+
+-- A call and its reply. Bytes are listed by argument.
+pub record Answered : Type 0 where
+  -- The state at the start or, for `FileUse.ends`, at the reply with the table that held since.
+  pub before : State
+  pub words : List U64
+  pub inputs : List (List Byte)
+  pub outputs : List (List Byte)
+  pub result : U64
+
+unfoldable pub Answered-word : (r : Answered) (arg : ℕ) → U64
+Answered-word r arg = get_or r.words arg (0 # 64)
+
+unfoldable pub Answered-number : (r : Answered) (arg : ℕ) → ℕ
+Answered-number r arg = toNat (Answered-word r arg)
+
+unfoldable pub Answered-flag : (r : Answered) (arg mask : ℕ) → Bool
+Answered-flag r arg mask = has (Answered-word r arg) (ofNat64 mask)
+
+unfoldable pub Answered-failed : (r : Answered) → Bool
+Answered-failed r = isErrno r.result
+
+unfoldable pub Answered-input : (r : Answered) (arg : ℕ) → List Byte
+Answered-input r arg = get_or r.inputs arg []
+
+unfoldable pub Answered-output : (r : Answered) (arg : ℕ) → List Byte
+Answered-output r arg = get_or r.outputs arg []
+
+-- What was read, with the output in its place.
+unfoldable pub Answered-after : (r : Answered) (arg : ℕ) → List Byte
+Answered-after r arg =
+    Answered-output r arg ++ drop (length (Answered-output r arg)) (Answered-input r arg)
+
+unfoldable pub Answered-kept : (r : Answered) (arg : ℕ) → Bool
+Answered-kept r arg = bytesEqb (Answered-after r arg) (Answered-input r arg)
+
+-- An `int` of `after`.
+unfoldable pub Answered-int : (r : Answered) (arg offset : ℕ) → ℕ
+Answered-int r arg offset = toNat (slice 0 32 (u64At (Answered-after r arg) offset))
+
+unfoldable pub Answered-long : (r : Answered) (arg offset : ℕ) → ℕ
+Answered-long r arg offset = toNat (u64At (Answered-after r arg) offset)
+
+-- If `done`, a buffer that is not null gets this many bytes and they fit. Else it is kept.
+unfoldable pub Answered-fills : (r : Answered) (done : Bool) (arg bytes : ℕ) (fits : Bool) → Bool
+Answered-fills r done arg bytes fits =
+    cond (done && not (bits_eqb (Answered-word r arg) (0 # 64)))
+      (nat_eqb (length (Answered-output r arg)) bytes && fits) (Answered-kept r arg)
+
+-- ## Times
+
+-- Seconds that are not negative, then a fraction below `parts`.
+unfoldable pub Answered-normalTime : (parts : ℕ) (time : List Byte) → Bool
+Answered-normalTime parts time = not (msb (u64At time 0)) && ltb (toNat (u64At time 8)) parts
+
+-- What is left of a sleep is written if it is to go on, perhaps at an earlier start.
+unfoldable pub Answered-sleepLeft : (r : Answered) (arg : ℕ) → Bool
+Answered-sleepLeft r arg =
+    Answered-fills r (not (Answered-kept r arg) || nat_eqb (errnoOf r.result) ERESTART_RESTARTBLOCK)
+      arg 16 (Answered-normalTime (10 ^ 9) (Answered-output r arg))
+
+-- No limit means no result of zero. A valid limit stays valid.
+unfoldable pub Answered-timeLeft : (r : Answered) (arg parts : ℕ) → Bool
+Answered-timeLeft r arg parts =
+    cond (bits_eqb (Answered-word r arg) (0 # 64)) (not (bits_eqb r.result (0 # 64))) (
+      not (Answered-normalTime parts (Answered-input r arg))
+      || Answered-normalTime parts (Answered-after r arg))
+
+-- A negative number of milliseconds means no limit.
+unfoldable pub Answered-timesOut : (r : Answered) (arg : ℕ) → Bool
+Answered-timesOut r arg = not (bits_eqb r.result (0 # 64)) || not (bit (Answered-word r arg) 31)
+
+-- ## Waits for descriptors
+
+unfoldable pub Answered-count : (r : Answered) → ℕ
+Answered-count r = cond (Answered-failed r) 0 (toNat r.result)
+
+-- Pieces of one size, each as a number.
+unfoldable pub Answered-pieces : (size : ℕ) (bytes : List Byte) (count : ℕ) → List U64
+Answered-pieces _ _ zero = []
+Answered-pieces size bytes (suc count) =
+    u64At (take size bytes) 0 ∷ Answered-pieces size (drop size bytes) count
+
+-- Nothing for a negative descriptor. `POLLNVAL` alone for one that is not found. Else what was
+-- asked, errors and hang-ups.
+unfoldable pub Answered-answers : (r : Answered) (asked found : U64) → Bool
+Answered-answers r asked found =
+    let n = toNat (slice 0 32 asked) in
+    cond (bit asked 31) (bits_eqb found (0 # 64)) (
+      cond (State-notFound r.before n false) (nat_eqb (toNat found) POLLNVAL) (
+        (nat_eqb (toNat found) POLLNVAL && optIsNone (State-fdInfo r.before n).access)
+        || subsetOf found ((asked >>> 32) ||| ofNat64 (POLLERR + POLLHUP))))
+
+-- No one else can change the entries of a poll, each page of which the call writes.
+unfoldable pub Answered-steady : (r : Answered) → Bool
+Answered-steady r =
+    nat_eqb (length (spaceThreads r.before)) 1
+    && leb (Answered-number r 0 % pageBytes + 8) pageBytes
+
+-- The result counts the entries with events.
+unfoldable pub Answered-polled : (r : Answered) → Bool
+Answered-polled r =
+    let found = Answered-pieces 2 (Answered-output r 0) ((length (Answered-output r 0) + 1) / 2) in
+    nat_eqb (countP (λ y. not (bits_eqb y (0 # 64))) found) (Answered-count r)
+    && (Answered-failed r
+        || not (Answered-steady r)
+        || all (zipList (Answered-pieces 8 (Answered-input r 0) (length found)) found)
+            λ x. Answered-answers r x.0 x.1)
+
+unfoldable pub Answered-members : (set : List Byte) → List ℕ
+Answered-members set = flat_map (λ x. map (λ y. 8 * x.1 + y) (onePositions x.0)) (zipIdx set)
+
+-- The result counts the bits written. Linux writes as far as the table of descriptors reaches.
+unfoldable pub Answered-selected : (r : Answered) → Bool
+Answered-selected r =
+    let sets : List ℕ = [ 1, 2, 3 ] in
+    let ready = flat_map (λ k. Answered-members (Answered-output r k)) sets in
+    let skipped =
+      flat_map
+        (λ k.
+          filterBool (λ y. leb (8 * length (Answered-output r k)) y)
+            (Answered-members (Answered-after r k)))
+        sets in
+    cond (Answered-failed r) (all sets (Answered-kept r)) (
+      nat_eqb (length ready) (Answered-count r)
+      && all ready (λ y. ltb y (Answered-number r 0))
+      && all skipped λ n.
+        leb NR_OPEN_DEFAULT n
+        && optAll (λ t. not (FdState-eqb (tableGet t.slots n) FdState.live)) r.before.fds)
+
+-- AArch64 `struct epoll_event` is 16 bytes unpacked (`u32 events` @ 0, 4B pad, `u64 data` @ 8).
+unfoldable pub Answered-eventsFound : (r : Answered) → Bool
+Answered-eventsFound r =
+    all (Answered-pieces 16 (Answered-output r 1) (Answered-count r))
+      λ y. not (nat_eqb (toNat (slice 0 32 y)) 0)
+
+-- ## Sockets
+
+-- The next argument gets the length of the address, of which as much is written as fits.
+unfoldable pub Answered-address : (r : Answered) (arg : ℕ) → Bool
+Answered-address r arg =
+    let size = Answered-int r (arg + 1) 0 in
+    Answered-fills r (not (Answered-failed r)) arg
+      (min size (toNat (u64At (Answered-input r (arg + 1)) 0))) true
+    && cond (Answered-failed r)
+        (Answered-kept r (arg + 1)
+          || contains ⦃d = ℕ_discrete⦄ [ ENOMEM, EFAULT ] (errnoOf r.result))
+        (leb size SS_MAXSIZE)
+
+-- At most `left` control messages. Each starts with its length, and is padded to a multiple of
+-- 8.
+unfoldable pub Answered-areMessages : (bytes : List Byte) (total left : ℕ) → Bool
+Answered-areMessages _ total zero = nat_eqb total 0
+Answered-areMessages bytes total (suc left) =
+    let size = toNat (u64At bytes 0) in
+    let step = (size + 7) / 8 * 8 in
+    nat_eqb total 0
+    || (leb 16 size
+        && leb size (min total (length bytes))
+        && Answered-areMessages (drop step bytes) (total - step) left)
+
+-- Argument 8 gets the length of the control data.
+unfoldable pub Answered-received : (r : Answered) → Bool
+Answered-received r =
+    Answered-address r 4
+    && (Answered-failed r
+        || (leb (Answered-long r 8 0) (Answered-number r 7)
+            && Answered-areMessages (Answered-output r 6) (Answered-long r 8 0)
+                (length (Answered-output r 6) + 1)))
+
+-- A list of interfaces has 40 bytes for each, and a name ends in zero.
+unfoldable pub Answered-interfaceFits : (r : Answered) → Bool
+Answered-interfaceFits r =
+    cond (nat_eqb (Answered-number r 1) SIOCGIFCONF)
+      (nat_eqb (Answered-int r 3 0 % 40) 0 && Answered-fills r true 2 (Answered-int r 3 0) true)
+      (not (nat_eqb (Answered-number r 1) SIOCGIFNAME)
+        || any (take IFNAMSIZ (Answered-after r 2)) (bits_eqb (0 # 8)))
+
+-- ## Files
+
+-- The offset moves by the result.
+unfoldable pub Answered-advances : (r : Answered) (arg : ℕ) → Bool
+Answered-advances r arg =
+    bits_eqb (Answered-word r arg) (0 # 64)
+    || bits_eqb (u64At (Answered-after r arg) 0)
+        (bits_add (u64At (Answered-input r arg) 0) (ofNat64 (Answered-count r)))
+
+-- Only the type changes if no lock is in the way. Else the start is from the start of the file.
+unfoldable pub Answered-lockFound : (r : Answered) → Bool
+Answered-lockFound r = cond (Answered-failed r) (Answered-kept r 2) (
+    cond (nat_eqb (Answered-int r 2 0 % 2 ^ 16) F_UNLCK)
+      (bytesEqb (drop 2 (Answered-after r 2)) (drop 2 (Answered-input r 2)))
+      (leb (Answered-int r 2 0) F_WRLCK))
+
+unfoldable pub Answered-endsInZero : (r : Answered) (arg : ℕ) → Bool
+Answered-endsInZero r arg = optAll (bits_eqb (0 # 8)) (getLast? (Answered-output r arg))
+
+-- It starts with `/`, or with `(` as in `(unreachable)`.
+unfoldable pub Answered-isAbsolute : (r : Answered) → Bool
+Answered-isAbsolute r =
+    optAll (λ b. bits_eqb b (0x2F # 8) || bits_eqb b (0x28 # 8)) (head? (Answered-output r 0))
+
+-- The rule of a call, if any. Exempt are the model's own synthetic `pselect6` count probe (whose
+-- sixth argument is odd, replacing x86's absent `select` probe) and a sleep on a negative clock,
+-- which may be that of a process that ends.
+unfoldable pub replyRule : Sysno → Option (Answered → Bool)
+replyRule ppoll = some λ r. Answered-polled r && Answered-timeLeft r 2 (10 ^ 9)
+replyRule pselect6 =
+    some λ r. Answered-flag r 5 1 || (Answered-selected r && Answered-timeLeft r 4 (10 ^ 9))
+replyRule epoll_pwait = some λ r. Answered-eventsFound r && Answered-timesOut r 3
+replyRule epoll_pwait2 = some λ r. Answered-eventsFound r && Answered-timeLeft r 3 (10 ^ 9)
+replyRule accept = some λ r. Answered-address r 1
+replyRule accept4 = some λ r. Answered-address r 1
+replyRule getsockname = some λ r. Answered-address r 1
+replyRule getpeername = some λ r. Answered-address r 1
+replyRule recvfrom = some λ r. Answered-address r 4
+replyRule recvmsg = some Answered-received
+replyRule recvmmsg = some Answered-received
+replyRule ioctl = some λ r. Answered-failed r || Answered-interfaceFits r
+replyRule sendfile = some λ r. not (nat_eqb (errnoOf r.result) EAGAIN) || Answered-kept r 2
+replyRule copy_file_range = some λ r. Answered-advances r 1 && Answered-advances r 3
+replyRule fcntl = some λ r.
+    not (contains ⦃d = ℕ_discrete⦄ [ F_GETLK, F_OFD_GETLK ] (Answered-number r 1))
+    || Answered-lockFound r
+replyRule listxattr = some λ r. Answered-endsInZero r 1
+replyRule llistxattr = some λ r. Answered-endsInZero r 1
+replyRule flistxattr = some λ r. Answered-endsInZero r 1
+replyRule listxattrat = some λ r. Answered-endsInZero r 3
+replyRule getcwd = some Answered-isAbsolute
+replyRule nanosleep = some λ r. Answered-sleepLeft r 1
+replyRule clock_nanosleep = some λ r. Answered-flag r 0 (2 ^ 31) || Answered-sleepLeft r 3
+replyRule getcpu = some λ r. leb (Answered-int r 0 0) r.before.boot.maxCpu
+replyRule sched_getaffinity =
+    some λ r. all (Answered-members (Answered-output r 2)) λ y. leb y r.before.boot.maxCpu
+replyRule _ = none

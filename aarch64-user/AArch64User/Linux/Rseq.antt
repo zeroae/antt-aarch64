@@ -1,0 +1,112 @@
+-- The area for restartable sequences (`rseq`).
+
+from AArch64.Base.Bits use
+    Bits, add as bits_add, bit, eqb as bits_eqb, ofBytes, ofNat, slice, toBytes, toNat, ◌#◌
+from AArch64User.Abi.Elf use bytesEqb
+from AArch64User.Abi.Errno use EBUSY, EINVAL, EPERM, Errno
+from AArch64User.Abi.Flags use RSEQ_CPU_ID_UNINITIALIZED, RSEQ_FLAG_UNREGISTER, has
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.Interface use Chance
+from AArch64User.Linux.Interface.KernelChoice use cpu, upTo
+from AArch64User.Linux.Mm.Pages use State-userEnd
+from AArch64User.Linux.Monad use
+    M, chance, demand, fail, failIfSome, forM, havoc, mayFail, modifyState, pin, pinRead, u64At,
+    when
+from AArch64User.Linux.State use KernelTask, State, task, updateTask
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, store
+from AArch64User.Machine.KernelProg use ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use drop
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The part of the area that Linux uses.
+unfoldable pub rseqAreaBytes : ℕ
+rseqAreaBytes = 32
+
+-- The processor's number twice, then its node and the thread's concurrency number at byte 20.
+unfoldable pub writeRseqArea : (area : U64) (first second node own : ℕ) → M (Unit {0})
+writeRseqArea area first second node own =
+    forM (λ (x : U64 × ℕ). store (bits_add area x.0) (toBytes (ofNat 32 x.1)))
+      [ (0 # 64, first), (4 # 64, second), (20 # 64, node), (24 # 64, own) ]
+
+-- In an area over 32 bytes, later Linux checks the numbers and may clear bytes 28 to 31.
+unfoldable pub isLongRseq : (len : Bits 32) → Bool
+isLongRseq len = ltb rseqAreaBytes (toNat len)
+
+unfoldable pub noteLongRseq : (i : ℕ) (area : U64) (len : Bits 32) → M (Unit {0})
+noteLongRseq i area len = when (isLongRseq len) (
+    pinRead area rseqAreaBytes >>= λ left.
+    modifyState (updateTask i λ t. record t { rseqBytes = left }))
+
+-- Linux first clears `rseq_cs` (bytes 8 to 15). It has at most 1024 nodes (`NODES_SHIFT`).
+unfoldable pub updateRseqCpu : (i : ℕ) (x : State) (area : U64) (len : Bits 32) → M (Unit {0})
+updateRseqCpu i x area len = choose (cpu x.boot.maxCpu) >>= λ number. choose (upTo 1023) >>= λ node.
+    choose (cpu x.boot.maxCpu) >>= λ own.
+    store (bits_add area (8 # 64)) (toBytes (0 # 64))
+    >> writeRseqArea area number number node own
+    >> noteLongRseq i area len
+
+-- A long area must be as Linux left it. In a short one, `rseq_cs` and the flags (bytes 8 to 19)
+-- must be zero: no sequence is under way. Linux stores only zeros there, so other threads may read
+-- them.
+unfoldable pub pinRseqArea : (i : ℕ) (area : U64) (len : Bits 32) → M (Unit {0})
+pinRseqArea i area len =
+    pin area 8
+    >> pin (bits_add area (20 # 64)) 8
+    >> cond (isLongRseq len)
+        (pinRead area rseqAreaBytes >>= λ bs.
+          get >>= λ x. demand (bytesEqb bs (task x i).rseqBytes))
+        (pinRead (bits_add area (8 # 64)) 12 >>= λ bs. demand (bits_eqb (ofBytes 96 bs) (0 # 96)))
+
+-- `rseq_cs` and the last four of the 32 bytes must be zero. Linux may set flags.
+unfoldable pub pinNewLongRseq : (area : U64) → M (Unit {0})
+pinNewLongRseq area = pin area rseqAreaBytes >> pinRead area rseqAreaBytes >>= λ found.
+    demand (bits_eqb (u64At found 8) (0 # 64) && bits_eqb (ofBytes 32 (drop 28 found)) (0 # 32))
+    >> havoc (bits_add area (16 # 64)) 4
+
+-- Linux updates the area unless the thread stayed on its processor.
+unfoldable pub refreshRseq : (i : ℕ) (x : State) → M (Unit {0})
+refreshRseq i x =
+    let t = task x i in
+    when (not (bits_eqb t.rseq (0 # 64))) (
+      pinRseqArea i t.rseq t.rseqLen >> chance Chance.notMigrated >>= λ stayed.
+      when (not stayed) (updateRseqCpu i x t.rseq t.rseqLen))
+
+-- A thread registers one aligned area at a time, and withdraws it by the same arguments.
+unfoldable pub KernelTask-rseqErrno :
+    (t : KernelTask) (area flags : U64) (len sig : Bits 32) → Option Errno
+KernelTask-rseqErrno t area flags len sig =
+    let withdraws = has flags RSEQ_FLAG_UNREGISTER in
+    cond (not (nat_eqb (toNat (slice 1 31 flags)) 0)) (some EINVAL) (
+      cond (bits_eqb t.rseq (0 # 64))
+        (cond
+          (withdraws || not (nat_eqb (toNat (slice 0 5 area)) 0) || ltb (toNat len) rseqAreaBytes)
+          (some EINVAL) none)
+        (cond (not (bits_eqb t.rseq area) || not (bits_eqb t.rseqLen len)) (some EINVAL)
+          (cond (not (bits_eqb t.rseqSig sig)) (some EPERM) (cond withdraws none (some EBUSY)))))
+
+-- Later versions of Linux refuse long areas that are not aligned to 64 bytes, give the second
+-- flag a meaning, and first mark the numbers as unset.
+unfoldable pub rseq : (i : ℕ) (area size flags signature : U64) → M (Unit {0})
+rseq i area size flags signature = get >>= λ x.
+    let len = slice 0 32 size in
+    let sig = slice 0 32 signature in
+    let kept = cond (has flags RSEQ_FLAG_UNREGISTER) (0 # 64) area in
+    demand (not (bit flags 1))
+    >> failIfSome (KernelTask-rseqErrno (task x i) area flags len sig)
+    >> when (isLongRseq len && bit kept 5) (mayFail (fail EINVAL))
+    >> demand (
+        not (bits_eqb area (0 # 64))
+        && leb (toNat area + toNat (slice 0 32 size)) (State-userEnd x))
+    >> cond (isLongRseq len && not (bits_eqb kept (0 # 64))) (pinNewLongRseq area)
+        (pinRseqArea i area len)
+    >> modifyState (updateTask i λ t. record t { rseq = kept; rseqLen = len; rseqSig = sig })
+    >> cond (bits_eqb kept (0 # 64)) (writeRseqArea area 0 RSEQ_CPU_ID_UNINITIALIZED 0 0) (
+        chance Chance.featureMissing >>= λ missing.
+        when (not missing)
+          (writeRseqArea area RSEQ_CPU_ID_UNINITIALIZED RSEQ_CPU_ID_UNINITIALIZED 0 0)
+        >> noteLongRseq i area len)

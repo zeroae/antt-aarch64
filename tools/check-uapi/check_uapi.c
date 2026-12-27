@@ -21,6 +21,7 @@
 #include <asm/errno.h>
 #include <asm/ioctls.h>
 #include <asm/mman.h>
+#include <asm/ptrace.h>
 #include <asm/sembuf.h>
 #include <asm/sigcontext.h>
 #include <asm/socket.h>
@@ -57,6 +58,13 @@
 #include <linux/sem.h>
 #include <linux/shm.h>
 #include <linux/time.h>
+#include <linux/wait.h>
+
+/* Matches arch/arm64/kernel/signal.c `struct rt_sigframe`. */
+struct check_rt_sigframe {
+  siginfo_t info;
+  struct ucontext uc;
+};
 
 #ifdef MAP_32BIT
 #error "MAP_32BIT must not be defined on linux-arm64"
@@ -95,6 +103,13 @@ static size_t g_nconsts = 0;
 static AnttSyscall g_syscalls[MAX_SYSCALLS];
 static size_t g_nsyscalls = 0;
 
+static uint64_t g_foreign_prctls[256];
+static size_t g_nforeign_prctls = 0;
+
+static char g_vdso_prefix[64];
+static char g_vdso_names[16][64];
+static size_t g_nvdso_names = 0;
+
 static int g_checked_consts = 0;
 static int g_checked_structs = 0;
 static int g_failures = 0;
@@ -106,6 +121,22 @@ static const AnttConst *find_const(const char *name) {
     }
   }
   return NULL;
+}
+
+static const AnttConst *find_file_const(const char *file, const char *name) {
+  for (size_t i = 0; i < g_nconsts; i++) {
+    if (strcmp(g_consts[i].file, file) == 0 && strcmp(g_consts[i].name, name) == 0) {
+      return &g_consts[i];
+    }
+  }
+  return NULL;
+}
+
+static bool has_foreign_prctl(uint64_t opt) {
+  for (size_t i = 0; i < g_nforeign_prctls; i++) {
+    if (g_foreign_prctls[i] == opt) return true;
+  }
+  return false;
 }
 
 static char *trim(char *s) {
@@ -317,6 +348,135 @@ static bool parse_sysno_file(const char *abi_dir) {
   return true;
 }
 
+static bool parse_foreign_prctls(const char *abi_dir) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/Commands.antt", abi_dir);
+  FILE *fp = fopen(path, "r");
+  if (!fp) {
+    fprintf(stderr, "FAIL: cannot open %s\n", path);
+    g_failures++;
+    return false;
+  }
+
+  char line[512];
+  bool in_list = false;
+  while (fgets(line, sizeof(line), fp)) {
+    char *s = trim(line);
+    if (strcmp(s, "foreignPrctls =") == 0 || strncmp(s, "foreignPrctls = [", 17) == 0) {
+      in_list = true;
+      char *lb = strchr(s, '[');
+      if (!lb) continue;
+      s = lb;
+    }
+    if (in_list) {
+      char *p = s;
+      while (*p) {
+        if (isdigit((unsigned char)*p)) {
+          char *end = NULL;
+          unsigned long long v = strtoull(p, &end, 0);
+          if (end != p) {
+            if (g_nforeign_prctls < sizeof(g_foreign_prctls) / sizeof(g_foreign_prctls[0])) {
+              g_foreign_prctls[g_nforeign_prctls++] = (uint64_t)v;
+            }
+            p = end;
+            continue;
+          }
+        }
+        if (*p == ']') {
+          in_list = false;
+          break;
+        }
+        p++;
+      }
+      if (!in_list) break;
+    }
+  }
+  fclose(fp);
+  if (g_nforeign_prctls == 0) {
+    fprintf(stderr, "FAIL: failed to parse foreignPrctls from Commands.antt\n");
+    g_failures++;
+    return false;
+  }
+  return true;
+}
+
+static size_t parse_hex_byte_list(const char *s, char *out, size_t cap, size_t cur) {
+  const char *p = s;
+  while (*p) {
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+      char *end = NULL;
+      unsigned long v = strtoul(p, &end, 16);
+      if (end != p && cur + 1 < cap) {
+        out[cur++] = (char)(v & 0xFF);
+        out[cur] = '\0';
+      }
+      p = end;
+      continue;
+    }
+    p++;
+  }
+  return cur;
+}
+
+static bool parse_vdso_file(const char *abi_dir) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/Vdso.antt", abi_dir);
+  FILE *fp = fopen(path, "r");
+  if (!fp) {
+    fprintf(stderr, "FAIL: cannot open %s\n", path);
+    g_failures++;
+    return false;
+  }
+
+  char line[512];
+  bool in_prefix = false;
+  bool in_names = false;
+  size_t prefix_len = 0;
+  int cur_idx = -1;
+  size_t cur_len = 0;
+
+  while (fgets(line, sizeof(line), fp)) {
+    char *s = trim(line);
+    if (strncmp(s, "--", 2) == 0 || *s == '\0') continue;
+
+    if (strncmp(s, "vdsoPrefix =", 12) == 0) {
+      in_prefix = true;
+      continue;
+    }
+    if (in_prefix) {
+      prefix_len = parse_hex_byte_list(s, g_vdso_prefix, sizeof(g_vdso_prefix), prefix_len);
+      if (strchr(s, ']')) in_prefix = false;
+      continue;
+    }
+
+    if (strncmp(s, "vdsoNames =", 11) == 0) {
+      in_names = true;
+      continue;
+    }
+    if (in_names) {
+      if (strcmp(s, "]") == 0) {
+        in_names = false;
+        break;
+      }
+      if (s[0] == '(') {
+        if (g_nvdso_names < 16) {
+          cur_idx = (int)g_nvdso_names++;
+          cur_len = 0;
+          g_vdso_names[cur_idx][0] = '\0';
+        }
+      }
+      if (cur_idx >= 0) {
+        cur_len = parse_hex_byte_list(s, g_vdso_names[cur_idx], sizeof(g_vdso_names[0]), cur_len);
+        if (strstr(s, "]),") != NULL || strstr(s, "])") != NULL) {
+          cur_idx = -1;
+        }
+      }
+    }
+  }
+  fclose(fp);
+  return true;
+}
+
 static void check_const_eq(const char *name, uint64_t expected, const char *source) {
   const AnttConst *c = find_const(name);
   if (!c) {
@@ -334,8 +494,54 @@ static void check_const_eq(const char *name, uint64_t expected, const char *sour
   }
 }
 
+static void check_file_const_eq(const char *file, const char *name, uint64_t expected,
+                                const char *source) {
+  const AnttConst *c = find_file_const(file, name);
+  if (!c) {
+    fprintf(stderr, "FAIL: constant `%s` not found in %s\n", name, file);
+    g_failures++;
+    return;
+  }
+  g_checked_consts++;
+  if (c->value != expected) {
+    fprintf(stderr,
+            "FAIL: %s (%s): AArch64User has 0x%" PRIx64 " (%" PRIu64 "), %s has 0x%" PRIx64
+            " (%" PRIu64 ")\n",
+            name, c->file, c->value, c->value, source, expected, expected);
+    g_failures++;
+  }
+}
+
+static bool lookup_kernel_define(const char *hdr_path, const char *macro, uint64_t *out) {
+  if (!hdr_path || hdr_path[0] == '\0') return false;
+  FILE *fp = fopen(hdr_path, "r");
+  if (!fp) return false;
+  char line[256];
+  size_t mlen = strlen(macro);
+  bool found = false;
+  while (fgets(line, sizeof(line), fp)) {
+    char *s = trim(line);
+    if (strncmp(s, "#define", 7) != 0) continue;
+    char *p = s + 7;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, macro, mlen) != 0 || !isspace((unsigned char)p[mlen])) continue;
+    p += mlen;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 0);
+    if (end != p) {
+      *out = (uint64_t)v;
+      found = true;
+      break;
+    }
+  }
+  fclose(fp);
+  return found;
+}
+
 #define CHECK_HDR(sym) check_const_eq(#sym, (uint64_t)(sym), "linux-arm64 header")
 #define CHECK_HDR_U32(sym) check_const_eq(#sym, (uint64_t)(uint32_t)(sym), "linux-arm64 header")
+#define CHECK_FILE_HDR(file, name, val, src) check_file_const_eq((file), (name), (uint64_t)(val), (src))
 #define CHECK_STRUCT(expr, expected, desc)                                              \
   do {                                                                                  \
     g_checked_structs++;                                                                \
@@ -798,6 +1004,7 @@ static void verify_syscalls(const char *kernel_unistd64) {
 int main(int argc, char **argv) {
   const char *abi_dir = (argc >= 2) ? argv[1] : "aarch64-user/AArch64User/Abi";
   const char *kernel_unistd64 = (argc >= 3) ? argv[2] : "";
+  const char *kernel_prctl_h = (argc >= 4) ? argv[3] : "";
 
   parse_antt_constants_file(abi_dir, "Limits.antt");
   parse_antt_constants_file(abi_dir, "Errno.antt");
@@ -806,6 +1013,10 @@ int main(int argc, char **argv) {
   parse_antt_constants_file(abi_dir, "ElfNumbers.antt");
   parse_antt_constants_file(abi_dir, "Bpf.antt");
   parse_antt_constants_file(abi_dir, "Signal.antt");
+  parse_antt_constants_file(abi_dir, "Sigframe.antt");
+  parse_antt_constants_file(abi_dir, "Wait.antt");
+  parse_foreign_prctls(abi_dir);
+  parse_vdso_file(abi_dir);
   parse_sysno_file(abi_dir);
 
   /* 1. All 284 Linux 6.18 AArch64 syscalls and NR_syscalls */
@@ -1090,6 +1301,7 @@ int main(int argc, char **argv) {
   CHECK_HDR(FPE_FLTUND);
   CHECK_HDR(FPE_FLTRES);
   CHECK_HDR(FPE_FLTINV);
+  CHECK_HDR(FPE_FLTUNK);
   CHECK_HDR(SEGV_MAPERR);
   CHECK_HDR(SEGV_ACCERR);
   CHECK_HDR(BUS_ADRALN);
@@ -1185,15 +1397,127 @@ int main(int argc, char **argv) {
   CHECK_HDR(PR_GET_PDEATHSIG);
   CHECK_HDR(PR_GET_DUMPABLE);
   CHECK_HDR(PR_SET_DUMPABLE);
+  CHECK_HDR(PR_GET_KEEPCAPS);
+  CHECK_HDR(PR_SET_KEEPCAPS);
+  CHECK_HDR(PR_GET_TIMING);
+  CHECK_HDR(PR_SET_TIMING);
+  CHECK_HDR(PR_SET_NAME);
+  CHECK_HDR(PR_GET_NAME);
   CHECK_HDR(PR_GET_SECCOMP);
   CHECK_HDR(PR_SET_SECCOMP);
-  CHECK_HDR(PR_SET_NO_NEW_PRIVS);
-  CHECK_HDR(PR_GET_NO_NEW_PRIVS);
+  CHECK_HDR(PR_CAPBSET_READ);
+  CHECK_HDR(PR_CAPBSET_DROP);
+  CHECK_HDR(PR_GET_SECUREBITS);
+  CHECK_HDR(PR_SET_SECUREBITS);
+  CHECK_HDR(PR_SET_TIMERSLACK);
+  CHECK_HDR(PR_GET_TIMERSLACK);
+  CHECK_HDR(PR_TASK_PERF_EVENTS_DISABLE);
+  CHECK_HDR(PR_TASK_PERF_EVENTS_ENABLE);
+  CHECK_HDR(PR_MCE_KILL);
+  CHECK_HDR(PR_MCE_KILL_GET);
   CHECK_HDR(PR_SET_MM);
   CHECK_HDR(PR_SET_MM_BRK);
   CHECK_HDR(PR_SET_MM_AUXV);
+  CHECK_HDR(PR_SET_CHILD_SUBREAPER);
+  CHECK_HDR(PR_GET_CHILD_SUBREAPER);
+  CHECK_HDR(PR_SET_NO_NEW_PRIVS);
+  CHECK_HDR(PR_GET_NO_NEW_PRIVS);
+  CHECK_HDR(PR_GET_TID_ADDRESS);
+  CHECK_HDR(PR_SET_THP_DISABLE);
+  CHECK_HDR(PR_GET_THP_DISABLE);
+  CHECK_HDR(PR_CAP_AMBIENT);
+  CHECK_HDR(PR_GET_SPECULATION_CTRL);
+  CHECK_HDR(PR_SET_SPECULATION_CTRL);
+  CHECK_HDR(PR_SET_IO_FLUSHER);
+  CHECK_HDR(PR_GET_IO_FLUSHER);
+  CHECK_HDR(PR_SCHED_CORE);
+  CHECK_HDR(PR_SCHED_CORE_GET);
+  CHECK_HDR(PR_SET_MDWE);
+  CHECK_HDR(PR_GET_MDWE);
+  CHECK_HDR(PR_GET_MEMORY_MERGE);
   CHECK_HDR(PR_GET_AUXV);
   CHECK_HDR(PR_SET_VMA);
+  CHECK_HDR(PR_SET_PTRACER);
+  {
+    uint64_t futex_hash_expected = 78;
+#ifdef PR_FUTEX_HASH
+    futex_hash_expected = PR_FUTEX_HASH;
+#else
+    uint64_t kh_val = 0;
+    if (lookup_kernel_define(kernel_prctl_h, "PR_FUTEX_HASH", &kh_val)) {
+      futex_hash_expected = kh_val;
+    }
+#endif
+    check_const_eq("PR_FUTEX_HASH", futex_hash_expected, "linux-arm64 prctl.h PR_FUTEX_HASH");
+  }
+  /* Verify x86-foreign PR_GET_TSC / PR_SET_TSC are in `foreignPrctls` (`EINVAL`), while all 12
+   * ARM64 extension prctl options remain unmodelled (absent from `foreignPrctls` and <= PR_FUTEX_HASH). */
+  {
+    g_checked_consts += 2;
+    if (!has_foreign_prctl((uint64_t)PR_GET_TSC)) {
+      fprintf(stderr, "FAIL: PR_GET_TSC (%d) must be present in foreignPrctls\n", PR_GET_TSC);
+      g_failures++;
+    }
+    if (!has_foreign_prctl((uint64_t)PR_SET_TSC)) {
+      fprintf(stderr, "FAIL: PR_SET_TSC (%d) must be present in foreignPrctls\n", PR_SET_TSC);
+      g_failures++;
+    }
+    const struct {
+      const char *name;
+      uint64_t val;
+      bool from_hdr;
+    } arm64_ext_prctls[] = {
+      { "PR_SVE_SET_VL", PR_SVE_SET_VL, true },
+      { "PR_SVE_GET_VL", PR_SVE_GET_VL, true },
+      { "PR_PAC_RESET_KEYS", PR_PAC_RESET_KEYS, true },
+      { "PR_SET_TAGGED_ADDR_CTRL", PR_SET_TAGGED_ADDR_CTRL, true },
+      { "PR_GET_TAGGED_ADDR_CTRL", PR_GET_TAGGED_ADDR_CTRL, true },
+      { "PR_PAC_SET_ENABLED_KEYS", PR_PAC_SET_ENABLED_KEYS, true },
+      { "PR_PAC_GET_ENABLED_KEYS", PR_PAC_GET_ENABLED_KEYS, true },
+      { "PR_SME_SET_VL", PR_SME_SET_VL, true },
+      { "PR_SME_GET_VL", PR_SME_GET_VL, true },
+#ifdef PR_GET_SHADOW_STACK_STATUS
+      { "PR_GET_SHADOW_STACK_STATUS", PR_GET_SHADOW_STACK_STATUS, true },
+#else
+      { "PR_GET_SHADOW_STACK_STATUS", 74, false },
+#endif
+#ifdef PR_SET_SHADOW_STACK_STATUS
+      { "PR_SET_SHADOW_STACK_STATUS", PR_SET_SHADOW_STACK_STATUS, true },
+#else
+      { "PR_SET_SHADOW_STACK_STATUS", 75, false },
+#endif
+#ifdef PR_LOCK_SHADOW_STACK_STATUS
+      { "PR_LOCK_SHADOW_STACK_STATUS", PR_LOCK_SHADOW_STACK_STATUS, true },
+#else
+      { "PR_LOCK_SHADOW_STACK_STATUS", 76, false },
+#endif
+    };
+    const AnttConst *futex_hash = find_const("PR_FUTEX_HASH");
+    for (size_t i = 0; i < sizeof(arm64_ext_prctls) / sizeof(arm64_ext_prctls[0]); i++) {
+      uint64_t opt = arm64_ext_prctls[i].val;
+      if (!arm64_ext_prctls[i].from_hdr) {
+        uint64_t kh_val = 0;
+        if (lookup_kernel_define(kernel_prctl_h, arm64_ext_prctls[i].name, &kh_val)) {
+          if (kh_val != opt) {
+            fprintf(stderr, "FAIL: %s kernel prctl.h mismatch: expected %" PRIu64 ", got %" PRIu64 "\n",
+                    arm64_ext_prctls[i].name, opt, kh_val);
+            g_failures++;
+          }
+        }
+      }
+      g_checked_consts++;
+      if (has_foreign_prctl(opt)) {
+        fprintf(stderr, "FAIL: ARM64 extension %s (%" PRIu64 ") must NOT be in foreignPrctls\n",
+                arm64_ext_prctls[i].name, opt);
+        g_failures++;
+      }
+      if (futex_hash && opt > futex_hash->value) {
+        fprintf(stderr, "FAIL: ARM64 extension %s (%" PRIu64 ") exceeds PR_FUTEX_HASH (%" PRIu64 ")\n",
+                arm64_ext_prctls[i].name, opt, futex_hash->value);
+        g_failures++;
+      }
+    }
+  }
   CHECK_HDR(RLIMIT_STACK);
   CHECK_HDR(RLIMIT_NOFILE);
   CHECK_HDR(RLIM_NLIMITS);
@@ -1217,18 +1541,161 @@ int main(int argc, char **argv) {
   CHECK_HDR(SOL_SOCKET);
   CHECK_HDR(SO_ATTACH_FILTER);
 
-  /* 9. AArch64 Linux UAPI struct layout parity checks (ADR-0001-008) */
+  /* 9. Wait constants (`AArch64User.Abi.Wait` vs <linux/wait.h> and <asm-generic/siginfo.h>) */
+  CHECK_FILE_HDR("Wait.antt", "P_ALL", P_ALL, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "P_PID", P_PID, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "P_PGID", P_PGID, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "P_PIDFD", P_PIDFD, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WNOHANG", WNOHANG, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WUNTRACED", WUNTRACED, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WSTOPPED", WSTOPPED, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WEXITED", WEXITED, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WCONTINUED", WCONTINUED, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WNOWAIT", WNOWAIT, "<linux/wait.h>");
+  CHECK_FILE_HDR("Wait.antt", "WNOTHREAD", __WNOTHREAD, "<linux/wait.h> __WNOTHREAD");
+  CHECK_FILE_HDR("Wait.antt", "WALL", __WALL, "<linux/wait.h> __WALL");
+  CHECK_FILE_HDR("Wait.antt", "WCLONE", __WCLONE, "<linux/wait.h> __WCLONE");
+  CHECK_FILE_HDR("Wait.antt", "CLD_EXITED", CLD_EXITED, "<linux/signal.h>");
+  CHECK_FILE_HDR("Wait.antt", "CLD_KILLED", CLD_KILLED, "<linux/signal.h>");
+  CHECK_FILE_HDR("Wait.antt", "CLD_DUMPED", CLD_DUMPED, "<linux/signal.h>");
+  CHECK_FILE_HDR("Wait.antt", "CLD_TRAPPED", CLD_TRAPPED, "<linux/signal.h>");
+  CHECK_FILE_HDR("Wait.antt", "CLD_STOPPED", CLD_STOPPED, "<linux/signal.h>");
+  CHECK_FILE_HDR("Wait.antt", "CLD_CONTINUED", CLD_CONTINUED, "<linux/signal.h>");
+
+  /* 10. AArch64 `rt_sigframe` / `ucontext` / `sigcontext` / `fpsimd_context` / `esr_context`
+   * field offsets, sizes, and PSTATE masks (`AArch64User.Abi.Sigframe` vs UAPI headers). */
+  {
+    const size_t uc_off = offsetof(struct check_rt_sigframe, uc);
+    const size_t mctx_in_uc = offsetof(struct ucontext, uc_mcontext);
+    const size_t mctx_off = uc_off + mctx_in_uc;
+
+    CHECK_STRUCT(sizeof(siginfo_t), 128, "sizeof(siginfo_t)");
+    CHECK_STRUCT(offsetof(struct check_rt_sigframe, info), 0, "offsetof(rt_sigframe, info)");
+    CHECK_STRUCT(uc_off, 128, "offsetof(rt_sigframe, uc)");
+    CHECK_STRUCT(sizeof(struct ucontext), 4560, "sizeof(struct ucontext)");
+    CHECK_STRUCT(offsetof(struct ucontext, uc_flags), 0, "offsetof(ucontext, uc_flags)");
+    CHECK_STRUCT(offsetof(struct ucontext, uc_link), 8, "offsetof(ucontext, uc_link)");
+    CHECK_STRUCT(offsetof(struct ucontext, uc_stack), 16, "offsetof(ucontext, uc_stack)");
+    CHECK_STRUCT(offsetof(struct ucontext, uc_sigmask), 40, "offsetof(ucontext, uc_sigmask)");
+    CHECK_STRUCT(mctx_in_uc, 176, "offsetof(struct ucontext, uc_mcontext)");
+    CHECK_STRUCT(sizeof(struct sigcontext), 4384, "sizeof(struct sigcontext)");
+    CHECK_STRUCT(offsetof(struct sigcontext, fault_address), 0,
+                 "offsetof(sigcontext, fault_address)");
+    CHECK_STRUCT(offsetof(struct sigcontext, regs), 8, "offsetof(sigcontext, regs)");
+    CHECK_STRUCT(offsetof(struct sigcontext, sp), 256, "offsetof(sigcontext, sp)");
+    CHECK_STRUCT(offsetof(struct sigcontext, pc), 264, "offsetof(sigcontext, pc)");
+    CHECK_STRUCT(offsetof(struct sigcontext, pstate), 272, "offsetof(sigcontext, pstate)");
+    CHECK_STRUCT(offsetof(struct sigcontext, __reserved), 288, "offsetof(sigcontext, __reserved)");
+    CHECK_STRUCT(sizeof(((struct sigcontext *)0)->__reserved), 4096,
+                 "sizeof(sigcontext.__reserved)");
+    CHECK_STRUCT(sizeof(struct check_rt_sigframe), 4688, "sizeof(struct rt_sigframe)");
+    CHECK_STRUCT(sizeof(struct _aarch64_ctx), 8, "sizeof(struct _aarch64_ctx)");
+    CHECK_STRUCT(sizeof(struct fpsimd_context), 528, "sizeof(struct fpsimd_context)");
+    CHECK_STRUCT(offsetof(struct fpsimd_context, fpsr), 8, "offsetof(fpsimd_context, fpsr)");
+    CHECK_STRUCT(offsetof(struct fpsimd_context, fpcr), 12, "offsetof(fpsimd_context, fpcr)");
+    CHECK_STRUCT(offsetof(struct fpsimd_context, vregs), 16, "offsetof(fpsimd_context, vregs)");
+    CHECK_STRUCT(sizeof(struct esr_context), 16, "sizeof(struct esr_context)");
+    CHECK_STRUCT(offsetof(struct esr_context, esr), 8, "offsetof(esr_context, esr)");
+
+    CHECK_FILE_HDR("Sigframe.antt", "info", offsetof(struct check_rt_sigframe, info),
+                   "offsetof(rt_sigframe, info)");
+    CHECK_FILE_HDR("Sigframe.antt", "infoSize", sizeof(siginfo_t), "sizeof(siginfo_t)");
+    CHECK_FILE_HDR("Sigframe.antt", "uc", uc_off, "offsetof(rt_sigframe, uc)");
+    CHECK_FILE_HDR("Sigframe.antt", "ucontextSize", sizeof(struct ucontext),
+                   "sizeof(struct ucontext)");
+    CHECK_FILE_HDR("Sigframe.antt", "ucFlags", uc_off + offsetof(struct ucontext, uc_flags),
+                   "rt_sigframe uc.uc_flags");
+    CHECK_FILE_HDR("Sigframe.antt", "link", uc_off + offsetof(struct ucontext, uc_link),
+                   "rt_sigframe uc.uc_link");
+    CHECK_FILE_HDR("Sigframe.antt", "stack", uc_off + offsetof(struct ucontext, uc_stack),
+                   "rt_sigframe uc.uc_stack");
+    CHECK_FILE_HDR("Sigframe.antt", "sigmask", uc_off + offsetof(struct ucontext, uc_sigmask),
+                   "rt_sigframe uc.uc_sigmask");
+    CHECK_FILE_HDR("Sigframe.antt", "mcontext", mctx_off, "rt_sigframe uc.uc_mcontext");
+    CHECK_FILE_HDR("Sigframe.antt", "sigcontextSize", sizeof(struct sigcontext),
+                   "sizeof(struct sigcontext)");
+    CHECK_FILE_HDR("Sigframe.antt", "faultAddress",
+                   mctx_off + offsetof(struct sigcontext, fault_address),
+                   "rt_sigframe uc_mcontext.fault_address");
+    CHECK_FILE_HDR("Sigframe.antt", "regs", mctx_off + offsetof(struct sigcontext, regs),
+                   "rt_sigframe uc_mcontext.regs");
+    CHECK_FILE_HDR("Sigframe.antt", "sp", mctx_off + offsetof(struct sigcontext, sp),
+                   "rt_sigframe uc_mcontext.sp");
+    CHECK_FILE_HDR("Sigframe.antt", "pc", mctx_off + offsetof(struct sigcontext, pc),
+                   "rt_sigframe uc_mcontext.pc");
+    CHECK_FILE_HDR("Sigframe.antt", "pstate", mctx_off + offsetof(struct sigcontext, pstate),
+                   "rt_sigframe uc_mcontext.pstate");
+    CHECK_FILE_HDR("Sigframe.antt", "reserved", mctx_off + offsetof(struct sigcontext, __reserved),
+                   "rt_sigframe uc_mcontext.__reserved");
+    CHECK_FILE_HDR("Sigframe.antt", "reservedSize", sizeof(((struct sigcontext *)0)->__reserved),
+                   "sizeof(sigcontext.__reserved)");
+    CHECK_FILE_HDR("Sigframe.antt", "rtSigframeSize", sizeof(struct check_rt_sigframe),
+                   "sizeof(rt_sigframe)");
+    CHECK_FILE_HDR("Sigframe.antt", "frameRecord", sizeof(struct check_rt_sigframe),
+                   "frame record above rt_sigframe");
+    CHECK_FILE_HDR("Sigframe.antt", "frameRecordSize", 2 * sizeof(uint64_t), "sizeof({fp, lr})");
+    CHECK_FILE_HDR("Sigframe.antt", "sigframeBytes",
+                   sizeof(struct check_rt_sigframe) + 2 * sizeof(uint64_t),
+                   "sizeof(rt_sigframe) + 16B frame record");
+    CHECK_FILE_HDR("Sigframe.antt", "redZone", 0, "AAPCS64 0-byte red zone");
+    CHECK_FILE_HDR("Sigframe.antt", "ctxHeaderSize", sizeof(struct _aarch64_ctx),
+                   "sizeof(struct _aarch64_ctx)");
+    CHECK_FILE_HDR("Sigframe.antt", "fpsimdSize", sizeof(struct fpsimd_context),
+                   "sizeof(struct fpsimd_context)");
+    CHECK_FILE_HDR("Sigframe.antt", "fpsimdFpsr", offsetof(struct fpsimd_context, fpsr),
+                   "offsetof(fpsimd_context, fpsr)");
+    CHECK_FILE_HDR("Sigframe.antt", "fpsimdFpcr", offsetof(struct fpsimd_context, fpcr),
+                   "offsetof(fpsimd_context, fpcr)");
+    CHECK_FILE_HDR("Sigframe.antt", "fpsimdVregs", offsetof(struct fpsimd_context, vregs),
+                   "offsetof(fpsimd_context, vregs)");
+    CHECK_FILE_HDR("Sigframe.antt", "esrSize", sizeof(struct esr_context),
+                   "sizeof(struct esr_context)");
+    CHECK_FILE_HDR("Sigframe.antt", "esrValue", offsetof(struct esr_context, esr),
+                   "offsetof(esr_context, esr)");
+    CHECK_FILE_HDR("Sigframe.antt", "terminatorSize", 16, "16B aligned terminator slot");
+    CHECK_FILE_HDR("Sigframe.antt", "PSR_MODE_EL0t", PSR_MODE_EL0t, "<asm/ptrace.h>");
+    CHECK_FILE_HDR("Sigframe.antt", "PSR_MODE_MASK", PSR_MODE_MASK, "<asm/ptrace.h>");
+    CHECK_FILE_HDR("Sigframe.antt", "PSR_NZCV_MASK",
+                   (uint64_t)(PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT),
+                   "<asm/ptrace.h> PSR_{N,Z,C,V}_BIT");
+  }
+
+  /* 11. AArch64 vDSO 5-symbol table (`AArch64User.Abi.Vdso`) */
+  {
+    const char *expected_vdso[5] = {
+      "clock_gettime", "clock_getres", "gettimeofday", "getrandom", "rt_sigreturn"
+    };
+    g_checked_consts++;
+    if (strcmp(g_vdso_prefix, "__kernel_") != 0) {
+      fprintf(stderr, "FAIL: Vdso.antt vdsoPrefix got `%s`, expected `__kernel_`\n", g_vdso_prefix);
+      g_failures++;
+    }
+    g_checked_consts++;
+    if (g_nvdso_names != 5) {
+      fprintf(stderr, "FAIL: Vdso.antt vdsoNames has %zu entries, expected 5\n", g_nvdso_names);
+      g_failures++;
+    } else {
+      for (size_t i = 0; i < 5; i++) {
+        g_checked_consts++;
+        if (strcmp(g_vdso_names[i], expected_vdso[i]) != 0) {
+          fprintf(stderr, "FAIL: Vdso.antt vdsoNames[%zu] got `%s`, expected `%s`\n", i,
+                  g_vdso_names[i], expected_vdso[i]);
+          g_failures++;
+        }
+      }
+    }
+  }
+
+  /* 12. Remaining AArch64 Linux UAPI struct layout parity checks (ADR-0001-008) */
   CHECK_STRUCT(sizeof(struct stat), 128, "sizeof(struct stat)");
   CHECK_STRUCT(sizeof(struct epoll_event), 16, "sizeof(struct epoll_event)");
+  CHECK_STRUCT(offsetof(struct epoll_event, events), 0, "offsetof(struct epoll_event, events)");
   CHECK_STRUCT(offsetof(struct epoll_event, data), 8, "offsetof(struct epoll_event, data)");
   check_const_eq("EP_MAX_EVENTS", (uint64_t)(INT_MAX / sizeof(struct epoll_event)),
                  "INT_MAX / sizeof(struct epoll_event)");
   CHECK_STRUCT(sizeof(struct semid64_ds), 88, "sizeof(struct semid64_ds)");
-  CHECK_STRUCT(sizeof(struct sigcontext), 4384, "sizeof(struct sigcontext)");
-  CHECK_STRUCT(sizeof(struct fpsimd_context), 528, "sizeof(struct fpsimd_context)");
-  CHECK_STRUCT(sizeof(struct esr_context), 16, "sizeof(struct esr_context)");
-  CHECK_STRUCT(sizeof(struct ucontext), 4560, "sizeof(struct ucontext)");
   CHECK_STRUCT(sizeof(struct seccomp_data), 64, "sizeof(struct seccomp_data)");
+  CHECK_STRUCT(sizeof(struct clone_args), CLONE_ARGS_SIZE_VER2, "sizeof(struct clone_args)");
 
   printf("Constants: %zu parsed from AArch64User/Abi/*.antt, %d header checks run\n", g_nconsts,
          g_checked_consts);

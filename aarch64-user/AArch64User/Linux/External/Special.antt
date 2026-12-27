@@ -1,0 +1,227 @@
+-- Calls about the outside world that need more than a row of the table, other than those in
+-- `Sockets`. `world` makes the call as its row describes it. If it fails, so does the call.
+--
+-- AArch64 adaptation: redirects `select`'s synthetic descriptor-table count probe from absent
+-- `Sysno.select` to `Sysno.pselect6` (odd 6th argument `mark + 1`, matching
+-- `Replies.replyRule pselect6`).
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    add as bits_add, bit, eqb as bits_eqb, mul as bits_mul, ofNat64, sext, slice, toNat, ◌#◌, ◌>>>◌,
+    ◌|||◌
+from AArch64.Base.List use contains, find?
+from AArch64.State.Translation use read, write
+from AArch64User.Abi.Commands use
+    FD_SETSIZE, FS_IOC_FIEMAP, GETALL, LINUX_CAPABILITY_VERSION_1, LINUX_CAPABILITY_VERSION_2,
+    LINUX_CAPABILITY_VERSION_3, MAX_HANDLE_SZ, PROCMAP_QUERY, SCHED_ATTR_SIZE_VER0,
+    SCHED_ATTR_SIZE_VER1, SIGEV_THREAD, SIOCETHTOOL, SIOCGIFCONF
+from AArch64User.Abi.Errno use EBADF, EINTR, ERESTARTNOHAND
+from AArch64User.Abi.Flags use CLONE_NEWTIME, PID_MAX_LIMIT, has
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Abi.Sysno.Sysno use
+    lsm_get_self_attr, mq_notify, name_to_handle_at, pselect6, sched_setattr, semctl, timer_create
+from AArch64User.Linux.Descriptors use optNatEqb, ownFds
+from AArch64User.Linux.External.Marshal use expectAsIn, expectFaults, external, listSet
+from AArch64User.Linux.External.Sockets use ethtool, listInterfaces
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-bufferMustFault, MmState-mayGrowTo, MmState-mustFault
+from AArch64User.Linux.Mm.UserCopy use copyFromUser, failIfFaults, splitByPage
+from AArch64User.Linux.Monad use
+    M, demand, ensuring, fail, failIf, modifyState, onFail, pinRead, pinReadU32, u64At, unmodelled,
+    void, when
+from AArch64User.Linux.Return use setRestart
+from AArch64User.Linux.State use
+    ProcessState, State, ThreadGroup-dying, listIsEmpty, mmUsers, processes, space
+from AArch64User.Linux.State.Restart use unknown
+from AArch64User.Machine.AddressSpace use Buffer-accessible, Buffer-word32
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use length, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], all, ◌++◌, ◌∷◌
+from std.Option use none, some
+
+-- ## Uses that are left out
+
+-- Success is undefined.
+unfoldable pub onlyFailing : (world : M U64) → M U64
+onlyFailing world = void world >> unmodelled
+
+-- The model has one table of descriptors for a process, so a thread that takes a copy must be
+-- alone.
+unfoldable pub unshareFds : (copies : Bool) (world : M U64) → M U64
+unshareFds copies world = get >>= λ st.
+    demand (not copies || nat_eqb (length st.threads) 1) >> world >>= λ result.
+    when copies (modifyState ownFds) >> pure result
+
+-- The version must be known, or Linux would write to the header.
+unfoldable pub capset : (header : U64) (world : M U64) → M U64
+capset header world = failIfFaults (Buffer-word32 header read) >> pinReadU32 header >>= λ ver.
+    demand (
+      contains ⦃d = ℕ_discrete⦄
+        [ LINUX_CAPABILITY_VERSION_1, LINUX_CAPABILITY_VERSION_2, LINUX_CAPABILITY_VERSION_3 ] ver)
+    >> world
+
+-- The options must not start with a byte from 1 to 6, the version of options that are not text.
+unfoldable pub mount : (options : U64) (world : M U64) → M U64
+mount options world =
+    when (not (bits_eqb options (0 # 64)))
+      (pinRead options 1 >>= λ bs. demand (all bs λ b. bits_eqb b (0 # 8) || ltb 6 (toNat b)))
+    >> world
+
+-- The query must have the usual size, and ask for no name or build ID.
+unfoldable pub queryMaps : (a : U64) (world : M U64) → M U64
+queryMaps a world = pinRead a 104 >>= λ query.
+    demand (bits_eqb (u64At query 0) (104 # 64) && bits_eqb (u64At query 80) (0 # 64)) >> world
+
+-- ## Results that depend on the state
+
+-- A process keeps its parent while that has a thread that lives on.
+unfoldable pub State-isParentId : (x : State) (id : U64) → Bool
+State-isParentId x id =
+    let lives =
+      λ (y : ProcessState). not (ThreadGroup-dying y.group) && not (listIsEmpty y.tasks) in
+    elim (find? (λ y. optNatEqb (some y.firstThread) x.parent && lives y) (processes x)) [
+      | some y ↦ bits_eqb id y.pid
+      | none ↦ ltb (toNat id) PID_MAX_LIMIT && not (bits_eqb id x.pid)
+    ]
+
+-- ## Effects on the state
+
+-- A sleep may clear what there was to restart.
+unfoldable pub nanosleep : (i : ℕ) (world : M U64) → M U64
+nanosleep i world = modifyState (setRestart i unknown) >> world
+
+unfoldable pub unshare : (kinds : U64) (world : M U64) → M U64
+unshare kinds world = world >>= λ result.
+    modifyState (λ x. record x { unshared = x.unshared ||| kinds }) >> pure result
+
+-- If no kind is `given`, the model first asks for it, with a third argument of 1. Going on with a
+-- function of the vDSO after joining a time namespace is undefined. Only the sole user of an
+-- address space can join one.
+unfoldable pub setns : (i : ℕ) (fd given : U64) → M U64
+setns i fd given =
+    (cond (bits_eqb given (0 # 64)) (external i Sysno.setns [ fd, given, 1 # 64 ]) (pure given))
+    >>= λ kinds. unshare kinds (external i Sysno.setns [ fd, given, 0 # 64 ]) >>= λ result.
+        when (has kinds CLONE_NEWTIME) (
+          modifyState λ x. record x {
+            interruptedVdso = cond (nat_eqb (length (mmUsers x)) 1) [] x.interruptedVdso;
+          })
+        >> pure result
+
+-- ## Sizes and addresses kept in memory
+
+-- The attributes start with their size, where zero stands for 48. Linux may write over a size
+-- outside 48 to 56, and reads no further than a size that it refuses.
+unfoldable pub setSchedAttr : (i : ℕ) (a : U64) (args : List U64) → M U64
+setSchedAttr i a args = pinReadU32 a >>= λ given.
+    let size = cond (nat_eqb given 0) SCHED_ATTR_SIZE_VER0 given in
+    let sizeAt = cond (leb SCHED_ATTR_SIZE_VER0 size && leb size SCHED_ATTR_SIZE_VER1) (0 # 64) a in
+    let used = cond (leb SCHED_ATTR_SIZE_VER0 size && leb size pageBytes) size 4 in
+    external i sched_setattr (take 3 args ++ [ ofNat64 used, sizeAt ])
+
+-- A handle starts with its size, not counting the first eight bytes.
+unfoldable pub nameToHandle : (i : ℕ) (handle : U64) (args : List U64) → M U64
+nameToHandle i handle args = pinReadU32 handle >>= λ size.
+    external i name_to_handle_at (listSet args 5 (ofNat64 (8 + min size MAX_HANDLE_SZ)))
+
+-- Linux may read a 32-byte header, whatever size is given.
+unfoldable pub lsmGetSelfAttr : (i : ℕ) (size : U64) (args : List U64) → M U64
+lsmGetSelfAttr i size args = pinReadU32 size >>= λ room.
+    external i lsm_get_self_attr (listSet args 4 (ofNat64 (max room 32)))
+
+-- Linux copies all 64 bytes of a `sigevent` and uses the first few. The request has only those if
+-- all are promised or the stack may grow to the first, and else all 64, to meet the fault.
+unfoldable pub State-sigeventReadable : (x : State) (a : U64) → Bool
+State-sigeventReadable x a =
+    Buffer-accessible (record { start = a; size = 64; kind = read }) (space x)
+    || (MmState-mayGrowTo x.mm (pageOf a) && not (MmState-mustFault x.mm read a))
+
+-- Linux uses 20 bytes of the event.
+unfoldable pub timerCreate : (i : ℕ) (a : U64) (args : List U64) → M U64
+timerCreate i a args = get >>= λ x.
+    let whole = State-sigeventReadable x a in
+    external i timer_create (listSet args 3 (cond whole (20 # 64) (64 # 64)))
+
+-- Linux uses 16 bytes of the event. For `SIGEV_THREAD` the first eight are the address of the bytes
+-- to send.
+unfoldable pub mqNotify : (i : ℕ) (queue a : U64) → M U64
+mqNotify i queue a = get >>= λ x.
+    cond (State-sigeventReadable x a)
+      (pinRead a 16 >>= λ event.
+        let cookie =
+          cond (nat_eqb (toNat (slice 32 32 (u64At event 8))) SIGEV_THREAD) (u64At event 0)
+            (0 # 64) in
+        external i mq_notify [ queue, a, 16 # 64, cookie ])
+      (external i mq_notify [ queue, a, 64 # 64, 0 # 64 ])
+
+-- The question about mounts starts with its size.
+unfoldable pub askMounts : (i : ℕ) (call : Sysno) (a : U64) (args : List U64) → M U64
+askMounts i call a args =
+    pinReadU32 a >>= λ size. external i call (listSet args 4 (ofNat64 (max 4 (min size pageBytes))))
+
+-- A 16-byte header has the address of the value, its size and flags.
+unfoldable pub xattrAt : (i : ℕ) (call : Sysno) (a size : U64) (args : List U64) → M U64
+xattrAt i call a size args = demand (bits_eqb size (16 # 64)) >> copyFromUser a 16 >>= λ header.
+    external i call (take 4 args ++ [ u64At header 0, u64At header 8, u64At header 8 >>> 32 ])
+
+-- A 32-byte header gives the number of 56-byte extents that fit after it.
+unfoldable pub mapExtents : (i : ℕ) (a : U64) (args : List U64) → M U64
+mapExtents i a args = pinReadU32 (bits_add a (24 # 64)) >>= λ count.
+    external i Sysno.ioctl (listSet args 3 (ofNat64 (32 + 56 * count)))
+
+-- ## Sizes that only the world knows
+
+-- The model first asks how many semaphores the set has, by a `GETALL` with nulls. Each value has
+-- two bytes.
+unfoldable pub allSemaphores : (i : ℕ) (set : U64) (args : List U64) → M U64
+allSemaphores i set args =
+    external i semctl [ set, 0 # 64, ofNat64 GETALL, 0 # 64, 0 # 64 ] >>= λ count.
+    external i semctl (listSet args 4 (bits_add count count))
+
+-- Linux looks no further than the table of descriptors reaches. Above `FD_SETSIZE` the model first
+-- asks how far that is, via a synthetic `pselect6` probe with 1 added to the sixth argument
+-- (replacing x86's absent `select` probe, coordinated with `Replies.replyRule pselect6`).
+unfoldable pub select :
+    (i : ℕ) (call : Sysno) (count limit : U64) (args : List U64) (mark : U64) → M U64
+select i call count limit args mark =
+    let wait : U64 → M U64 = λ most. external i call (listSet (listSet args 0 most) 5 mark) in
+    cond (leb (toNat count) FD_SETSIZE) (wait count) (
+      external i pselect6 [ count, 0 # 64, 0 # 64, 0 # 64, limit, bits_add mark (1 # 64) ] >>= wait)
+
+-- ## Time limits that are read-only
+
+-- Linux stores the time left last. If that faults, the call keeps its result but does not start
+-- again. Both `pselect6` and `ppoll` take `struct timespec` (seconds + nanoseconds, 10^9 ns/s);
+-- Linux stores nothing for a zero timeout. The last argument of the row is 2 if the limit is
+-- read-only.
+unfoldable pub withTimeLeft : (i : ℕ) (limit : U64) (wait : (mark : U64) → M U64) → M U64
+withTimeLeft i limit wait = get >>= λ x.
+    let parts = splitByPage (record { start = limit; size = 16; kind = write }) in
+    cond
+      (Buffer-accessible (record { start = limit; size = 16; kind = read }) (space x)
+        && all parts (MmState-bufferMustFault x.mm))
+      (modifyState (expectFaults i parts) >> pinRead limit 16 >>= λ time.
+        let lasts = not (
+          bits_eqb
+            (bits_add (bits_mul (sext 128 (u64At time 0)) (1000000000 # 128))
+              (sext 128 (u64At time 8)))
+            (0 # 128)) in
+        onFail (ensuring (wait (2 # 64)) (modifyState (expectAsIn i x)))
+          λ error. failIf (lasts && nat_eqb error ERESTARTNOHAND) EINTR)
+      (wait (0 # 64))
+
+-- ## `ioctl`
+
+unfoldable pub ioctl : (i : ℕ) (fd command a : U64) (args : List U64) (world : M U64) → M U64
+ioctl i fd command a args world =
+    let kind = toNat (slice 0 32 command) in
+    cond (bit fd 31) (fail EBADF) (
+      cond (nat_eqb kind SIOCGIFCONF) (listInterfaces i fd command a) (
+        cond (nat_eqb kind SIOCETHTOOL) (ethtool i fd command a) (
+          cond (nat_eqb kind FS_IOC_FIEMAP) (mapExtents i a args)
+            (cond (nat_eqb kind PROCMAP_QUERY) (queryMaps a world) world))))
