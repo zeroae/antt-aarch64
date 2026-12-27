@@ -1,0 +1,95 @@
+-- A child stays until its parent collects it, unless the action for SIGCHLD declines that.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat
+from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Table use get as tableGet
+from AArch64User.Abi.Elf use optAny
+from AArch64User.Abi.Errno use ESRCH
+from AArch64User.Abi.Flags use CLONE_PARENT, has
+from AArch64User.Abi.Signal use SA_NOCLDWAIT, SIGCHLD, SIG_IGN
+from AArch64User.Linux.Descriptors use onReply
+from AArch64User.Linux.Monad use M, negErrno
+from AArch64User.Linux.State use Family, KnownChild, State
+from AArch64User.Machine.AddressSpace use optOr
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf, get
+from AArch64User.Machine.KernelProg use interpret, ◌>>=◌
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb as nat_eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, all, any, map, ◌∷◌
+from std.Option use none, some
+
+unfoldable pub onChildren : (f : List KnownChild → List KnownChild) (x : State) → State
+onChildren f x = record x { family = record x.family { children = f x.family.children } }
+
+-- These children of the current process may be gone.
+unfoldable pub forgetChildren : (gone : KnownChild → Bool) (x : State) → State
+forgetChildren gone x =
+    onChildren (filterBool λ (c : KnownChild). not (bits_eqb c.parent x.pid) || not (gone c)) x
+
+unfoldable pub forgetIfDeclined : (x : State) → State
+forgetIfDeclined x =
+    let a = tableGet x.actions SIGCHLD in
+    forgetChildren (λ _. bits_eqb a.handler SIG_IGN || has a.flags SA_NOCLDWAIT) x
+
+unfoldable pub addChild : (flags id : U64) (inModel : Bool) (x : State) → State
+addChild flags id inModel x =
+    let known = nat_eqb (toNat (slice 0 8 flags)) SIGCHLD && not (has flags CLONE_PARENT) in
+    let new : KnownChild = record {
+      parent = x.pid;
+      pid = id;
+      born = none;
+      inModel = inModel;
+      status = none;
+    } in
+    forgetIfDeclined (onChildren (λ old. cond known (new ∷ old) old) x)
+
+unfoldable pub countBirth : (id : U64) (x : State) → State
+countBirth id x =
+    let births = x.family.births in
+    record x {
+      family = record x.family {
+        births = births + 1;
+        children =
+            map
+              (λ (c : KnownChild).
+                cond (bits_eqb c.pid id) (record c { born = optOr c.born (some births) }) c)
+              x.family.children;
+      };
+    }
+
+-- After thread `i` has ended. If it was waiting, it may have collected any child.
+unfoldable pub State-familyWithout : (x : State) (i : ℕ) → Family
+State-familyWithout x i =
+    let last = all x.threads λ y. nat_eqb y i in
+    let leave : KnownChild → KnownChild = λ c.
+      cond (last && c.inModel && bits_eqb c.pid x.pid)
+        (record c { inModel = false; status = x.groupExit }) c in
+    let gone = last || contains ⦃d = ℕ_discrete⦄ x.family.waiters i in
+    (onChildren (map leave) (forgetChildren (λ _. gone) x)).family
+
+-- The children that a call of thread `i` has been sure to find since `start`.
+unfoldable pub State-childrenSince : (x : State) (i : ℕ) (start : State) → List KnownChild
+State-childrenSince x i start =
+    let calm =
+      all x.family.waiters λ j. nat_eqb j i || not (contains ⦃d = ℕ_discrete⦄ x.threads j) in
+    filterBool
+      (λ (c : KnownChild).
+        bits_eqb c.parent x.pid
+        && optAny (λ y. ltb y start.family.births) c.born
+        && (calm || c.inModel))
+      x.family.children
+
+-- A call that names a child finds it.
+unfoldable pub findingChild : (i : ℕ) (id : U64) (world : M U64) → M U64
+findingChild i id world = get >>= λ start.
+    interpret
+      (onReply λ a x.
+        admitIf
+          (λ y.
+            not (bits_eqb y (negErrno ESRCH))
+            || not (any (State-childrenSince x i start) λ c. bits_eqb c.pid id))
+          a.result x)
+      world

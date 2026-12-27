@@ -38,10 +38,14 @@ use AArch64User.Abi.Sigframe as Sigframe
 use AArch64User.Abi.Signal as Sig
 use AArch64User.Abi.Sysno as Sysno
 use AArch64User.Abi.Vdso as Vdso
+use AArch64User.Abi.Wait as AbiWait
 from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 use AArch64User.Linux.Attr as Attr
+use AArch64User.Linux.Children as Children
 use AArch64User.Linux.Descriptors as Desc
+use AArch64User.Linux.Execve.Call as ExecveCall
+use AArch64User.Linux.Execve.Loaded as ExecveLoaded
 use AArch64User.Linux.Exit as LinuxExit
 use AArch64User.Linux.External.AttrUses as ExtAttrUses
 use AArch64User.Linux.External.Checks as ExtChecks
@@ -70,6 +74,7 @@ use AArch64User.Linux.Signal.Frame as SigFrame
 use AArch64User.Linux.Signal.Pending as SigPending
 use AArch64User.Linux.State as LinuxState
 use AArch64User.Linux.Syscalls as Syscalls
+use AArch64User.Linux.Wait as LinuxWait
 use AArch64User.Linux.WorldActions as WorldActions
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate, translateByte
@@ -1765,11 +1770,11 @@ pub kernel_exit_unmodelled_enosys_check :
           bits_eqb (GprMap-get u.gpr x0) (Monad.negErrno Errno.ENOSYS)
       | _ ↦ false
     ] in
-    -- Remaining valid Linux 6.18 syscalls (`uname` = 160, `getuid` = 174, `clone` = 220) -> `unmodelled`
+    -- Remaining valid Linux 6.18 syscalls (`uname` = 160, `getuid` = 174, `getppid` = 173) -> `unmodelled`
     let unmodSyscallsOk =
       isUnmod (stepSvcCall s0 m0 160 [])
       && isUnmod (stepSvcCall s0 m0 174 [])
-      && isUnmod (stepSvcCall s0 m0 220 []) in
+      && isUnmod (stepSvcCall s0 m0 173 []) in
     -- Non-`SVC` fault (`Exception.unknown`) -> `unmodelled`
     let faultUnmodOk = isUnmod (
       runKernelProg 10 s0 m0 []
@@ -4980,6 +4985,769 @@ pub membarrier_query_and_sync_core_check :
 unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
     readSlice readSliceOrZero defaultChoiceAnswer
 membarrier_query_and_sync_core_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #82: Multi-threaded process lifecycle (`Abi.Wait`, `Children`, `Wait`, `Fork`,
+-- `Execve.Call`, `clone`/`clone3`/`execve`/`execveat`/`wait4`/`waitid`/`getpid`/`gettid`)
+-- ---------------------------------------------------------------------------
+
+-- Step outcome for process-lifecycle checks (`clone`/`clone3`, `execve`/`execveat`, `wait4`/`waitid`):
+-- tracks spawned/forked child registers, `KernelReq.exec` program, sent `Request`s, notices, and
+-- memory slices written during the call.
+pub data LifecycleOutcome (α : Type 0) : Type 0 where
+  lcOk :
+      (val : α) (st : LinuxState.State) (bufs : List (ℕ × List Byte)) (childRegs : Option UserRegs)
+      (forkedInModel : Option Bool) (reqs : List LinuxIface.Request)
+      (notices : List LinuxIface.Notice)
+      → LifecycleOutcome α
+  lcExec : (g : LinuxIface.NextProgram) (st : LinuxState.State) (drains : ℕ) → LifecycleOutcome α
+  lcBlocked : (st : LinuxState.State) → LifecycleOutcome α
+  lcRejectedReply : (st : LinuxState.State) → LifecycleOutcome α
+  lcUnmod : LifecycleOutcome α
+  lcStuck : LifecycleOutcome α
+
+pub runLifecycleProg : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → List (ℕ × List Byte)
+    → ℕ
+    → Option UserRegs
+    → Option Bool
+    → List LinuxIface.Request
+    → List LinuxIface.Notice
+    → ℕ
+    → ((q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q))
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → LifecycleOutcome α
+runLifecycleProg zero _ _ _ _ _ _ _ _ _ _ = LifecycleOutcome.lcStuck
+runLifecycleProg (suc _) st bufs _ cr fim reqs ns _ _ (ret a) =
+    LifecycleOutcome.lcOk a st bufs cr fim reqs ns
+runLifecycleProg (suc _) _ _ _ _ _ _ _ _ _ (kProgExit KernelExit.unmodelled) =
+    LifecycleOutcome.lcUnmod
+runLifecycleProg (suc _) _ _ _ _ _ _ _ _ _ (kProgExit _) = LifecycleOutcome.lcStuck
+runLifecycleProg {α = α} (suc fuel) st bufs drains cr fim reqs ns nextTid replyFn (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → LifecycleOutcome α) [
+            | KernelReq.choose c ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn
+                  (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont.
+                runLifecycleProg fuel (g st) bufs drains cr fim reqs ns nextTid replyFn (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt)
+            | KernelReq.pinLoose buf ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.unpin _ ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt)
+            | KernelReq.peek buf ↦ λ cont.
+                let res =
+                  cond (MmPages.MmState-bufferMustFault st.mm buf) none
+                    (some (readSliceOrZero bufs (toNat buf.start) buf.size)) in
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont (res, st))
+            | KernelReq.store addr bs ↦ λ cont.
+                runLifecycleProg fuel st ((toNat addr, bs) ∷ bufs) drains cr fim reqs ns nextTid
+                  replyFn (cont tt)
+            | KernelReq.drain ↦ λ cont.
+                runLifecycleProg fuel st bufs (suc drains) cr fim reqs ns nextTid replyFn (cont tt)
+            | KernelReq.resetViews ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt)
+            | KernelReq.notify n ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs (n ∷ ns) nextTid replyFn (cont tt)
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st)
+                  (runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt))
+                  (LifecycleOutcome.lcBlocked st)
+            | KernelReq.spawn n admit child _ ↦ λ cont. elim (admit nextTid st) [
+              | none ↦
+                  runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont false)
+              | some st' ↦
+                  runLifecycleProg fuel st' bufs drains (some child) (some true) reqs
+                    (n nextTid ∷ ns) (suc nextTid) replyFn (cont true)
+            ]
+            | KernelReq.fork child ↦ λ cont.
+                cond child.inModel
+                  (elim (child.admit nextTid (child.copied st) st) [
+                    | none ↦
+                        runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn
+                          (cont false)
+                    | some st' ↦
+                        runLifecycleProg fuel st' bufs drains (some child.regs) (some true) reqs
+                          (child.notice (some nextTid) st ∷ ns) (suc nextTid) replyFn (cont true)
+                  ])
+                  (runLifecycleProg fuel st bufs drains (some child.regs) (some false) reqs
+                    (child.notice none st ∷ ns) nextTid replyFn (cont true))
+            | KernelReq.exec g _ ↦ λ _. LifecycleOutcome.lcExec g st drains
+            | KernelReq.send req f ↦ λ cont.
+                runLifecycleProg fuel (f st) bufs drains cr fim (req ∷ reqs) ns nextTid replyFn
+                  (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (replyFn req) [
+              | none ↦ LifecycleOutcome.lcBlocked st
+              | some a ↦ elim (admit a st) [
+                | none ↦ LifecycleOutcome.lcRejectedReply st
+                | some st' ↦
+                    runLifecycleProg fuel st' bufs drains cr fim reqs ns nextTid replyFn
+                      (cont (some a))
+              ]
+            ]
+            | _ ↦ λ _. LifecycleOutcome.lcStuck
+          ]
+      k
+
+-- Concrete `refl` check for `Abi.Wait` constants, `Linux.Children` birth/exit/reap tracking, and
+-- `Linux.Wait` (`wait4`, `waitid`, signal interruption `ERESTARTSYS`, `WNOWAIT`, `P_ALL`, in-model
+-- vs external children).
+pub abi_wait_and_children_wait_check :
+    -- 1. Independent literal verification of Linux 6.18 AArch64 `Abi.Wait` constants.
+    let abiOk : Bool =
+      bits_eqb AbiWait.WNOHANG (0x1 # 64)
+      && bits_eqb AbiWait.WUNTRACED (0x2 # 64)
+      && bits_eqb AbiWait.WSTOPPED (0x2 # 64)
+      && bits_eqb AbiWait.WEXITED (0x4 # 64)
+      && bits_eqb AbiWait.WCONTINUED (0x8 # 64)
+      && bits_eqb AbiWait.WNOWAIT (0x1000000 # 64)
+      && bits_eqb AbiWait.WNOTHREAD (0x20000000 # 64)
+      && bits_eqb AbiWait.WALL (0x40000000 # 64)
+      && bits_eqb AbiWait.WCLONE (0x80000000 # 64)
+      && eqb AbiWait.P_ALL 0
+      && eqb AbiWait.P_PID 1
+      && eqb AbiWait.P_PGID 2
+      && eqb AbiWait.P_PIDFD 3
+      && bits_eqb AbiWait.CLD_EXITED (1 # 32)
+      && bits_eqb AbiWait.CLD_KILLED (2 # 32)
+      && bits_eqb AbiWait.CLD_DUMPED (3 # 32)
+      && bits_eqb AbiWait.CLD_TRAPPED (4 # 32)
+      && bits_eqb AbiWait.CLD_STOPPED (5 # 32)
+      && bits_eqb AbiWait.CLD_CONTINUED (6 # 32) in
+    -- 2. `WaitTarget` / `wait4Error` / `waitidError` checks.
+    let targetErrOk : Bool =
+      LinuxWait.WaitTarget-eqb
+        (LinuxWait.WaitTarget-ofWait4 (0xFFFFFFFF # 64))
+        LinuxWait.WaitTarget.all
+      && LinuxWait.WaitTarget-eqb
+          (LinuxWait.WaitTarget-ofWait4 (0 # 64))
+          (LinuxWait.WaitTarget.group (0 # 64))
+      && LinuxWait.WaitTarget-eqb
+          (LinuxWait.WaitTarget-ofWait4 (0xFFFFFFFB # 64))
+          (LinuxWait.WaitTarget.group (5 # 64))
+      && LinuxWait.WaitTarget-eqb
+          (LinuxWait.WaitTarget-ofWait4 (200 # 64))
+          (LinuxWait.WaitTarget.process (200 # 64))
+      && (elim (LinuxWait.wait4Error (200 # 64) (0x400 # 64)) [
+        | some e ↦ eqb e Errno.EINVAL
+        | none ↦ false
+      ])
+      && (elim (LinuxWait.wait4Error (0x80000000 # 64) (0 # 64)) [
+        | some e ↦ eqb e Errno.ESRCH
+        | none ↦ false
+      ])
+      && (elim (LinuxWait.waitidError AbiWait.P_PID (0 # 64) AbiWait.WEXITED) [
+        | some e ↦ eqb e Errno.EINVAL
+        | none ↦ false
+      ])
+      && elim (LinuxWait.waitidError AbiWait.P_ALL (0 # 64) AbiWait.WEXITED) [
+        | none ↦ true
+        | some _ ↦ false
+      ] in
+    -- 3. `Children`: birth visibility, in-model child exit recording via `State-familyWithout`,
+    --    and `SIG_IGN` decline.
+    let st0 = sampleSigState in
+    let stBorn =
+      Children.countBirth
+        (200 # 64)
+        (Children.addChild (ofNat64 Sig.SIGCHLD) (200 # 64) true st0) in
+    let stChildView : LinuxState.State = record stBorn {
+      current = record stBorn.current {
+        group = record stBorn.current.group {
+          pid = 200 # 64;
+          threads = [ 5 ];
+          groupExit = some (LinuxIface.ExitStatus.exited (7 # 8));
+        };
+      };
+    } in
+    let famAfterChildExit = Children.State-familyWithout stChildView 5 in
+    let stExitedChild : LinuxState.State = record stBorn { family = famAfterChildExit } in
+    let stExtChild =
+      Children.countBirth
+        (300 # 64)
+        (Children.addChild (ofNat64 Sig.SIGCHLD) (300 # 64) false st0) in
+    let stIgn = Children.forgetIfDeclined (record stExitedChild {
+      current = record stExitedChild.current {
+        signals = record stExitedChild.current.signals {
+          actions =
+              set ⦃d = ℕ_discrete⦄ stExitedChild.actions Sig.SIGCHLD
+                (LinuxState.Sigaction-initial true);
+        };
+      };
+    }) in
+    let childrenOk : Bool =
+      eqb stBorn.family.births 1
+      && eqb (length (Children.State-childrenSince stBorn 0 stBorn)) 1
+      && eqb (length (Children.State-childrenSince stBorn 0 st0)) 0
+      && eqb (length stIgn.family.children) 0
+      && elim famAfterChildExit.children [
+        | [ c ] ↦ bits_eqb c.pid (200 # 64) && not c.inModel && elim c.status [
+          | some (LinuxIface.ExitStatus.exited code) ↦ bits_eqb code (7 # 8)
+          | _ ↦ false
+        ]
+        | _ ↦ false
+      ] in
+    -- 4. `wait4` through `Syscalls.doSyscall`:
+    --    - rejects ECHILD when exited child 200 is covered,
+    --    - rejects mismatched exit status (8 << 8 = 2048),
+    --    - rejects exit report while child 200 is still `inModel`,
+    --    - accepts matching status (7 << 8 = 1792), writes status word, reaps child 200,
+    --    - accepts ERESTARTSYS signal interruption without reaping,
+    --    - reaps external child 300 on exit status.
+    let statusAddr = 0x200100 # 64 in
+    let uWait4 =
+      mkSvcRegs (Sysno.number Sysno.Sysno.wait4) [ 200 # 64, statusAddr, 0 # 64, 0 # 64 ] in
+    let runWait4 : LinuxState.State
+        → LinuxIface.SyscallReply
+        → LifecycleOutcome (AArch64.Base.Bits.Bits 64) =
+      λ st rep.
+        runLifecycleProg 80 st [] 0 none none [] [] 1
+          (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+            | LinuxIface.Request.syscall _ _ _ ↦ some rep
+            | _ ↦ none
+          ])
+          (Monad.toWord
+            (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWait4 Sysno.Sysno.wait4)) in
+    let repEchild : LinuxIface.SyscallReply = record {
+      result = Monad.negErrno Errno.ECHILD;
+      outputs = [ [] ];
+      signal = none;
+    } in
+    let repWrongExit : LinuxIface.SyscallReply = record {
+      result = 200 # 64;
+      outputs = [ toBytes (2048 # 32) ];
+      signal = none;
+    } in
+    let repGoodExit : LinuxIface.SyscallReply = record {
+      result = 200 # 64;
+      outputs = [ toBytes (1792 # 32) ];
+      signal = none;
+    } in
+    let repRestart : LinuxIface.SyscallReply = record {
+      result = Monad.negErrno Errno.ERESTARTSYS;
+      outputs = [ [] ];
+      signal = none;
+    } in
+    let repExtExit : LinuxIface.SyscallReply = record {
+      result = 300 # 64;
+      outputs = [ toBytes (512 # 32) ];
+      signal = none;
+    } in
+    let uWait4Ext =
+      mkSvcRegs (Sysno.number Sysno.Sysno.wait4) [ 0xFFFFFFFF # 64, statusAddr, 0 # 64, 0 # 64 ] in
+    let wait4Ok : Bool =
+      (elim (runWait4 stExitedChild repEchild) [
+        | LifecycleOutcome.lcRejectedReply _ ↦ true
+        | _ ↦ false
+      ])
+      && (elim (runWait4 stExitedChild repWrongExit) [
+        | LifecycleOutcome.lcRejectedReply _ ↦ true
+        | _ ↦ false
+      ])
+      && (elim (runWait4 stBorn repGoodExit) [
+        | LifecycleOutcome.lcRejectedReply _ ↦ true
+        | _ ↦ false
+      ])
+      && (elim (runWait4 stExitedChild repGoodExit) [
+        | LifecycleOutcome.lcOk r stAfter bufs _ _ _ _ ↦
+            bits_eqb r (200 # 64)
+            && eqb (length stAfter.family.children) 0
+            && eqb (length stAfter.family.waiters) 0
+            && bits_eqb (AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs 0x200100 4)) (1792 # 32)
+        | _ ↦ false
+      ])
+      && (elim (runWait4 stExitedChild repRestart) [
+        | LifecycleOutcome.lcOk r stAfter _ _ _ _ _ ↦
+            bits_eqb r (Monad.negErrno Errno.ERESTARTSYS)
+            && eqb (length stAfter.family.children) 1
+            && eqb (length stAfter.family.waiters) 0
+        | _ ↦ false
+      ])
+      && elim (runLifecycleProg 80 stExtChild [] 0 none none [] [] 1
+          (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+            | LinuxIface.Request.syscall _ _ _ ↦ some repExtExit
+            | _ ↦ none
+          ])
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWait4Ext Sysno.Sysno.wait4))) [
+              | LifecycleOutcome.lcOk r stAfter _ _ _ _ _ ↦
+                  bits_eqb r (300 # 64) && eqb (length stAfter.family.children) 0
+              | _ ↦ false
+            ] in
+    -- 5. `waitid` through `Syscalls.doSyscall`:
+    --    - `P_ALL` zeroes `id` (`arg 1 = 999` cleared to `0` in outgoing `Request.syscall`),
+    --    - `siginfo_t` 28-byte prefix `{ SIGCHLD, 0, CLD_EXITED, pad=0, pid=200, uid=0, status=7 }`
+    --      reaps child 200 without `WNOWAIT`, and preserves child 200 with `WNOWAIT`.
+    let infoAddr = 0x200180 # 64 in
+    let siginfo28 : List Byte =
+      toBytes (AArch64.Base.Bits.ofNat 32 Sig.SIGCHLD)
+      ++ toBytes (0 # 32)
+      ++ toBytes AbiWait.CLD_EXITED
+      ++ toBytes (0 # 32)
+      ++ toBytes (200 # 32)
+      ++ toBytes (0 # 32)
+      ++ toBytes (7 # 32) in
+    let repWaitid : LinuxIface.SyscallReply = record {
+      result = 0 # 64;
+      outputs = [ siginfo28 ];
+      signal = none;
+    } in
+    let uWaitidAll =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.waitid)
+        [ ofNat64 AbiWait.P_ALL, 999 # 64, infoAddr, AbiWait.WEXITED, 0 # 64 ] in
+    let uWaitidNowait = mkSvcRegs (Sysno.number Sysno.Sysno.waitid) [ ofNat64 AbiWait.P_PID,
+      200 # 64, infoAddr, AArch64.Base.Bits.◌|||◌ AbiWait.WEXITED AbiWait.WNOWAIT, 0 # 64 ] in
+    let waitidOk : Bool =
+      (elim (runLifecycleProg 80 stExitedChild [] 0 none none [] [] 1
+        (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+          | LinuxIface.Request.syscall _ _ _ ↦ some repWaitid
+          | _ ↦ none
+        ])
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWaitidAll Sysno.Sysno.waitid))) [
+            | LifecycleOutcome.lcOk r stAfter _ _ _ reqs _ ↦
+                let clearedId : Bool = elim reqs [
+                  | LinuxIface.Request.syscall Sysno.Sysno.waitid
+                        (LinuxIface.Arg.value _ ∷ LinuxIface.Arg.value idSent ∷ _) _ ∷ _ ↦
+                      bits_eqb idSent (0 # 64)
+                  | _ ↦ false
+                ] in
+                bits_eqb r (0 # 64) && eqb (length stAfter.family.children) 0 && clearedId
+            | _ ↦ false
+          ])
+      && elim (runLifecycleProg 80 stExitedChild [] 0 none none [] [] 1
+          (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+            | LinuxIface.Request.syscall _ _ _ ↦ some repWaitid
+            | _ ↦ none
+          ])
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uWaitidNowait
+              Sysno.Sysno.waitid))) [
+                | LifecycleOutcome.lcOk r stAfter _ _ _ _ _ ↦
+                    bits_eqb r (0 # 64) && eqb (length stAfter.family.children) 1
+                | _ ↦ false
+              ] in
+    (abiOk && targetErrOk && childrenOk && wait4Ok && waitidOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+abi_wait_and_children_wait_check = refl
+
+-- Concrete `refl` check for AArch64 `clone` (`x3` = `tls` -> `tpidr_el0`, `x4` = `child_tid` ->
+-- `setChildTid`/`clearChildTid`, `x0` := `0`, `sp` := `stack`), `KernelEntry.forked` (`retFromFork`),
+-- process `clone` (`dupMm` recording `Sysno.clone`), `clone3` (`struct clone_args` + `tpidr_el0`),
+-- `getpid`/`gettid`, and `Thread-born`/`UserMachine-afterFork` zeroing Dependency Views & `xclb`.
+pub clone_aarch64_swap_tls_and_clone3_check :
+    let st0 = sampleSigState in
+    let stackTop = 0x200800 # 64 in
+    let parentTidAddr = 0x200100 # 64 in
+    let tlsSentinel = 0x0000123456789ABC # 64 in
+    let childTidAddr = 0x200200 # 64 in
+    let threadFlags = AArch64.Base.Bits.◌|||◌ Flags.CLONE_VM (
+      AArch64.Base.Bits.◌|||◌ Flags.CLONE_FS (
+        AArch64.Base.Bits.◌|||◌ Flags.CLONE_FILES (
+          AArch64.Base.Bits.◌|||◌ Flags.CLONE_SIGHAND (
+            AArch64.Base.Bits.◌|||◌ Flags.CLONE_THREAD (
+              AArch64.Base.Bits.◌|||◌ Flags.CLONE_SETTLS (
+                AArch64.Base.Bits.◌|||◌ Flags.CLONE_PARENT_SETTID (
+                  AArch64.Base.Bits.◌|||◌ Flags.CLONE_CHILD_SETTID
+                    Flags.CLONE_CHILD_CLEARTID))))))) in
+    let parentU : UserRegs =
+      record (mkSvcRegs
+        (Sysno.number Sysno.Sysno.clone)
+        [ threadFlags, stackTop, parentTidAddr, tlsSentinel, childTidAddr ]) {
+          sp = 0x200F00 # 64;
+          tpidr_el0 = 0x000000000000AAAA # 64;
+        } in
+    let replyTid105 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.threadId ↦ some (AArch64User.Machine.Interface.OrError.ok (105 # 64))
+        | _ ↦ none
+      ] in
+    -- 1. AArch64 `clone` thread creation: verifies `x3` -> `tpidr_el0`, `x4` -> `child_tid`,
+    --    `x2` -> `parent_tid`, `x0` := `0`, `sp` := `x1`, and `KernelEntry.forked` (`retFromFork`)
+    --    writing TID 105 to `x4` (`0x200200`).
+    let cloneSwapOk : Bool =
+      elim (runLifecycleProg 100 st0 [] 0 none none [] [] 1 replyTid105 (
+        Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 parentU Sysno.Sysno.clone))) [
+            | LifecycleOutcome.lcOk r st1 bufs1 (some cRegs) (some true) _ _ ↦
+                let childTask = LinuxState.task st1 1 in
+                let parentTidWritten =
+                  AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs1 0x200100 4) in
+                bits_eqb r (105 # 64)
+                && bits_eqb (GprMap-get cRegs.gpr x0) (0 # 64)
+                && bits_eqb cRegs.sp stackTop
+                && bits_eqb cRegs.tpidr_el0 tlsSentinel
+                && not (bits_eqb cRegs.tpidr_el0 childTidAddr)
+                && bits_eqb parentTidWritten (105 # 32)
+                && bits_eqb childTask.clearChildTid childTidAddr
+                && (elim childTask.setChildTid [ some a ↦ bits_eqb a childTidAddr | none ↦ false ])
+                -- Now execute `KernelEntry.forked` (`retFromFork`) on child thread 1:
+                && elim (runLifecycleProg 80 st1 bufs1 0 none none [] [] 2 replyTid105
+                    (LinuxKernel.linux.enter 1 cRegs KernelEntry.forked)) [
+                      | LifecycleOutcome.lcOk uChild _ bufs2 _ _ _ _ ↦
+                          let childTidWritten =
+                            AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs2 0x200200 4) in
+                          bits_eqb (GprMap-get uChild.gpr x0) (0 # 64)
+                          && bits_eqb uChild.sp stackTop
+                          && bits_eqb uChild.tpidr_el0 tlsSentinel
+                          && bits_eqb childTidWritten (105 # 32)
+                      | _ ↦ false
+                    ]
+            | _ ↦ false
+          ] in
+    -- 2. Process `clone` (`flags = SIGCHLD`, in-model scope): copies address space into
+    --    `otherSpaces`, records `Sysno.clone` (never `Sysno.fork`), adds & counts child birth.
+    let inModelScope : LinuxState.Scope = record { children = λ _. true; programs = λ _. false } in
+    let uForkProc =
+      record (mkSvcRegs
+        (Sysno.number Sysno.Sysno.clone)
+        [ ofNat64 Sig.SIGCHLD, 0 # 64, 0 # 64, 0 # 64, 0 # 64 ]) {
+          sp = 0x200F00 # 64;
+          tpidr_el0 = 0x000000000000BBBB # 64;
+        } in
+    let replyPid200 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall Sysno.Sysno.clone _ _ ↦
+            some (record { result = 200 # 64; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let forkProcOk : Bool =
+      elim (runLifecycleProg 120 st0 [] 0 none none [] [] 1 replyPid200 (
+        Monad.toWord (Syscalls.doSyscall MmAlloc.any inModelScope 0 uForkProc Sysno.Sysno.clone))) [
+          | LifecycleOutcome.lcOk r st1 _ (some cRegs) (some true) _ _ ↦
+              let stChild = LinuxState.switchTo 1 st1 in
+              let copyRecordedClone : Bool = elim stChild.vm.allocHistory [
+                | (LinuxState.AllocRequest.modify cause _, _) ∷ _ ↦
+                    Sysno.eqb cause.call Sysno.Sysno.clone
+                | _ ↦ false
+              ] in
+              bits_eqb r (200 # 64)
+              && bits_eqb (GprMap-get cRegs.gpr x0) (0 # 64)
+              && bits_eqb cRegs.sp (0x200F00 # 64)
+              && bits_eqb cRegs.tpidr_el0 (0x000000000000BBBB # 64)
+              && eqb (length st1.otherSpaces) 1
+              && copyRecordedClone
+              && eqb st1.family.births 1
+              && eqb (length st1.family.children) 1
+          | _ ↦ false
+        ] in
+    -- 3. `clone3`: 11-word 88-byte `struct clone_args` sets `sp = stack + stack_size`,
+    --    `tpidr_el0 = tls`, `clearChildTid = child_tid`, and rejects invalid sizes/fields.
+    let cl3Addr = 0x200300 # 64 in
+    let cl3Flags = AArch64.Base.Bits.◌|||◌ Flags.CLONE_VM (
+      AArch64.Base.Bits.◌|||◌ Flags.CLONE_FS (
+        AArch64.Base.Bits.◌|||◌ Flags.CLONE_FILES (
+          AArch64.Base.Bits.◌|||◌ Flags.CLONE_SIGHAND (
+            AArch64.Base.Bits.◌|||◌ Flags.CLONE_THREAD
+              (AArch64.Base.Bits.◌|||◌ Flags.CLONE_SETTLS Flags.CLONE_CHILD_CLEARTID))))) in
+    let cl3Bytes : List Byte =
+      toBytes cl3Flags
+      ++ toBytes (0 # 64)
+      ++ toBytes (0x200240 # 64)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0x200400 # 64)
+      ++ toBytes (0x400 # 64)
+      ++ toBytes (0x0000CAFEBABE1111 # 64)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0 # 64) in
+    let uClone3 = mkSvcRegs (Sysno.number Sysno.Sysno.clone3) [ cl3Addr, 88 # 64 ] in
+    let uClone3Small = mkSvcRegs (Sysno.number Sysno.Sysno.clone3) [ cl3Addr, 56 # 64 ] in
+    let uClone3TooBig = mkSvcRegs (Sysno.number Sysno.Sysno.clone3) [ cl3Addr, 4097 # 64 ] in
+    let uClone3Trailing = mkSvcRegs (Sysno.number Sysno.Sysno.clone3) [ cl3Addr, 96 # 64 ] in
+    let cl3TrailingBytes = cl3Bytes ++ toBytes (1 # 64) in
+    let clone3Ok : Bool =
+      (elim (runLifecycleProg 120 st0 [ (0x200300, cl3Bytes) ] 0 none none [] [] 1 replyTid105 (
+        Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uClone3 Sysno.Sysno.clone3))) [
+            | LifecycleOutcome.lcOk r st1 _ (some cRegs) (some true) _ _ ↦
+                bits_eqb r (105 # 64)
+                && bits_eqb (GprMap-get cRegs.gpr x0) (0 # 64)
+                && bits_eqb cRegs.sp (0x200800 # 64)
+                && bits_eqb cRegs.tpidr_el0 (0x0000CAFEBABE1111 # 64)
+                && bits_eqb (LinuxState.task st1 1).clearChildTid (0x200240 # 64)
+            | _ ↦ false
+          ])
+      && (elim (runLifecycleProg 80 st0 [ (0x200300, cl3Bytes) ] 0 none none [] [] 1 replyTid105 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uClone3Small
+              Sysno.Sysno.clone3))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+                | _ ↦ false
+              ])
+      && (elim (runLifecycleProg 80 st0 [ (0x200300, cl3Bytes) ] 0 none none [] [] 1 replyTid105 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uClone3TooBig
+              Sysno.Sysno.clone3))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.E2BIG)
+                | _ ↦ false
+              ])
+      && elim (runLifecycleProg 80 st0
+          [ (0x200300, cl3TrailingBytes) ]
+          0 none none [] [] 1 replyTid105
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uClone3Trailing
+              Sysno.Sysno.clone3))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.E2BIG)
+                | _ ↦ false
+              ] in
+    -- 4. `getpid` and `gettid` through `Syscalls.doSyscall` (on thread 1 of `sampleSyncState`:
+    --    `pid = 100`, `tid = 101`).
+    let uGetpid = mkSvcRegs (Sysno.number Sysno.Sysno.getpid) [] in
+    let uGettid = mkSvcRegs (Sysno.number Sysno.Sysno.gettid) [] in
+    let pidTidOk : Bool =
+      (elim (runLifecycleProg 40 sampleSyncState [] 0 none none [] [] 2
+        (λ _. none)
+        (Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 1 uGetpid Sysno.Sysno.getpid))) [
+            | LifecycleOutcome.lcOk r _ _ _ _ _ ns ↦ bits_eqb r (100 # 64) && eqb (length ns) 1
+            | _ ↦ false
+          ])
+      && elim (runLifecycleProg 40 sampleSyncState [] 0 none none [] [] 2
+          (λ _. none)
+          (Monad.toWord
+            (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 1 uGettid Sysno.Sysno.gettid))) [
+              | LifecycleOutcome.lcOk r _ _ _ _ _ ns ↦ bits_eqb r (101 # 64) && eqb (length ns) 1
+              | _ ↦ false
+            ] in
+    -- 5. `UserMachine-afterFork` starts the child with `zeroViews` and clears `prefetched`.
+    let m0 = Memory-init (const (0 # 8)) in
+    let pf : Prefetched = record { loc = [ 4096 ]; bytes = [ (4096, 0 # 8) ] } in
+    let mPf = record m0 {
+      prefetched =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄ m0.prefetched
+            (Agent-thread 1)
+            [ pf ];
+    } in
+    let sParent : UserMachine LinuxIface.interface LinuxState.State = record {
+      threads = [ ready parentU zeroViews ];
+      kernel = st0;
+      mem = mPf;
+      status = none;
+    } in
+    let forkChild : AArch64User.Machine.KernelProg.ForkChild LinuxIface.interface LinuxState.State =
+      record {
+        regs = zeroUserRegs;
+        inModel = true;
+        copied = λ _. 0;
+        admit = λ _ _ x. some x;
+        notice = λ _ _. LinuxIface.Notice.forked (200 # 64) (some 1) none;
+      } in
+    let sForked =
+      AArch64User.Machine.Step.UserMachine-afterFork LinuxKernel.linux sParent forkChild 1 st0
+        (const (0 # 8)) in
+    let afterForkOk : Bool =
+      (elim (AArch64User.Machine.UserMachine.Threads-get sForked.threads 1) [
+        | inKernel _ v _ ↦ eqb v.pc zeroView && eqb v.sp zeroView
+        | _ ↦ false
+      ])
+      && eqb (length (get sForked.mem.prefetched (Agent-thread 1))) 0 in
+    (cloneSwapOk && forkProcOk && clone3Ok && pidTidOk && afterForkOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer
+clone_aarch64_swap_tls_and_clone3_check = refl
+
+-- Concrete `refl` check for `execve` (`x0`–`x2`), `execveat` (`x0`–`x4`), `Launch-usualAuxv`
+-- (AArch64 baseline `Launch-minSigstackFits` >= 4720), `KernelReq.exec` Dependency View reset &
+-- `xclb` clearing, and `LinuxKernel.kernel.Loads` wiring.
+pub execve_execveat_and_loads_check :
+    let st0 = sampleSigState in
+    let pathAddr = 0x200100 # 64 in
+    let argvAddr = 0x200120 # 64 in
+    let envpAddr = 0x200140 # 64 in
+    -- "bin/sh\0"
+    let pathBytes : List Byte =
+      [ 0x62 # 8, 0x69 # 8, 0x6E # 8, 0x2F # 8, 0x73 # 8, 0x68 # 8, 0 # 8 ] in
+    let pathNoNul : List Byte = [ 0x62 # 8, 0x69 # 8, 0x6E # 8, 0x2F # 8, 0x73 # 8, 0x68 # 8 ] in
+    let bufs : List (ℕ × List Byte) = [
+      (0x200100, pathBytes),
+      (0x200120, toBytes pathAddr ++ toBytes (0 # 64)),
+      (0x200140, toBytes (0 # 64)),
+    ] in
+    -- 1. `execveat` `execPath` and `Launch-usualAuxv` AArch64 baseline `AT_MINSIGSTKSZ` (>= 4720).
+    let expectedDevFd : List Byte = ExecveCall.devFd ++ [ 0x37 # 8, Flags.slash ] ++ pathNoNul in
+    let baseAuxv : LinuxIface.Auxv = [
+      (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
+      (ElfNum.AT_HWCAP, 0 # 64),
+      (ElfNum.AT_HWCAP2, 0 # 64),
+      (ElfNum.AT_UID, 0 # 64),
+      (ElfNum.AT_EUID, 0 # 64),
+      (ElfNum.AT_GID, 0 # 64),
+      (ElfNum.AT_EGID, 0 # 64),
+      (ElfNum.AT_SECURE, 0 # 64),
+      (ElfNum.AT_CLKTCK, 100 # 64),
+    ] in
+    let badAuxv : LinuxIface.Auxv = [
+      (ElfNum.AT_MINSIGSTKSZ, 4719 # 64),
+      (ElfNum.AT_HWCAP, 0 # 64),
+      (ElfNum.AT_HWCAP2, 0 # 64),
+      (ElfNum.AT_UID, 0 # 64),
+      (ElfNum.AT_EUID, 0 # 64),
+      (ElfNum.AT_GID, 0 # 64),
+      (ElfNum.AT_EGID, 0 # 64),
+      (ElfNum.AT_SECURE, 0 # 64),
+      (ElfNum.AT_CLKTCK, 100 # 64),
+    ] in
+    let mkLaunch : LinuxIface.Auxv → ExecveLoaded.Launch = λ av. record {
+      path = pathNoNul;
+      args = [ pathNoNul ];
+      env = [];
+      stackLimit = ElfNum.STK_LIM;
+      auxv = av;
+      blocked = 0 # 64;
+      ignored = 0 # 64;
+      seccomp = LinuxState.SeccompFilter-allowAll;
+      interpreter = Elf.File-ofList [];
+      fixedLayout = false;
+      descriptors = [];
+      lowestFds = false;
+      fdLimit = none;
+      refusals = [];
+      keepsIds = false;
+    } in
+    let auxvPathOk : Bool =
+      ExtMarshal.bytesEqb (ExecveCall.execPath pathNoNul [ 7 # 64, 0 # 64 ]) expectedDevFd
+      && ExtMarshal.bytesEqb (ExecveCall.execPath pathNoNul [ Flags.AT_FDCWD, 0 # 64 ]) pathNoNul
+      && ExecveCall.Launch-usualAuxv (mkLaunch baseAuxv)
+      && not (ExecveCall.Launch-usualAuxv (mkLaunch badAuxv)) in
+    -- 2. `execve` error path via `LinuxKernel.dispatch`: returns `-ENOENT` in `x0`.
+    let uExecve = mkSvcRegs (Sysno.number Sysno.Sysno.execve) [ pathAddr, argvAddr, envpAddr ] in
+    let replyEnoent : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.execve _ _ _ _ _ ↦
+            some (AArch64User.Machine.Interface.OrError.error Errno.ENOENT)
+        | _ ↦ none
+      ] in
+    let execveErrOk : Bool =
+      elim (runLifecycleProg 120 st0 bufs 0 none none [] [] 1 replyEnoent
+        (LinuxKernel.dispatch MmAlloc.any LinuxState.Scope-alone 0 uExecve)) [
+          | LifecycleOutcome.lcOk uRet _ _ _ _ reqs _ ↦
+              let sentOk : Bool = elim reqs [
+                | LinuxIface.Request.execve p args env more false ∷ _ ↦
+                    ExtMarshal.bytesEqb p pathNoNul
+                    && eqb (length args) 1
+                    && eqb (length env) 0
+                    && eqb (length more) 0
+                | _ ↦ false
+              ] in
+              bits_eqb (GprMap-get uRet.gpr x0) (Monad.negErrno Errno.ENOENT) && sentOk
+          | _ ↦ false
+        ] in
+    -- 3. `execveat` (`x0`..`x4`) success path in scope reaches `KernelReq.exec` after `drain`
+    --    and passes `[dirfd, flags]` in `more`; `AT_EXECVE_CHECK` returns `unmodelled`.
+    let uExecveat =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.execveat)
+        [ 7 # 64, pathAddr, argvAddr, envpAddr, 0 # 64 ] in
+    let uExecveatCheck =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.execveat)
+        [ 7 # 64, pathAddr, argvAddr, envpAddr, Flags.AT_EXECVE_CHECK ] in
+    let execScope : LinuxState.Scope = record { children = λ _. false; programs = λ _. true } in
+    let okExec : LinuxIface.Executable = record {
+      file = tinyElfBytes ElfNum.EM_AARCH64;
+      interpreter = [];
+      auxv = baseAuxv;
+      args = [ pathNoNul ];
+      fails = false;
+      fixedLayout = false;
+      descriptors = [];
+    } in
+    let replyOkExec : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.execve _ _ _ _ _ ↦
+            some (AArch64User.Machine.Interface.OrError.ok okExec)
+        | _ ↦ none
+      ] in
+    let execveatOk : Bool =
+      (elim (runLifecycleProg 160 st0 bufs 0 none none [] [] 1 replyOkExec
+        (LinuxKernel.dispatch MmAlloc.any execScope 0 uExecveat)) [
+          | LifecycleOutcome.lcExec g _ drains ↦
+              ExtMarshal.bytesEqb g.path expectedDevFd && ltb 0 drains
+          | _ ↦ false
+        ])
+      && elim (runLifecycleProg 40 st0 bufs 0 none none [] [] 1 replyOkExec
+          (LinuxKernel.dispatch MmAlloc.any execScope 0 uExecveatCheck)) [
+            | LifecycleOutcome.lcUnmod ↦ true
+            | _ ↦ false
+          ] in
+    -- 4. `KernelReq.exec` resets Dependency Views to `zeroViews` and `UserMachine-afterExec`
+    --    drains & clears `xclb := none` and `prefetched := []`.
+    let vDirty : RegViews = record zeroViews {
+      gpr = GprMap-set zeroViews.gpr x1 9;
+      sp = 4;
+      pc = 7;
+    } in
+    let gDummy : LinuxIface.NextProgram = record {
+      path = pathNoNul;
+      file = [];
+      interpreter = [];
+      auxv = [];
+      args = [];
+      env = [];
+      blocked = 0 # 64;
+      fixedLayout = false;
+      descriptors = [];
+    } in
+    let xcl : XclItem = record { time = 0; loc = [ 8192 ]; view = 0 } in
+    let m0 = Memory-init (const (0 # 8)) in
+    let mDirty = record m0 {
+      local =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄ m0.local
+            (Agent-thread 0)
+            (record initThreadView { xclb = some xcl });
+      prefetched =
+          set ⦃d = AArch64.Machine.Memory.Agent-discrete ⦃d = ℕ_discrete⦄⦄ m0.prefetched
+            (Agent-thread 0)
+            [ record { loc = [ 4096 ]; bytes = [ (4096, 0 # 8) ] } ];
+    } in
+    let sBefore : UserMachine LinuxIface.interface LinuxState.State = record {
+      threads = [ ready zeroUserRegs vDirty ];
+      kernel = st0;
+      mem = mDirty;
+      status = none;
+    } in
+    let newImg : AArch64User.Machine.Kernel.NewImage LinuxState.State = record {
+      state = st0;
+      regs = zeroUserRegs;
+      firstFrame = st0.nextFrame;
+      frames = 0;
+      contents = const (0 # 8);
+    } in
+    let sAfterExec = AArch64User.Machine.Step.UserMachine-afterExec sBefore 0 newImg in
+    let vAfterExec =
+      KernelReq-viewsAfter {I = LinuxIface.interface} {κ = LinuxState.State} vDirty
+        (KernelReq.exec gDummy LinuxIface.Notice.execDone) in
+    let execMemViewsOk : Bool =
+      eqb (GprMap-get vAfterExec.gpr x1) zeroView
+      && eqb vAfterExec.sp zeroView
+      && eqb vAfterExec.pc zeroView
+      && (elim (get sAfterExec.mem.local (Agent-thread 0)).xclb [ none ↦ true | some _ ↦ false ])
+      && eqb (length (get sAfterExec.mem.prefetched (Agent-thread 0))) 0 in
+    (auxvPathOk && execveErrOk && execveatOk && execMemViewsOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs tinyElfBytes runLifecycleProg
+    readSlice readSliceOrZero defaultChoiceAnswer
+execve_execveat_and_loads_check = refl
+
+-- Verify `LinuxKernel.kernel.Loads` is wired to `ExecveCall.Loads` (replacing `λ _ _ _ _. ⊥`).
+pub kernel_loads_wired_check :
+    (LinuxKernel.kernel MmAlloc.any LinuxState.Scope-alone).Loads ≡ ExecveCall.Loads
+unfolding LinuxKernel.kernel
+kernel_loads_wired_check = refl
 
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists

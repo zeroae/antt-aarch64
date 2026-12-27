@@ -1,0 +1,393 @@
+-- Linux 6.18 AArch64 `execve`, `execveat`, `Launch-usualAuxv`, and `Loads`.
+-- Dispatches `execve` from `(x0, x1, x2)` and `execveat` from `(x0, x1, x2, x3, x4)`, uses
+-- AArch64 baseline `Launch-minSigstackFits`, and replaces the image via `KernelReq.exec`
+-- (resetting Dependency Views to `zeroViews` and clearing `xclb`).
+
+from AArch64.Base.Bits use
+    Byte, add as bits_add, discrete as Bits_discrete, eqb as bits_eqb, ofNat, ofNat64, slice, toNat,
+    ult, ◌#◌
+from AArch64.Base.List use contains, filterBool, rangeFrom
+from AArch64.Base.Table use get as tableGet
+from AArch64.State.RegFile use GprMap-get, x0, x1, x2, x3, x4
+from AArch64.State.Regs use UserRegs, zeroViews
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Commands use AT_EMPTY_PATH
+from AArch64User.Abi.Elf use File-ofList, optAny, optFilter, optIsNone
+from AArch64User.Abi.ElfNumbers use
+    AT_CLKTCK, AT_EGID, AT_EUID, AT_EXECFD, AT_GID, AT_HWCAP, AT_HWCAP2, AT_MINSIGSTKSZ, AT_SECURE,
+    AT_UID, MAX_ARG_STRINGS, MAX_ARG_STRLEN, PATH_MAX, STK_LIM
+from AArch64User.Abi.Errno use EAGAIN, EINTR, ENOMEM, validErrno
+from AArch64User.Abi.Flags use AT_EXECVE_CHECK, AT_FDCWD, has, slash
+from AArch64User.Abi.Limits use auxvEntries
+from AArch64User.Abi.Signal use SIGRTMAX, SIGSEGV, SIG_IGN, SI_TIMER, Signo
+from AArch64User.Linux.Attr use Attrs, Attrs-afterExec, Attrs-agree, Attrs-inAuxv, Attrs-over
+from AArch64User.Linux.Descriptors use State-fdInfo, State-fdState
+from AArch64User.Linux.Execve.Loaded use
+    Launch, Launch-argRoom, Launch-minSigstackFits, Launch-strings, Loaded, loadable
+from AArch64User.Linux.Execve.Stack use loaderAuxKeys
+from AArch64User.Linux.Exit use processEnd, releaseThreadMemory, syncFiles, unpinAndDrain
+from AArch64User.Linux.External.Marshal use bytesEqb, expose, failOrSend, pinString, readNow
+from AArch64User.Linux.External.Signature use Param, Param-truncate
+from AArch64User.Linux.Interface use
+    Chance, Executable, ExitStatus-nextProgram, NextProgram, Notice, Request, SigInfo, interface
+from AArch64User.Linux.Interface.ExitStatus use killed, replaced
+from AArch64User.Linux.Mm.FileMap use pruneCache
+from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-relocate
+from AArch64User.Linux.Mm.Stack use head?
+from AArch64User.Linux.Mm.UserCopy use failIfFaults
+from AArch64User.Linux.Monad use
+    M, askWorld, block, chance, demand, fail, failIf, getMm, isFailure, mayFail, modifyState,
+    orFail, pinRead, u64At, when
+from AArch64User.Linux.Return use deliverSignal, syscallReturn
+from AArch64User.Linux.Signal.Pending use
+    State-signalPending, optBits32Eqb, setSigpending, sigset, timerOf
+from AArch64User.Linux.State use
+    FdState, FdState-eqb, KernelTask, Scope, State, ThreadGroup-dying, alone, listIsEmpty,
+    setGroupExit, spacesLeft, task, updateTask
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use OrError, U64
+from AArch64User.Machine.Kernel use NewImage
+from AArch64User.Machine.KernelOps use get, getModifyState, request
+from AArch64User.Machine.KernelProg use KernelExit, KernelReq, attempt, pure, ◌>>=◌, ◌>>◌
+from AArch64User.Machine.KernelProg.KernelProg use exit
+from AArch64User.Machine.UserMachine use Thread, Threads-get, UserMachine, memContents
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, map, ◌++◌, ◌∷◌
+from std.Option use Option, get_or as optGetOr, map as optMap, none, some
+from std.Path use ◌≡◌
+
+unfoldable pub byteListListEqb : List (List Byte) → List (List Byte) → Bool
+byteListListEqb [] [] = true
+byteListListEqb (a ∷ xs) (b ∷ ys) = bytesEqb a b && byteListListEqb xs ys
+byteListListEqb _ _ = false
+
+unfoldable pub auxvContains : List (U64 × U64) → U64 × U64 → Bool
+auxvContains xs p = any xs λ y. bits_eqb y.0 p.0 && bits_eqb y.1 p.1
+
+unfoldable pub optBoolEqb : Option Bool → Option Bool → Bool
+optBoolEqb none none = true
+optBoolEqb (some true) (some true) = true
+optBoolEqb (some false) (some false) = true
+optBoolEqb _ _ = false
+
+unfoldable pub optByteEqb : Option Byte → Option Byte → Bool
+optByteEqb none none = true
+optByteEqb (some a) (some b) = bits_eqb a b
+optByteEqb _ _ = false
+
+-- An aligned pointer is one load, so others may change it between reads.
+unfoldable pub readPointer : (a : U64) (k : ℕ) → M U64
+readPointer a k =
+    let copy = cond (nat_eqb (toNat (slice 0 3 a)) 0) readNow pinRead in
+    copy (bits_add a (ofNat64 (8 * k))) 8 >>= λ bs. pure (u64At bs 0)
+
+unfoldable pub countPointers : (a : U64) (seen left : ℕ) → M ℕ
+countPointers _ seen zero = pure seen
+countPointers a seen (suc left) = readPointer a seen >>= λ ptr.
+    cond (bits_eqb ptr (0 # 64)) (pure seen) (countPointers a (seen + 1) left)
+
+-- The number of pointers before a null one, cut at a number that Linux refuses.
+unfoldable pub countArgv : (a : U64) → M ℕ
+countArgv a = cond (bits_eqb a (0 # 64)) (pure 0) (countPointers a 0 (MAX_ARG_STRINGS + 1))
+
+-- Linux reads the first `count` pointers again, from the last, each followed by its string, which
+-- is cut at a length that Linux refuses.
+unfoldable pub pinStrings : (a : U64) (later : List (List Byte)) (count : ℕ) → M (List (List Byte))
+pinStrings _ later zero = pure later
+pinStrings a later (suc k) =
+    readPointer a k >>= λ ptr. pinString ptr [] MAX_ARG_STRLEN >>= λ s. pinStrings a (s ∷ later) k
+
+-- The decimal digits of a number that has at most this many.
+unfoldable pub decimal : (n places : ℕ) → List Byte
+decimal _ zero = []
+decimal n (suc places) = cond (ltb n 10) [] (decimal (n / 10) places) ++ [ ofNat 8 (48 + n % 10) ]
+
+-- "/dev/fd/"
+unfoldable pub devFd : List Byte
+devFd = [ slash, 0x64 # 8, 0x65 # 8, 0x76 # 8, slash, 0x66 # 8, 0x64 # 8, slash ]
+
+-- The name that Linux gives the file. `more` is empty for `execve`, and for `execveat` starts with
+-- a descriptor of 32 bits, which has up to ten digits.
+unfoldable pub execPath : (name : List Byte) (more : List U64) → List Byte
+execPath name [] = name
+execPath name (dirfd ∷ _) =
+    cond (bits_eqb dirfd AT_FDCWD || optByteEqb (head? name) (some slash)) name
+      ((devFd ++ decimal (toNat dirfd) 10) ++ cond (listIsEmpty name) [] (slash ∷ name))
+
+-- Unless loading fails, a sole thread hands on no descriptor that is surely closed or marked
+-- close-on-exec, but perhaps one for the file.
+unfoldable pub State-handsOn : (x : State) → OrError Executable → Bool
+State-handsOn _ (OrError.error number) = validErrno number
+State-handsOn x (OrError.ok y) =
+    let stays : ℕ → Bool = λ n.
+      (not (FdState-eqb (State-fdState x n) FdState.free)
+        && not (optBoolEqb (State-fdInfo x n).cloexec (some true)))
+      || auxvContains y.auxv (AT_EXECFD, ofNat64 n) in
+    not (nat_eqb (length x.tasks) 1) || y.fails || all y.descriptors stays
+
+-- The real user and group stay.
+unfoldable pub fitsIds : (old : Attrs) → OrError Executable → Bool
+fitsIds _ (OrError.error _) = true
+fitsIds old (OrError.ok y) = Attrs-agree (Attrs-afterExec old) (Attrs-inAuxv y.auxv)
+
+-- A signal may cut the call.
+unfoldable pub sendExec :
+    (i : ℕ) (path : List Byte) (args env : List (List Byte)) (more : List U64)
+    (valid : OrError Executable → Bool)
+    → M (Option (OrError Executable))
+sendExec i path args env more valid = getModifyState (expose i) >>= λ x.
+    let fits : OrError Executable → Bool =
+      λ a. valid a && State-handsOn x a && fitsIds (task x i).attrs a in
+    askWorld (Request.execve path args env more false) fits (λ y. State-signalPending y i)
+    >>= elim [
+      | some a ↦ pure (some a)
+      | none ↦
+          modifyState (setSigpending i)
+          >> askWorld (Request.execve path args env more true) fits λ y. ThreadGroup-dying y.group
+    ]
+
+unfoldable pub askExec :
+    (i : ℕ) (path : List Byte) (args env : List (List Byte)) (more : List U64)
+    (fits : OrError Executable → Bool)
+    → M Executable
+askExec i path args env more fits =
+    failOrSend (Request.execve path args env more false) isFailure
+      (sendExec i path args env more fits)
+    >>= λ a. orFail (optGetOr a (OrError.error EINTR))
+
+unfoldable pub State-inExec : (x : State) → Bool
+State-inExec x = optAny (λ y. optIsSome (ExitStatus-nextProgram y)) x.groupExit
+
+-- Linux knows the signals of POSIX timers by their code alone.
+unfoldable pub withoutTimers : (pending : List SigInfo) → List SigInfo
+withoutTimers pending = filterBool (λ g. not (optBits32Eqb g.code (some SI_TIMER))) pending
+
+-- Once alone, the caller takes the number of the process.
+unfoldable pub becomeLeader : (i : ℕ) (x : State) → State
+becomeLeader i x =
+    let pending = map (λ (g : SigInfo). record g { target = x.pid }) x.pending in
+    cond (State-inExec x && nat_eqb (length x.tasks) 1)
+      (updateTask i (λ t. record t { tid = x.pid })
+        (record x {
+          current = record x.current {
+            signals = record x.current.signals { pending = pending };
+            group = record x.current.group { lastMasks = [] };
+          };
+        }))
+      x
+
+-- How thread `i` launches the next program. In secure mode the limit on the stack is capped.
+unfoldable pub State-nextLaunch : (x : State) (i : ℕ) (g : NextProgram) → Launch
+State-nextLaunch x i g =
+    let capped = auxvContains g.auxv (AT_SECURE, 1 # 64) && ult STK_LIM x.stack.limit in
+    let ignores : Signo → Bool = λ signo. bits_eqb (tableGet x.actions signo).handler SIG_IGN in
+    record {
+      path = g.path;
+      args = g.args;
+      env = g.env;
+      stackLimit = cond capped STK_LIM x.stack.limit;
+      auxv = g.auxv;
+      blocked = g.blocked;
+      seccomp = (task x i).seccomp;
+      interpreter = File-ofList g.interpreter;
+      ignored = sigset (filterBool ignores (rangeFrom 1 SIGRTMAX));
+      fixedLayout = g.fixedLayout;
+      descriptors = g.descriptors;
+      lowestFds = x.lowestFds;
+      fdLimit = optMap ofNat64 x.fdLimit;
+      refusals = x.refusals;
+      keepsIds = x.keepsIds;
+    }
+
+-- The loaded state `new` takes the place of the current process, in unused frames. It keeps the
+-- number, a kill, and the pending signals except those of POSIX timers. A stop under way is lost,
+-- and the thread may have been woken for a signal that is gone.
+unfoldable pub stateAfterExec : (i : ℕ) (new x : State) → State
+stateAfterExec i new x = pruneCache (record new {
+  mm = record new.mm {
+    frames = record x.frames { nextFrame = x.nextFrame + new.nextFrame };
+    vm = MmState-relocate new.mm x.nextFrame;
+  };
+  current = record new.current {
+    signals = record new.current.signals {
+      pending =
+          map (λ (g : SigInfo). record g { target = x.pid })
+            (filterBool (λ g. optIsNone (timerOf g)) x.pending);
+      spuriouslyWoken = [ i ];
+      unkillable = x.unkillable;
+    };
+    group = record new.current.group {
+      pid = x.pid;
+      isRoot = x.isRoot;
+      groupExit = optFilter (λ y. optIsNone (ExitStatus-nextProgram y)) x.groupExit;
+      threads = x.threads;
+      tasks =
+          map
+            (λ (t : KernelTask). record t {
+              thread = i;
+              tid = x.pid;
+              attrs = Attrs-over t.attrs (Attrs-afterExec (task x i).attrs);
+            })
+            new.tasks;
+      unshared = x.unshared;
+      firstThread = x.firstThread;
+      parent = x.parent;
+    };
+  };
+  otherSpaces = spacesLeft x;
+  rootStatus = x.rootStatus;
+  family = x.family;
+})
+
+-- The last thread of a process gets a program, which is loaded as the first one is (with
+-- `zeroViews` and `memContents`).
+abbrev pub Loads : (x : State) (i : ℕ) (g : NextProgram) (y : NewImage State) → Type 0
+Loads x i g y =
+    (x.threads ≡ [ i ])
+    × ((s : UserMachine interface State) × Loaded s x.boot (File-ofList g.file)
+          (State-nextLaunch x i g)
+        × (Threads-get s.threads 0 ≡ Thread.ready y.regs zeroViews)
+        × (y ≡ record {
+          state = stateAfterExec i s.kernel x;
+          regs = y.regs;
+          firstFrame = x.nextFrame;
+          frames = s.kernel.nextFrame;
+          contents = memContents s.mem;
+        }))
+
+-- ## What the next program gets
+
+-- The path is not too long, and empty only if a flag allows that.
+unfoldable pub namesFile : (name : List Byte) (more : List U64) → Bool
+namesFile name more =
+    ltb (length name) PATH_MAX
+    && (not (listIsEmpty name) || has (get_or more 1 (0 # 64)) (ofNat64 AT_EMPTY_PATH))
+
+-- The program gets the arguments `passed`. For a script or `binfmt_misc`, two or more take the
+-- place of the first.
+unfoldable pub Launch-gets : (l : Launch) (passed : List (List Byte)) → Bool
+Launch-gets l passed =
+    byteListListEqb l.args passed
+    || (ltb (length passed) (length l.args)
+        && not (any l.args λ s. contains ⦃d = Bits_discrete⦄ s (0 # 8))
+        && byteListListEqb (drop (length l.args + 1 - length passed) l.args) (drop 1 passed))
+
+-- The strings fit, before and after Linux adds arguments, with pointers to those `passed`.
+unfoldable pub Launch-hasRoomFor : (l : Launch) (passed : List (List Byte)) → Bool
+Launch-hasRoomFor l passed =
+    all (passed ++ l.env) (λ s. ltb (length s) MAX_ARG_STRLEN)
+    && leb
+        (max (Launch-strings l) (Launch-strings (record l { args = passed }))
+          + 8 * length (passed ++ l.env))
+        (Launch-argRoom (record l { auxv = [] }))
+
+-- It has the entries that C libraries read, fits beside those of the loader, and satisfies the
+-- AArch64 baseline `Launch-minSigstackFits` (`AT_MINSIGSTKSZ >= 4720`).
+unfoldable pub Launch-usualAuxv : (l : Launch) → Bool
+Launch-usualAuxv l =
+    let keys = map (λ y. y.0) l.auxv in
+    all [ AT_MINSIGSTKSZ, AT_HWCAP, AT_HWCAP2, AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE ]
+      (contains ⦃d = Bits_discrete⦄ keys)
+    && not (any keys (contains ⦃d = Bits_discrete⦄ loaderAuxKeys))
+    && ltb (length keys) auxvEntries
+    && auxvContains l.auxv (AT_CLKTCK, 100 # 64)
+    && Launch-minSigstackFits l
+    && all l.auxv λ y. not (bits_eqb y.0 AT_SECURE) || leb (toNat y.1) 1
+
+-- No arguments count as one empty string. Secure mode caps the stack only later.
+unfoldable pub fitsExec :
+    (x : State) (i : ℕ) (args : List (List Byte)) (next : Executable → NextProgram)
+    → OrError Executable
+    → Bool
+fitsExec _ _ _ _ (OrError.error error) = validErrno error
+fitsExec x i args next (OrError.ok y) =
+    let l = record (State-nextLaunch x i (next y)) { stackLimit = x.stack.limit } in
+    let passed = cond (listIsEmpty args) [ [] ] args in
+    Launch-gets l passed && Launch-hasRoomFor l passed && Launch-usualAuxv l
+
+-- ## Starting it
+
+-- Once the other threads have ended, the next program starts via `KernelReq.exec` (resetting
+-- Dependency Views to `zeroViews` and clearing `xclb`) or the process leaves the model.
+unfoldable pub finishExec : (scope : Scope) (i : ℕ) (g : NextProgram) → M UserRegs
+finishExec scope i g =
+    let isSole : List ℕ → Bool = λ ts. elim ts [ [ j ] ↦ nat_eqb j i | _ ↦ false ] in
+    block (λ x. isSole x.threads || (not (scope.programs g) && x.isRoot && alone x)) >> get >>= λ x.
+    cond (scope.programs g && State-inExec x)
+      (demand (loadable (File-ofList g.file) (State-nextLaunch x i g))
+        >> request {I = interface} (KernelReq.exec g Notice.execDone))
+      (exit (KernelExit.thread (processEnd i (replaced g))))
+
+-- The other threads end, and the caller takes the number of the process unless it is killed
+-- first. The signals of POSIX timers go before it lets go of its memory, or `later`. A failure
+-- kills.
+unfoldable pub beginNewExec : (scope : Scope) (i : ℕ) (g : NextProgram) (fails : Bool) → M UserRegs
+beginNewExec scope i g fails =
+    getModifyState (λ y. cond (ThreadGroup-dying y.group) y (setGroupExit (replaced g) y)) >>= λ x.
+    failIf (ThreadGroup-dying x.group) EAGAIN
+    >> unpinAndDrain
+    >> getModifyState (becomeLeader i)
+    >>= λ x1.
+        failIf (not (State-inExec x1)) EAGAIN
+        >> let dropTimers = modifyState λ y. record y {
+          current = record y.current {
+            signals = record y.current.signals { pending = withoutTimers y.pending };
+          };
+        } in
+          chance Chance.timersLinger >>= λ later.
+          when (not later) dropTimers
+          >> releaseThreadMemory (record (task x i) { tid = x.pid }) true
+          >> when fails (modifyState (setGroupExit (killed SIGSEGV)))
+          >> syncFiles
+          >> when later dropTimers
+          >> finishExec scope i g
+
+-- Linux reads the path first, by words of 8 bytes, if it finds memory for it.
+unfoldable pub loadNext :
+    (scope : Scope) (i : ℕ) (path argv envp : U64) (more : List U64) → M UserRegs
+loadNext scope i path argv envp more = getMm >>= λ mm.
+    when (MmState-mustFault mm AccessKind.read path) (
+      mayFail (fail ENOMEM)
+      >> failIfFaults (record { start = path; size = 8; kind = AccessKind.read }))
+    >> pinString path [] PATH_MAX
+    >>= λ name. countArgv argv >>= λ argc. countArgv envp >>= λ envc.
+        pinStrings envp [] envc >>= λ env. pinStrings argv [] argc >>= λ args.
+        let next : Executable → NextProgram = λ y. record {
+          path = execPath name more;
+          file = y.file;
+          interpreter = y.interpreter;
+          auxv = y.auxv;
+          args = y.args;
+          env = env;
+          blocked = 0 # 64;
+          fixedLayout = y.fixedLayout;
+          descriptors = y.descriptors;
+        } in
+        get >>= λ x.
+        let fits = cond (namesFile name more) (fitsExec x i args next) isFailure in
+        askExec i name args env more fits >>= λ y. get >>= λ x2.
+        beginNewExec scope i (record (next y) { blocked = (task x2 i).blocked }) y.fails
+
+-- The new program starts, or the old one gets the error.
+unfoldable pub execReturn : (i : ℕ) (u : UserRegs) (c : M UserRegs) → M UserRegs
+execReturn i u c = attempt c >>= elim [
+  | OrError.error error ↦ syscallReturn i u (AArch64User.Linux.Monad.negErrno error)
+  | OrError.ok start ↦ deliverSignal i start
+]
+
+-- `execve(path = x0, argv = x1, envp = x2)`.
+unfoldable pub execve : (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+execve scope i u =
+    execReturn i u
+      (loadNext scope i (GprMap-get u.gpr x0) (GprMap-get u.gpr x1) (GprMap-get u.gpr x2) [])
+
+-- `execveat(dirfd = x0, path = x1, argv = x2, envp = x3, flags = x4)`.
+unfoldable pub execveat : (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+execveat scope i u =
+    demand (not (has (GprMap-get u.gpr x4) AT_EXECVE_CHECK))
+    >> execReturn i u (
+        loadNext scope i (GprMap-get u.gpr x1) (GprMap-get u.gpr x2) (GprMap-get u.gpr x3)
+          (map (λ g. Param-truncate (GprMap-get u.gpr g) Param.int) [ x0, x4 ]))

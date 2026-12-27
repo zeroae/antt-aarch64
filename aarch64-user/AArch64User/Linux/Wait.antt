@@ -1,0 +1,309 @@
+-- `wait4` and `waitid`. The world replies, as Linux 6.18 AArch64 could.
+
+from AArch64.Base.Bits use
+    Bits, Byte, add as bits_add, bit, discrete as Bits_discrete, eqb as bits_eqb, ofNat,
+    sub as bits_sub, toNat, ◌#◌, ◌|||◌
+from AArch64.Base.List use contains, filterBool
+from AArch64User.Abi.Elf use optAll, optAny, optFilter
+from AArch64User.Abi.Errno use EAGAIN, EBADF, ECHILD, EFAULT, EINVAL, ERESTARTSYS, ESRCH, Errno
+from AArch64User.Abi.Flags use has, hasFlags, isTaskId
+from AArch64User.Abi.Signal use SIGCHLD, Signo, validSigno
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
+from AArch64User.Abi.Wait use
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, CLD_TRAPPED, P_ALL, P_PGID,
+    P_PID, P_PIDFD, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT, WUNTRACED
+from AArch64User.Linux.Children use State-childrenSince, forgetChildren
+from AArch64User.Linux.Descriptors use fdsIn, onReply
+from AArch64User.Linux.External.Marshal use Arg-eqb, eraseIdx, expose
+from AArch64User.Linux.Interface use
+    Arg, ExitStatus, ExitStatus-nextProgram, Request, SyscallReply, interface
+from AArch64User.Linux.Interface.Arg use fault, output, value
+from AArch64User.Linux.Mm.FileMap use getLast?
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-mayGrowTo, State-isUserAddress
+from AArch64User.Linux.Mm.Stack use head?
+from AArch64User.Linux.Monad use M, negErrno
+from AArch64User.Linux.Signal.Pending use dumpsCore
+from AArch64User.Linux.State use KnownChild, State, listIsEmpty
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use admitIf, get, getModifyState
+from AArch64User.Machine.KernelProg use KernelReq, interpret, ◌>>=◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all as listAll, any, head_d, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, map as optMap, none, some
+
+-- ## Requests
+
+-- The children that a wait is for.
+pub data WaitTarget : Type 0 where
+  all : WaitTarget
+  process : (id : U64) → WaitTarget
+  -- Zero is the group of the caller.
+  group : (id : U64) → WaitTarget
+  -- The process behind a descriptor, which is not known here.
+  pidfd : WaitTarget
+
+instance abbrev pub WaitTarget-discrete : Discrete WaitTarget
+WaitTarget-discrete = hlevel Bits_discrete
+
+unfoldable pub WaitTarget-eqb : WaitTarget → WaitTarget → Bool
+WaitTarget-eqb WaitTarget.all WaitTarget.all = true
+WaitTarget-eqb (WaitTarget.process a) (WaitTarget.process b) = bits_eqb a b
+WaitTarget-eqb (WaitTarget.group a) (WaitTarget.group b) = bits_eqb a b
+WaitTarget-eqb WaitTarget.pidfd WaitTarget.pidfd = true
+WaitTarget-eqb _ _ = false
+
+pub record WaitCall : Type 0 where
+  pub call : Sysno
+  pub target : WaitTarget
+  pub options : U64
+  pub output : Arg
+  pub usage : Arg
+  -- The error for bad arguments.
+  pub refused : Option Errno
+
+-- As a 32-bit number, -1 is any child, and other negative ones name a group.
+unfoldable pub WaitTarget-ofWait4 : (id : U64) → WaitTarget
+WaitTarget-ofWait4 id = cond (bits_eqb id (0xFFFFFFFF # 64)) WaitTarget.all (
+    cond (bit id 31) (WaitTarget.group (bits_sub (0x100000000 # 64) id))
+      (cond (bits_eqb id (0 # 64)) (WaitTarget.group id) (WaitTarget.process id)))
+
+unfoldable pub WaitTarget-ofWaitid : (kind : ℕ) (id : U64) → WaitTarget
+WaitTarget-ofWaitid kind id = cond (nat_eqb kind P_ALL) WaitTarget.all (
+    cond (nat_eqb kind P_PID) (WaitTarget.process id)
+      (cond (nat_eqb kind P_PGID) (WaitTarget.group id) WaitTarget.pidfd))
+
+unfoldable pub WaitTarget-mayFind : (id : U64) → WaitTarget → Bool
+WaitTarget-mayFind id (WaitTarget.process named) = bits_eqb named id
+WaitTarget-mayFind _ _ = true
+
+unfoldable pub waitOptions : U64
+waitOptions = WNOHANG ||| WUNTRACED ||| WCONTINUED ||| WNOTHREAD ||| WALL ||| WCLONE
+
+unfoldable pub wait4Error : (id options : U64) → Option Errno
+wait4Error id options =
+    cond (not (hasFlags options (0 # 64) waitOptions)) (some EINVAL)
+      (cond (bits_eqb id (0x80000000 # 64)) (some ESRCH) none)
+
+unfoldable pub waitidError : (kind : ℕ) (id options : U64) → Option Errno
+waitidError kind id options =
+    cond
+      (hasFlags options (0 # 64) (waitOptions ||| WEXITED ||| WNOWAIT)
+        && has options (WEXITED ||| WUNTRACED ||| WCONTINUED)
+        && leb kind P_PIDFD
+        && (nat_eqb kind P_ALL || not (bit id 31))
+        && (not (nat_eqb kind P_PID) || not (bits_eqb id (0 # 64))))
+      none (some EINVAL)
+
+unfoldable pub WaitCall-ofRequest : Request → Option WaitCall
+WaitCall-ofRequest (Request.syscall Sysno.wait4 [ value id, room, value options, usage ] _) =
+    some (record {
+      call = Sysno.wait4;
+      target = WaitTarget-ofWait4 id;
+      options = options ||| WEXITED;
+      output = room;
+      usage = usage;
+      refused = wait4Error id options;
+    })
+WaitCall-ofRequest
+      (Request.syscall Sysno.waitid [ value kind, value id, room, value options, usage ] _) =
+    some (record {
+      call = Sysno.waitid;
+      target = WaitTarget-ofWaitid (toNat kind) id;
+      options = options;
+      output = room;
+      usage = usage;
+      refused = waitidError (toNat kind) id options;
+    })
+WaitCall-ofRequest _ = none
+
+-- ## Replies
+
+pub data ChildEvent : Type 0 where
+  exited : (code : ℕ) → ChildEvent
+  killed : (signo : Signo) (dumped : Bool) → ChildEvent
+  stopped : ChildEvent
+  -- A stop that is, or may be, for a tracer.
+  trapped : ChildEvent
+  continued : ChildEvent
+
+unfoldable pub ChildEvent-ofStatus : (word : ℕ) → ChildEvent
+ChildEvent-ofStatus word = cond (nat_eqb word 0xFFFF) ChildEvent.continued (
+    cond (nat_eqb (word % 256) 0x7F) ChildEvent.trapped (
+      cond (nat_eqb (word % 256) 0) (ChildEvent.exited (word / 256))
+        (cond (ltb word 128) (ChildEvent.killed word false) (ChildEvent.killed (word - 128) true))))
+
+unfoldable pub lookupCode : Bits 32 → List (Bits 32 × ChildEvent) → Option ChildEvent
+lookupCode _ [] = none
+lookupCode k ((a, v) ∷ rest) = cond (bits_eqb a k) (some v) (lookupCode k rest)
+
+unfoldable pub ChildEvent-ofCode : (code : Bits 32) (status : ℕ) → Option ChildEvent
+ChildEvent-ofCode code status = lookupCode code [
+  (CLD_EXITED, ChildEvent.exited status),
+  (CLD_KILLED, ChildEvent.killed status false),
+  (CLD_DUMPED, ChildEvent.killed status true),
+  (CLD_TRAPPED, ChildEvent.trapped),
+  (CLD_STOPPED, ChildEvent.stopped),
+  (CLD_CONTINUED, ChildEvent.continued),
+]
+
+unfoldable pub ChildEvent-fits : (options : U64) → ChildEvent → Bool
+ChildEvent-fits options (ChildEvent.exited code) = has options WEXITED && ltb code 256
+ChildEvent-fits options (ChildEvent.killed signo dumped) =
+    has options WEXITED && validSigno signo && (not dumped || dumpsCore signo)
+ChildEvent-fits options ChildEvent.stopped = has options WUNTRACED
+ChildEvent-fits _ ChildEvent.trapped = true
+ChildEvent-fits options ChildEvent.continued = has options WCONTINUED
+
+pub data WaitOutcome : Type 0 where
+  nothing : WaitOutcome
+  found : (child : U64) (event : Option ChildEvent) → WaitOutcome
+  -- The reply does not show whether or which.
+  hidden : WaitOutcome
+
+unfoldable pub Arg-isOutput : Arg → Bool
+Arg-isOutput (output _) = true
+Arg-isOutput _ = false
+
+-- A buffer is full, or there is none.
+unfoldable pub Arg-filledBy : (bytes : List Byte) → Arg → Bool
+Arg-filledBy bytes (output size) = nat_eqb (length bytes) size
+Arg-filledBy _ arg = not (Arg-eqb arg fault)
+
+-- The results of a call that finds nothing.
+unfoldable pub WaitCall-idleResults : (w : WaitCall) → List U64
+WaitCall-idleResults w =
+    let byFd : Errno → List U64 =
+      λ error. cond (WaitTarget-eqb w.target WaitTarget.pidfd) [ negErrno error ] [] in
+    (negErrno (optGetOr w.refused ECHILD) ∷ byFd EBADF)
+    ++ cond (has w.options WNOHANG) [ 0 # 64 ] (negErrno ERESTARTSYS ∷ byFd EAGAIN)
+
+-- `wait4` stores a status only if it finds a child.
+unfoldable pub WaitCall-readStatus :
+    (w : WaitCall) (result : U64) (told : List Byte) → Option WaitOutcome
+WaitCall-readStatus w result told =
+    cond (contains ⦃d = Bits_discrete⦄ (WaitCall-idleResults w) result)
+      (admitIf listIsEmpty told WaitOutcome.nothing)
+      (admitIf (λ y. Arg-filledBy y w.output) told
+        (WaitOutcome.found result (optMap ChildEvent-ofStatus (head? (fdsIn told)))))
+
+-- The signal, error, code, child, user and status, with a gap after the third.
+unfoldable pub waitidFields : (bytes : List Byte) → List ℕ
+waitidFields bytes = eraseIdx (fdsIn bytes) 3
+
+-- `waitid` stores zeros if it finds no child.
+unfoldable pub WaitCall-readInfo :
+    (w : WaitCall) (result : U64) (told : List Byte) → Option WaitOutcome
+WaitCall-readInfo w result told =
+    let fields = waitidFields told in
+    let field : ℕ → ℕ = λ k. get_or fields k 0 in
+    cond (not (Arg-filledBy told w.output)) none (
+      cond (bits_eqb result (0 # 64) && listIsEmpty told) (some WaitOutcome.hidden) (
+        cond (listAll fields (nat_eqb 0))
+          (admitIf (contains ⦃d = Bits_discrete⦄ (WaitCall-idleResults w)) result
+            WaitOutcome.nothing)
+          (cond (bits_eqb result (0 # 64) && nat_eqb (field 0) SIGCHLD && nat_eqb (field 1) 0)
+            (optMap (λ event. WaitOutcome.found (ofNat 64 (field 3)) (some event))
+              (ChildEvent-ofCode (ofNat 32 (field 2)) (field 5)))
+            none)))
+
+-- The use of resources comes whole with a child that is found.
+unfoldable pub WaitCall-allows : (w : WaitCall) (used : List Byte) → WaitOutcome → Bool
+WaitCall-allows _ used WaitOutcome.nothing = listIsEmpty used
+WaitCall-allows w used (WaitOutcome.found child event) =
+    Arg-filledBy used w.usage
+    && isTaskId child
+    && WaitTarget-mayFind child w.target
+    && optAll (ChildEvent-fits w.options) event
+WaitCall-allows w used WaitOutcome.hidden =
+    Arg-filledBy used w.usage || (has w.options WNOHANG && listIsEmpty used)
+
+-- None if Linux gives no such reply.
+unfoldable pub WaitCall-outcome :
+    (w : WaitCall) (mayFault : Bool) (a : SyscallReply) → Option WaitOutcome
+WaitCall-outcome w mayFault a =
+    let told = cond (Arg-isOutput w.output) (head_d a.outputs []) [] in
+    let used = cond (Arg-isOutput w.usage) (optGetOr (getLast? a.outputs) []) [] in
+    cond (bits_eqb a.result (negErrno EFAULT))
+      (admitIf (λ y. mayFault || any [ w.output, w.usage ] (Arg-eqb y)) fault WaitOutcome.hidden)
+      (cond (optAny (λ y. not (bits_eqb a.result (negErrno y))) w.refused) none (
+        optFilter (WaitCall-allows w used) (
+          cond (sysno_eqb w.call Sysno.wait4) (WaitCall-readStatus w a.result told)
+            (WaitCall-readInfo w a.result told))))
+
+-- ## The calls
+
+unfoldable pub waitAsked : KernelReq interface State → Option WaitCall
+waitAsked (KernelReq.receive q _ _) = WaitCall-ofRequest q
+waitAsked _ = none
+
+unfoldable pub ChildEvent-isEnd : ChildEvent → Bool
+ChildEvent-isEnd (ChildEvent.exited _) = true
+ChildEvent-isEnd (ChildEvent.killed _ _) = true
+ChildEvent-isEnd _ = false
+
+-- The call surely has this child to wait for.
+unfoldable pub WaitCall-covers : (w : WaitCall) (c : KnownChild) → Bool
+WaitCall-covers w c =
+    has w.options WEXITED
+    && not (has w.options WNOTHREAD)
+    && (has w.options WALL || not (has w.options WCLONE))
+    && (WaitTarget-eqb w.target WaitTarget.all
+        || WaitTarget-eqb w.target (WaitTarget.process c.pid))
+
+unfoldable pub WaitCall-mayCollect : (w : WaitCall) (c : KnownChild) → WaitOutcome → Bool
+WaitCall-mayCollect _ _ WaitOutcome.nothing = false
+WaitCall-mayCollect w c (WaitOutcome.found child event) =
+    not (has w.options WNOWAIT) && bits_eqb c.pid child && optAll ChildEvent-isEnd event
+WaitCall-mayCollect w c WaitOutcome.hidden =
+    not (has w.options WNOWAIT) && WaitTarget-mayFind c.pid w.target
+
+-- A program outside the model ends in any way.
+unfoldable pub ExitStatus-shownBy : ExitStatus → ChildEvent → Bool
+ExitStatus-shownBy (ExitStatus.exited code) (ChildEvent.exited shown) = nat_eqb (toNat code) shown
+ExitStatus-shownBy (ExitStatus.killed signo) (ChildEvent.killed shown _) = nat_eqb signo shown
+ExitStatus-shownBy (ExitStatus.replaced _) _ = true
+ExitStatus-shownBy _ _ = false
+
+-- An end is reported after it, and as it was. The model has no tracing, so stops must be asked
+-- for.
+unfoldable pub WaitCall-agrees : (w : WaitCall) (c : KnownChild) → WaitOutcome → Bool
+WaitCall-agrees w c (WaitOutcome.found child none) =
+    not (bits_eqb c.pid child) || not c.inModel || has w.options (WUNTRACED ||| WCONTINUED)
+WaitCall-agrees w c (WaitOutcome.found child (some event)) =
+    not (bits_eqb c.pid child)
+    || cond (ChildEvent-isEnd event)
+        (not c.inModel && optAll (λ y. ExitStatus-shownBy y event) c.status)
+        (has w.options (WUNTRACED ||| WCONTINUED)
+          || (not c.inModel && optAll (λ y. optIsSome (ExitStatus-nextProgram y)) c.status))
+WaitCall-agrees _ _ _ = true
+
+unfoldable pub onWaiters : (f : List ℕ → List ℕ) (x : State) → State
+onWaiters f x = record x { family = record x.family { waiters = f x.family.waiters } }
+
+unfoldable pub endWait :
+    (i : ℕ) (mayFault : Bool) (start : State) (a : SyscallReply) (x : State) (w : WaitCall)
+    → Option State
+endWait i mayFault start a x w =
+    let known = State-childrenSince x i start in
+    cond (bits_eqb a.result (negErrno ECHILD) && any known (WaitCall-covers w)) none (
+      optMap
+        (λ y.
+          onWaiters (filterBool λ j. not (nat_eqb j i))
+            (forgetChildren (λ c. not c.inModel && WaitCall-mayCollect w c y) x))
+        (optFilter (λ y. listAll known λ c. WaitCall-agrees w c y) (WaitCall-outcome w mayFault a)))
+
+-- EFAULT may also come if `far`, or as the stack may fail to grow to a buffer.
+unfoldable pub waitFor : (i : ℕ) (far : Bool) (buffers : List U64) (world : M U64) → M U64
+waitFor i far buffers world = getModifyState (λ x. onWaiters (λ y. i ∷ y) (expose i x)) >>= λ start.
+    let mayFault = far || any buffers λ a. MmState-mayGrowTo start.mm (pageOf a) in
+    interpret (λ q. onReply (λ a x. optBind (waitAsked q) (endWait i mayFault start a x)) q) world
+
+-- Linux may test all 128 bytes for a user address.
+unfoldable pub waitid : (i : ℕ) (info usage : U64) (world : M U64) → M U64
+waitid i info usage world = get >>= λ x.
+    waitFor i (not (State-isUserAddress x (bits_add info (127 # 64)))) [ info, usage ] world
