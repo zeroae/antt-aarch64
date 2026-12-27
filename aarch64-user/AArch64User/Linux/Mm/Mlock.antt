@@ -1,0 +1,98 @@
+-- Calls about where pages are kept: `mbind`, `set_mempolicy_home_node`, locking, and `mincore`.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use Byte, eqb as bits_eqb, toNat, ◌#◌, ◌|||◌
+from AArch64.Base.Table use const
+from AArch64User.Abi.Errno use EAGAIN, EFAULT, EINVAL, EIO, ENOENT, ENOMEM, EOPNOTSUPP, EPERM
+from AArch64User.Abi.Flags use MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, has, hasFlags
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.Interface.Chance use notResident
+from AArch64User.Linux.Mm.Allocator use Allocator, askAllocator, askAndVisit, modifyOrFail
+from AArch64User.Linux.Mm.FileMap use demandCopiesStay
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use everywhere, misaligned, nowhere
+from AArch64User.Linux.Mm.Pages use
+    MmState-anonymous, State-inSpace, State-userEnd, noteChange, setLocked
+from AArch64User.Linux.Mm.Touch use faultIn
+from AArch64User.Linux.Monad use
+    M, chance, demand, failAmong, failIf, havoc, modifyMm, onFail, pin, pinRead, storeEach, void,
+    when
+from AArch64User.Linux.State use MmState, SyscallArgs
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+
+-- Advice on where to place pages.
+unfoldable pub mbind :
+    (A : Allocator) (cause : SyscallArgs) (a size nodes : U64) (nodeBytes : ℕ) → M (Unit {0})
+mbind A cause a size nodes nodeBytes =
+    when (not (bits_eqb nodes (0 # 64))) (void (pinRead nodes nodeBytes))
+    >> when (misaligned a) (failAmong EINVAL [ EPERM ])
+    >> get
+    >>= λ x.
+        let p = PR.of a size in
+        demand (State-inSpace x p && MmState-anonymous x.mm p)
+        >> askAllocator A cause p ENOMEM [ EPERM, EIO, EFAULT, EINVAL ]
+
+unfoldable pub setHomeNode : (A : Allocator) (cause : SyscallArgs) (a size : U64) → M (Unit {0})
+setHomeNode A cause a size = failIf (misaligned a) EINVAL >> get >>= λ x.
+    let p = PR.of a size in
+    demand (State-inSpace x p && MmState-anonymous x.mm p)
+    >> modifyOrFail A cause p [ ENOENT, EINVAL, EOPNOTSUPP ] λ y. y
+
+-- A failure may leave pages locked.
+unfoldable pub mlock :
+    (A : Allocator) (cause : SyscallArgs) (a size : U64) (onFault : Bool) → M (Unit {0})
+mlock A cause a size onFault =
+    let p = PR.around a (toNat size) in
+    get >>= λ x.
+    demand (State-inSpace x p)
+    >> modifyMm (setLocked p true)
+    >> demandCopiesStay p
+    >> askAllocator A cause p ENOMEM [ EPERM, EAGAIN ]
+    >> when (not onFault) (faultIn A p)
+
+-- The size must not wrap as it is rounded up.
+unfoldable pub munlock : (A : Allocator) (cause : SyscallArgs) (a size : U64) → M (Unit {0})
+munlock A cause a size =
+    let p = PR.around a (toNat size) in
+    demand (ltb (p.count * pageBytes) (2 ^ 64))
+    >> modifyOrFail A cause p [ EINVAL ] (setLocked p false)
+
+-- It changes no rights and splits nothing. The pages it brings in are not counted, so the allocator
+-- must not be `demandPaged`.
+unfoldable pub mlockall : (A : Allocator) (cause : SyscallArgs) (flags : U64) → M (Unit {0})
+mlockall A cause flags =
+    failIf
+      (not (has flags (MCL_CURRENT ||| MCL_FUTURE))
+        || not (hasFlags flags (0 # 64) (MCL_CURRENT ||| MCL_FUTURE ||| MCL_ONFAULT)))
+      EINVAL
+    >> demand (not A.demandPaged)
+    >> modifyOrFail A cause nowhere [ EPERM ] (λ (x : MmState). record x {
+      locked = cond (has flags MCL_CURRENT) (const true) x.locked;
+      locksNew = has flags MCL_FUTURE;
+    })
+    >> when (has flags MCL_CURRENT) (demandCopiesStay everywhere)
+
+unfoldable pub munlockall : M (Unit {0})
+munlockall = modifyMm λ (x : MmState). record (noteChange Sysno.munlockall nowhere x) {
+  locked = const false;
+  locksNew = false;
+}
+
+unfoldable pub residency : M Byte
+residency = chance notResident >>= λ nr. pure (cond (not nr) (1 # 8) (0 # 8))
+
+-- One byte for each page.
+unfoldable pub mincore : (A : Allocator) (cause : SyscallArgs) (a size bytes : U64) → M (Unit {0})
+mincore A cause a size bytes =
+    let p = PR.of a size in
+    failIf (misaligned a) EINVAL >> get >>= λ x.
+    failIf (ltb (State-userEnd x) (toNat a + toNat size)) ENOMEM
+    >> pin bytes p.count
+    >> onFail (askAndVisit A cause EAGAIN [ EFAULT ] p) (λ _. havoc bytes p.count)
+    >> storeEach residency bytes p.count

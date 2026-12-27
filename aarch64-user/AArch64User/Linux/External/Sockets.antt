@@ -1,0 +1,219 @@
+-- Calls on sockets that need more than a row of the table.
+
+from AArch64.Base.Bits use
+    add as bits_add, bit, eqb as bits_eqb, ofBytes, ofNat64, slice, toBytes, toNat, zext, ~~~◌, ◌#◌,
+    ◌&&&◌, ◌|||◌
+from AArch64.State.Translation use read, write
+from AArch64User.Abi.Commands use
+    ETHTOOL_GCHANNELS, ETHTOOL_GDRVINFO, ETHTOOL_GET_TS_INFO, ETHTOOL_GFLAGS, ETHTOOL_GGRO,
+    ETHTOOL_GGSO, ETHTOOL_GLINK, ETHTOOL_GLINKSETTINGS, ETHTOOL_GPERMADDR, ETHTOOL_GRINGPARAM,
+    ETHTOOL_GRXRINGS, ETHTOOL_GSET, ETHTOOL_GTSO, ETHTOOL_GUFO, ETHTOOL_GWOL, MSG_DONTWAIT, MSG_EOR,
+    MSG_WAITFORONE, UIO_MAXIOV
+from AArch64User.Abi.Errno use EBADF, Errno
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.External.Marshal use
+    argNat, disjointFrom, external, importIovec, listSet, totalSize
+from AArch64User.Linux.Interface use Chance
+from AArch64User.Linux.Mm.Pages use MmState-sharedAt
+from AArch64User.Linux.Monad use
+    M, chance, demand, fail, failIf, orUnmodelled, pin, pinRead, pinReadU32, returnZero, u64At,
+    unpinReads, void, when
+from AArch64User.Machine.AddressSpace use Buffer
+from AArch64User.Machine.Interface use OrError, U64
+from AArch64User.Machine.KernelOps use get, store
+from AArch64User.Machine.KernelProg use attempt, pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb as nat_eqb
+from native.List use get_or, length, take
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub lookupNat : ℕ → List (ℕ × ℕ) → Option ℕ
+lookupNat _ [] = none
+lookupNat k ((a, v) ∷ rest) = cond (nat_eqb a k) (some v) (lookupNat k rest)
+
+-- Linux reads how much room there is for the sender's address after it has stored the data.
+unfoldable pub recvfrom : (args : List U64) (world : M U64) → M U64
+recvfrom args world = get >>= λ st.
+    let buffer : Buffer = record {
+      start = get_or args 1 (0 # 64);
+      size = argNat args 2;
+      kind = write;
+    } in
+    let apart =
+      disjointFrom (get_or args 5 (0 # 64)) 4 buffer
+      && not (MmState-sharedAt st.mm (argNat args 5) 4) in
+    demand (nat_eqb (argNat args 4) 0 || apart) >> world
+
+-- `a` holds the length of a buffer, then its address.
+unfoldable pub listInterfaces : (i : ℕ) (fd command a : U64) → M U64
+listInterfaces i fd command a =
+    pinRead a 16 >>= λ buf. external i Sysno.ioctl [ fd, command, u64At buf 8, a ]
+
+-- The size of the buffer, which starts with the question.
+unfoldable pub ethtoolBytes : (buffer : U64) → M ℕ
+ethtoolBytes buffer = pinReadU32 buffer >>= λ question.
+    cond (nat_eqb question ETHTOOL_GLINKSETTINGS)
+      (pinRead (bits_add buffer (15 # 64)) 1 >>= λ b. pure (48 + 12 * toNat (ofBytes 8 b)))
+      (cond (nat_eqb question ETHTOOL_GPERMADDR)
+        (pinReadU32 (bits_add buffer (4 # 64)) >>= λ n. pure (8 + min n 32))
+        (orUnmodelled (
+          lookupNat question [
+            (ETHTOOL_GSET, 44),
+            (ETHTOOL_GDRVINFO, 196),
+            (ETHTOOL_GWOL, 20),
+            (ETHTOOL_GLINK, 8),
+            (ETHTOOL_GRINGPARAM, 36),
+            (ETHTOOL_GTSO, 8),
+            (ETHTOOL_GUFO, 8),
+            (ETHTOOL_GGSO, 8),
+            (ETHTOOL_GFLAGS, 8),
+            (ETHTOOL_GGRO, 8),
+            (ETHTOOL_GRXRINGS, 192),
+            (ETHTOOL_GCHANNELS, 36),
+            (ETHTOOL_GET_TS_INFO, 44),
+          ])))
+
+unfoldable pub ethtool : (i : ℕ) (fd command a : U64) → M U64
+ethtool i fd command a = pinRead a 40 >>= λ hdr.
+    let buffer = u64At hdr 16 in
+    ethtoolBytes buffer >>= λ bytes.
+    external i Sysno.ioctl [ fd, command, buffer, a, ofNat64 bytes ]
+
+-- The number of instructions at `a` is followed by their address.
+unfoldable pub attachFilter : (i : ℕ) (a : U64) (args : List U64) → M U64
+attachFilter i a args = pinRead a 16 >>= λ header.
+    external i Sysno.setsockopt
+      (listSet (listSet args 3 (u64At header 8)) 5 (zext 64 (ofBytes 16 (take 2 header))))
+
+pub record Msghdr : Type 0 where
+  pub name : U64
+  pub nameSize : U64
+  pub iov : U64
+  pub iovlen : U64
+  pub control : U64
+  pub controlSize : U64
+  pub flags : U64
+  pub buffers : List Buffer
+
+unfoldable pub pinMsghdr : (a : U64) → M Msghdr
+pinMsghdr a = pinRead a 56 >>= λ header.
+    let word : ℕ → U64 = λ n. u64At header (8 * n) in
+    importIovec (word 2) (toNat (word 3)) read >>= λ buffers. pure (record {
+      name = word 0;
+      nameSize = word 1;
+      iov = word 2;
+      iovlen = word 3;
+      control = word 4;
+      controlSize = word 5;
+      flags = word 6;
+      buffers = buffers;
+    })
+
+unfoldable pub Msghdr-worldArgs : (m : Msghdr) (fd flags : U64) → List U64
+Msghdr-worldArgs m fd flags =
+    let len = cond (bits_eqb m.name (0 # 64)) (0 # 64) m.nameSize in
+    [ fd, m.iov, m.iovlen, flags, m.name, len, m.control, m.controlSize ]
+
+unfoldable pub sendmsg : (i : ℕ) (fd a flags : U64) → M U64
+sendmsg i fd a flags = pinMsghdr a >>= λ m. external i Sysno.sendmsg (Msghdr-worldArgs m fd flags)
+
+-- The model stores the time left after each message, and Linux after the last. So the time limit
+-- must lie outside the message and outside shared memory.
+unfoldable pub demandLimitApart : (m : Msghdr) (a limit : U64) → M (Unit {0})
+demandLimitApart m a limit = get >>= λ st.
+    let parts : List Buffer = [
+      record { start = a; size = 64; kind = write },
+      record { start = m.iov; size = 16 * length m.buffers; kind = read },
+      record { start = m.name; size = toNat (slice 0 32 m.nameSize); kind = write },
+      record { start = m.control; size = toNat m.controlSize; kind = write },
+    ] in
+    demand (
+      all (parts ++ m.buffers) (disjointFrom limit 16)
+      && not (MmState-sharedAt st.mm (toNat limit) 16))
+
+-- A call that starts again reads the header and the pairs again.
+unfoldable pub receiveOne : (i : ℕ) (call : Sysno) (fd a flags received limit : U64) → M U64
+receiveOne i call fd a flags received limit = pinMsghdr a >>= λ m. get >>= λ st.
+    let nameSizeAt = cond (bits_eqb m.name (0 # 64)) (0 # 64) (bits_add a (8 # 64)) in
+    let control : Buffer = record { start = m.control; size = toNat m.controlSize; kind = write } in
+    let apart =
+      all (control ∷ m.buffers) (disjointFrom a 56)
+      && disjointFrom m.iov (16 * length m.buffers) control in
+    demand (apart && not (MmState-sharedAt st.mm (toNat a) 56))
+    >> when (not (bits_eqb limit (0 # 64))) (demandLimitApart m a limit)
+    >> external i call [ fd, m.iov, m.iovlen, flags, m.name, nameSizeAt, m.control, m.controlSize,
+        bits_add a (40 # 64), bits_add a (48 # 64), received, limit ]
+
+unfoldable pub recvmsg : (i : ℕ) (fd a flags : U64) → M U64
+recvmsg i fd a flags = receiveOne i Sysno.recvmsg fd a flags (0 # 64) (0 # 64)
+
+-- An error ends the call, which fails with it only if `done` is zero.
+unfoldable pub endBatch : (done : U64) (error : Errno) → M U64
+endBatch done error = cond (bits_eqb done (0 # 64)) (fail error) (pure done)
+
+-- The number done in a batch of no messages.
+unfoldable pub noMessages : U64
+noMessages = ~~~ (0 # 64)
+
+-- It has nulls for a header. `last` are the arguments after the control data.
+unfoldable pub emptyBatch : (i : ℕ) (call : Sysno) (fd flags : U64) (last : List U64) → M U64
+emptyBatch i call fd flags last = returnZero (void
+      (external i call ([ fd, 0 # 64, 0 # 64, flags, 0 # 64, 0 # 64, 0 # 64, 0 # 64 ] ++ last)))
+
+unfoldable pub noTimeLeft : (limit : U64) → M Bool
+noTimeLeft limit =
+    cond (bits_eqb limit (0 # 64)) (pure false)
+      (pinRead limit 16 >>= λ bs. pure (all bs λ b. bits_eqb b (0 # 8)))
+
+-- Each header is followed by the number of bytes received.
+unfoldable pub receiveEach : (i : ℕ) (fd limit later flags a received : U64) (left : ℕ) → M U64
+receiveEach _ _ _ _ _ _ received zero = pure received
+receiveEach i fd limit later flags a received (suc left) =
+    pin (bits_add a (56 # 64)) 4
+    >> attempt (receiveOne i Sysno.recvmmsg fd a flags received limit)
+    >>= elim [
+      | OrError.error error ↦ endBatch received error
+      | OrError.ok result ↦
+          store (bits_add a (56 # 64)) (toBytes (slice 0 32 result)) >> noTimeLeft limit >>= elim [
+            | true ↦ pure (bits_add received (1 # 64))
+            | false ↦
+                receiveEach i fd limit later later (bits_add a (64 # 64))
+                  (bits_add received (1 # 64)) left
+          ]
+    ]
+
+unfoldable pub recvmmsg : (i : ℕ) (fd a : U64) (count : ℕ) (flags limit : U64) → M U64
+recvmmsg i fd a count flags limit =
+    let first = flags &&& ~~~ ofNat64 MSG_WAITFORONE in
+    let later = cond (bits_eqb first flags) flags (first ||| ofNat64 MSG_DONTWAIT) in
+    failIf (nat_eqb count 0 && bit fd 31 && bits_eqb flags (0 # 64) && bits_eqb limit (0 # 64))
+      EBADF
+    >> cond (nat_eqb count 0)
+        (emptyBatch i Sysno.recvmmsg fd first [ 0 # 64, 0 # 64, noMessages, limit ])
+        (receiveEach i fd limit later first a (0 # 64) count)
+
+-- Each header is followed by the number of bytes sent. A short message usually ends the call.
+unfoldable pub sendEach : (i : ℕ) (fd flags a sent : U64) (left : ℕ) → M U64
+sendEach _ _ _ _ sent zero = pure sent
+sendEach i fd flags a sent (suc left) = pinMsghdr a >>= λ m.
+    pin (bits_add a (56 # 64)) 4
+    >> let args = Msghdr-worldArgs m fd (flags ||| (m.flags &&& ofNat64 MSG_EOR)) in
+      attempt (external i Sysno.sendmmsg (args ++ [ sent ])) >>= elim [
+        | OrError.error error ↦ endBatch sent error
+        | OrError.ok result ↦
+            store (bits_add a (56 # 64)) (toBytes (slice 0 32 result))
+            >> unpinReads
+            >> chance Chance.batchIrregular
+            >>= λ irreg. elim (not (beq (nat_eqb (toNat result) (totalSize m.buffers)) irreg)) [
+              | true ↦ sendEach i fd flags (bits_add a (64 # 64)) (bits_add sent (1 # 64)) left
+              | false ↦ pure (bits_add sent (1 # 64))
+            ]
+      ]
+
+unfoldable pub sendmmsg : (i : ℕ) (fd a : U64) (count : ℕ) (flags : U64) → M U64
+sendmmsg i fd a count flags =
+    failIf (nat_eqb count 0 && bit fd 31 && bits_eqb flags (0 # 64)) EBADF
+    >> cond (nat_eqb count 0) (emptyBatch i Sysno.sendmmsg fd flags [ noMessages ])
+        (sendEach i fd flags a (0 # 64) (min count UIO_MAXIOV))

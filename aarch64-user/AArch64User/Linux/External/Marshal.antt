@@ -1,7 +1,4 @@
 -- A world call as a stay in the kernel: pin the buffers, ask the world, store its reply.
--- Parameterized cleanly over a row list (`coreRows` for Spec #21's core I/O + `seccomp` slice) so
--- Spec #22 can drop in the full 284-call `External/Rows` table without rewriting `Signature` or
--- `Marshal`.
 
 from AArch64.Base.Address use pageBytes
 from AArch64.Base.Bits use
@@ -10,38 +7,30 @@ from AArch64.Base.List use contains, filterBool, find?, range, sumNat, zipIdx
 from AArch64.Base.Table use get as tableGet
 from AArch64.State.Translation use AccessKind, read, write
 from AArch64User.Abi.Commands use
-    GRND_RANDOM, LONG_MAX, MAX_RW_COUNT, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_MAX_FD,
-    SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
-    SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
-    SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, UIO_MAXIOV
+    MAX_RW_COUNT, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_MAX_FD, UIO_MAXIOV
 from AArch64User.Abi.Elf use optAll, optAny, optFilter, optIsNone
 from AArch64User.Abi.ElfNumbers use PATH_MAX
 from AArch64User.Abi.Errno use
-    EAGAIN, EFAULT, EINTR, EINVAL, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS,
-    ERESTART_RESTARTBLOCK, Errno
-from AArch64User.Abi.Flags use GRND_INSECURE, GRND_NONBLOCK, has
+    EFAULT, EINTR, EINVAL, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
+from AArch64User.Abi.Flags use has
 from AArch64User.Abi.Limits use taskSize
 from AArch64User.Abi.Signal use SIGPIPE, SIGXFSZ, Signo
 from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
-from AArch64User.Abi.Sysno.Sysno use
-    clock_getres, clock_gettime, close, getdents64, getrandom, gettimeofday, ioctl, kill, pwritev2,
-    read as sysRead, seccomp, wait4, waitid, write as sysWrite, writev
-from AArch64User.Abi.Wait use WNOHANG
+from AArch64User.Abi.Sysno.Sysno use getdents64, ioctl, kill
 from AArch64User.Linux.Descriptors use
     State-since, closingFds, fdsIn, fdsInControl, gettingFdLimit, givingFds, isRefusal, markingFds,
     onReply, replacingFd, settingFdLimit
 from AArch64User.Linux.External.AttrUses use CallView, CallView-uses, usingAttrs
-from AArch64User.Linux.External.Checks use flagsBut
 from AArch64User.Linux.External.FdPromises use
     Mark-value, Signature-fdPromises, Signature-transferPromises, keepingPromises, newFd
 from AArch64User.Linux.External.OpenFiles use
     Mark-flags, NewFile-fresh, Placing, Placing-nothing, fileUses, followingFiles
 from AArch64User.Linux.External.Replies use Answered, replyRule
+from AArch64User.Linux.External.Rows use rows as externalRows
 from AArch64User.Linux.External.SignalRecords use readingSignals
 from AArch64User.Linux.External.Signature use
-    Check, Extent, FdNeed, FdUse, Locking, Locking-eqb, NewFile, Param, Param-truncate, Raise,
-    Raise-eqb, Result, Shape, Signature, accepts, fd, lateFd, locking, lockingAlone, lockless,
-    onFds, raising, zipList
+    Check, Extent, FdUse, Locking, Locking-eqb, NewFile, Param, Param-truncate, Raise, Raise-eqb,
+    Result, Shape, Signature, accepts, lockless, zipList
 from AArch64User.Linux.Interface use Arg, Notice, Request, Request-Reply, SyscallReply, interface
 from AArch64User.Linux.Interface.Chance use failsLate, partialWrite
 from AArch64User.Linux.Mm.FileMap use MmState-writesFiles, frames as FileMap-frames, getLast?
@@ -110,80 +99,12 @@ Arg-eqb Arg.fault Arg.fault = true
 Arg-eqb (Arg.fileOffset f1 o1) (Arg.fileOffset f2 o2) = bits_eqb f1 f2 && bits_eqb o1 o2
 Arg-eqb _ _ = false
 
--- ## Core row table (Spec #21 core I/O + `seccomp` + Spec #22 temporary 4 vDSO data rows)
-
-unfoldable pub vdsoFractionCheck : (offset parts : ℕ) → Check
-vdsoFractionCheck offset parts = Check.part offset 8 (Check.range 0 (parts - 1))
-
-unfoldable pub vdsoOutTime : (parts : ℕ) → Param
-vdsoOutTime parts = Param.outChecked 16 (vdsoFractionCheck 8 parts)
-
-unfoldable pub vdsoTimespecCheck : Check
-vdsoTimespecCheck = Check.both (Check.range 0 LONG_MAX) (vdsoFractionCheck 8 (10 ^ 9))
-
-unfoldable pub vdsoRandomFlagsCheck : Check
-vdsoRandomFlagsCheck = Check.range 0 (toNat GRND_NONBLOCK + toNat GRND_INSECURE)
-
-unfoldable pub coreRows : List Signature
-coreRows = [
-  onFds (locking sysRead Result.wide [ fd FdNeed.readable, Param.outReceived 2, Param.long ])
-      FdUse.reads,
-  onFds
-      (raising (locking sysWrite Result.wide [ fd FdNeed.writable, Param.inCounted 2, Param.long ])
-        [ Raise.sigpipe, Raise.sigxfsz ])
-      FdUse.writes,
-  raising (locking writev Result.wide [ fd FdNeed.writable, Param.inIovec 2, Param.iovcnt 1 ])
-      [ Raise.sigpipe, Raise.sigxfsz ],
-  raising
-      (locking pwritev2 Result.wide
-        [ lateFd FdNeed.file, Param.inIovec 2, Param.iovcnt 1, Param.long, Param.long, Param.int ])
-      [ Raise.sigpipe, Raise.sigxfsz ],
-  onFds (lockingAlone close (Result.cutWith [ EINTR ] Result.zero) [ fd FdNeed.any ])
-      (FdUse.closes 0 0),
-  lockless seccomp Result.zero [ Param.const SECCOMP_SET_MODE_STRICT, Param.const 1 ],
-  lockless seccomp Result.zero [ Param.const SECCOMP_SET_MODE_STRICT, Param.const 0, Param.null ],
-  lockless seccomp Result.zero [ Param.const SECCOMP_SET_MODE_FILTER, Param.int, Param.null ],
-  lockless seccomp Result.small [ Param.const SECCOMP_SET_MODE_FILTER,
-      Param.flags (
-        SECCOMP_FILTER_FLAG_TSYNC + SECCOMP_FILTER_FLAG_LOG + SECCOMP_FILTER_FLAG_SPEC_ALLOW
-        + SECCOMP_FILTER_FLAG_TSYNC_ESRCH),
-      Param.inArray (Extent.items 3 8), Param.long ],
-  lockless seccomp Result.zero
-      [ Param.const SECCOMP_GET_ACTION_AVAIL, Param.int, Param.inStruct 4 ],
-  lockless seccomp Result.zero
-      [ Param.const SECCOMP_GET_NOTIF_SIZES, Param.int, Param.outStruct 6 ],
-  -- Temporary `wait4`/`waitid` + 4 vDSO data syscall rows (superseded when full 284-call
-  -- `External.Rows` lands).
-  lockingAlone wait4 Result.small
-      [ Param.int, Param.outPartial 4, flagsBut (toNat WNOHANG), Param.outPartial 144 ],
-  lockingAlone wait4 (Result.noWait Result.small)
-      [ Param.int, Param.outPartial 4, Param.int, Param.outPartial 144 ],
-  lockingAlone waitid Result.zero
-      [ Param.int, Param.int, Param.outPartial 28, flagsBut (toNat WNOHANG), Param.outPartial 144 ],
-  lockingAlone waitid (Result.noWait Result.zero)
-      [ Param.int, Param.int, Param.outPartial 28, Param.int, Param.outPartial 144 ],
-  lockless clock_gettime (Result.infallible Result.zero) [ Param.flags 7, vdsoOutTime (10 ^ 9) ],
-  lockless clock_gettime (Result.noWait Result.zero) [ Param.int, vdsoOutTime (10 ^ 9) ],
-  lockless clock_getres (Result.infallible Result.zero)
-      [ Param.flags 7, Param.optional (Param.outChecked 16 vdsoTimespecCheck) ],
-  lockless clock_getres (Result.noWait Result.zero)
-      [ Param.int, Param.optional (Param.outChecked 16 vdsoTimespecCheck) ],
-  lockless gettimeofday (Result.infallible Result.zero)
-      [ Param.null, Param.optional (Param.outStruct 8) ],
-  lockless gettimeofday (Result.infallible Result.zero)
-      [ vdsoOutTime (10 ^ 6), Param.optional (Param.outStruct 8) ],
-  lockless getrandom (Result.cutWith [ ERESTARTSYS ] (Result.failsWith [] (Result.sameOrPages 1)))
-      [ Param.outCounted 1 1, Param.long, Param.flags GRND_RANDOM ],
-  lockless getrandom (Result.failsWith [ EAGAIN ] (Result.sameOrPages 1))
-      [ Param.outCounted 1 1, Param.long, Param.checked vdsoRandomFlagsCheck Param.int ],
-]
-
 unfoldable pub Signature-findIn :
     (rows : List Signature) (call : Sysno) (words : List U64) → Option Signature
 Signature-findIn rows call words = find? (λ c. accepts c call words) rows
 
 unfoldable pub Signature-find : (call : Sysno) (words : List U64) → Option Signature
-Signature-find = Signature-findIn coreRows
+Signature-find = Signature-findIn externalRows
 
 -- ## Output buffers and marshalled arguments
 
@@ -1173,9 +1094,9 @@ unfoldable pub externalWith :
 externalWith rows i call registers = orUnmodelled (Signature-findIn rows call registers) >>= λ row.
     Signature-perform row i registers >>= ofWord
 
--- Pass a call to the world by the active row table (`coreRows` in Spec #21).
+-- Pass a call to the world by the full 284-call AArch64 external row table.
 unfoldable pub external : (i : ℕ) (call : Sysno) (registers : List U64) → M U64
-external = externalWith coreRows
+external = externalWith externalRows
 
 -- ## Time limits
 

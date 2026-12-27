@@ -1,0 +1,49 @@
+-- Resource limits (`getrlimit`, `setrlimit`, `prlimit64`). The world keeps them, except the soft
+-- limit on the stack and `fdLimit`.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toBytes, toNat, ◌#◌
+from AArch64User.Abi.Commands use RLIMIT_STACK
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.External.Marshal use external
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-mayGrowTo
+from AArch64User.Linux.Mm.UserCopy use copyFromUser
+from AArch64User.Linux.Monad use M, demand, modifyMm, pinRead, u64At, void, when
+from AArch64User.Linux.State use singleThreaded, task
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, store
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+
+-- `getrlimit` or `prlimit64`. The stack's soft limit is `stack.limit`, whatever the world says.
+unfoldable pub getRlimit : (resource old : U64) (world : M U64) → M U64
+getRlimit resource old world = world >>= λ result.
+    when (nat_eqb (toNat (slice 0 32 resource)) RLIMIT_STACK && not (bits_eqb old (0 # 64)))
+      (get >>= λ st. store old (toBytes st.stack.limit))
+    >> pure result
+
+-- Only a lone thread may change the soft limit on the stack. Linux stores the old limit at `old`
+-- after the change, so the stack must have reached that.
+unfoldable pub setRlimit : (resource new old : U64) (world : M U64) → M U64
+setRlimit resource new old world =
+    cond (not (nat_eqb (toNat (slice 0 32 resource)) RLIMIT_STACK) || bits_eqb new (0 # 64)) world (
+      copyFromUser new 16 >>= λ bs.
+      let limit = u64At bs 0 in
+      when (not (bits_eqb old (0 # 64))) (void (pinRead old 16)) >> get >>= λ x.
+      demand (
+        bits_eqb x.stack.limit limit
+        || (not x.inVfork && singleThreaded x && not (MmState-mayGrowTo x.mm (pageOf old))))
+      >> world
+      >>= λ result.
+          modifyMm (λ y. record y { stack = record y.stack { limit = limit } }) >> pure result)
+
+-- If `who` is the calling thread, the request shows zero instead.
+unfoldable pub prlimit : (i : ℕ) (who resource new old : U64) → M U64
+prlimit i who resource new old = get >>= λ st.
+    let own = (task st i).tid in
+    let world : U64 → M U64 = λ shown. external i Sysno.prlimit64 [ shown, resource, new, old ] in
+    cond (bits_eqb who own || bits_eqb who (0 # 64))
+      (setRlimit resource new old (getRlimit resource old (world (0 # 64)))) (world who)

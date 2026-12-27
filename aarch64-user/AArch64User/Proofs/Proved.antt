@@ -56,6 +56,7 @@ use AArch64User.Linux.External.FdPromises as ExtFdPromises
 use AArch64User.Linux.External.Marshal as ExtMarshal
 use AArch64User.Linux.External.OpenFiles as ExtOpenFiles
 use AArch64User.Linux.External.Replies as ExtReplies
+use AArch64User.Linux.External.Rows as ExtRows
 use AArch64User.Linux.External.SignalRecords as ExtSignalRecords
 use AArch64User.Linux.External.Signature as ExtSig
 use AArch64User.Linux.Host as Host
@@ -66,10 +67,12 @@ use AArch64User.Linux.Mm.Madvise as MmMadvise
 use AArch64User.Linux.Mm.Mmap as MmMmap
 use AArch64User.Linux.Mm.Mprotect as MmMprotect
 use AArch64User.Linux.Mm.Mremap as MmMremap
+use AArch64User.Linux.Mm.Msync as MmMsync
 use AArch64User.Linux.Mm.PageRange as MmPR
 use AArch64User.Linux.Mm.Pages as MmPages
 use AArch64User.Linux.Mm.Remapping as MmRemap
 use AArch64User.Linux.Monad as Monad
+use AArch64User.Linux.Prctl as Prctl
 use AArch64User.Linux.Return as Return
 use AArch64User.Linux.Seccomp as Seccomp
 use AArch64User.Linux.Settings as Settings
@@ -82,7 +85,7 @@ use AArch64User.Linux.WorldActions as WorldActions
 from AArch64User.Machine.AddressSpace use
     AddressSpace, Buffer, Buffer-forStore, Mapping, translate as spaceTranslate, translateByte
 from AArch64User.Machine.Entry use svcContext, svcViews
-from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Interface use Interface, U64
 from AArch64User.Machine.Kernel use Kernel, KernelEntry, Unpromised
 from AArch64User.Machine.KernelProg use
     KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode,
@@ -1773,11 +1776,12 @@ pub kernel_exit_unmodelled_enosys_check :
           bits_eqb (GprMap-get u.gpr x0) (Monad.negErrno Errno.ENOSYS)
       | _ ↦ false
     ] in
-    -- Remaining valid Linux 6.18 syscalls (`uname` = 160, `getuid` = 174, `getppid` = 173) -> `unmodelled`
+    -- Real unmodelled Linux 6.18 arm64 syscalls outside the 284-call table
+    -- (`ptrace` = 117, `bpf` = 280, `io_uring_setup` = 425) -> `unmodelled`
     let unmodSyscallsOk =
-      isUnmod (stepSvcCall s0 m0 160 [])
-      && isUnmod (stepSvcCall s0 m0 174 [])
-      && isUnmod (stepSvcCall s0 m0 173 []) in
+      isUnmod (stepSvcCall s0 m0 117 [])
+      && isUnmod (stepSvcCall s0 m0 280 [])
+      && isUnmod (stepSvcCall s0 m0 425 []) in
     -- Non-`SVC` fault (`Exception.unknown`) kills with `SIGILL`; `SVC` via `fault` is `unmodelled`
     let faultSigillOk : Bool =
       elim (runKernelProg 30 s0 m0 []
@@ -6419,6 +6423,436 @@ pub kernel_loads_wired_check :
     (LinuxKernel.kernel MmAlloc.any LinuxState.Scope-alone).Loads ≡ ExecveCall.Loads
 unfolding LinuxKernel.kernel
 kernel_loads_wired_check = refl
+
+-- ---------------------------------------------------------------------------
+-- Ticket #84: Full 284-call AArch64 external syscall table (`Rows`, `Sockets`, `Special`),
+-- `Prctl`, `Rlimit`, `Mm.{Mlock,Msync}`, and exhaustive `Syscalls.doSyscall` dispatch
+-- ---------------------------------------------------------------------------
+
+-- Concrete `refl` check for `Prctl`:
+-- - Rejects x86-only `PR_GET_TSC` (25) and `PR_SET_TSC` (26) as `foreignPrctls` (`EINVAL`),
+--   and has no `Rows` entry for `PR_GET_TSC`.
+-- - Returns `unmodelled` (never `EINVAL`) for all 12 ARM64 extension `prctl` options
+--   (`50, 51, 54, 55, 56, 60, 61, 63, 64, 74, 75, 76`: SVE, PAC, MTE/tagged-addr, SME, GCS).
+-- - Handles `PR_GET_TID_ADDRESS`, `PR_GET_NAME`, and `PR_SET_VMA` end-to-end via `Syscalls`.
+pub prctl_aarch64_extensions_and_tsc_check :
+    let st0 = sampleSigState in
+    let arm64ExtPrctls : List ℕ = [ 50, 51, 54, 55, 56, 60, 61, 63, 64, 74, 75, 76 ] in
+    let runPrctl : ℕ → List U64 → LifecycleOutcome U64 = λ opt more.
+      let u = mkSvcRegs (Sysno.number Sysno.Sysno.prctl) (ofNat64 opt ∷ more) in
+      runLifecycleProg 60 st0 [] 0 none none [] [] 1
+        (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+          | LinuxIface.Request.syscall _ _ _ ↦
+              some (record { result = 0 # 64; outputs = []; signal = none })
+          | _ ↦ none
+        ])
+        (Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 u Sysno.Sysno.prctl)) in
+    let isEinval : LifecycleOutcome U64 → Bool = elim [
+      | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+      | _ ↦ false
+    ] in
+    let isUnmod : LifecycleOutcome U64 → Bool = elim [
+      | LifecycleOutcome.lcUnmod ↦ true
+      | _ ↦ false
+    ] in
+    let foreignOk : Bool =
+      Prctl.foreignOption 25
+      && Prctl.foreignOption 26
+      && Prctl.foreignOption 0
+      && Prctl.foreignOption 79
+      && not (Prctl.foreignOption Cmd.PR_GET_AUXV)
+      && not (Prctl.foreignOption Cmd.PR_SET_VMA)
+      && not (Prctl.foreignOption Cmd.PR_SET_PTRACER)
+      && list_all arm64ExtPrctls (λ opt. not (Prctl.foreignOption opt))
+      && elim (ExtRows.Signature-find Sysno.Sysno.prctl [ 25 # 64, 0x200100 # 64 ]) [
+        | none ↦ true
+        | some _ ↦ false
+      ] in
+    let tscEinvalOk : Bool =
+      isEinval (runPrctl 25 [ 0x200100 # 64 ]) && isEinval (runPrctl 26 [ 1 # 64 ]) in
+    let arm64UnmodOk : Bool =
+      list_all arm64ExtPrctls λ opt. isUnmod (runPrctl opt [ 0 # 64, 0 # 64, 0 # 64, 0 # 64 ]) in
+    -- `PR_GET_TID_ADDRESS` copies `clearChildTid` to user memory and returns 0.
+    let stTid = LinuxState.updateTask 0 (λ t. record t { clearChildTid = 0x200440 # 64 }) st0 in
+    let uGetTidAddr =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.prctl)
+        [ ofNat64 Cmd.PR_GET_TID_ADDRESS, 0x200100 # 64 ] in
+    let getTidAddrOk : Bool =
+      elim (runLifecycleProg 60 stTid [] 0 none none [] [] 1
+        (λ _. none)
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uGetTidAddr Sysno.Sysno.prctl))) [
+            | LifecycleOutcome.lcOk r _ bufs _ _ _ _ ↦
+                bits_eqb r (0 # 64)
+                && bits_eqb
+                    (AArch64.Base.Bits.ofBytes 64 (readSliceOrZero bufs 0x200100 8))
+                    (0x200440 # 64)
+            | _ ↦ false
+          ] in
+    -- `PR_SET_DUMPABLE` routes through `Rows.prctls` and succeeds with 0.
+    let dumpableOk : Bool = elim (runPrctl Cmd.PR_SET_DUMPABLE [ 1 # 64 ]) [
+      | LifecycleOutcome.lcOk r _ _ _ _ (LinuxIface.Request.syscall Sysno.Sysno.prctl _ _ ∷ _) _ ↦
+          bits_eqb r (0 # 64)
+      | _ ↦ false
+    ] in
+    (foreignOk && tscEinvalOk && arm64UnmodOk && getTidAddrOk && dumpableOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+prctl_aarch64_extensions_and_tsc_check = refl
+
+-- Concrete `refl` check that `PROT_BTI` and `PROT_MTE` return `unmodelled` end-to-end through
+-- `Syscalls.doSyscall` for both `Sysno.mmap` and `Sysno.mprotect`.
+pub syscall_prot_bti_mte_unmodelled_check :
+    let st0 = sampleSigState in
+    let protBti = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_BTI in
+    let protMte = AArch64.Base.Bits.◌|||◌ Flags.PROT_READ Flags.PROT_MTE in
+    let mapAnon = AArch64.Base.Bits.◌|||◌ Flags.MAP_PRIVATE Flags.MAP_ANONYMOUS in
+    let isUnmod : LifecycleOutcome U64 → Bool = elim [
+      | LifecycleOutcome.lcUnmod ↦ true
+      | _ ↦ false
+    ] in
+    let runCall : Sysno.Sysno → List U64 → LifecycleOutcome U64 = λ call args.
+      runLifecycleProg 40 st0 [] 0 none none [] [] 1
+        (λ _. none)
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0
+            (mkSvcRegs (Sysno.number call) args)
+            call)) in
+    (isUnmod
+        (runCall Sysno.Sysno.mmap [ 0 # 64, 4096 # 64, protBti, mapAnon, 0xFFFFFFFF # 64, 0 # 64 ])
+      && isUnmod (
+          runCall Sysno.Sysno.mmap [ 0 # 64, 4096 # 64, protMte, mapAnon, 0xFFFFFFFF # 64, 0 # 64 ])
+      && isUnmod (runCall Sysno.Sysno.mprotect [ 0x200000 # 64, 4096 # 64, protBti ])
+      && isUnmod (runCall Sysno.Sysno.mprotect [ 0x200000 # 64, 4096 # 64, protMte ]))
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg
+    defaultChoiceAnswer
+syscall_prot_bti_mte_unmodelled_check = refl
+
+-- Concrete `refl` check for AArch64 UAPI struct sizes in `External.Rows` (`struct stat` = 128B,
+-- `struct epoll_event` = 16B, `struct semid64_ds` = 88B, `pselect6` synthetic probe rows) and
+-- exact 284-call dispatch partition (`41` kernel-direct + `243` external-rows = `284`).
+pub rows_uapi_sizes_and_284_dispatch_check :
+    let nthParam : Option ExtSig.Signature → ℕ → Option ExtSig.Param =
+      λ r k. elim r [ none ↦ none | some s ↦ ExtMarshal.get? s.params k ] in
+    let isOutStruct : ℕ → Option ExtSig.Param → Bool =
+      λ n p. elim p [ some (ExtSig.Param.outStruct m) ↦ eqb m n | _ ↦ false ] in
+    let isInStruct : ℕ → Option ExtSig.Param → Bool =
+      λ n p. elim p [ some (ExtSig.Param.inStruct m) ↦ eqb m n | _ ↦ false ] in
+    let isOutCounted : ℕ → ℕ → Option ExtSig.Param → Bool = λ arg sz p. elim p [
+      | some (ExtSig.Param.outCounted a s) ↦ eqb a arg && eqb s sz
+      | _ ↦ false
+    ] in
+    -- 1. `fstat` and `newfstatat`: 128B `struct stat`.
+    let statOk : Bool =
+      isOutStruct 128
+        (nthParam (ExtRows.Signature-find Sysno.Sysno.fstat [ 3 # 64, 0x200100 # 64 ]) 1)
+      && isOutStruct 128 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.newfstatat
+              [ Flags.AT_FDCWD, 0x200100 # 64, 0x200200 # 64, 0 # 64 ])
+            2) in
+    -- 2. `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`: 16B unpacked `struct epoll_event`.
+    let epollOk : Bool =
+      isInStruct 16 (
+        nthParam
+          (ExtRows.Signature-find Sysno.Sysno.epoll_ctl
+            [ 3 # 64, ofNat64 Cmd.EPOLL_CTL_ADD, 4 # 64, 0x200100 # 64 ])
+          3)
+      && isOutCounted 2 16 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.epoll_pwait
+              [ 3 # 64, 0x200100 # 64, 8 # 64, 0 # 64, 0 # 64 ])
+            1)
+      && isOutCounted 2 16 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.epoll_pwait2
+              [ 3 # 64, 0x200100 # 64, 8 # 64, 0 # 64, 0 # 64 ])
+            1) in
+    -- 3. `semctl`: 88B `struct semid64_ds` (`IPC_SET`, `IPC_STAT`, `SEM_STAT`, `SEM_STAT_ANY`).
+    let semctlOk : Bool =
+      isInStruct 88 (
+        nthParam
+          (ExtRows.Signature-find Sysno.Sysno.semctl
+            [ 1 # 64, 0 # 64, ofNat64 Cmd.IPC_SET, 0x200100 # 64 ])
+          3)
+      && isOutStruct 88 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.semctl
+              [ 1 # 64, 0 # 64, ofNat64 Cmd.IPC_STAT, 0x200100 # 64 ])
+            3)
+      && isOutStruct 88 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.semctl
+              [ 1 # 64, 0 # 64, ofNat64 Cmd.SEM_STAT, 0x200100 # 64 ])
+            3)
+      && isOutStruct 88 (
+          nthParam
+            (ExtRows.Signature-find Sysno.Sysno.semctl
+              [ 1 # 64, 0 # 64, ofNat64 Cmd.SEM_STAT_ANY, 0x200100 # 64 ])
+            3) in
+    -- 4. `pselect6` synthetic count probe rows (`const 1` writable, `const 3` read-only).
+    let isConst : ℕ → Option ExtSig.Param → Bool =
+      λ want p. elim p [ some (ExtSig.Param.const v) ↦ eqb v want | _ ↦ false ] in
+    let pselectProbeRowsOk : Bool =
+      (elim (ExtRows.Signature-find Sysno.Sysno.pselect6
+        [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0 # 64, 1 # 64 ]) [
+          | some s ↦
+              elim (ExtMarshal.get? s.params 0) [ some ExtSig.Param.maxCount ↦ true | _ ↦ false ]
+              && isConst 1 (ExtMarshal.get? s.params 5)
+          | none ↦ false
+        ])
+      && elim (ExtRows.Signature-find Sysno.Sysno.pselect6
+          [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200100 # 64, 3 # 64 ]) [
+            | some s ↦
+                elim (ExtMarshal.get? s.params 0) [ some ExtSig.Param.maxCount ↦ true | _ ↦ false ]
+                && isConst 3 (ExtMarshal.get? s.params 5)
+            | none ↦ false
+          ] in
+    -- 5. Exact 284-call dispatch coverage: every `Sysno` is either one of the 41 kernel-direct
+    --    calls (`Kernel` / `doSyscall`) or present in `External.Rows.rows`, with zero overlap.
+    let kernelDirect : List Sysno.Sysno = [ Sysno.Sysno.restart_syscall, Sysno.Sysno.rt_sigreturn,
+      Sysno.Sysno.execve, Sysno.Sysno.execveat, Sysno.Sysno.mmap, Sysno.Sysno.mprotect,
+      Sysno.Sysno.mseal, Sysno.Sysno.munmap, Sysno.Sysno.shmat, Sysno.Sysno.shmdt, Sysno.Sysno.brk,
+      Sysno.Sysno.mremap, Sysno.Sysno.mincore, Sysno.Sysno.madvise, Sysno.Sysno.mlock,
+      Sysno.Sysno.mlock2, Sysno.Sysno.munlock, Sysno.Sysno.mlockall, Sysno.Sysno.munlockall,
+      Sysno.Sysno.mbind, Sysno.Sysno.set_mempolicy_home_node, Sysno.Sysno.clone, Sysno.Sysno.clone3,
+      Sysno.Sysno.exit, Sysno.Sysno.exit_group, Sysno.Sysno.getpid, Sysno.Sysno.gettid,
+      Sysno.Sysno.set_tid_address, Sysno.Sysno.set_robust_list, Sysno.Sysno.get_robust_list,
+      Sysno.Sysno.futex, Sysno.Sysno.futex_waitv, Sysno.Sysno.rseq, Sysno.Sysno.membarrier,
+      Sysno.Sysno.sched_yield, Sysno.Sysno.rt_sigaction, Sysno.Sysno.rt_sigprocmask,
+      Sysno.Sysno.rt_sigpending, Sysno.Sysno.rt_sigtimedwait, Sysno.Sysno.rt_sigsuspend,
+      Sysno.Sysno.sigaltstack ] in
+    let inDirect : Sysno.Sysno → Bool = λ c. std.List.any kernelDirect (Sysno.eqb c) in
+    let inRows : Sysno.Sysno → Bool = λ c. std.List.any ExtRows.rows λ r. Sysno.eqb r.call c in
+    let all284Ok : Bool =
+      eqb (length Sysno.numbers) 284
+      && eqb (length kernelDirect) 41
+      && list_all Sysno.numbers λ p. cond (inDirect p.1) (not (inRows p.1)) (inRows p.1) in
+    (statOk && epollOk && semctlOk && pselectProbeRowsOk && all284Ok) ≡ true
+unfolding all
+rows_uapi_sizes_and_284_dispatch_check = refl
+
+-- Concrete `refl` check for `pselect6` synthetic count probe (using `Sysno.pselect6` with odd
+-- 6th argument `1` instead of absent x86 `Sysno.select`).
+pub pselect6_probe_check :
+    let st0 = sampleSigState in
+    let tsAddr = 0x200100 # 64 in
+    let zero16 : List Byte = toBytes (0 # 64) ++ toBytes (0 # 64) in
+    let uPselect =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.pselect6)
+        [ 2048 # 64, 0 # 64, 0 # 64, 0 # 64, tsAddr, 0 # 64 ] in
+    let replyPselect : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall Sysno.Sysno.pselect6
+              (LinuxIface.Arg.value _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ LinuxIface.Arg.value mark ∷ _) _ ↦
+            some (record {
+              result = cond (bits_eqb mark (1 # 64)) (64 # 64) (0 # 64);
+              outputs = [ zero16 ];
+              signal = none;
+            })
+        | _ ↦ none
+      ] in
+    (elim (runLifecycleProg 140 st0 [ (0x200100, zero16) ] 0 none none [] [] 1 replyPselect (
+      Monad.toWord
+        (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uPselect Sysno.Sysno.pselect6))) [
+          | LifecycleOutcome.lcOk r _ _ _ _ reqs _ ↦
+              let reqsOk : Bool = elim reqs [
+                | [ LinuxIface.Request.syscall Sysno.Sysno.pselect6
+                        (LinuxIface.Arg.value n2 ∷ _ ∷ _ ∷ _ ∷ _ ∷ LinuxIface.Arg.value m2 ∷ _)
+                        _,
+                      LinuxIface.Request.syscall Sysno.Sysno.pselect6
+                        (LinuxIface.Arg.value n1 ∷ _ ∷ _ ∷ _ ∷ _ ∷ LinuxIface.Arg.value m1 ∷ _)
+                        _ ] ↦
+                    bits_eqb n1 (2048 # 64)
+                    && bits_eqb m1 (1 # 64)
+                    && bits_eqb n2 (64 # 64)
+                    && bits_eqb m2 (0 # 64)
+                | _ ↦ false
+              ] in
+              bits_eqb r (0 # 64) && reqsOk
+          | _ ↦ false
+        ])
+    ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+pselect6_probe_check = refl
+
+-- Concrete `refl` check for `Mm.Mlock`, `Mm.Msync`, `Rlimit` (`getrlimit`/`setrlimit`/`prlimit64`),
+-- and `Syscalls.doSyscall` dispatch of `getuid`, `socket`, `mseal`, and `shmdt`.
+pub mlock_msync_rlimit_misc_check :
+    let st0 = sampleSigState in
+    let uMlock2Bad =
+      mkSvcRegs (Sysno.number Sysno.Sysno.mlock2) [ 0x200000 # 64, 4096 # 64, 2 # 64 ] in
+    let uMlockallBad = mkSvcRegs (Sysno.number Sysno.Sysno.mlockall) [ 0 # 64 ] in
+    let uMlockallOk =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.mlockall)
+        [ AArch64.Base.Bits.◌|||◌ Flags.MCL_CURRENT Flags.MCL_FUTURE ] in
+    let uMunlockall = mkSvcRegs (Sysno.number Sysno.Sysno.munlockall) [] in
+    let uMincoreBad =
+      mkSvcRegs (Sysno.number Sysno.Sysno.mincore) [ 0x200001 # 64, 4096 # 64, 0x200100 # 64 ] in
+    let mlockOk : Bool =
+      (elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+        (λ _. none)
+        (Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMlock2Bad Sysno.Sysno.mlock2))) [
+            | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+            | _ ↦ false
+          ])
+      && (elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+          (λ _. none)
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMlockallBad
+              Sysno.Sysno.mlockall))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+                | _ ↦ false
+              ])
+      && (elim (runLifecycleProg 60 st0 [] 0 none none [] [] 1
+          (λ _. none)
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMlockallOk
+              Sysno.Sysno.mlockall))) [
+                | LifecycleOutcome.lcOk r st1 _ _ _ _ _ ↦
+                    bits_eqb r (0 # 64)
+                    && st1.mm.locksNew
+                    && get st1.mm.locked 512
+                    && elim (runLifecycleProg 40 st1 [] 0 none none [] [] 1
+                        (λ _. none)
+                        (Monad.toWord (
+                          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMunlockall
+                            Sysno.Sysno.munlockall))) [
+                              | LifecycleOutcome.lcOk r2 st2 _ _ _ _ _ ↦
+                                  bits_eqb r2 (0 # 64)
+                                  && not st2.mm.locksNew
+                                  && not (get st2.mm.locked 512)
+                              | _ ↦ false
+                            ]
+                | _ ↦ false
+              ])
+      && elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+          (λ _. none)
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMincoreBad
+              Sysno.Sysno.mincore))) [
+                | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+                | _ ↦ false
+              ] in
+    let msyncOk : Bool =
+      MmMsync.State-msyncFits st0
+        (0x200001 # 64)
+        (4096 # 64)
+        Flags.MS_SYNC
+        (Monad.negErrno Errno.EINVAL)
+      && MmMsync.State-msyncFits st0
+          (0x200000 # 64)
+          (4096 # 64)
+          (AArch64.Base.Bits.◌|||◌ Flags.MS_ASYNC Flags.MS_SYNC)
+          (Monad.negErrno Errno.EINVAL)
+      && MmMsync.State-msyncFits st0 (0x200000 # 64) (4096 # 64) Flags.MS_SYNC (0 # 64)
+      && not (MmMsync.State-msyncFits st0 (0x300000 # 64) (4096 # 64) Flags.MS_SYNC (0 # 64)) in
+    let rlimBuf = 0x200100 # 64 in
+    let uGetRlim =
+      mkSvcRegs (Sysno.number Sysno.Sysno.getrlimit) [ ofNat64 Cmd.RLIMIT_STACK, rlimBuf ] in
+    let replyRlim16 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦ some (record {
+          result = 0 # 64;
+          outputs = [ toBytes (999 # 64) ++ toBytes (0x1000000 # 64) ];
+          signal = none;
+        })
+        | _ ↦ none
+      ] in
+    let newRlimBytes : List Byte = toBytes (0x400000 # 64) ++ toBytes (0x1000000 # 64) in
+    let uPrlimSet =
+      mkSvcRegs
+        (Sysno.number Sysno.Sysno.prlimit64)
+        [ 100 # 64, ofNat64 Cmd.RLIMIT_STACK, rlimBuf, 0 # 64 ] in
+    let replyZero : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦
+            some (record { result = 0 # 64; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let rlimitOk : Bool =
+      (elim (runLifecycleProg 80 st0 [] 0 none none [] [] 1 replyRlim16 (
+        Monad.toWord (
+          Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uGetRlim
+            Sysno.Sysno.getrlimit))) [
+              | LifecycleOutcome.lcOk r _ bufs _ _ _ _ ↦
+                  bits_eqb r (0 # 64)
+                  && bits_eqb
+                      (AArch64.Base.Bits.ofBytes 64 (readSliceOrZero bufs 0x200100 8))
+                      st0.mm.stack.limit
+              | _ ↦ false
+            ])
+      && elim (runLifecycleProg 80 st0 [ (0x200100, newRlimBytes) ] 0 none none [] [] 1 replyZero (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uPrlimSet
+              Sysno.Sysno.prlimit64))) [
+                | LifecycleOutcome.lcOk r st1 _ _ _ reqs _ ↦
+                    let sentZeroPid : Bool = elim reqs [
+                      | LinuxIface.Request.syscall Sysno.Sysno.prlimit64
+                            (LinuxIface.Arg.value pidSent ∷ _) _ ∷ _ ↦
+                          bits_eqb pidSent (0 # 64)
+                      | _ ↦ false
+                    ] in
+                    bits_eqb r (0 # 64)
+                    && sentZeroPid
+                    && bits_eqb st1.mm.stack.limit (0x400000 # 64)
+                | _ ↦ false
+              ] in
+    let uGetuid = mkSvcRegs (Sysno.number Sysno.Sysno.getuid) [] in
+    let uSockBad = mkSvcRegs (Sysno.number Sysno.Sysno.socket) [ 999 # 64, 1 # 64, 0 # 64 ] in
+    let uMsealBad =
+      mkSvcRegs (Sysno.number Sysno.Sysno.mseal) [ 0x200000 # 64, 4096 # 64, 1 # 64 ] in
+    let uShmdtBad = mkSvcRegs (Sysno.number Sysno.Sysno.shmdt) [ 0x200000 # 64 ] in
+    let replyUid1000 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦
+            some (record { result = 1000 # 64; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let replyFd4 : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall _ _ _ ↦
+            some (record { result = 4 # 64; outputs = []; signal = none })
+        | _ ↦ none
+      ] in
+    let miscOk : Bool =
+      (elim (runLifecycleProg 60 st0 [] 0 none none [] [] 1 replyUid1000 (
+        Monad.toWord
+          (Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uGetuid Sysno.Sysno.getuid))) [
+            | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (1000 # 64)
+            | _ ↦ false
+          ])
+      && (elim (runLifecycleProg 60 st0 [] 0 none none [] [] 1 replyFd4 (
+          Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uSockBad Sysno.Sysno.socket))) [
+              | LifecycleOutcome.lcUnmod ↦ true
+              | _ ↦ false
+            ])
+      && (elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+          (λ _. none)
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uMsealBad Sysno.Sysno.mseal))) [
+              | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+              | _ ↦ false
+            ])
+      && elim (runLifecycleProg 40 st0 [] 0 none none [] [] 1
+          (λ _. none)
+          (Monad.toWord (
+            Syscalls.doSyscall MmAlloc.any LinuxState.Scope-alone 0 uShmdtBad Sysno.Sysno.shmdt))) [
+              | LifecycleOutcome.lcOk r _ _ _ _ _ _ ↦ bits_eqb r (Monad.negErrno Errno.EINVAL)
+              | _ ↦ false
+            ] in
+    (mlockOk ≡ true) × (msyncOk ≡ true) × (rlimitOk ≡ true) × (miscOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+mlock_msync_rlimit_misc_check = (refl, refl, refl, refl)
 
 -- Complete Spec #21 3-theorem bundle (`ValidHostExists × StartExists × AnswerExists`).
 pub proved : ValidHostExists × StartExists × AnswerExists

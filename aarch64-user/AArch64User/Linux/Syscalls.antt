@@ -1,40 +1,57 @@
--- Linux 6.18 AArch64 system call dispatch (`Mm`, core I/O, exit, multi-thread synchronization,
--- seccomp, and full signal syscalls). `rt_sigreturn` is dispatched directly in
--- `Linux.Kernel.dispatch` because it restores all registers including `x0`, and `rseq` returns via
--- `Return.rseqReturn`. Remaining Linux 6.18 AArch64 syscalls cleanly return `unmodelled` until
--- the remaining Spec #22 tickets land.
+-- Linux 6.18 AArch64 complete 284-call system call dispatch (`Syscalls.doSyscall`).
+-- `rt_sigreturn`, `execve`, and `execveat` are dispatched directly in `Linux.Kernel.dispatch`,
+-- `restart_syscall` is intercepted in `Linux.Kernel.syscall`, and `rseq` returns via
+-- `Return.rseqReturn`. Every other `Sysno` constructor is handled here or passed to
+-- `External.Marshal.external` via `External.Rows.rows` with zero Spec #21 catch-all
+-- `| _ ↦ unmodelled` stub left.
 
-from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ult, ◌#◌
+from AArch64.Base.Bits use add as bits_add, eqb as bits_eqb, ofNat64, slice, toNat, ult, ◌#◌
+from AArch64.Base.List use contains
 from AArch64.State.Regs use UserRegs
-from AArch64User.Abi.Flags use MAP_FIXED, MREMAP_FIXED, has
+from AArch64User.Abi.Commands use CLOSE_RANGE_UNSHARE, GETALL, SETALL, SOL_SOCKET, SO_ATTACH_FILTER
+from AArch64User.Abi.Errno use EINVAL
+from AArch64User.Abi.Flags use
+    CLONE_FILES, MAP_FIXED, MLOCK_ONFAULT, MREMAP_FIXED, TIMER_ABSTIME, WILL_CREATE, has
 from AArch64User.Abi.Sysno use Sysno
 from AArch64User.Abi.Wait use P_ALL
 from AArch64User.Linux.Children use findingChild
 from AArch64User.Linux.Exit use exitGroup, exitThread, setTidAddress
-from AArch64User.Linux.External.Marshal use external, listSet
-from AArch64User.Linux.External.Signature use Param, Param-truncate
-from AArch64User.Linux.Fork use clone, clone3, cloneLike
+from AArch64User.Linux.External.Marshal use Extent-bytes, expose, external, listSet
+from AArch64User.Linux.External.Signature use Extent, Param, Param-truncate, socketFamilies
+from AArch64User.Linux.External.Sockets use
+    attachFilter, recvfrom, recvmmsg, recvmsg, sendmmsg, sendmsg
+from AArch64User.Linux.External.Special use
+    State-isParentId, allSemaphores, askMounts, capset, ioctl, lsmGetSelfAttr, mount, mqNotify,
+    nameToHandle, nanosleep, onlyFailing, select, setSchedAttr, setns, timerCreate, unshare,
+    unshareFds, withTimeLeft, xattrAt
+from AArch64User.Linux.Fork use State-pidKnown, clone, clone3, cloneLike
 from AArch64User.Linux.Futex use futex, futexWaitv
 from AArch64User.Linux.Interface use ExitStatus, Notice
 from AArch64User.Linux.Membarrier use membarrier
 from AArch64User.Linux.Mm.Allocator use Allocator
 from AArch64User.Linux.Mm.FileMap use populating
 from AArch64User.Linux.Mm.Madvise use madvise
-from AArch64User.Linux.Mm.Mmap use brk, mmap, munmap
-from AArch64User.Linux.Mm.Mprotect use mprotect
+from AArch64User.Linux.Mm.Mlock use
+    mbind, mincore, mlock, mlockall, munlock, munlockall, setHomeNode
+from AArch64User.Linux.Mm.Mmap use brk, mmap, munmap, shmat, shmdt
+from AArch64User.Linux.Mm.Mprotect use mprotect, mseal
 from AArch64User.Linux.Mm.Mremap use mremap
+from AArch64User.Linux.Mm.Msync use State-msyncFits, narrowed
 use AArch64User.Linux.Mm.PageRange as PR
 from AArch64User.Linux.Mm.PageRange use nowhere
 from AArch64User.Linux.Mm.Pages use MmState-stackInWay, inDoubt
 from AArch64User.Linux.Mm.Remapping use changingSpace, endBeforeUnmappingWith, remapping
-from AArch64User.Linux.Monad use M, notify, returnZero, syscallArgs, unmodelled, void
+from AArch64User.Linux.Monad use
+    M, demand, failIf, isErrno, modifyState, notify, returnZero, syscallArgs, void
+from AArch64User.Linux.Prctl use prctl
 from AArch64User.Linux.Return use unlessGroupExit
+from AArch64User.Linux.Rlimit use getRlimit, prlimit, setRlimit
 from AArch64User.Linux.Robust use getRobustList, setRobustList
 from AArch64User.Linux.Rseq use rseq
 from AArch64User.Linux.Seccomp use seccomp
 from AArch64User.Linux.Signal.Calls use
-    kill, pause, pidfdSendSignal, readSigset, sigaction, sigaltstack, sigpending, sigprocmask,
-    sigqueue, sigtimedwait, tkill, withTemporaryMask
+    kill, pause, pidfdSendSignal, pselect, readSigset, sigaction, sigaltstack, sigpending,
+    sigprocmask, sigqueue, sigtimedwait, tkill, withMaskAt, withTemporaryMask
 from AArch64User.Linux.Signal.Pending use State-hasTid
 from AArch64User.Linux.State use Scope, SyscallArgs, task
 from AArch64User.Linux.Wait use waitFor, waitid
@@ -43,15 +60,16 @@ from AArch64User.Machine.KernelOps use get
 from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
 from Prim.Native.Nat use max, min, ℕ
 from native.Bool use eqb as nat_eqb, ltb
+from native.Decide use ℕ_discrete
 from native.List use get_or
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.List use [], ◌∷◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
 
 unfoldable pub answer : (call : Sysno) (result : U64) → M U64
 answer call result = notify (Notice.answered call result) >> pure result
 
 -- The calls that change no register but `x0`. `world` passes the call on by its row in
--- `External.Marshal`, and `without` first clears an argument that Linux ignores.
+-- `External/Rows`, and `without` first clears an argument that Linux ignores.
 unfoldable pub doSyscall :
     (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) (call : Sysno) → M U64
 doSyscall A scope i u call =
@@ -66,15 +84,18 @@ doSyscall A scope i u call =
     let toProcess = findingChild i (low 0) world in
     let named = PR.of (arg 0) (arg 1) in
     elim call as (λ _. M U64) [
-      -- Memory management
+      -- Memory
       | Sysno.mmap ↦
           let fixed = cond (has (arg 3) MAP_FIXED) named nowhere in
           remapping i (λ _. fixed)
             (populating (arg 1) (mmap A cause (arg 0) (arg 1) (arg 2) (arg 3) (arg 4) (arg 5)))
       | Sysno.mprotect ↦ changingSpace (returnZero (mprotect A cause (arg 0) (arg 1) (arg 2)))
+      | Sysno.mseal ↦ changingSpace (returnZero (mseal A cause (arg 0) (arg 1) (arg 2)))
       | Sysno.munmap ↦
           endBeforeUnmappingWith (void (unlessGroupExit i)) i named
           >> remapping i (λ _. named) (returnZero (munmap A cause (arg 0) (arg 1)))
+      | Sysno.shmat ↦ remapping i (λ _. nowhere) (shmat A cause i (low 0) (arg 1) (low 2))
+      | Sysno.shmdt ↦ remapping i (λ _. nowhere) (returnZero (shmdt A cause i (arg 0)))
       | Sysno.brk ↦
           let to = toNat (arg 0) in
           remapping i
@@ -87,13 +108,22 @@ doSyscall A scope i u call =
           remapping i (λ _. cond (bits_eqb (arg 3) (0 # 64) && ult (arg 1) (arg 2)) nowhere named)
             (inDoubt i (λ _. fixed)
               >> populating (arg 2) (mremap A cause i (arg 0) (arg 1) (arg 2) (arg 3) (arg 4)))
+      | Sysno.mincore ↦ returnZero (mincore A cause (arg 0) (arg 1) (arg 2))
       | Sysno.madvise ↦ changingSpace (returnZero (madvise A cause i (arg 0) (arg 1) (arg 2)))
-      -- Core I/O
-      | Sysno.read ↦ world
-      | Sysno.write ↦ world
-      | Sysno.writev ↦ world
-      | Sysno.pwritev2 ↦ without 4 true
-      | Sysno.close ↦ world
+      | Sysno.mlock ↦ changingSpace (returnZero (mlock A cause (arg 0) (arg 1) false))
+      | Sysno.mlock2 ↦ changingSpace (
+          failIf (ltb MLOCK_ONFAULT (int 2)) EINVAL
+          >> returnZero (mlock A cause (arg 0) (arg 1) (nat_eqb (int 2) MLOCK_ONFAULT)))
+      | Sysno.munlock ↦ changingSpace (returnZero (munlock A cause (arg 0) (arg 1)))
+      | Sysno.mlockall ↦ returnZero (mlockall A cause (low 0))
+      | Sysno.munlockall ↦ returnZero munlockall
+      | Sysno.mbind ↦ changingSpace (returnZero
+            (mbind A cause (arg 0) (arg 1) (arg 3) (Extent-bytes args (Extent.nodes 4))))
+      | Sysno.set_mempolicy_home_node ↦
+          changingSpace (returnZero (setHomeNode A cause (arg 0) (arg 1)))
+      | Sysno.getrlimit ↦ getRlimit (arg 0) (arg 1) world
+      | Sysno.setrlimit ↦ changingSpace (setRlimit (arg 0) (arg 1) (0 # 64) world)
+      | Sysno.prlimit64 ↦ changingSpace (prlimit i (low 0) (arg 1) (arg 2) (arg 3))
       -- Threads and processes (AArch64 `CONFIG_CLONE_BACKWARDS`: x3 = tls, x4 = child_tid)
       | Sysno.clone ↦ cloneLike A cause i (low 0) (
           clone scope i u (record {
@@ -110,6 +140,7 @@ doSyscall A scope i u call =
       | Sysno.exit_group ↦ exitGroup i (ExitStatus.exited (slice 0 8 (arg 0)))
       | Sysno.wait4 ↦ waitFor i false [ arg 1, arg 3 ] world
       | Sysno.waitid ↦ waitid i (arg 2) (arg 4) (without 1 (nat_eqb (int 0) P_ALL))
+      | Sysno.pidfd_open ↦ toProcess
       | Sysno.getpid ↦ get >>= λ x. answer call x.pid
       | Sysno.gettid ↦ get >>= λ x. answer call (task x i).tid
       | Sysno.set_tid_address ↦ setTidAddress i (arg 0)
@@ -134,8 +165,70 @@ doSyscall A scope i u call =
       | Sysno.kill ↦ kill i (low 0) (int 1) toProcess
       | Sysno.tkill ↦ tkill i (λ y. State-hasTid y (low 0)) (low 0) (low 0) (int 1) world
       | Sysno.tgkill ↦ tkill i (λ y. bits_eqb y.pid (low 0)) (low 0) (low 1) (int 2) world
-      -- Seccomp
+      -- Waits for descriptors, some under another signal mask
+      | Sysno.pselect6 ↦
+          withTimeLeft i (arg 4)
+            λ mark. pselect i (arg 4) (arg 5) (select i call (low 0) (arg 4) args mark)
+      | Sysno.ppoll ↦
+          withTimeLeft i (arg 2)
+            λ mark. withMaskAt i (arg 2) (arg 3) (arg 4) (external i call (listSet args 3 mark))
+      | Sysno.epoll_pwait ↦
+          withMaskAt i (0 # 64) (arg 4) (arg 5) (external i call (listSet args 4 (0 # 64)))
+      | Sysno.epoll_pwait2 ↦
+          withMaskAt i (arg 3) (arg 4) (arg 5) (external i call (listSet args 4 (0 # 64)))
+      -- The outside world
+      | Sysno.prctl ↦ changingSpace (prctl i (int 0) (arg 1) (arg 2) (arg 3) world)
       | Sysno.seccomp ↦ seccomp i (int 0) (low 1) (arg 2)
-      -- Remaining Linux 6.18 AArch64 syscalls (deferred to remaining Spec #22 tickets)
-      | _ ↦ unmodelled
+      | Sysno.ioctl ↦ ioctl i (arg 0) (arg 1) (arg 2) args world
+      | Sysno.msync ↦
+          narrowed (λ x. State-msyncFits x (arg 0) (arg 1) (low 2))
+            (without 1 (nat_eqb (PR.rounded (arg 0) (arg 1)).count 0))
+      | Sysno.getppid ↦ narrowed State-isParentId world
+      | Sysno.setsid ↦ narrowed (λ x result. isErrno result || bits_eqb result x.pid) world
+      | Sysno.unshare ↦ unshareFds (has (arg 0) CLONE_FILES) (unshare (arg 0) world)
+      | Sysno.process_vm_writev ↦ get >>= λ x.
+          let self = bits_eqb (low 0) x.pid in
+          demand (self || not (State-pidKnown x (low 0)))
+          >> external i call (args ++ [ cond self (1 # 64) (0 # 64) ])
+      | Sysno.setns ↦ setns i (arg 0) (low 1)
+      | Sysno.mount ↦ mount (arg 4) world
+      | Sysno.close_range ↦
+          modifyState (expose i) >> unshareFds (has (arg 2) (ofNat64 CLOSE_RANGE_UNSHARE)) world
+      | Sysno.sched_setattr ↦ setSchedAttr i (arg 1) args
+      | Sysno.pkey_alloc ↦ onlyFailing world
+      | Sysno.capset ↦ capset (arg 0) world
+      | Sysno.nanosleep ↦ nanosleep i world
+      | Sysno.clock_nanosleep ↦ nanosleep i (without 3 (has (arg 1) TIMER_ABSTIME))
+      | Sysno.mq_open ↦ without 2 (not (has (arg 1) WILL_CREATE))
+      | Sysno.openat ↦ without 3 (not (has (arg 2) WILL_CREATE))
+      | Sysno.preadv2 ↦ without 4 true
+      | Sysno.pwritev2 ↦ without 4 true
+      | Sysno.accept4 ↦ without 2 (bits_eqb (arg 1) (0 # 64))
+      | Sysno.sendto ↦ without 5 (bits_eqb (arg 4) (0 # 64))
+      | Sysno.name_to_handle_at ↦ nameToHandle i (arg 2) args
+      | Sysno.lsm_get_self_attr ↦ lsmGetSelfAttr i (arg 2) args
+      | Sysno.timer_create ↦ timerCreate i (arg 1) args
+      | Sysno.mq_notify ↦ mqNotify i (arg 0) (arg 1)
+      | Sysno.semctl ↦
+          cond (nat_eqb (int 2) GETALL || nat_eqb (int 2) SETALL) (allSemaphores i (arg 0) args)
+            world
+      | Sysno.statmount ↦ askMounts i call (arg 0) args
+      | Sysno.listmount ↦ askMounts i call (arg 0) args
+      | Sysno.getxattrat ↦ xattrAt i call (arg 4) (arg 5) args
+      | Sysno.setxattrat ↦ xattrAt i call (arg 4) (arg 5) args
+      | Sysno.msgsnd ↦ external i call (listSet args 4 (bits_add (arg 1) (8 # 64)))
+      | Sysno.msgrcv ↦ external i call (listSet args 5 (bits_add (arg 1) (8 # 64)))
+      | Sysno.socket ↦
+          cond (contains ⦃d = ℕ_discrete⦄ socketFamilies (int 0)) world (onlyFailing world)
+      | Sysno.socketpair ↦
+          cond (contains ⦃d = ℕ_discrete⦄ socketFamilies (int 0)) world (onlyFailing world)
+      | Sysno.setsockopt ↦
+          cond (nat_eqb (int 1) SOL_SOCKET && nat_eqb (int 2) SO_ATTACH_FILTER)
+            (attachFilter i (arg 3) args) world
+      | Sysno.recvfrom ↦ recvfrom args world
+      | Sysno.recvmsg ↦ recvmsg i (arg 0) (arg 1) (arg 2)
+      | Sysno.recvmmsg ↦ recvmmsg i (arg 0) (arg 1) (int 2) (arg 3) (arg 4)
+      | Sysno.sendmsg ↦ sendmsg i (arg 0) (arg 1) (arg 2)
+      | Sysno.sendmmsg ↦ sendmmsg i (arg 0) (arg 1) (int 2) (arg 3)
+      | _ ↦ world
     ]

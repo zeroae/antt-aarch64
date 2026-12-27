@@ -1,0 +1,88 @@
+-- `prctl`: settings of a thread or process, chosen by a number.
+--
+-- AArch64 Linux 6.18 adaptations (ADR-0001-008):
+-- - Drops x86-only `arch_prctl` completely (`requestTiles`, `archPrctlGet`, `archPrctl`,
+--   `State-altStacksHold`).
+-- - Rejects x86-only `PR_GET_TSC` (25) / `PR_SET_TSC` (26) and other foreign options via
+--   `foreignPrctls` (`EINVAL`).
+-- - Leaves ARM64 extension `prctl` options (`50, 51, 54, 55, 56, 60, 61, 63, 64, 74, 75, 76`:
+--   SVE, SME, PAC, MTE/tagged-addr, GCS) `unmodelled` (never `EINVAL`) so soundness and
+--   monotonicity hold on ARMv9.2-A hosts.
+
+from AArch64.Base.Bits use eqb as bits_eqb, slice, toBytes, toNat, ◌#◌
+from AArch64.Base.List use contains, range
+from AArch64User.Abi.Commands use
+    PR_FUTEX_HASH, PR_GET_AUXV, PR_GET_TID_ADDRESS, PR_SET_MM, PR_SET_MM_AUXV, PR_SET_MM_BRK,
+    PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_SPECULATION_CTRL, PR_SET_VMA, foreignPrctls
+from AArch64User.Abi.Errno use EINVAL
+from AArch64User.Abi.Sysno use Sysno
+from AArch64User.Linux.External.Signature use Param, Param-truncate
+from AArch64User.Linux.Interface.Chance use featureMissing
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-frame, MmState-isStack, MmState-stackFloor, noteChange
+from AArch64User.Linux.Mm.UserCopy use copyToUser
+from AArch64User.Linux.Monad use
+    M, chance, demand, ensuring, failIf, getMm, modifyMm, returnZero, when
+from AArch64User.Linux.Seccomp use prctlSeccomp
+from AArch64User.Linux.State use task
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use min, ℕ
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use [], flat_map, map, ◌++◌, ◌∷◌
+
+-- Options of `prctl` that Linux does not have on AArch64 (including x86 `PR_GET_TSC = 25` and
+-- `PR_SET_TSC = 26`). ARM64 extension options (50, 51, 54, 55, 56, 60, 61, 63, 64, 74, 75, 76)
+-- are NOT foreign and fall through to `unmodelled` in `External.Marshal`.
+unfoldable pub foreignOption : (option : ℕ) → Bool
+foreignOption option =
+    contains ⦃d = ℕ_discrete⦄ foreignPrctls option
+    || (ltb PR_FUTEX_HASH option
+        && not (contains ⦃d = ℕ_discrete⦄ [ PR_GET_AUXV, PR_SET_VMA, PR_SET_PTRACER ] option))
+
+unfoldable pub getTidAddress : (i : ℕ) (a : U64) → M (Unit {0})
+getTidAddress i a = chance featureMissing >>= λ missing.
+    failIf missing EINVAL >> get >>= λ st. copyToUser a (toBytes (task st i).clearChildTid)
+
+-- Success is undefined unless the option is past `PR_SET_MM_BRK` and the address is in the main
+-- stack, as the manual pages ask, above what it gained.
+unfoldable pub prctlSetMm : (option page : ℕ) (world : M U64) → M U64
+prctlSetMm option page world = world >>= λ result. getMm >>= λ x.
+    demand (
+      ltb PR_SET_MM_BRK option
+      && MmState-isStack x page
+      && PR.contains x.initialFrames (MmState-frame x page))
+    >> pure result
+
+-- The world gives only the size. Zeros follow the vector.
+unfoldable pub getAuxv : (a size : U64) (world : M U64) → M U64
+getAuxv a size world = world >>= λ result. get >>= λ st.
+    let bytes = flat_map (λ y. toBytes y.0 ++ toBytes y.1) st.savedAuxv in
+    copyToUser a (map (λ k. get_or bytes k (0 # 8)) (range (min (toNat result) (toNat size))))
+    >> pure result
+
+-- A name may split mappings, and the stack also once it has grown to these bytes.
+unfoldable pub noteName : (a size : U64) → M (Unit {0})
+noteName a size = modifyMm λ x.
+    let y = noteChange Sysno.prctl (PR.of a size) x in
+    cond (leb (PR.stop (PR.of a size)) (MmState-stackFloor x)) y
+      (record y { stack = record y.stack { seam = min x.stack.seam (pageOf a) } })
+
+unfoldable pub prctl : (i option : ℕ) (a b c : U64) (world : M U64) → M U64
+prctl i option a b c world =
+    failIf (foreignOption option) EINVAL
+    -- The row sees only 32 bits of the second argument, so it must fit.
+    >> demand
+        (not (nat_eqb option PR_SET_SPECULATION_CTRL) || bits_eqb a (Param-truncate a Param.int))
+    >> demand (not (nat_eqb option PR_SET_MM) || ltb (toNat (slice 0 32 a)) PR_SET_MM_AUXV)
+    >> when (nat_eqb option PR_SET_VMA) (noteName b c)
+    >> cond (nat_eqb option PR_GET_AUXV) (getAuxv a b world) (
+        cond (nat_eqb option PR_GET_TID_ADDRESS) (returnZero (getTidAddress i a)) (
+          cond (nat_eqb option PR_SET_MM) (prctlSetMm (toNat (slice 0 32 a)) (pageOf b) world) (
+            cond (nat_eqb option PR_SET_VMA) (ensuring world (noteName b c))
+              (cond (nat_eqb option PR_SET_SECCOMP) (prctlSeccomp i a b) world))))
