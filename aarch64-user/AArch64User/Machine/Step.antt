@@ -561,6 +561,44 @@ userCertifyOfRun {I = I} {κ = κ} {isa = isa} {h = h} j sys mode {sp = sp} {i =
     go none _ h _ = absurd (cc h)
     go (some (t1, m1)) hStep hRest rec = UserCertify.step j sys mode hStep (rec t1 m1 hRest)
 
+-- Constructive joint sequential multi-thread Certification witness in `Type 0` reaching
+-- `(j : ℕ) → (get s.mem.local (Agent-thread j)).prom ≡ []` via user-mode transitions (preserving
+-- thread-local `UserCertify` on every step so data-dependency OOTA cycles remain forbidden — while
+-- `W+X` self-fulfilling fetch is tracked separately in #99 — and closing dual-thread `LDXR`/`STXR`,
+-- self-modifying code, and `Step.forget`/`Step.prefetch` orphan-Promise deadlocks).
+pub data SeqCertify {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    : UserMachine I κ → Type 0 where
+  done : {s : UserMachine I κ} (empty : (j : ℕ) → (get s.mem.local (Agent-thread j)).prom ≡ [])
+      → SeqCertify isa h K s
+  step :
+      {s : UserMachine I κ} {t' : Thread I κ} {m' : Memory ℕ} (i : ℕ) (j : Idx (suc h.lastCore))
+      (sys : SystemRegs) (mode : UserMode h sys) (a : CertAction)
+      (ok : userStepCert isa h j sys
+          (machineSpace K (seenBy K s i))
+          i
+          (Threads-get s.threads i)
+          s.mem a
+        ≡ some (t', m'))
+      (cert : List CertAction)
+      (selfCert : UserCertify isa h (machineSpace K (seenBy K s i)) i t' m' cert)
+      (more : SeqCertify isa h K (record (setThread s i t') { mem = m' }))
+      → SeqCertify isa h K s
+  sample :
+      {s : UserMachine I κ} {r : Regs} {d : Bool} {x : SampleSource} {k : Bits 64 → Prog Regs}
+      (i : ℕ)
+      (atSample : Threads-get s.threads i ≡ running r d (step (platform (SampleSource-req x)) k))
+      (certs : Bits 64 → List CertAction)
+      (selfCerts : (v : Bits 64)
+        → UserCertify {I = I} {κ = κ} isa h
+            (machineSpace K (seenBy K s i))
+            i
+            (running r d (k v))
+            s.mem
+            (certs v))
+      (allSamples : (v : Bits 64)
+        → SeqCertify isa h K (record (setThread s i (running r d (k v))) { mem = s.mem }))
+      → SeqCertify isa h K s
+
 -- ## In the kernel
 
 -- The child runs as thread `j` with `zeroViews`, with a copy of `source`.
@@ -584,6 +622,21 @@ UserMachine-afterExec s i y = record s {
   mem =
       clearPrefetched (fillFrames (drainMem s.mem i) y.firstFrame y.frames y.contents)
         (Agent-thread i);
+}
+
+-- `act` contests loose pins hit by world writes, updates `kernel`, and appends world writes.
+unfoldable pub UserMachine-afterAct :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act) (x : κ)
+    (hit : Loc)
+    → UserMachine I κ
+UserMachine-afterAct K s a x hit = record s {
+  threads =
+      map
+        (Thread-contest
+          (filterBool (contains ⦃d = ℕ_discrete⦄ (Bytes-loc (K.effectOf s.kernel a).writes)) hit))
+        s.threads;
+  kernel = x;
+  mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
 }
 
 -- Atomic empty-promise guard: any live thread whose `AddressSpace` loses a valid byte translation
@@ -842,12 +895,14 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
       (now : Threads-get s.threads i ≡ old) (st : UserStep isa h K (seenBy K s i) i old l new m)
       (cert : List CertAction)
       (certified : UserCertify isa h (machineSpace K (seenBy K s i)) i new m cert)
+      (seqCertified : SeqCertify isa h K (record (setThread s i new) { mem = m }))
       → Step isa h K s l (record (setThread s i new) { mem = m })
   kernel :
       {i : ℕ} {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
       {e : Option (Event I)} {t : UserMachine I κ}
       (inside : Threads-get s.threads i ≡ inKernel pins views rest)
       (work : KernelStep h K (seenBy K s i) i pins views rest e t)
+      (seqCertified : SeqCertify isa h K t)
       → Step isa h K s (progress i, e) t
   -- The world acts: appends writes to `s.mem.log` (marking I-cache stale), contests loose pins,
   -- and forbids shrinking any live thread's `AddressSpace` while it holds pending Promises.
@@ -855,19 +910,8 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
       {a : I.Act} {x : κ} (next : Memᴰ x (K.effectOf s.kernel a).next) (isRunning : s.status ≡ none)
       (admits : UserMachine-accepts K s a ≡ true) (hit : Loc)
       (noDangling : NoDanglingPromises K s x)
-      → Step isa h K s
-          (background, some (Event.act a))
-          (record s {
-            threads =
-                map
-                  (Thread-contest (
-                    filterBool
-                      (contains ⦃d = ℕ_discrete⦄ (Bytes-loc (K.effectOf s.kernel a).writes))
-                      hit))
-                  s.threads;
-            kernel = x;
-            mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
-          })
+      (seqCertified : SeqCertify isa h K (UserMachine-afterAct K s a x hit))
+      → Step isa h K s (background, some (Event.act a)) (UserMachine-afterAct K s a x hit)
   -- Thread `j` may write a byte under a loose pin of thread `i`.
   contest :
       {i j : ℕ} (a : PAddr) (other : i ≢ j)
@@ -890,7 +934,8 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
                     (reverse (Thread-pinned (Threads-get s.threads i)))))))
           s
   -- Asynchronous certified `UMPromising` Promise step: appends write to log and requires a
-  -- constructive `List CertAction` Certification witness reaching `(local (processor i)).prom ≡ []`.
+  -- constructive `List CertAction` Certification witness reaching `(local (processor i)).prom ≡ []`
+  -- plus joint `SeqCertify` across all threads.
   promise :
       (i : ℕ) (bytes : Bytes) (cert : List CertAction)
       (certified : UserCertify isa h
@@ -899,6 +944,8 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
         (Threads-get s.threads i)
         (stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes)
         cert)
+      (seqCertified : SeqCertify isa h K
+        (record s { mem = stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes }))
       → Step isa h K s
           (background, none)
           (record s { mem = stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes })
@@ -908,9 +955,13 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
       (code : Permits (machineSpace K (seenBy K s i)) execute loc)
       (prefetched : stepPrefetch ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc tread
         ≡ some m')
+      (seqCertified : SeqCertify isa h K (record s { mem = m' }))
       → Step isa h K s (background, none) (record s { mem = m' })
   -- A thread drops the code fetched early, as when it moves to another processor.
-  forget : (i : ℕ)
+  forget :
+      (i : ℕ)
+      (seqCertified : SeqCertify isa h K
+        (record s { mem = clearPrefetched s.mem (Agent-thread i) }))
       → Step isa h K s
           (background, none)
           (record s { mem = clearPrefetched s.mem (Agent-thread i) })

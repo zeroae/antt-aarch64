@@ -1,0 +1,313 @@
+-- Kernel reachability (`Kernel.reach` vs `Kernel.space`) and stack-growth operational lemmas.
+
+from AArch64.Base.Address use PAddr, pageBytes
+from AArch64.Base.Bits use toNat
+from AArch64.Base.List use rangeFrom
+from AArch64.Base.Table use get, get_ofFn
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Elf use File, optAny, optIsNone
+from AArch64User.Abi.Limits use
+    TASK_UNMAPPED_BASE, brkShift, maxPages, stackExpand, stackJitter, stackShift, taskSize,
+    userPages
+from AArch64User.Linux.Execve.Loaded use
+    Launch, Launch-aboveRsp, Launch-mappedPages, Launch-stackPages, Launch-valid, ProcessImage,
+    ProcessImage-Valid, ProcessImage-state, loadable
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf, pagesFor
+from AArch64User.Linux.Mm.Pages use
+    MainStack-pages, MmState-clearBelowStack, MmState-isStack, MmState-loadedOrGained,
+    MmState-mayGrowTo, MmState-stackFloor, MmState-surelyFree, MmState-surelyUnmapped,
+    MmState-triesToGrow
+from AArch64User.Linux.Mm.Stack use
+    MmState-gainedPage, MmState-mustGrowTo, MmState-unreached, extendStack
+use AArch64User.Linux.Settings as Settings
+from AArch64User.Linux.State use
+    Boot, MainStack-limitPages, MmState, PageMap-space, UserPage-promised
+from AArch64User.Machine.AddressSpace use
+    Buffer, Buffer-accessible, Buffer-addresses, Buffer-loc, Mapping, Mapping-allows, lookup,
+    optIsSome, optOr
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel, reach
+from AArch64User.Machine.Pins use Buffer-pin, Pin-intact, intact
+from AArch64User.Machine.UserMachine use Pin, Pins
+from AArch64User.Proofs.Basics use
+    all_mono, all_of_mem, and_false, map_congr, mem_map_of_mem, optFilter_some_iff, optIsSome_iff,
+    optMap_some_iff, split_bool, split_option
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], all, any, filter_map, foldl, map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use map as optMap, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Kernel reachability (`reach K x` preserves everything promised by `K.space x`)
+
+mod _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (x : κ) where
+  pub Kernel-lookup_reach : (kind : AccessKind) (la : ℕ) {a : PAddr}
+      → lookup (K.space x) kind la ≡ some a
+      → lookup (reach K x) kind la ≡ some a
+  unfolding lookup reach optOr
+  Kernel-lookup_reach kind la {a} h =
+      let (mp, hFilt, _) =
+        (optMap_some_iff (λ (m : Mapping). m.frame * pageBytes + la % pageBytes) _ a).0 h in
+      let (hSp, _) =
+        (optFilter_some_iff (λ (m : Mapping). Mapping-allows m kind)
+            (get (K.space x) (la / pageBytes)) mp).0
+          hFilt in
+      let hReach : get (reach K x) (la / pageBytes) ≡ get (K.space x) (la / pageBytes) =
+        get_ofFn (λ p. optOr (get (K.space x) p) (get (K.ahead x) p)) (la / pageBytes)
+        ∙ rw hSp refl in
+      rw hReach h
+
+  pub Kernel-reach_eq : (kind : AccessKind) (la : ℕ)
+      → optIsSome (lookup (K.space x) kind la) ≡ true
+      → lookup (reach K x) kind la ≡ lookup (K.space x) kind la
+  Kernel-reach_eq kind la h =
+      let (a, ha) = (optIsSome_iff (lookup (K.space x) kind la)).0 h in
+      Kernel-lookup_reach kind la ha ∙ sym ha
+
+  pub Kernel-addresses_reach : (b : Buffer)
+      → Buffer-accessible b (K.space x) ≡ true
+      → Buffer-addresses b (reach K x) ≡ Buffer-addresses b (K.space x)
+  unfolding Buffer-accessible Buffer-addresses
+  Kernel-addresses_reach b h =
+      map_congr (lookup (reach K x) b.kind) (lookup (K.space x) b.kind)
+        (rangeFrom (toNat b.start) b.size)
+        λ la m.
+          Kernel-reach_eq b.kind la
+            (all_of_mem optIsSome (mem_map_of_mem (lookup (K.space x) b.kind) m) h)
+
+  pub Kernel-accessible_reach :
+      (b : Buffer) → Buffer-accessible b (K.space x) ≡ true → Buffer-accessible b (reach K x) ≡ true
+  unfolding Buffer-accessible
+  Kernel-accessible_reach b h = rw (Kernel-addresses_reach b h) h
+
+  pub Kernel-loc_reach : (b : Buffer)
+      → Buffer-accessible b (K.space x) ≡ true
+      → Buffer-loc b (reach K x) ≡ Buffer-loc b (K.space x)
+  unfolding Buffer-loc
+  Kernel-loc_reach b h = ap (filter_map λ a. a) (Kernel-addresses_reach b h)
+
+  pub Kernel-pin_reach : (b : Buffer)
+      → Buffer-accessible b (K.space x) ≡ true
+      → Buffer-pin b (reach K x) ≡ Buffer-pin b (K.space x)
+  unfolding Buffer-pin
+  Kernel-pin_reach b h =
+      ap (λ l. record { buffer = b; loc = l; loose = false }) (Kernel-loc_reach b h)
+
+  pub Kernel-intact_reach :
+      (p : Pin) → Pin-intact p (K.space x) ≡ true → Pin-intact p (reach K x) ≡ true
+  unfolding Pin-intact
+  Kernel-intact_reach p h =
+      let acc : Buffer-accessible p.buffer (K.space x) ≡ true = grind_qf in
+      let locOk : AArch64.Machine.Memory.locEq (Buffer-loc p.buffer (K.space x)) p.loc ≡ true =
+        grind_qf in
+      rw (Kernel-accessible_reach p.buffer acc, Kernel-loc_reach p.buffer acc, locOk) refl
+
+  pub Kernel-list_intact_reach : (ps : List Pin)
+      → all ps (λ p. Pin-intact p (K.space x)) ≡ true
+      → all ps (λ p. Pin-intact p (reach K x)) ≡ true
+  Kernel-list_intact_reach ps h = all_mono ps _ _ Kernel-intact_reach h
+
+  pub Kernel-all_intact_reach :
+      (pins : Pins) → intact pins (K.space x) ≡ true → intact pins (reach K x) ≡ true
+  unfolding intact
+  Kernel-all_intact_reach pins h = Kernel-list_intact_reach pins.held h
+
+-- ## Stack reachability and `extendStack`
+
+pub MmState-mayGrowTo_mapped : (x : MmState) (page : ℕ)
+    → optIsSome (get x.pages page) ≡ true
+    → MmState-mayGrowTo x page ≡ false
+unfolding MmState-mayGrowTo optIsNone optIsSome
+MmState-mayGrowTo_mapped x page h =
+    split_option (get x.pages page) (λ e. absurd (grind_qf (rw e at h))) λ m e. rw e refl
+
+pub MmState-reached : (x : MmState) (r : Buffer)
+    → Buffer-accessible r (PageMap-space x.pages) ≡ true
+    → MmState-unreached x r ≡ false
+unfolding MmState-unreached Buffer-accessible Buffer-addresses lookup PageMap-space pageOf
+    AArch64.Base.List.rangeFrom std.List.all optIsSome
+MmState-reached x r h = go r.size refl h
+  where
+    go : (sz : ℕ)
+        → r.size ≡ sz
+        → all
+            (map (lookup (PageMap-space x.pages) r.kind) (rangeFrom (toNat r.start) r.size))
+            optIsSome
+          ≡ true
+        → (std.Bool.not (native.Bool.eqb r.size 0)
+            && MmState-mayGrowTo x (toNat r.start / pageBytes))
+          ≡ false
+    go zero eq _ = rw eq refl
+    go (suc k) eq h' =
+        let h1 = rw eq at h' in
+        let hHead : optIsSome (lookup (PageMap-space x.pages) r.kind (toNat r.start)) ≡ true =
+          grind_qf in
+        let (a, ha) =
+          (optIsSome_iff (lookup (PageMap-space x.pages) r.kind (toNat r.start))).0 hHead in
+        let (mp, hFilt, _) =
+          (optMap_some_iff (λ (m : Mapping). m.frame * pageBytes + toNat r.start % pageBytes) _ a).0
+            ha in
+        let (hSp, _) =
+          (optFilter_some_iff (λ (m : Mapping). Mapping-allows m r.kind)
+              (get (PageMap-space x.pages) (toNat r.start / pageBytes)) mp).0
+            hFilt in
+        let hMap : optMap UserPage-promised (get x.pages (toNat r.start / pageBytes)) ≡ some mp =
+          sym (get_ofFn (λ p. optMap UserPage-promised (get x.pages p)) (toNat r.start / pageBytes))
+          ∙ hSp in
+        let (m, hm, _) = (optMap_some_iff UserPage-promised _ mp).0 hMap in
+        let hGrow = MmState-mayGrowTo_mapped x (toNat r.start / pageBytes) (rw hm refl) in
+        rw (eq, hGrow) (and_false _)
+
+stackFloor_fold_le : (x : MmState) (bound : ℕ)
+    → ((p : ℕ) → optIsSome (get x.pages p) ≡ true → p < x.stack.low → p < bound)
+    → (acc : ℕ) (qs : List ℕ) → acc ≤ bound
+    → foldl
+        (λ floor q.
+          cond
+            (native.Bool.leb floor q && native.Bool.ltb q x.stack.low && optIsSome (get x.pages q))
+            (q + 1)
+            floor)
+        acc qs
+      ≤ bound
+stackFloor_fold_le _ _ _ acc [] hAcc = hAcc
+stackFloor_fold_le x bound ub acc (q ∷ qs) hAcc =
+    let stepCond =
+      native.Bool.leb acc q && native.Bool.ltb q x.stack.low && optIsSome (get x.pages q) in
+    let stepLe : cond stepCond (q + 1) acc ≤ bound =
+      split_bool stepCond
+        (λ t.
+          let hLt : q < x.stack.low = (ltb-eq-true_iff q x.stack.low).0 grind_qf in
+          let hMap : optIsSome (get x.pages q) ≡ true = grind_qf in rw t (omega (ub q hMap hLt)))
+        λ f. rw f hAcc in
+    stackFloor_fold_le x bound ub (cond stepCond (q + 1) acc) qs stepLe
+
+pub MmState-stackFloor_le : (x : MmState) (bound : ℕ)
+    → ((p : ℕ) → optIsSome (get x.pages p) ≡ true → p < x.stack.low → p < bound)
+    → MmState-stackFloor x ≤ bound
+unfolding MmState-stackFloor
+MmState-stackFloor_le x bound ub =
+    stackFloor_fold_le x bound ub 0 ((x.stack.low - 1) ∷ x.runEnds) omega
+
+pub extendStack_pages : (page : ℕ) (x : MmState) (q : ℕ)
+    → get (extendStack page x).pages q
+      ≡ cond
+          (MmState-mayGrowTo x page && PR.contains (PR.span page x.stack.low) q)
+          (MmState-gainedPage x q)
+          (get x.pages q)
+unfolding extendStack PR.cover
+extendStack_pages page x q =
+    split_bool (MmState-mayGrowTo x page) (λ t. rw t (get_ofFn _ q)) λ f. rw f refl
+
+pub extendStack_pages_in : (page : ℕ) (x : MmState) (q : ℕ)
+    → MmState-mayGrowTo x page ≡ true
+    → page ≤ q
+    → q < x.stack.low
+    → get (extendStack page x).pages q ≡ MmState-gainedPage x q
+unfolding PR.contains PR.span PR.stop
+extendStack_pages_in page x q grow lo hi =
+    extendStack_pages page x q
+    ∙ rw (grow, (leb-eq-true_iff page q).1 lo,
+          (ltb-eq-true_iff q (page + (x.stack.low - page))).1 omega)
+        refl
+
+pub extendStack_pages_out : (page : ℕ) (x : MmState) (q : ℕ)
+    → ((q < page) ⊎ (x.stack.low ≤ q))
+    → get (extendStack page x).pages q ≡ get x.pages q
+unfolding PR.contains PR.span PR.stop
+extendStack_pages_out page x q out =
+    let notIn : PR.contains (PR.span page x.stack.low) q ≡ false =
+      unfold PR.contains PR.span PR.stop in
+      elim out [
+        | inl lt ↦ grind (lt, leb-eq-true_iff page q)
+        | inr ge ↦ grind (ge, ltb-eq-true_iff q (page + (x.stack.low - page)))
+      ] in
+    extendStack_pages page x q ∙ rw (notIn, and_false (MmState-mayGrowTo x page)) refl
+
+-- ## Initial loaded process image stack-growth guarantee
+
+pub ProcessImage-Valid-mustGrowTo : {x : ProcessImage} {boot : Boot} {f : File} {launch : Launch}
+    → ProcessImage-Valid x boot f launch
+    → (page : ℕ) → x.stackTop / pageBytes ≤ page + Launch-stackPages launch boot.settings
+    → page < x.stackLow
+    → MmState-mustGrowTo (ProcessImage-state x boot launch).mm page ≡ true
+unfolding ProcessImage-state MmState-mustGrowTo MmState-triesToGrow MmState-mayGrowTo
+    MmState-surelyFree MmState-surelyUnmapped MmState-clearBelowStack MmState-isStack
+    MmState-loadedOrGained MainStack-pages MainStack-limitPages PR.contains PR.span PR.stop PR.valid
+    pagesFor optIsNone optAny std.List.all std.List.any pageBytes taskSize userPages maxPages
+    TASK_UNMAPPED_BASE stackShift stackJitter brkShift stackExpand toNat MmState-stackFloor
+    AArch64.Base.Table.const
+ProcessImage-Valid-mustGrowTo {x} {boot} {launch = launch} v page inDepth belowLow =
+    let mm = (ProcessImage-state x boot launch).mm in
+    -- 1. `pagesFor x.stackTop ≡ x.stackTop / pageBytes` from `x.stackTop % pageBytes ≡ 0`.
+    let topMod : x.stackTop % 4096 ≡ 0 = v.stackSize.0 in
+    let topPagesEq : (x.stackTop + 4096 - 1) / 4096 ≡ x.stackTop / 4096 = omega topMod in
+    -- 2. `Launch-valid launch ≡ true` gives `1 ≤ Launch-mappedPages launch`, hence `x.stackLow < x.stackTop / 4096`.
+    let lv : Launch-valid launch ≡ true = unfold loadable in grind_qf v.loads in
+    let limGtAbove : Launch-aboveRsp launch < toNat launch.stackLimit / 4096 * 4096 =
+      unfold Launch-valid in (ltb-eq-true_iff _ _).0 grind_qf in
+    let aboveGe8 : 8 ≤ Launch-aboveRsp launch = unfold Launch-aboveRsp in omega in
+    let limPagesPos : 1 ≤ toNat launch.stackLimit / 4096 = omega (limGtAbove, aboveGe8) in
+    let mappedPos : 1 ≤ Launch-mappedPages launch =
+      unfold Launch-mappedPages pagesFor pageBytes stackExpand in omega limPagesPos in
+    let lowLtTop : x.stackLow < x.stackTop / 4096 = omega (v.stackSize.2, mappedPos) in
+    -- 3. `Launch-stackPages launch boot.settings ≤ toNat launch.stackLimit / 4096` and `≤ stackRoom / 4096`.
+    let spLeLim : Launch-stackPages launch boot.settings ≤ toNat launch.stackLimit / 4096 =
+      unfold Launch-stackPages pageBytes in omega in
+    let spLeRoom : Launch-stackPages launch boot.settings
+        ≤ Settings.stackRoom boot.settings / 4096 =
+      unfold Launch-stackPages pageBytes in omega in
+    -- 4. Settings validity bounds: `0 < boot.lowestPage ≤ TASK_UNMAPPED_BASE / 4096`, `0 < boot.guard`.
+    let sv : Settings.valid boot.settings ≡ true = v.settings in
+    let lowestPos : 0 < boot.lowestPage =
+      unfold Settings.valid in (ltb-eq-true_iff _ _).0 grind_qf in
+    let lowestLeUnmap : boot.lowestPage ≤ 0x400000000000 / 4096 =
+      unfold Settings.valid TASK_UNMAPPED_BASE pageBytes in (leb-eq-true_iff _ _).0 grind_qf in
+    let guardPos : 0 < boot.guard = unfold Settings.valid in (ltb-eq-true_iff _ _).0 grind_qf in
+    -- 5. `boot.lowestPage ≤ page` (hence `0 < page`) from `stackHigh`, `stackRoom`, and `inDepth`.
+    let topHigh : 281474976710656 ≤ x.stackTop + 1073737728 + 4096 =
+      unfold taskSize stackShift stackJitter in v.stackHigh in
+    let roomUpper : Settings.stackRoom boot.settings ≤ 281474976710656 / 6 =
+      unfold Settings.stackRoom taskSize pageBytes stackShift stackJitter brkShift in omega in
+    let lowestLePage : boot.lowestPage ≤ page =
+      omega (topHigh, roomUpper, spLeRoom, inDepth, lowestLeUnmap) in
+    -- 6. `x.stackLow` is mapped as stack and `< userPages < maxPages`.
+    let (lowFrame, lowMapped) = v.stack (x.stackLow * 4096) omega omega in
+    let lowPageEq : x.stackLow * 4096 / 4096 ≡ x.stackLow = omega in
+    let lowEntry : get x.pages x.stackLow
+        ≡ some (record {
+          frame = lowFrame;
+          readable = true;
+          writable = true;
+          executable = x.program.elf.executableStack;
+          state = AArch64User.Linux.State.PageState.normal;
+        }) =
+      rw lowPageEq at lowMapped in
+    let lowLtUser : x.stackLow < 68719476736 =
+      v.low x.stackLow unfold optIsSome in rw lowEntry refl in
+    let lowFrameLt : lowFrame < x.frames = v.unused.0 x.stackLow _ lowEntry in
+    -- 7. `get x.pages page ≡ none` from `v.stackRoom` + `inDepth`.
+    let pageNone : get x.pages page ≡ none =
+      split_option (get x.pages page) (λ e. e)
+        λ m e.
+          let room = v.stackRoom page (unfold optIsSome in rw e refl) belowLow in absurd omega in
+    -- 8. `MmState-stackFloor mm + boot.guard ≤ page` via `MmState-stackFloor_le` and `v.stackRoom`.
+    let stkRoomGe : 8388608 ≤ Settings.stackRoom boot.settings =
+      unfold Settings.valid AArch64User.Abi.ElfNumbers.STK_LIM AArch64.Base.Bits.toNat
+        AArch64.Base.Bits.ofNat AArch64.Base.Bits.◌#◌ in
+      (leb-eq-true_iff _ _).0 grind_qf in
+    let guardUpper : boot.guard * 4096 ≤ 281474976710656 / 6 =
+      unfold Settings.stackRoom taskSize pageBytes stackShift stackJitter brkShift in
+      omega stkRoomGe in
+    let guardLePage : boot.guard ≤ page =
+      omega (guardUpper, topHigh, roomUpper, spLeRoom, inDepth) in
+    let floorLe : MmState-stackFloor mm ≤ page - boot.guard =
+      MmState-stackFloor_le mm (page - boot.guard)
+        λ p pMap pBelow. let room = v.stackRoom p pMap pBelow in omega in
+    let floorGuardOk : MmState-stackFloor mm + boot.guard ≤ page = omega (floorLe, guardLePage) in
+    -- Now every conjunct of `MmState-mustGrowTo` discharges by `grind only`!
+    rw (pageNone, topPagesEq, lowEntry)
+      (grind only (lowLtTop, belowLow, lowestPos, lowestLePage, lowLtUser, lowFrameLt, spLeLim,
+        inDepth, floorGuardOk))

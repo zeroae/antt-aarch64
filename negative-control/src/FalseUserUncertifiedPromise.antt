@@ -1,0 +1,203 @@
+-- expect: reject [TypeMismatch] bad_orphan_promise_ready
+-- Negative control (Spec #23 / ADR-0001-008/012): claiming `UserMachine-Ready` (`SeqCertify` +
+-- `Memory-ViewsBounded`) on an `AArch64User` state carrying an uncertified orphan Promise
+-- (`y = 99` when thread 0's `LDR X1, [X0]; STR X3, [X2]` only writes `1`) is rejected by AnTT
+-- with `TypeMismatch`. The admitted positive twin (`valid_promise_step_and_ready_ok`) proves
+-- that the genuine promise `y = 1` admits both `Step.promise` and `UserMachine-Ready`.
+
+from AArch64.Base.Address use Bytes, Contents, Contents-write, Loc, Loc-place
+from AArch64.Base.Bits use ◌#◌
+from AArch64.Base.Table use const, get, get_const, get_set_other, set
+from AArch64.Config.CpuModel use CpuModel-baseline
+from AArch64.Config.Profile use Profile-permissive
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use Agent-discrete, Memory-init, fulfillAt, initThreadView, stepPromise
+from AArch64.Machine.Step use
+    CertAction, Idx, actFetchFresh, actLoad, actStore, actTranslate, certAnswer, certDone,
+    certStart, flatTranslate
+from AArch64.Proofs.Unfold.Mem use mem
+from AArch64.State.RegFile use GprMap-set, x0, x2, x3
+from AArch64.State.Regs use zeroUserRegs, zeroViews
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
+from AArch64User.Machine.AddressSpace use AddressSpace
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel, Unpromised
+from AArch64User.Machine.KernelProg use ret
+from AArch64User.Machine.Modelled use UserMachine-Ready
+from AArch64User.Machine.Step use Activity, Step, promise as stepPromiseRule, userCertifyOfRun
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use Agent-thread, UserMachine, ready
+from AArch64User.Proofs.Lent use
+    Memory-ViewsBounded_init, Memory-ViewsBounded_stepPromise, seqCertifyOfUserCertify
+from Prim.Native.Nat use ℕ
+from native.Decide use ℕ_discrete
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+pub testInterface : Interface
+testInterface = record {
+  Request = Unit {0};
+  Reply = λ _. Unit {0};
+  changed = λ _ _. tt;
+  Notice = Unit {0};
+  Act = Unit {0};
+  modelled = λ _. false;
+  Status = Unit {0};
+  Program = Unit {0};
+  Choice = Unit {0};
+  Answer = λ _. Unit {0};
+  allows = λ _ _. false;
+}
+
+pub testSpace : AddressSpace
+testSpace =
+    set ⦃d = ℕ_discrete⦄
+      (set ⦃d = ℕ_discrete⦄ (const none) 1 (
+        some (record {
+          frame = 1;
+          readable = true;
+          writable = false;
+          executable = true;
+          lingers = none;
+        })))
+      2
+      (some (record {
+        frame = 2;
+        readable = true;
+        writable = true;
+        executable = false;
+        lingers = none;
+      }))
+
+pub testKernel : Kernel testInterface (Unit {0})
+testKernel = record {
+  viewOf = λ _ x. x;
+  space = λ _. testSpace;
+  ahead = λ _. const none;
+  unpromised = λ _ _ _. Unpromised.faults;
+  forgets = λ _ _. false;
+  enter = λ _ u _. ret u;
+  signalPending = λ _ _. false;
+  effectOf = λ _ _. record { reads = []; writes = []; next = [] };
+  Loads = λ _ _ _ _. ⊥;
+}
+
+pub testConfig : UserConfig
+testConfig = record {
+  lastCore = 0;
+  cfg = record {
+    cpu = λ _. CpuModel-baseline;
+    profile = Profile-permissive;
+    translate = flatTranslate;
+  };
+  va52 = false;
+  cntvct = true;
+  dczva = true;
+  fixedSysReg = λ _. none;
+}
+
+-- Thread 0 @ 4096: `LDR X1, [X0]` (0xF9400001 = 4181721089); `STR X3, [X2]` (0xF9000043 = 4177526851)
+pub initMem : Contents
+initMem =
+    Contents-write
+      (Contents-write (const (0 # 8)) (Loc-place [ 4096, 4097, 4098, 4099 ] (4181721089 # 32)))
+      (Loc-place [ 4100, 4101, 4102, 4103 ] (4177526851 # 32))
+
+pub baseState : UserMachine testInterface (Unit {0})
+baseState =
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr =
+          GprMap-set (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (8192 # 64)) x2 (8200 # 64)) x3
+            (1 # 64);
+    } in
+    record {
+      threads = [ ready u0 zeroViews ];
+      kernel = tt;
+      mem = Memory-init initMem;
+      status = none;
+    }
+
+pub cert0 : List CertAction
+cert0 = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+    certAnswer (actLoad 0), certDone, certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+    certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ]
+
+other_prom_empty : (bs : Bytes) (j : ℕ)
+    → (j ≡ 0 → ⊥)
+    → (get
+        (stepPromise ⦃d = ℕ_discrete⦄ baseState.mem (Agent-thread 0) bs).local
+        (Agent-thread j)).prom
+      ≡ []
+unfolding baseState stepPromise Memory-init initThreadView Agent-thread
+other_prom_empty bs j ne =
+    rw
+      (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄
+          (const {K = AArch64.Machine.Memory.Agent ℕ} initThreadView) _ λ eq. ne (cc eq),
+        get_const initThreadView (Agent-thread j))
+      refl
+
+-- Positive twin: promising `y = 1` (matching `STR X3, [X2]` with `X3 = 1`) yields both a valid
+-- `Step.promise` transition and a constructive `UserMachine-Ready` (`SeqCertify × Memory-ViewsBounded`).
+pub valid_promise_step_and_ready_ok :
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let promY = Loc-place locY (1 # 64) in
+    let s1 = record baseState {
+      mem = stepPromise ⦃d = ℕ_discrete⦄ baseState.mem (Agent-thread 0) promY;
+    } in
+    Step aarch64Isa testConfig testKernel baseState (Activity.background, none) s1
+    × UserMachine-Ready aarch64Isa testConfig testKernel s1
+unfolding mem testInterface testSpace testKernel testConfig initMem baseState cert0
+    UserConfig-systemRegs AArch64User.Machine.AddressSpace.translate
+    AArch64User.Machine.AddressSpace.translateBytes AArch64User.Machine.AddressSpace.translateByte
+    AArch64User.Machine.AddressSpace.lookup AArch64User.Machine.AddressSpace.Mapping-allows
+    AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.optIsSome
+    AArch64User.Machine.AddressSpace.isRead AArch64User.Machine.Step.userRunCert
+    AArch64User.Machine.Step.userStepCert AArch64User.Machine.Step.userStepAnswer
+    AArch64User.Machine.UserMachine.Agent-thread AArch64User.Machine.UserMachine.Threads-get
+    AArch64User.Machine.UserMachine.seenBy AArch64User.Machine.UserMachine.space
+valid_promise_step_and_ready_ok =
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let promY = Loc-place locY (1 # 64) in
+    let c0 : Idx 1 = record { val = 0; isLt = tt } in
+    let wit =
+      userCertifyOfRun c0 (UserConfig-systemRegs testConfig)
+        (UserConfig-systemRegs_userMode testConfig) cert0 refl refl in
+    let seqWit = seqCertifyOfUserCertify 0 cert0 wit (other_prom_empty promY) in
+    let vb =
+      Memory-ViewsBounded_stepPromise {m = Memory-init initMem} (Agent-thread 0) promY
+        (Memory-ViewsBounded_init initMem) in
+    (stepPromiseRule 0 promY cert0 wit seqWit, (seqWit, vb))
+
+-- Negative control: claiming `UserMachine-Ready` for an uncertified orphan Promise (`y = 99`
+-- when `STR X3, [X2]` only writes `1`) MUST be rejected (`TypeMismatch`).
+pub bad_orphan_promise_ready :
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let badPromY = Loc-place locY (99 # 64) in
+    let sBad = record baseState {
+      mem = stepPromise ⦃d = ℕ_discrete⦄ baseState.mem (Agent-thread 0) badPromY;
+    } in
+    UserMachine-Ready aarch64Isa testConfig testKernel sBad
+unfolding mem testInterface testSpace testKernel testConfig initMem baseState cert0
+    UserConfig-systemRegs AArch64User.Machine.AddressSpace.translate
+    AArch64User.Machine.AddressSpace.translateBytes AArch64User.Machine.AddressSpace.translateByte
+    AArch64User.Machine.AddressSpace.lookup AArch64User.Machine.AddressSpace.Mapping-allows
+    AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.optIsSome
+    AArch64User.Machine.AddressSpace.isRead AArch64User.Machine.Step.userRunCert
+    AArch64User.Machine.Step.userStepCert AArch64User.Machine.Step.userStepAnswer
+    AArch64User.Machine.UserMachine.Agent-thread AArch64User.Machine.UserMachine.Threads-get
+    AArch64User.Machine.UserMachine.seenBy AArch64User.Machine.UserMachine.space
+bad_orphan_promise_ready =
+    let locY : Loc = [ 8200, 8201, 8202, 8203, 8204, 8205, 8206, 8207 ] in
+    let badPromY = Loc-place locY (99 # 64) in
+    let c0 : Idx 1 = record { val = 0; isLt = tt } in
+    let wit =
+      userCertifyOfRun c0 (UserConfig-systemRegs testConfig)
+        (UserConfig-systemRegs_userMode testConfig) cert0 refl refl in
+    let seqWit = seqCertifyOfUserCertify 0 cert0 wit (other_prom_empty badPromY) in
+    let vb =
+      Memory-ViewsBounded_stepPromise {m = Memory-init initMem} (Agent-thread 0) badPromY
+        (Memory-ViewsBounded_init initMem) in
+    (seqWit, vb)

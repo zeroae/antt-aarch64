@@ -35,8 +35,12 @@ A future memory write appended to the global write log before its issuing thread
 _Avoid_: Speculative store, early write, write buffer entry
 
 **Certification**:
-A finite, thread-local execution witness demonstrating that a thread can fulfill all of its pending **Promises** without interference from other threads.
+A finite, thread-local execution witness (`UserCertify`) demonstrating that a thread can fulfill all of its pending **Promises** without interference from other threads.
 _Avoid_: Fulfillment proof, promise check
+
+**Joint Certification**:
+A multi-thread execution witness (`SeqCertify`) interleaving user-mode steps across all threads of a **User Machine**—each step preserving thread-local **Certification**—until every thread's pending **Promise** set is empty.
+_Avoid_: Global certification, machine certification
 
 **Execution Graph**:
 A finite set of whole-cell memory and barrier events with program-order, dependency, reads-from, and coherence relations defining validity under the axiomatic Armv8-MCA reference model.
