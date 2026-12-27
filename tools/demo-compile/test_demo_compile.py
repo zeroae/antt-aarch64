@@ -400,6 +400,60 @@ class RuntimeRobustnessTests(unittest.TestCase):
             self.assertEqual(link.resolve(), target_a.resolve())
             self.assertEqual(sorted(p.name for p in dot_antt.iterdir()), ["lib"])
 
+    def test_ensure_lib_symlink_concurrent_first_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target_lib"
+            target.mkdir()
+
+            # Concurrent first-time creation from scratch must never raise ExtractionError.
+            n_threads = 8
+            for round_idx in range(30):
+                proj = Path(tmp) / f"proj_{round_idx}"
+                barrier = threading.Barrier(n_threads)
+                errors: list[BaseException] = []
+
+                def worker() -> None:
+                    try:
+                        barrier.wait()
+                        ensure_lib_symlink(proj, target)
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+                link = proj / ".antt" / "lib"
+                self.assertEqual(errors, [])
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), target.resolve())
+                self.assertEqual(sorted(p.name for p in (proj / ".antt").iterdir()), ["lib"])
+
+            # Racing first-time creation against a concurrently created regular file must
+            # raise ExtractionError without overwriting the regular file.
+            proj_race = Path(tmp) / "proj_race"
+            link_race = proj_race / ".antt" / "lib"
+            real_symlink = os.symlink
+            raced = False
+
+            def racing_symlink(src: object, dst: object, *args: object, **kwargs: object) -> None:
+                nonlocal raced
+                if not raced and Path(os.fspath(dst)) == link_race:
+                    raced = True
+                    link_race.write_text("concurrent regular file", encoding="utf-8")
+                real_symlink(src, dst, *args, **kwargs)
+
+            with mock.patch.object(os, "symlink", racing_symlink):
+                with self.assertRaises(ExtractionError):
+                    ensure_lib_symlink(proj_race, target)
+
+            self.assertTrue(raced)
+            self.assertFalse(link_race.is_symlink())
+            self.assertEqual(link_race.read_text(encoding="utf-8"), "concurrent regular file")
+            self.assertEqual(sorted(p.name for p in (proj_race / ".antt").iterdir()), ["lib"])
+
     def test_stdout_write_oserror_returns_1_cleanly(self) -> None:
         class FailingBuffer:
             def fileno(self) -> int:
@@ -422,6 +476,12 @@ class RuntimeRobustnessTests(unittest.TestCase):
             rc = main(["1"])
         self.assertEqual(rc, 1)
         self.assertIn("demo-compile:", stderr.getvalue())
+
+        stderr_none = io.StringIO()
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", stderr_none):
+            rc_help = main(["--help"])
+        self.assertEqual(rc_help, 1)
+        self.assertIn("demo-compile:", stderr_none.getvalue())
 
     def test_stdout_dev_full_exits_1_without_shutdown_noise(self) -> None:
         dev_full = Path("/dev/full")

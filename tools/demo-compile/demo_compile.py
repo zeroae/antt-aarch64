@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -501,33 +502,41 @@ def resolve_antt_binary() -> tuple[Path, Path]:
 
 def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
     """Ensure `<proj_dir>/.antt/lib` points at `lib_dir` atomically."""
-    dot_antt = proj_dir / ".antt"
-    dot_antt.mkdir(parents=True, exist_ok=True)
-    link = dot_antt / "lib"
+    link = proj_dir / ".antt" / "lib"
     target = lib_dir.resolve()
-
-    if link.is_symlink():
-        if link.exists() and link.resolve() == target:
-            return
-    elif link.exists():
-        raise ExtractionError(
-            f"{link} exists and is not a symlink (expected symlink to {target})"
-        )
-
-    tmp_link = dot_antt / f".lib.{os.getpid()}.{uuid.uuid4().hex}"
-    os.symlink(target, tmp_link)
-    try:
-        os.replace(tmp_link, link)
-    except BaseException as exc:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(4):
         try:
-            tmp_link.unlink()
+            st = os.lstat(link)
         except FileNotFoundError:
-            pass
-        if isinstance(exc, OSError) and link.exists() and not link.is_symlink():
+            try:
+                os.symlink(target, link)
+                return
+            except FileExistsError:
+                continue  # Another process created it first; re-inspect via lstat.
+        if not stat.S_ISLNK(st.st_mode):
             raise ExtractionError(
                 f"{link} exists and is not a symlink (expected symlink to {target})"
-            ) from exc
-        raise
+            )
+        if link.exists():
+            try:
+                if link.resolve() == target:
+                    return
+            except OSError:
+                pass
+        # Existing symlink is dangling or points elsewhere: atomically swap via os.replace.
+        tmp_link = link.parent / f".lib.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            os.symlink(target, tmp_link)
+            os.replace(tmp_link, link)
+        except BaseException:
+            try:
+                tmp_link.unlink()
+            except OSError:
+                pass
+            raise
+        return
+    raise ExtractionError(f"concurrent modification prevented creating symlink {link}")
 
 
 def resolve_cache_dir() -> Path:
@@ -651,6 +660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         opts = parse_cli_args(sys.argv[1:] if argv is None else argv)
         if opts.show_help:
+            if sys.stdout is None:
+                raise OSError("stdout is closed")
             if getattr(sys.stdout, "buffer", None) is not None:
                 _write_stdout_bytes(USAGE.encode("utf-8"))
             else:
