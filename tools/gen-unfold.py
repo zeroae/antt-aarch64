@@ -192,8 +192,8 @@ def scan_sources(
 
     for path in sorted(src_root.rglob("*.antt")):
         rel = path.relative_to(src_root)
-        is_proofs = rel.parts[0] == "Proofs"
-        is_unfold_bundle = is_proofs and (
+        is_proofs = rel.parts[0] in ("Proofs", "ProofInfra")
+        is_unfold_bundle = rel.parts[0] == "Proofs" and (
             rel == Path("Proofs/Unfold.antt")
             or (len(rel.parts) >= 2 and rel.parts[1] == "Unfold")
         )
@@ -213,7 +213,7 @@ def scan_sources(
                 if is_proofs:
                     errors.append(
                         f"{path.relative_to(REPO_ROOT)}:{idx + 1}: "
-                        f"`unfoldable pub {name}` is forbidden under Proofs/ (theorems/helpers must stay shut `pub`)"
+                        f"`unfoldable pub {name}` is forbidden under {rel.parts[0]}/ (theorems/helpers must stay shut `pub`)"
                     )
                 else:
                     found.append(name)
@@ -227,7 +227,7 @@ def scan_sources(
                     sig = collect_signature(lines, idx)
                     if not is_type_sort_signature(sig):
                         hint = (
-                            "use shut `pub` under Proofs/"
+                            f"use shut `pub` under {rel.parts[0]}/"
                             if is_proofs
                             else "use `unfoldable pub` for executable definitions"
                         )

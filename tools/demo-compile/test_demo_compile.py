@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import io
+import os
+import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import demo_compile  # noqa: E402
 from demo_compile import (  # noqa: E402
     INT64_MAX,
     INT64_MIN,
@@ -20,10 +26,13 @@ from demo_compile import (  # noqa: E402
     ExtractionError,
     ParseError,
     UnExpr,
+    ensure_lib_symlink,
     format_antt_expr,
+    main,
     parse_byte_list,
     parse_cli_args,
     parse_postfix,
+    resolve_antt_binary,
 )
 
 
@@ -75,10 +84,21 @@ class PostfixParserTests(unittest.TestCase):
         self.assertEqual(parse_postfix("42 not"), UnExpr("not", ConstExpr(42)))
 
     def test_rejects_out_of_range_integers(self) -> None:
-        for bad in (str(INT64_MIN - 1), str(INT64_MAX + 1), str(1 << 64)):
-            with self.subTest(bad=bad):
+        for bad in (str(INT64_MIN - 1), str(INT64_MAX + 1), str(1 << 64), "9" * 5000, "-" + "9" * 5000):
+            with self.subTest(bad=bad[:32]):
                 with self.assertRaises(ParseError):
                     parse_postfix(bad)
+
+    def test_huge_leading_zero_integer_and_deep_unary_nesting(self) -> None:
+        self.assertEqual(parse_postfix("0" * 4400 + "1"), ConstExpr(1))
+        self.assertEqual(parse_postfix("-" + "0" * 4400 + "1"), ConstExpr(-1))
+        self.assertEqual(parse_postfix("0" * 4400), ConstExpr(0))
+
+        deep_tokens = ["1"] + ["neg"] * 1200
+        deep_expr = parse_postfix(deep_tokens)
+        rendered = format_antt_expr(deep_expr)
+        self.assertTrue(rendered.startswith("(Expr.un UnOp.neg " * 1200))
+        self.assertIn("(Expr.const (ofNat64 1))", rendered)
 
     def test_rejects_invalid_tokens_underflow_and_leftovers(self) -> None:
         for bad in (
@@ -149,6 +169,9 @@ class ByteListParserTests(unittest.TestCase):
             "std.List.◌∷◌ record {val = 1; isLt = record {}} (std.List.[]",
             "std.List.[] extra",
             "std.List.◌∷◌ record {val = 1; isLt = record {}} std.List.[])",
+            "std.List.◌∷◌ record {val = 1; val = 2; isLt = record {}} std.List.[]",
+            "std.List.◌∷◌ record {val = 1; isLt = record {}; isLt = record {}} std.List.[]",
+            "std.List.◌∷◌ record {val = 1; isLt = (}{)} std.List.[]",
         ]
         for bad in bad_inputs:
             with self.subTest(bad=bad):
@@ -191,10 +214,71 @@ class CliArgParserTests(unittest.TestCase):
         self.assertEqual(opts2.tokens, ["0"])
 
     def test_rejects_unknown_options_and_missing_output_value(self) -> None:
-        for bad in (["--bogus"], ["-x"], ["-o"], ["--output"]):
+        for bad in (["--bogus"], ["-x"], ["-o"], ["--output"], ["-o", ""], ["--output", ""], ["--output="]):
             with self.subTest(bad=bad):
                 with self.assertRaises(CliError):
                     parse_cli_args(bad)
+
+
+class RuntimeRobustnessTests(unittest.TestCase):
+    def test_unwritable_output_path_returns_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "missing-dir" / "out.elf"
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(demo_compile, "compile_expr_to_elf", return_value=b"\x7fELF"),
+                mock.patch.object(sys, "stderr", stderr),
+            ):
+                rc = main(["-o", str(bad_path), "0"])
+            self.assertEqual(rc, 1)
+            self.assertIn("demo-compile:", stderr.getvalue())
+
+    def test_non_utf8_stdin_returns_parse_error(self) -> None:
+        fake_stdin = mock.MagicMock()
+        fake_stdin.isatty.return_value = False
+        fake_stdin.buffer = io.BytesIO(b"\xff\xfe\xfd")
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_stdin), mock.patch.object(sys, "stderr", stderr):
+            rc = main([])
+        self.assertEqual(rc, 2)
+        self.assertIn("UTF-8", stderr.getvalue())
+
+    def test_antt_bin_empty_falls_back_and_bare_name_uses_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "antt"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            fake_lib = tmp_path / "lib"
+            fake_lib.mkdir()
+
+            with (
+                mock.patch.dict(os.environ, {"ANTT_BIN": "antt", "PATH": str(tmp_path)}),
+                mock.patch.object(demo_compile, "_workspace_lib_dir", return_value=fake_lib),
+            ):
+                resolved_bin, resolved_lib = resolve_antt_binary()
+            self.assertEqual(resolved_bin, fake_bin.resolve())
+            self.assertEqual(resolved_lib, fake_lib)
+
+            with (
+                mock.patch.dict(os.environ, {"ANTT_BIN": "", "PATH": str(tmp_path)}),
+                mock.patch.object(demo_compile, "AARCH64_DEMO_DIR", tmp_path / "nope1"),
+                mock.patch.object(demo_compile, "AARCH64_DIR", tmp_path / "nope2"),
+                mock.patch.object(demo_compile, "AARCH64_USER_DIR", tmp_path / "nope3"),
+                mock.patch.object(demo_compile, "_workspace_lib_dir", return_value=fake_lib),
+            ):
+                resolved_bin2, resolved_lib2 = resolve_antt_binary()
+            self.assertEqual(resolved_bin2, fake_bin.resolve())
+            self.assertEqual(resolved_lib2, fake_lib)
+
+    def test_ensure_lib_symlink_rejects_real_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            target = Path(tmp) / "target_lib"
+            target.mkdir()
+            (proj / ".antt" / "lib").mkdir(parents=True)
+            with self.assertRaises(ExtractionError):
+                ensure_lib_symlink(proj, target)
 
 
 if __name__ == "__main__":

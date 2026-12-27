@@ -18,7 +18,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=== Unit tests: tools/demo-compile/test_demo_compile.py ==="
-python3 -m unittest -v "$SCRIPT_DIR/test_demo_compile.py"
+(cd "$SCRIPT_DIR" && python3 -m unittest -v test_demo_compile.py)
 
 echo "=== Native linux-arm64 ELF smoke tests ==="
 case_idx=0

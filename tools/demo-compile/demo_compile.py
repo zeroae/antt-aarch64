@@ -116,7 +116,10 @@ def parse_cli_args(argv: Sequence[str]) -> CliOptions:
         if arg in ("-o", "--output"):
             if i + 1 >= n:
                 raise CliError(f"option {arg} requires an output path")
-            output = Path(argv[i + 1])
+            val = argv[i + 1]
+            if not val:
+                raise CliError(f"option {arg} requires a non-empty path")
+            output = Path(val)
             i += 2
             continue
         if arg.startswith("--output="):
@@ -134,6 +137,26 @@ def parse_cli_args(argv: Sequence[str]) -> CliOptions:
         i += 1
 
     return CliOptions(output=output, tokens=tokens, show_help=False)
+
+
+def _parse_int64(tok: str) -> int:
+    sign = ""
+    digits = tok
+    if digits[0] in ("+", "-"):
+        sign = digits[0]
+        digits = digits[1:]
+    stripped = digits.lstrip("0") or "0"
+    if len(stripped) > 20:
+        raise ParseError(
+            f"integer literal out of signed 64-bit range [{INT64_MIN}, {INT64_MAX}]"
+        )
+    val = int(f"{sign}{stripped}", 10)
+    if val < INT64_MIN or val > INT64_MAX:
+        raise ParseError(
+            f"integer literal {tok!r} out of signed 64-bit range "
+            f"[{INT64_MIN}, {INT64_MAX}]"
+        )
+    return val
 
 
 def parse_postfix(source: str | Sequence[str]) -> Expr:
@@ -162,13 +185,7 @@ def parse_postfix(source: str | Sequence[str]) -> Expr:
             left = stack.pop()
             stack.append(BinExpr(tok, left, right))
         elif _INT_RE.fullmatch(tok):
-            val = int(tok, 10)
-            if val < INT64_MIN or val > INT64_MAX:
-                raise ParseError(
-                    f"integer literal {tok!r} out of signed 64-bit range "
-                    f"[{INT64_MIN}, {INT64_MAX}]"
-                )
-            stack.append(ConstExpr(val))
+            stack.append(ConstExpr(_parse_int64(tok)))
         else:
             raise ParseError(f"invalid token {tok!r} at position {idx}")
 
@@ -181,16 +198,27 @@ def parse_postfix(source: str | Sequence[str]) -> Expr:
 
 def format_antt_expr(expr: Expr) -> str:
     """Serialize an `Expr` AST to an `AArch64Demo.Compiler.Expr` AnTT term."""
-    if isinstance(expr, ConstExpr):
-        return f"(Expr.const (ofNat64 {expr.value & MASK64}))"
-    if isinstance(expr, UnExpr):
-        return f"(Expr.un UnOp.{expr.op} {format_antt_expr(expr.expr)})"
-    if isinstance(expr, BinExpr):
-        return (
-            f"(Expr.bin BinOp.{expr.op} "
-            f"{format_antt_expr(expr.left)} {format_antt_expr(expr.right)})"
-        )
-    raise TypeError(f"unexpected Expr node: {expr!r}")
+    out: list[str] = []
+    stack: list[Expr | str] = [expr]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, ConstExpr):
+            out.append(f"(Expr.const (ofNat64 {item.value & MASK64}))")
+        elif isinstance(item, UnExpr):
+            out.append(f"(Expr.un UnOp.{item.op} ")
+            stack.append(")")
+            stack.append(item.expr)
+        elif isinstance(item, BinExpr):
+            out.append(f"(Expr.bin BinOp.{item.op} ")
+            stack.append(")")
+            stack.append(item.right)
+            stack.append(" ")
+            stack.append(item.left)
+        else:
+            raise TypeError(f"unexpected Expr node: {item!r}")
+    return "".join(out)
 
 
 def _collect_compiler_imports(expr: Expr) -> list[str]:
@@ -255,6 +283,8 @@ def _parse_byte_record(text: str, pos: int) -> tuple[int, int]:
         pos = _skip_ws(text, pos + 1)
 
         if field == "val":
+            if val is not None:
+                raise ExtractionError(f"duplicate `val` field at offset {pos}")
             m_num = _UINT_RE.match(text, pos)
             if m_num is None:
                 raise ExtractionError(f"expected non-negative integer for `val` at offset {pos}: {text[pos:pos + 40]!r}")
@@ -264,6 +294,8 @@ def _parse_byte_record(text: str, pos: int) -> tuple[int, int]:
             pos = m_num.end()
         else:
             if field == "isLt":
+                if has_is_lt:
+                    raise ExtractionError(f"duplicate `isLt` field at offset {pos}")
                 has_is_lt = True
             brace_depth = 0
             paren_depth = 0
@@ -273,8 +305,10 @@ def _parse_byte_record(text: str, pos: int) -> tuple[int, int]:
                 if ch == "{":
                     brace_depth += 1
                 elif ch == "}":
-                    if brace_depth == 0 and paren_depth == 0:
-                        break
+                    if brace_depth == 0:
+                        if paren_depth == 0:
+                            break
+                        raise ExtractionError(f"unmatched `}}` in field {field!r} at offset {pos}")
                     brace_depth -= 1
                 elif ch == "(":
                     paren_depth += 1
@@ -367,9 +401,24 @@ def _platform_pkg_name() -> str:
     return f"antt-{os_name}-{arch}"
 
 
+def _workspace_lib_dir() -> Path | None:
+    """Return the existing resolved `.antt/lib` directory from workspace packages, if present."""
+    for pkg_dir in (AARCH64_DEMO_DIR, AARCH64_DIR, AARCH64_USER_DIR):
+        link = pkg_dir / ".antt" / "lib"
+        if link.is_dir():
+            return link.resolve()
+    return None
+
+
 def _resolve_lib_for_bin(antt_bin: Path) -> Path | None:
     try:
-        home_out = subprocess.check_output([str(antt_bin), "home"], text=True).strip()
+        home_out = subprocess.check_output(
+            [str(antt_bin), "home"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        ).strip()
         if home_out:
             home_lib = Path(home_out).resolve() / "lib"
             if home_lib.is_dir():
@@ -390,14 +439,18 @@ def _resolve_lib_for_bin(antt_bin: Path) -> Path | None:
 def resolve_antt_binary() -> tuple[Path, Path]:
     """Resolve the direct native `@zeroae/antt` binary and its std/native lib directory."""
     env_bin = os.environ.get("ANTT_BIN")
-    if env_bin is not None:
-        p = Path(env_bin)
+    if env_bin:
+        if os.sep in env_bin or (os.altsep and os.altsep in env_bin):
+            p = Path(env_bin)
+        else:
+            found = shutil.which(env_bin)
+            p = Path(found) if found is not None else Path(env_bin)
         if not p.is_file() or not os.access(p, os.X_OK):
             raise ExtractionError(
                 f"ANTT_BIN={env_bin!r} does not exist or is not executable"
             )
         antt_bin = p.resolve()
-        lib_dir = _resolve_lib_for_bin(antt_bin)
+        lib_dir = _workspace_lib_dir() or _resolve_lib_for_bin(antt_bin)
         if lib_dir is None:
             raise ExtractionError(
                 f"could not locate AnTT std/native lib directory for ANTT_BIN={antt_bin}"
@@ -419,12 +472,18 @@ def resolve_antt_binary() -> tuple[Path, Path]:
     which_bin = shutil.which("antt")
     if which_bin is not None:
         antt_bin = Path(which_bin).resolve()
-        lib_dir = _resolve_lib_for_bin(antt_bin)
+        lib_dir = _workspace_lib_dir() or _resolve_lib_for_bin(antt_bin)
         if lib_dir is not None:
             return antt_bin, lib_dir
 
     try:
-        out = subprocess.check_output(["npx", "-y", "@zeroae/antt", "home"], text=True).strip()
+        out = subprocess.check_output(
+            ["npx", "-y", "@zeroae/antt", "home"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        ).strip()
     except (subprocess.SubprocessError, OSError) as exc:
         raise ExtractionError(f"failed to resolve `@zeroae/antt` via npx: {exc}") from exc
 
@@ -432,7 +491,7 @@ def resolve_antt_binary() -> tuple[Path, Path]:
     antt_bin = antt_home.parent / pkg_name / "bin" / "antt"
     if not antt_bin.is_file() or not os.access(antt_bin, os.X_OK):
         raise ExtractionError(f"could not locate native antt binary at {antt_bin}")
-    return antt_bin, antt_home / "lib"
+    return antt_bin, _workspace_lib_dir() or (antt_home / "lib")
 
 
 def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
@@ -440,17 +499,53 @@ def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
     dot_antt = proj_dir / ".antt"
     dot_antt.mkdir(parents=True, exist_ok=True)
     link = dot_antt / "lib"
-    if not link.exists() or link.resolve() != lib_dir:
-        if link.is_symlink() or link.exists():
+    target = lib_dir.resolve()
+
+    if link.is_symlink():
+        if link.exists() and link.resolve() == target:
+            return
+        try:
             link.unlink()
-        link.symlink_to(lib_dir)
+        except FileNotFoundError:
+            pass
+    elif link.exists():
+        if link.is_dir():
+            if link.resolve() == target:
+                return
+            raise ExtractionError(
+                f"{link} is a non-symlink directory (expected symlink to {target})"
+            )
+        try:
+            link.unlink()
+        except FileNotFoundError:
+            pass
+
+    try:
+        link.symlink_to(target)
+    except FileExistsError:
+        if link.exists() and link.resolve() == target:
+            return
+        if link.is_dir() and not link.is_symlink():
+            raise ExtractionError(
+                f"{link} is a non-symlink directory (expected symlink to {target})"
+            ) from None
+        tmp_link = dot_antt / f".lib.tmp.{os.getpid()}"
+        try:
+            tmp_link.unlink()
+        except FileNotFoundError:
+            pass
+        tmp_link.symlink_to(target)
+        os.replace(tmp_link, link)
 
 
 def resolve_cache_dir() -> Path:
     """Resolve and create the warm `ANTT_CACHE_DIR` for demo-compile."""
     env_cache = os.environ.get("ANTT_CACHE_DIR")
     p = Path(env_cache).resolve() if env_cache else DEFAULT_CACHE_DIR.resolve()
-    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ExtractionError(f"cannot create cache directory {p}: {exc}") from exc
     return p
 
 
@@ -463,7 +558,8 @@ def antt_env(cache_dir: Path) -> dict[str, str]:
 
 def compile_expr_to_elf(expr: Expr) -> bytes:
     """Evaluate `AArch64Demo.Compiler.executable` on `expr` via `antt nf --whole`."""
-    antt_bin, lib_dir = resolve_antt_binary()
+    antt_bin, discovered_lib_dir = resolve_antt_binary()
+    lib_dir = _workspace_lib_dir() or discovered_lib_dir
     cache_dir = resolve_cache_dir()
 
     for pkg_dir in (AARCH64_DIR, AARCH64_USER_DIR, AARCH64_DEMO_DIR):
@@ -513,6 +609,8 @@ def compile_expr_to_elf(expr: Expr) -> bytes:
             cwd=proj_dir,
             env=antt_env(cache_dir),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
         )
         if res.returncode != 0:
@@ -521,6 +619,16 @@ def compile_expr_to_elf(expr: Expr) -> bytes:
                 f"`antt nf --whole` failed with exit code {res.returncode}: {detail}"
             )
         return parse_byte_list(res.stdout)
+
+
+def _read_stdin_utf8() -> str:
+    raw_stdin = getattr(sys.stdin, "buffer", None)
+    try:
+        if raw_stdin is not None:
+            return raw_stdin.read().decode("utf-8")
+        return sys.stdin.read()
+    except UnicodeDecodeError as exc:
+        raise ParseError(f"stdin is not valid UTF-8: {exc}") from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -533,7 +641,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if opts.tokens:
             expr = parse_postfix(opts.tokens)
         elif not sys.stdin.isatty():
-            expr = parse_postfix(sys.stdin.read())
+            expr = parse_postfix(_read_stdin_utf8())
         else:
             raise CliError("missing postfix expression (see --help)")
 
@@ -547,6 +655,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (CliError, ParseError) as exc:
         sys.stderr.write(f"demo-compile: {exc}\n")
         return 2
-    except ExtractionError as exc:
+    except (ExtractionError, OSError) as exc:
         sys.stderr.write(f"demo-compile: {exc}\n")
         return 1
