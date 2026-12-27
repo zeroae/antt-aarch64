@@ -19,10 +19,13 @@ from AArch64.Machine.Step use
     CertAction, Idx, actBranch, actFetchFresh, actLoad, actPlatform, actStore, actTranslate,
     certAnswer, certDone, certStart, flatTranslate
 from AArch64.Proofs.Unfold.Mem use mem
-from AArch64.State.Exception use svc as excSvc, trappedWfx, unknown as excUnknown
+from AArch64.State.Exception use
+    brk as excBrk, dataAbort as excDataAbort, fpTrap as excFpTrap, instAbort as excInstAbort,
+    pcAlignment as excPcAlignment, softwareStep as excSoftwareStep, spAlignment as excSpAlignment,
+    svc as excSvc, trappedSys as excTrappedSys, trappedWfx, unknown as excUnknown
 from AArch64.State.RegFile use
-    GprMap-get, GprMap-set, VecMap-get, VecMap-set, View, v0, v15, v31, x0, x1, x19, x2, x29, x3,
-    x30, x4, x5, x8, zeroView
+    GprMap-get, GprMap-set, VecMap-get, VecMap-set, View, v0, v15, v16, v31, v8, x0, x1, x10, x18,
+    x19, x2, x20, x28, x29, x3, x30, x4, x5, x8, zeroView
 from AArch64.State.Regs use RegViews, Regs, UserRegs, initRegs, zeroUserRegs, zeroViews
 from AArch64.State.Translation use
     Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, normal, ok, permission,
@@ -1775,10 +1778,16 @@ pub kernel_exit_unmodelled_enosys_check :
       isUnmod (stepSvcCall s0 m0 160 [])
       && isUnmod (stepSvcCall s0 m0 174 [])
       && isUnmod (stepSvcCall s0 m0 173 []) in
-    -- Non-`SVC` fault (`Exception.unknown`) -> `unmodelled`
-    let faultUnmodOk = isUnmod (
-      runKernelProg 10 s0 m0 []
-        (LinuxKernel.linux.enter 0 (mkSvcRegs 64 []) (KernelEntry.fault (excUnknown (0 # 32))))) in
+    -- Non-`SVC` fault (`Exception.unknown`) kills with `SIGILL`; `SVC` via `fault` is `unmodelled`
+    let faultSigillOk : Bool =
+      elim (runKernelProg 30 s0 m0 []
+        (LinuxKernel.linux.enter 0 (mkSvcRegs 64 []) (KernelEntry.fault (excUnknown (0 # 32))))) [
+          | KernelOutcome.exited (some (LinuxIface.ExitStatus.killed sig)) _ ↦ eqb sig Sig.SIGILL
+          | _ ↦ false
+        ]
+      && isUnmod (
+          runKernelProg 10 s0 m0 []
+            (LinuxKernel.linux.enter 0 (mkSvcRegs 64 []) (KernelEntry.fault (excSvc (0 # 16))))) in
     -- Unassigned AArch64 slots (18, 42, 244, 295, 470, 0x40000000 with zero X32_SYSCALL_BIT) -> `ENOSYS`
     let enosysOk = list_all [ 18, 42, 244, 295, 470, 0x40000000 ] isEnosys in
     -- WorldActions (`linux.effectOf`) for `lateEnd` and `forgetFds`
@@ -1787,7 +1796,7 @@ pub kernel_exit_unmodelled_enosys_check :
     let worldActsOk =
       (elim effLate.next [ [ s1 ] ↦ s1.endsLate | _ ↦ false ])
       && (elim effForget.next [ [ s1 ] ↦ not s1.lowestFds | _ ↦ false ]) in
-    (tidOk && exitGroupOk && exitThreadOk && unmodSyscallsOk && faultUnmodOk && enosysOk
+    (tidOk && exitGroupOk && exitThreadOk && unmodSyscallsOk && faultSigillOk && enosysOk
       && worldActsOk)
     ≡ true
 unfolding all sampleMmState sampleKernelState sampleKernelMem mkSvcRegs writeMemBytes readMemBytes
@@ -4985,6 +4994,668 @@ pub membarrier_query_and_sync_core_check :
 unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkSvcRegs runSyncProg
     readSlice readSliceOrZero defaultChoiceAnswer
 membarrier_query_and_sync_core_check = refl
+
+-- Ticket #80: EL0 synchronous fault-to-signal dispatch check via `LinuxKernel.fault`.
+pub fault_to_signal_check :
+    let mkAct : AArch64.Base.Bits.Bits 64 → LinuxState.Sigaction =
+      λ h. record { handler = h; flags = Sig.SA_SIGINFO; restorer = 0 # 64; mask = 0 # 64 } in
+    let acts1 =
+      set ⦃d = ℕ_discrete⦄ sampleSigState.current.signals.actions Sig.SIGTRAP
+        (mkAct (0x402100 # 64)) in
+    let acts2 = set ⦃d = ℕ_discrete⦄ acts1 Sig.SIGILL (mkAct (0x402200 # 64)) in
+    let acts3 = set ⦃d = ℕ_discrete⦄ acts2 Sig.SIGBUS (mkAct (0x402300 # 64)) in
+    let acts4 = set ⦃d = ℕ_discrete⦄ acts3 Sig.SIGSEGV (mkAct (0x402400 # 64)) in
+    let acts5 = set ⦃d = ℕ_discrete⦄ acts4 Sig.SIGFPE (mkAct (0x402500 # 64)) in
+    let stFault = record sampleSigState {
+      current = record sampleSigState.current {
+        signals = record sampleSigState.current.signals { actions = acts5 };
+      };
+    } in
+    let u0 : UserRegs = record zeroUserRegs { pc = 0x401000 # 64; sp = 0x202F00 # 64 } in
+    -- 1. `BRK #0` -> `SIGTRAP` (`TRAP_BRKPT`), leaving `pc` at `0x401000` (not `pc + 4`).
+    let brkOk : Bool =
+      elim (runSigProg 50 stFault zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 u0 (excBrk (0 # 16)))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402100 # 64)
+              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGTRAP)
+              && bits_eqb (Monad.u64At fb Sigframe.pc) (0x401000 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.TRAP_BRKPT
+          | _ ↦ false
+        ] in
+    -- 2. `unknown` & `trappedSys` -> `SIGILL` (`ILL_ILLOPC`) at `pc`.
+    let illOk : Bool =
+      elim (runSigProg 50 stFault zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 u0 (excUnknown (0x00000000 # 32)))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402200 # 64)
+              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.ILL_ILLOPC
+              && bits_eqb (Monad.u64At fb 16) (0x401000 # 64)
+          | _ ↦ false
+        ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excTrappedSys (0xD5300000 # 32)))) [
+            | SigOutcome.sigOk uH _ _ _ ↦
+                bits_eqb uH.pc (0x402200 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+            | _ ↦ false
+          ] in
+    -- 3. `spAlignment`, `pcAlignment`, and `dataAbort _ alignment _` -> `SIGBUS` (`BUS_ADRALN`).
+    let busOk : Bool =
+      elim (runSigProg 50 stFault zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 u0 (excSpAlignment (0x202F04 # 64)))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402300 # 64)
+              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.BUS_ADRALN
+              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x202F04 # 64)
+          | _ ↦ false
+        ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excPcAlignment (0x401002 # 64)))) [
+            | SigOutcome.sigOk uH _ _ bufs ↦
+                let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+                bits_eqb uH.pc (0x402300 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+                && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x401002 # 64)
+            | _ ↦ false
+          ]
+      && elim (runSigProg 50 stFault zeroViews [] (
+          LinuxKernel.fault MmAlloc.any 0 u0
+            (excDataAbort (0x200001 # 64) AArch64.State.Translation.alignment false))) [
+              | SigOutcome.sigOk uH _ _ bufs ↦
+                  let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+                  bits_eqb uH.pc (0x402300 # 64)
+                  && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+                  && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x200001 # 64)
+              | _ ↦ false
+            ] in
+    -- 4. `dataAbort` on unmapped page 0 -> `SIGSEGV` (`SEGV_MAPERR`) with `fault_address` + `esr_context`.
+    let segvOk : Bool =
+      elim (runSigProg 50 stFault zeroViews [] (
+        LinuxKernel.fault MmAlloc.any 0 u0 (excDataAbort (0x00000040 # 64) (translation 3) true))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402400 # 64)
+              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGSEGV)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.SEGV_MAPERR
+              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0x00000040 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32
+                    (native.List.take 4 (native.List.drop (Sigframe.reserved + 528) fb)))
+                  Sig.ESR_MAGIC
+              && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) (0x92000047 # 64)
+          | _ ↦ false
+        ] in
+    -- 5. `softwareStep` -> `SIGTRAP` (`TRAP_TRACE`), `fpTrap` (TFV=1, DZF=1) -> `SIGFPE` (`FPE_FLTDIV`),
+    --    and `trappedWfx` -> `SIGILL` (`ILL_ILLOPC`).
+    let stepAndFpOk : Bool =
+      elim (runSigProg 50 stFault zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 u0 excSoftwareStep)) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402100 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.TRAP_TRACE
+          | _ ↦ false
+        ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excFpTrap (0x800002 # 25)))) [
+            | SigOutcome.sigOk uH _ _ bufs ↦
+                let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+                bits_eqb uH.pc (0x402500 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGFPE)
+                && bits_eqb
+                    (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                    Sig.FPE_FLTDIV
+            | _ ↦ false
+          ]
+      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800001 # 25)) [
+        | some c ↦ bits_eqb c Sig.FPE_FLTINV
+        | none ↦ false
+      ]
+      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800004 # 25)) [
+        | some c ↦ bits_eqb c Sig.FPE_FLTOVF
+        | none ↦ false
+      ]
+      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800008 # 25)) [
+        | some c ↦ bits_eqb c Sig.FPE_FLTUND
+        | none ↦ false
+      ]
+      && elim (AArch64User.Linux.Signal.Fault.fpTrapCode (0x800010 # 25)) [
+        | some c ↦ bits_eqb c Sig.FPE_FLTRES
+        | none ↦ false
+      ]
+      -- Promised page fault (RW page 512 at `0x200000`) retries instruction cleanly via `faultIn`
+      && elim (runSigProg 50 stFault zeroViews [] (
+          LinuxKernel.fault MmAlloc.any 0 u0
+            (excDataAbort (0x200010 # 64) (translation 3) false))) [
+              | SigOutcome.sigOk uRetry _ _ _ ↦ bits_eqb uRetry.pc u0.pc
+              | _ ↦ false
+            ]
+      && elim (runSigProg 50 stFault zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (trappedWfx (0xD503207F # 32)))) [
+            | SigOutcome.sigOk uH _ _ _ ↦
+                bits_eqb uH.pc (0x402200 # 64)
+                && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGILL)
+            | _ ↦ false
+          ] in
+    -- 6. `dataAbort` on mapped read-only page -> `SIGSEGV` (`SEGV_ACCERR`) with `esr_context`;
+    --    past-EOF page -> `SIGBUS` (`BUS_ADRERR`); `MADV_FREE` write -> `reuseFreed` & return live.
+    let roPage : LinuxState.UserPage = record {
+      frame = 520;
+      readable = true;
+      writable = false;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let eofPage : LinuxState.UserPage = record {
+      frame = 521;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.pastEnd;
+    } in
+    let lazyPage : LinuxState.UserPage = record {
+      frame = 522;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let pagesExt =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄
+          (set ⦃d = ℕ_discrete⦄ stFault.mm.vm.pages 520 (some roPage))
+          521
+          (some eofPage))
+        522
+        (some lazyPage) in
+    let reExt =
+      set ⦃d = ℕ_discrete⦄
+        (set ⦃d = ℕ_discrete⦄ (set ⦃d = ℕ_discrete⦄ stFault.mm.vm.rightsExact 520 true) 521 true)
+        522 true in
+    let stExt = record stFault {
+      mm = record stFault.mm {
+        vm = record stFault.mm.vm { pages = pagesExt; rightsExact = reExt };
+      };
+    } in
+    let extraAbortOk : Bool =
+      elim (runSigProg 50 stExt zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 u0 (excDataAbort (0x208010 # 64) (permission 3) true))) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402400 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.SEGV_ACCERR
+              && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) (0x9200004F # 64)
+          | _ ↦ false
+        ]
+      && elim (runSigProg 50 stExt zeroViews [] (
+          LinuxKernel.fault MmAlloc.any 0 u0
+            (excDataAbort (0x209010 # 64) (translation 3) false))) [
+              | SigOutcome.sigOk uH _ _ bufs ↦
+                  let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+                  bits_eqb uH.pc (0x402300 # 64)
+                  && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+                  && bits_eqb
+                      (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                      Sig.BUS_ADRERR
+              | _ ↦ false
+            ]
+      && elim (runSigProg 50 stExt zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u0 (excDataAbort (0x20A010 # 64) (permission 3) true))) [
+            | SigOutcome.sigOk uBack stAfter _ _ ↦
+                bits_eqb uBack.pc u0.pc && elim (get stAfter.mm.vm.pages 522) [
+                  | some m ↦ MmPages.PageState-eqb m.state LinuxState.PageState.normal
+                  | none ↦ false
+                ]
+            | _ ↦ false
+          ] in
+    (brkOk && illOk && busOk && segvOk && stepAndFpOk && extraAbortOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
+    defaultChoiceAnswer
+fault_to_signal_check = refl
+
+-- vDSO choice oracle with configurable `insideVdso` flag, non-zero clobber bits (`0x5A...` /
+-- `0xF` for NZCV) so AAPCS64 clobber vs preservation checks are strictly non-tautological.
+pub vdsoChoiceAnswer :
+    (hitSignal : Bool) (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+vdsoChoiceAnswer hitSignal (LinuxIface.KernelChoice.chance LinuxIface.Chance.insideVdso) = hitSignal
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.chance _) = false
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.errno usual _) = usual
+vdsoChoiceAnswer _ LinuxIface.KernelChoice.anyErrno = Errno.EINVAL
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.verdict hint _ _) = LinuxIface.AllocVerdict.allow hint
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.upTo most) = cond (eqb most 4095) 0x100 0
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.cpu _) = 0
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.index _) = 0
+vdsoChoiceAnswer _ LinuxIface.KernelChoice.retries = 1
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.growth _) = []
+vdsoChoiceAnswer _ LinuxIface.KernelChoice.uid = 0 # 32
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.faultCode _) = 0 # 64
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.bits w) =
+    AArch64.Base.Bits.ofNat w 0xA5A5A5A5A5A5A5A55A5A5A5A5A5A5A5A
+vdsoChoiceAnswer _ (LinuxIface.KernelChoice.bytes n) = native.List.replicate n (0 # 8)
+
+-- Mock world reply for vDSO data calls (`clock_gettime`, `clock_getres`, `gettimeofday`, `getrandom`).
+pub vdsoWorldReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
+vdsoWorldReply (LinuxIface.Request.syscall Sysno.Sysno.clock_gettime _ _) = some (record {
+  result = 0 # 64;
+  outputs = [ toBytes (42 # 64) ++ toBytes (123456 # 64) ];
+  signal = none;
+})
+vdsoWorldReply (LinuxIface.Request.syscall Sysno.Sysno.clock_getres _ _) =
+    some (record {
+      result = 0 # 64;
+      outputs = [ toBytes (0 # 64) ++ toBytes (1 # 64) ];
+      signal = none;
+    })
+vdsoWorldReply (LinuxIface.Request.syscall Sysno.Sysno.gettimeofday _ _) = some (record {
+  result = 0 # 64;
+  outputs = [ toBytes (100 # 64) ++ toBytes (500 # 64) ];
+  signal = none;
+})
+vdsoWorldReply (LinuxIface.Request.syscall Sysno.Sysno.getrandom _ _) = some (record {
+  result = 8 # 64;
+  outputs = [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8, 6 # 8, 7 # 8, 8 # 8 ] ];
+  signal = none;
+})
+vdsoWorldReply q = mockWorldReply q
+
+-- Runner for vDSO + fault programs (handles `pinLoose`, `send`, `receive`, `resetViews`, etc.).
+pub runVdsoProg : {α : Type 0}
+    → ℕ
+    → Bool
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runVdsoProg zero _ _ _ _ _ = SigOutcome.sigStuck
+runVdsoProg (suc _) _ st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runVdsoProg (suc _) _ st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runVdsoProg (suc _) _ _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runVdsoProg (suc _) _ _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runVdsoProg {α = α} (suc fuel) hitSig st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦
+                λ cont. runVdsoProg fuel hitSig st views' bufs (cont (vdsoChoiceAnswer hitSig c))
+            | KernelReq.getModify g ↦ λ cont. runVdsoProg fuel hitSig (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runVdsoProg fuel hitSig st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pinLoose buf ↦ λ cont.
+                runVdsoProg fuel hitSig st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦
+                λ cont. runVdsoProg fuel hitSig st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
+            | KernelReq.send _ f ↦ λ cont. runVdsoProg fuel hitSig (f st) views' bufs (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (vdsoWorldReply req) [
+              | none ↦ SigOutcome.sigStuck
+              | some reply ↦ elim (admit reply st) [
+                | some st' ↦ runVdsoProg fuel hitSig st' views' bufs (cont (some reply))
+                | none ↦ SigOutcome.sigStuck
+              ]
+            ]
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runVdsoProg fuel hitSig st views' bufs (cont tt))
+                  SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
+-- Sample state with vDSO mapped at page `0x7FFF0` (`0x7FFF0000`, 1 page) exporting all 5 live
+-- AArch64 `__kernel_*` symbols, plus a droppable RW page at `0x20B000` (page 523) for `getrandom`.
+pub sampleVdsoState : LinuxState.State
+sampleVdsoState =
+    let vdsoPage : LinuxState.UserPage = record {
+      frame = 900;
+      readable = true;
+      writable = false;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let dropPage : LinuxState.UserPage = record {
+      frame = 523;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.droppable;
+    } in
+    let base = sampleSigState in
+    let pages1 = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 0x7FFF0 (some vdsoPage) in
+    let pages2 = set ⦃d = ℕ_discrete⦄ pages1 523 (some dropPage) in
+    record base {
+      mm = record base.mm { vm = record base.mm.vm { pages = pages2 } };
+      vdsoMap = record base.vdsoMap {
+        vdso = record { first = 0x7FFF0; count = 1 };
+        vdsoEntries = [
+          (0x7FFF0000 # 64, Sysno.Sysno.clock_gettime),
+          (0x7FFF0200 # 64, Sysno.Sysno.clock_getres),
+          (0x7FFF0400 # 64, Sysno.Sysno.gettimeofday),
+          (0x7FFF0600 # 64, Sysno.Sysno.getrandom),
+          (0x7FFF0800 # 64, Sysno.Sysno.rt_sigreturn),
+        ];
+      };
+    }
+
+-- Ticket #80: End-to-end AAPCS64 vDSO check via `LinuxKernel.fault` (`instAbort` inside `x.vdso`):
+-- 1. `__kernel_clock_gettime`: verifies `x0` return (`w0 == 0`), `pc := x30` WITHOUT stack pop
+--    (`sp` unchanged), caller-saved GPRs (`x1`..`x18`) & `NZCV` & NEON (`v0`..`v7`, upper 64 bits
+--    of `v8`..`v15`, `v16`..`v31`) clobbered, callee-saved (`x19`..`x29`, `x30`, `sp`, low 64 bits
+--    of `v8`..`v15`, `fpcr`, `fpsr`, `tpidr_el0`) preserved, and timespec written to `[x1]`.
+-- 2. `__kernel_clock_getres` and `__kernel_gettimeofday`: dispatch cleanly and return to `x30`.
+-- 3. `__kernel_getrandom`: `describeSeed` (`x4 = ~0UL`) writes `144`, `PROT_READ|PROT_WRITE`,
+--    `MAP_DROPPABLE|MAP_ANONYMOUS` to `x3`; `drawRandom` (`x4 = 144`) draws 8 bytes with seed in
+--    droppable page `x3`.
+-- 4. `__kernel_rt_sigreturn`: dispatches directly to `Signal.Calls.sigreturn` via `instAbort` at
+--    `0x7FFF0800` (no `vdsoStack`, no `vdsoInterrupted`, no AAPCS64 clobber, full sigframe restore
+--    and Dependency View zeroing).
+-- 5. `vdsoInterrupted` snapshot & resume: signal interrupts `__kernel_clock_gettime` inside `x.vdso`,
+--    records `SavedRegs` in `interruptedVdso`, delivers handler, returns via `__kernel_rt_sigreturn`,
+--    and resuming at interior `pc` replays and finishes `__kernel_clock_gettime` cleanly.
+pub vdso_aapcs64_and_sigreturn_check :
+    let st0 = sampleVdsoState in
+    let lrVal = 0x401234 # 64 in
+    let spVal = 0x202F00 # 64 in
+    let uClk : UserRegs = record zeroUserRegs {
+      flags = AArch64.State.Flags.zeroFlags;
+      pc = 0x7FFF0000 # 64;
+      sp = spVal;
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set
+                (GprMap-set
+                  (GprMap-set
+                    (GprMap-set
+                      (GprMap-set
+                        (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (1 # 64)) x1 (0x200100 # 64))
+                        x10
+                        (0x1111 # 64))
+                      x18
+                      (0x2222 # 64))
+                    x19
+                    (0x1919191919191919 # 64))
+                  x20
+                  (0x2020202020202020 # 64))
+                x28
+                (0x2828282828282828 # 64))
+              x29
+              (0x2929292929292929 # 64))
+            x30 lrVal;
+      vec =
+          VecMap-set
+            (VecMap-set
+              (VecMap-set
+                (VecMap-set
+                  (VecMap-set zeroUserRegs.vec v0 (0x000102030405060708090A0B0C0D0E0F # 128))
+                  v8
+                  (0xAAAA0000BBBB00001122334455667788 # 128))
+                v15
+                (0xCCCC0000DDDD00008877665544332211 # 128))
+              v16
+              (0x11112222333344445555666677778888 # 128))
+            v31
+            (0x9999AAAABBBBCCCCDDDDEEEEFFFF0000 # 128);
+      fpcr = 0x03C00000 # 64;
+      fpsr = 0x00000010 # 64;
+      tpidr_el0 = 0xFACEB00C12345678 # 64;
+    } in
+    -- 1. `__kernel_clock_gettime` via `LinuxKernel.fault` (`instAbort` at `0x7FFF0000`)
+    let clkOk : Bool =
+      elim (runVdsoProg 120 false st0 zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 uClk (excInstAbort (0x7FFF0000 # 64) (permission 3)))) [
+          | SigOutcome.sigOk uRet _ _ bufs ↦
+              let ts = readSliceOrZero bufs 0x200100 16 in
+              -- Return value `w0 == 0` (upper 32 bits clobbered by `asInt`), `pc == x30`, `sp` unchanged
+              bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uRet.gpr x0)) (0 # 32)
+              && bits_eqb uRet.pc lrVal
+              && bits_eqb uRet.sp spVal
+              && bits_eqb (GprMap-get uRet.gpr x30) lrVal
+              -- Caller-saved GPRs & NZCV clobbered to oracle's non-zero values
+              && bits_eqb (GprMap-get uRet.gpr x1) (0x5A5A5A5A5A5A5A5A # 64)
+              && bits_eqb (GprMap-get uRet.gpr x10) (0x5A5A5A5A5A5A5A5A # 64)
+              && bits_eqb (GprMap-get uRet.gpr x18) (0x5A5A5A5A5A5A5A5A # 64)
+              && AArch64.State.Flags.Flags-eqb uRet.flags
+                  (record { n = true; z = false; c = true; v = false })
+              -- Callee-saved GPRs `x19`..`x29` & `fpcr`/`fpsr`/`tpidr_el0` preserved
+              && bits_eqb (GprMap-get uRet.gpr x19) (0x1919191919191919 # 64)
+              && bits_eqb (GprMap-get uRet.gpr x20) (0x2020202020202020 # 64)
+              && bits_eqb (GprMap-get uRet.gpr x28) (0x2828282828282828 # 64)
+              && bits_eqb (GprMap-get uRet.gpr x29) (0x2929292929292929 # 64)
+              && bits_eqb uRet.fpcr uClk.fpcr
+              && bits_eqb uRet.fpsr uClk.fpsr
+              && bits_eqb uRet.tpidr_el0 uClk.tpidr_el0
+              -- Caller-saved NEON (`v0`..`v7`, `v16`..`v31`) fully clobbered
+              && bits_eqb (VecMap-get uRet.vec v0) (0xA5A5A5A5A5A5A5A55A5A5A5A5A5A5A5A # 128)
+              && bits_eqb (VecMap-get uRet.vec v16) (0xA5A5A5A5A5A5A5A55A5A5A5A5A5A5A5A # 128)
+              && bits_eqb (VecMap-get uRet.vec v31) (0xA5A5A5A5A5A5A5A55A5A5A5A5A5A5A5A # 128)
+              -- `v8`..`v15`: upper 64 bits clobbered, low 64 bits STRICTLY PRESERVED
+              && bits_eqb
+                  (AArch64.Base.Bits.slice 0 64 (VecMap-get uRet.vec v8))
+                  (0x1122334455667788 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.slice 64 64 (VecMap-get uRet.vec v8))
+                  (0x5A5A5A5A5A5A5A5A # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.slice 0 64 (VecMap-get uRet.vec v15))
+                  (0x8877665544332211 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.slice 64 64 (VecMap-get uRet.vec v15))
+                  (0x5A5A5A5A5A5A5A5A # 64)
+              -- Timespec output buffer written
+              && bits_eqb (Monad.u64At ts 0) (42 # 64)
+              && bits_eqb (Monad.u64At ts 8) (123456 # 64)
+          | _ ↦ false
+        ] in
+    -- 2. `__kernel_clock_getres` and `__kernel_gettimeofday`
+    let uRes = record uClk { pc = 0x7FFF0200 # 64 } in
+    let uTod = record uClk {
+      pc = 0x7FFF0400 # 64;
+      gpr = GprMap-set (GprMap-set uClk.gpr x0 (0x200100 # 64)) x1 (0 # 64);
+    } in
+    let resAndTodOk : Bool =
+      elim (runVdsoProg 120 false st0 zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 uRes (excInstAbort (0x7FFF0200 # 64) (permission 3)))) [
+          | SigOutcome.sigOk uRet _ _ bufs ↦
+              bits_eqb uRet.pc lrVal
+              && bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uRet.gpr x0)) (0 # 32)
+              && bits_eqb (Monad.u64At (readSliceOrZero bufs 0x200100 16) 8) (1 # 64)
+          | _ ↦ false
+        ]
+      && elim (runVdsoProg 120 false st0 zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 uTod (excInstAbort (0x7FFF0400 # 64) (permission 3)))) [
+            | SigOutcome.sigOk uRet _ _ bufs ↦
+                bits_eqb uRet.pc lrVal
+                && bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uRet.gpr x0)) (0 # 32)
+                && bits_eqb (Monad.u64At (readSliceOrZero bufs 0x200100 16) 0) (100 # 64)
+            | _ ↦ false
+          ] in
+    -- 3. `__kernel_getrandom`: `describeSeed` (`x4 = ~0UL`) and `drawRandom` (`x4 = 144`, `x3 = 0x20B000`)
+    let uDesc = record zeroUserRegs {
+      pc = 0x7FFF0600 # 64;
+      sp = spVal;
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set zeroUserRegs.gpr x3 (0x200200 # 64))
+              x4
+              (0xFFFFFFFFFFFFFFFF # 64))
+            x30 lrVal;
+    } in
+    let uDraw = record zeroUserRegs {
+      pc = 0x7FFF0600 # 64;
+      sp = spVal;
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set
+                (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (0x200300 # 64)) x1 (8 # 64))
+                x3
+                (0x20B000 # 64))
+              x4
+              (144 # 64))
+            x30 lrVal;
+    } in
+    let getrandomOk : Bool =
+      elim (runVdsoProg 120 false st0 zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 uDesc (excInstAbort (0x7FFF0600 # 64) (permission 3)))) [
+          | SigOutcome.sigOk uRet _ _ bufs ↦
+              let params = readSliceOrZero bufs 0x200200 64 in
+              bits_eqb uRet.pc lrVal
+              && bits_eqb uRet.sp spVal
+              && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+              && eqb (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 params))) 144
+              && eqb
+                  (toNat
+                    (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 4 params))))
+                  3
+              && eqb
+                  (toNat
+                    (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 params))))
+                  0x28
+          | _ ↦ false
+        ]
+      && elim (runVdsoProg 120 false st0 zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 uDraw (excInstAbort (0x7FFF0600 # 64) (permission 3)))) [
+            | SigOutcome.sigOk uRet _ _ bufs ↦
+                bits_eqb uRet.pc lrVal
+                && bits_eqb uRet.sp spVal
+                && bits_eqb (GprMap-get uRet.gpr x0) (8 # 64)
+                && eqb (length (readSliceOrZero bufs 0x200300 8)) 8
+            | _ ↦ false
+          ] in
+    -- 4. `__kernel_rt_sigreturn` via `LinuxKernel.fault` (`instAbort` at `0x7FFF0800`):
+    --    direct dispatch to `Signal.Calls.sigreturn`, no `vdsoStack`, no AAPCS64 clobber.
+    let actUsr : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = Sig.SA_SIGINFO;
+      restorer = 0 # 64;
+      mask = 0 # 64;
+    } in
+    let sigUsr : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let vDirty : RegViews = record zeroViews {
+      pc = 7;
+      sp = 9;
+      gpr = GprMap-set zeroViews.gpr x0 11;
+    } in
+    let sigretOk : Bool =
+      elim (runVdsoProg 60 false st0 vDirty []
+        (SigFrame.setupSigframe 0 actUsr sigUsr SigFrame.FaultFrame-none uClk)) [
+          | SigOutcome.sigOk uH st1 _ bufs1 ↦
+              -- Handler runs and `RET`s to `x30 == 0x7FFF0800` (`__kernel_rt_sigreturn`)
+              let uAtTramp = record zeroUserRegs {
+                pc = GprMap-get uH.gpr x30;
+                sp = uH.sp;
+                tpidr_el0 = uClk.tpidr_el0;
+              } in
+              bits_eqb uAtTramp.pc (0x7FFF0800 # 64)
+              && elim (runVdsoProg 60 false st1 vDirty bufs1 (
+                  LinuxKernel.fault MmAlloc.any 0 uAtTramp
+                    (excInstAbort (0x7FFF0800 # 64) (permission 3)))) [
+                      | SigOutcome.sigOk uBack _ v2 _ ↦
+                          -- Exact restoration of ALL registers (including `x1`, `v0`, `pc`, `sp` — NO clobber!)
+                          bits_eqb uBack.pc uClk.pc
+                          && bits_eqb uBack.sp uClk.sp
+                          && bits_eqb (GprMap-get uBack.gpr x0) (GprMap-get uClk.gpr x0)
+                          && bits_eqb (GprMap-get uBack.gpr x1) (GprMap-get uClk.gpr x1)
+                          && bits_eqb (GprMap-get uBack.gpr x10) (GprMap-get uClk.gpr x10)
+                          && bits_eqb (VecMap-get uBack.vec v0) (VecMap-get uClk.vec v0)
+                          && bits_eqb (VecMap-get uBack.vec v8) (VecMap-get uClk.vec v8)
+                          && eqb v2.pc 0
+                          && eqb (GprMap-get v2.gpr x0) 0
+                      | _ ↦ false
+                    ]
+          | _ ↦ false
+        ] in
+    -- 5. `vdsoInterrupted` snapshot & resume: signal interrupts `__kernel_clock_gettime` inside
+    --    `x.vdso`, handler returns via `__kernel_rt_sigreturn`, and re-entering at interior `pc`
+    --    matches snapshot and completes `__kernel_clock_gettime` back to `lrVal`.
+    let stWithSig = record st0 {
+      current = record st0.current {
+        signals = record st0.current.signals {
+          actions = set ⦃d = ℕ_discrete⦄ st0.current.signals.actions 10 actUsr;
+          pending = [ sigUsr ];
+        };
+      };
+    } in
+    let interruptedResumeOk : Bool =
+      elim (runVdsoProg 160 true stWithSig zeroViews []
+        (LinuxKernel.fault MmAlloc.any 0 uClk (excInstAbort (0x7FFF0000 # 64) (permission 3)))) [
+          | SigOutcome.sigOk uH stInt _ bufsInt ↦
+              bits_eqb uH.pc (0x402000 # 64)
+              && eqb (length stInt.interruptedVdso) 1
+              -- Handler returns via `__kernel_rt_sigreturn` (`0x7FFF0800`)
+              && let uTramp = record zeroUserRegs {
+                pc = GprMap-get uH.gpr x30;
+                sp = uH.sp;
+                tpidr_el0 = uClk.tpidr_el0;
+              } in
+                elim (runVdsoProg 80 false stInt zeroViews bufsInt (
+                  LinuxKernel.fault MmAlloc.any 0 uTramp
+                    (excInstAbort (0x7FFF0800 # 64) (permission 3)))) [
+                      | SigOutcome.sigOk uMid stMid _ bufsMid ↦
+                          -- Back at interior vDSO address (`0x7FFF0100`); fault resumes & finishes call
+                          bits_eqb uMid.pc (0x7FFF0100 # 64)
+                          && elim (runVdsoProg 160 false stMid zeroViews bufsMid (
+                              LinuxKernel.fault MmAlloc.any 0 uMid
+                                (excInstAbort uMid.pc (permission 3)))) [
+                                  | SigOutcome.sigOk uDone stDone _ bufsDone ↦
+                                      eqb (length stDone.interruptedVdso) 0
+                                      && bits_eqb uDone.pc lrVal
+                                      && bits_eqb uDone.sp spVal
+                                      && bits_eqb
+                                          (GprMap-get uDone.gpr x19)
+                                          (0x1919191919191919 # 64)
+                                      && bits_eqb
+                                          (AArch64.Base.Bits.slice 0 64 (VecMap-get uDone.vec v8))
+                                          (0x1122334455667788 # 64)
+                                      && bits_eqb
+                                          (Monad.u64At (readSliceOrZero bufsDone 0x200100 16) 0)
+                                          (42 # 64)
+                                  | _ ↦ false
+                                ]
+                      | _ ↦ false
+                    ]
+          | _ ↦ false
+        ] in
+    (clkOk && resAndTodOk && getrandomOk && sigretOk && interruptedResumeOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProg readSlice
+    readSliceOrZero vdsoChoiceAnswer vdsoWorldReply mockWorldReply
+vdso_aapcs64_and_sigreturn_check = refl
 
 -- ---------------------------------------------------------------------------
 -- Ticket #82: Multi-threaded process lifecycle (`Abi.Wait`, `Children`, `Wait`, `Fork`,
