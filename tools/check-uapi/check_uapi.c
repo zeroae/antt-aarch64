@@ -1022,12 +1022,19 @@ int main(int argc, char **argv) {
   /* 1. All 284 Linux 6.18 AArch64 syscalls and NR_syscalls */
   verify_syscalls(kernel_unistd64);
   {
-    uint64_t expected_nr_syscalls = 470;
+    const uint64_t linux618_nr_syscalls = 470; /* __NR_file_setattr (469) + 1 */
+    check_const_eq("NR_syscalls", linux618_nr_syscalls, "Linux 6.18 arm64 __NR_syscalls");
     uint64_t kh_nr = 0;
     if (lookup_kernel_unistd64(kernel_unistd64, "syscalls", &kh_nr)) {
-      expected_nr_syscalls = kh_nr;
+      g_checked_consts++;
+      if (kh_nr < linux618_nr_syscalls) {
+        fprintf(stderr,
+                "FAIL: kernel unistd_64.h __NR_syscalls is %" PRIu64
+                ", expected >= %" PRIu64 " (Linux 6.18 arm64 ABI)\n",
+                kh_nr, linux618_nr_syscalls);
+        g_failures++;
+      }
     }
-    check_const_eq("NR_syscalls", expected_nr_syscalls, "Linux 6.18 arm64 __NR_syscalls");
   }
 
   /* 2. Errnos (<asm/errno.h>) */
