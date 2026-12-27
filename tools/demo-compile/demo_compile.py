@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import platform
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence, Union
@@ -288,7 +290,10 @@ def _parse_byte_record(text: str, pos: int) -> tuple[int, int]:
             m_num = _UINT_RE.match(text, pos)
             if m_num is None:
                 raise ExtractionError(f"expected non-negative integer for `val` at offset {pos}: {text[pos:pos + 40]!r}")
-            val = int(m_num.group(0), 10)
+            digits = m_num.group(0).lstrip("0") or "0"
+            if len(digits) > 3:
+                raise ExtractionError(f"byte value out of range 0..255 at offset {pos}")
+            val = int(digits, 10)
             if val < 0 or val > 255:
                 raise ExtractionError(f"byte value {val} out of range 0..255 at offset {pos}")
             pos = m_num.end()
@@ -495,7 +500,7 @@ def resolve_antt_binary() -> tuple[Path, Path]:
 
 
 def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
-    """Ensure `<proj_dir>/.antt/lib` points at `lib_dir`."""
+    """Ensure `<proj_dir>/.antt/lib` points at `lib_dir` atomically."""
     dot_antt = proj_dir / ".antt"
     dot_antt.mkdir(parents=True, exist_ok=True)
     link = dot_antt / "lib"
@@ -504,38 +509,25 @@ def ensure_lib_symlink(proj_dir: Path, lib_dir: Path) -> None:
     if link.is_symlink():
         if link.exists() and link.resolve() == target:
             return
-        try:
-            link.unlink()
-        except FileNotFoundError:
-            pass
     elif link.exists():
-        if link.is_dir():
-            if link.resolve() == target:
-                return
-            raise ExtractionError(
-                f"{link} is a non-symlink directory (expected symlink to {target})"
-            )
-        try:
-            link.unlink()
-        except FileNotFoundError:
-            pass
+        raise ExtractionError(
+            f"{link} exists and is not a symlink (expected symlink to {target})"
+        )
 
+    tmp_link = dot_antt / f".lib.{os.getpid()}.{uuid.uuid4().hex}"
+    os.symlink(target, tmp_link)
     try:
-        link.symlink_to(target)
-    except FileExistsError:
-        if link.exists() and link.resolve() == target:
-            return
-        if link.is_dir() and not link.is_symlink():
-            raise ExtractionError(
-                f"{link} is a non-symlink directory (expected symlink to {target})"
-            ) from None
-        tmp_link = dot_antt / f".lib.tmp.{os.getpid()}"
+        os.replace(tmp_link, link)
+    except BaseException as exc:
         try:
             tmp_link.unlink()
         except FileNotFoundError:
             pass
-        tmp_link.symlink_to(target)
-        os.replace(tmp_link, link)
+        if isinstance(exc, OSError) and link.exists() and not link.is_symlink():
+            raise ExtractionError(
+                f"{link} exists and is not a symlink (expected symlink to {target})"
+            ) from exc
+        raise
 
 
 def resolve_cache_dir() -> Path:
@@ -631,11 +623,39 @@ def _read_stdin_utf8() -> str:
         raise ParseError(f"stdin is not valid UTF-8: {exc}") from exc
 
 
+def _write_stdout_bytes(data: bytes) -> None:
+    """Write raw bytes to stdout without leaving buffered data on write error."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        try:
+            fd = buf.fileno()
+        except (AttributeError, OSError, io.UnsupportedOperation):
+            fd = None
+        if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
+            sys.stdout.flush()
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to stdout")
+                written += n
+            return
+        buf.write(data)
+        buf.flush()
+        return
+    raise ExtractionError("sys.stdout has no binary buffer")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         opts = parse_cli_args(sys.argv[1:] if argv is None else argv)
         if opts.show_help:
-            sys.stdout.write(USAGE)
+            if getattr(sys.stdout, "buffer", None) is not None:
+                _write_stdout_bytes(USAGE.encode("utf-8"))
+            else:
+                sys.stdout.write(USAGE)
+                sys.stdout.flush()
             return 0
 
         if opts.tokens:
@@ -649,8 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if opts.output is not None:
             opts.output.write_bytes(elf_bytes)
         else:
-            sys.stdout.buffer.write(elf_bytes)
-            sys.stdout.buffer.flush()
+            _write_stdout_bytes(elf_bytes)
         return 0
     except (CliError, ParseError) as exc:
         sys.stderr.write(f"demo-compile: {exc}\n")

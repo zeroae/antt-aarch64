@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -158,6 +161,22 @@ class ByteListParserTests(unittest.TestCase):
         payload = bytes(i & 0xFF for i in range(2500))
         self.assertEqual(parse_byte_list(_format_nf_bytes(payload)), payload)
 
+    def test_huge_val_digits_guarded_against_value_error(self) -> None:
+        huge = "9" * 5000
+        with self.assertRaises(ExtractionError):
+            parse_byte_list(f"std.List.◌∷◌ record {{val = {huge}; isLt = record {{}}}} std.List.[]")
+
+        leading_zeros = "0" * 5000 + "42"
+        self.assertEqual(
+            parse_byte_list(f"std.List.◌∷◌ record {{val = {leading_zeros}; isLt = record {{}}}} std.List.[]"),
+            bytes([42]),
+        )
+        all_zeros = "0" * 5000
+        self.assertEqual(
+            parse_byte_list(f"std.List.◌∷◌ record {{val = {all_zeros}; isLt = record {{}}}} std.List.[]"),
+            bytes([0]),
+        )
+
     def test_rejects_malformed_or_unreduced_output(self) -> None:
         bad_inputs = [
             "",
@@ -271,7 +290,7 @@ class RuntimeRobustnessTests(unittest.TestCase):
             self.assertEqual(resolved_bin2, fake_bin.resolve())
             self.assertEqual(resolved_lib2, fake_lib)
 
-    def test_ensure_lib_symlink_rejects_real_directory(self) -> None:
+    def test_ensure_lib_symlink_rejects_real_directory_and_real_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp) / "proj"
             target = Path(tmp) / "target_lib"
@@ -279,6 +298,170 @@ class RuntimeRobustnessTests(unittest.TestCase):
             (proj / ".antt" / "lib").mkdir(parents=True)
             with self.assertRaises(ExtractionError):
                 ensure_lib_symlink(proj, target)
+
+            proj2 = Path(tmp) / "proj2"
+            (proj2 / ".antt").mkdir(parents=True)
+            (proj2 / ".antt" / "lib").write_text("real file", encoding="utf-8")
+            with self.assertRaises(ExtractionError):
+                ensure_lib_symlink(proj2, target)
+            self.assertEqual((proj2 / ".antt" / "lib").read_text(encoding="utf-8"), "real file")
+
+    def test_ensure_lib_symlink_replaces_dangling_and_stale_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            target = Path(tmp) / "target_lib"
+            old_target = Path(tmp) / "old_lib"
+            target.mkdir()
+            old_target.mkdir()
+            dot_antt = proj / ".antt"
+            dot_antt.mkdir(parents=True)
+            link = dot_antt / "lib"
+
+            # Dangling symlink must be replaced atomically without unlinking `link` first.
+            os.symlink(Path(tmp) / "nonexistent_lib", link)
+            orig_unlink = Path.unlink
+            unlinked_paths: list[Path] = []
+
+            def tracking_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+                unlinked_paths.append(self_path)
+                orig_unlink(self_path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", tracking_unlink):
+                ensure_lib_symlink(proj, target)
+
+            self.assertNotIn(link, unlinked_paths)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), target.resolve())
+            self.assertEqual(sorted(p.name for p in dot_antt.iterdir()), ["lib"])
+
+            # Stale symlink pointing to a different existing directory is also replaced atomically.
+            ensure_lib_symlink(proj, old_target)
+            self.assertEqual(link.resolve(), old_target.resolve())
+
+            # Failed os.replace must clean up its temporary symlink.
+            with mock.patch.object(os, "replace", side_effect=OSError(errno.EACCES, "denied")):
+                with self.assertRaises(OSError):
+                    ensure_lib_symlink(proj, target)
+            self.assertEqual(sorted(p.name for p in dot_antt.iterdir()), ["lib"])
+            self.assertEqual(link.resolve(), old_target.resolve())
+
+    def test_ensure_lib_symlink_concurrent_repair_never_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            target_a = Path(tmp) / "lib_a"
+            target_b = Path(tmp) / "lib_b"
+            target_a.mkdir()
+            target_b.mkdir()
+            dot_antt = proj / ".antt"
+            dot_antt.mkdir(parents=True)
+            link = dot_antt / "lib"
+            os.symlink(Path(tmp) / "dangling", link)
+
+            stop = threading.Event()
+            missing_seen: list[str] = []
+            errors: list[BaseException] = []
+
+            def observer() -> None:
+                while not stop.is_set():
+                    try:
+                        st = os.lstat(link)
+                        if not stat.S_ISLNK(st.st_mode):
+                            missing_seen.append("not a symlink")
+                    except FileNotFoundError:
+                        missing_seen.append("missing")
+                    except BaseException as exc:  # pragma: no cover
+                        errors.append(exc)
+                        return
+
+            def worker(t: Path) -> None:
+                try:
+                    for _ in range(100):
+                        ensure_lib_symlink(proj, t)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            obs = threading.Thread(target=observer)
+            workers = [
+                threading.Thread(target=worker, args=(target_a if i % 2 == 0 else target_b,))
+                for i in range(4)
+            ]
+            obs.start()
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            stop.set()
+            obs.join()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(missing_seen, [])
+            ensure_lib_symlink(proj, target_a)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), target_a.resolve())
+            self.assertEqual(sorted(p.name for p in dot_antt.iterdir()), ["lib"])
+
+    def test_stdout_write_oserror_returns_1_cleanly(self) -> None:
+        class FailingBuffer:
+            def fileno(self) -> int:
+                raise io.UnsupportedOperation("no fd")
+
+            def write(self, _data: bytes) -> int:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def flush(self) -> None:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        fake_stdout = mock.MagicMock()
+        fake_stdout.buffer = FailingBuffer()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(demo_compile, "compile_expr_to_elf", return_value=b"\x7fELF"),
+            mock.patch.object(sys, "stdout", fake_stdout),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            rc = main(["1"])
+        self.assertEqual(rc, 1)
+        self.assertIn("demo-compile:", stderr.getvalue())
+
+    def test_stdout_dev_full_exits_1_without_shutdown_noise(self) -> None:
+        dev_full = Path("/dev/full")
+        if not dev_full.exists():
+            self.skipTest("/dev/full not available on this platform")
+
+        script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "import demo_compile\n"
+            "demo_compile.compile_expr_to_elf = lambda _expr: b'\\x7fELF' * 4096\n"
+            "raise SystemExit(demo_compile.main(['1']))\n"
+        )
+        with dev_full.open("wb") as full_out:
+            res = subprocess.run(
+                [sys.executable, "-c", script],
+                stdout=full_out,
+                stderr=subprocess.PIPE,
+            )
+        stderr_text = res.stderr.decode("utf-8", errors="replace")
+        self.assertEqual(res.returncode, 1, msg=f"unexpected exit {res.returncode}, stderr={stderr_text!r}")
+        self.assertIn("demo-compile:", stderr_text)
+        self.assertNotIn("Exception ignored", stderr_text)
+
+        help_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "import demo_compile\n"
+            "raise SystemExit(demo_compile.main(['--help']))\n"
+        )
+        with dev_full.open("wb") as full_out:
+            help_res = subprocess.run(
+                [sys.executable, "-c", help_script],
+                stdout=full_out,
+                stderr=subprocess.PIPE,
+            )
+        help_stderr = help_res.stderr.decode("utf-8", errors="replace")
+        self.assertEqual(help_res.returncode, 1, msg=f"unexpected exit {help_res.returncode}, stderr={help_stderr!r}")
+        self.assertIn("demo-compile:", help_stderr)
+        self.assertNotIn("Exception ignored", help_stderr)
 
 
 if __name__ == "__main__":
