@@ -19,6 +19,59 @@ warnings_and_axioms() {
   grep -E '^([^ ].*(:[0-9]+:[0-9]+|\.antt)|antt): warning: |^[^ ].*: axiom: ' <<<"$1"
 }
 
+strip_antt_comments() {
+  python3 - "$1" <<'PY'
+import sys
+
+src = open(sys.argv[1], encoding="utf-8").read()
+out = []
+i, n, depth = 0, len(src), 0
+in_str = False
+while i < n:
+    ch = src[i]
+    nxt = src[i + 1] if i + 1 < n else ""
+    if depth > 0:
+        if ch == "{" and nxt == "-":
+            depth += 1
+            i += 2
+        elif ch == "-" and nxt == "}":
+            depth -= 1
+            i += 2
+        else:
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+    elif in_str:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(nxt)
+            i += 2
+        else:
+            if ch == '"':
+                in_str = False
+            i += 1
+    elif ch == "{" and nxt == "-":
+        depth = 1
+        i += 2
+    elif ch == "-" and nxt == "-":
+        while i < n and src[i] != "\n":
+            i += 1
+    else:
+        if ch == '"':
+            in_str = True
+        out.append(ch)
+        i += 1
+sys.stdout.write("".join(out))
+PY
+}
+
+check_antt_import() {
+  local file="$1"
+  local mod_name="$2"
+  local escaped_mod="${mod_name//./\\.}"
+  strip_antt_comments "$file" | grep -Eq "^[[:space:]]*(pub[[:space:]]+)?(from[[:space:]]+${escaped_mod}[[:space:]]+use([[:space:]]|$)|use[[:space:]]+${escaped_mod}([[:space:]]|$))"
+}
+
 check_fmt_dir() {
   local dir="$1"
   local target="$2"
@@ -48,7 +101,7 @@ check_project() {
     echo "FAIL: missing $dir/$proved_file" >&2
     return 1
   fi
-  if ! grep -Eq "^(pub )?(from ${proved_mod} use\b|use ${proved_mod}\b)" "$lib_file"; then
+  if ! check_antt_import "$lib_file" "$proved_mod"; then
     echo "FAIL: $lib_file does not import $proved_mod" >&2
     return 1
   fi
@@ -84,15 +137,19 @@ check_negative_controls() {
   local fixtures=()
   local fixture_mods=()
   while IFS= read -r f; do
+    local rel="${f#"$nc_dir/src/"}"
+    if [[ "$rel" == */* ]]; then
+      echo "FAIL: nested fixture under $nc_dir/src is not allowed (must be flat and registered in Lib.antt): $f" >&2
+      return 1
+    fi
     fixtures+=("$f")
-    local base_name
-    base_name="$(basename "$f" .antt)"
+    local base_name="${rel%.antt}"
     if [[ "$base_name" != False* ]]; then
       echo "FAIL: unexpected non-False fixture in $nc_dir/src: $f" >&2
       return 1
     fi
     fixture_mods+=("$base_name")
-  done < <(find "$nc_dir/src" -maxdepth 1 -name '*.antt' ! -name 'Lib.antt' | sort)
+  done < <(find "$nc_dir/src" -name '*.antt' ! -name 'Lib.antt' | sort)
 
   if [ "${#fixtures[@]}" -eq 0 ]; then
     echo "FAIL: no negative-control/src/False*.antt fixtures found" >&2
@@ -101,7 +158,7 @@ check_negative_controls() {
 
   # Verify exact 1:1 registration between negative-control/src/False*.antt and Lib.antt `pub mod`.
   local lib_mods_raw lib_mods_sorted lib_mods_uniq file_mods_sorted
-  lib_mods_raw="$(sed -nE 's/^pub mod ([A-Za-z0-9_]+)[[:space:]]*$/\1/p' "$lib_file")"
+  lib_mods_raw="$(strip_antt_comments "$lib_file" | sed -nE 's/^[[:space:]]*pub[[:space:]]+mod[[:space:]]+([A-Za-z0-9_]+)[[:space:]]*$/\1/p')"
   if [ -z "$lib_mods_raw" ]; then
     echo "FAIL: $lib_file declares no 'pub mod' fixtures" >&2
     return 1
@@ -196,7 +253,8 @@ check_negative_controls() {
       fi
     fi
 
-    err_lines="$(grep -E '^[^ ].*:[0-9]+:[0-9]+: [A-Za-z][A-Za-z0-9_]*: ' <<<"$out" | grep -vE '^[^ ].*:[0-9]+:[0-9]+: note: ' || true)"
+    local escaped_base="${base//./\\.}"
+    err_lines="$(grep -E '^[^ ].*(:[0-9]+:[0-9]+)?: [A-Z][A-Za-z0-9_]*: ' <<<"$out" || true)"
     if [ -z "$err_lines" ]; then
       printf '%s\n' "$out" >&2
       echo "FAIL: $fixture produced no diagnostic error line" >&2
@@ -206,14 +264,14 @@ check_negative_controls() {
     matched=0
     while IFS= read -r line; do
       [ -z "$line" ] && continue
-      if [[ ! "$line" =~ ^src/${base}:[0-9]+:[0-9]+:\ ([A-Za-z][A-Za-z0-9_]*):\  ]]; then
+      if [[ ! "$line" =~ ^src/${escaped_base}(:[0-9]+:[0-9]+)?:\ ([A-Z][A-Za-z0-9_]*):\  ]]; then
         printf '%s\n' "$out" >&2
         echo "FAIL: $fixture reported error outside src/$base: $line" >&2
         return 1
       fi
-      if [ "${BASH_REMATCH[1]}" != "$kind" ]; then
+      if [ "${BASH_REMATCH[2]}" != "$kind" ]; then
         printf '%s\n' "$out" >&2
-        echo "FAIL: $fixture expected kind [$kind], got [${BASH_REMATCH[1]}]: $line" >&2
+        echo "FAIL: $fixture expected kind [$kind], got [${BASH_REMATCH[2]}]: $line" >&2
         return 1
       fi
       if [ "$kind" = "AxiomNotAccepted" ]; then
@@ -263,7 +321,7 @@ python3 tools/gen-unfold.py --check
 
 step_limit_flag="--step""-limit"
 scan_files=()
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   [ -f "$f" ] || continue
   case "$f" in
     *.md) continue ;;
@@ -271,7 +329,7 @@ while IFS= read -r f; do
       scan_files+=("$f")
       ;;
   esac
-done < <(git ls-files --cached --others --exclude-standard)
+done < <(git ls-files -z --cached --others --exclude-standard)
 if [ "${#scan_files[@]}" -gt 0 ] && grep -rnIF -- "$step_limit_flag" "${scan_files[@]}" >&2; then
   echo "FAIL: forbidden ${step_limit_flag} override found in scripts or workflows" >&2
   exit 1
@@ -294,7 +352,7 @@ check_project "aarch64-user" "AArch64User" "AArch64User.Proofs.Proved"
 
 echo "=== Stage 4: Checking AArch64Demo (full kernel check, --no-cache) ==="
 for req_import in "AArch64.Proofs.Proved" "AArch64User.Proofs.Proved" "AArch64Demo.Proofs.Correct"; do
-  if ! grep -Eq "^(pub )?(from ${req_import} use\b|use ${req_import}\b)" "aarch64-demo/AArch64Demo/Proofs/Proved.antt"; then
+  if ! check_antt_import "aarch64-demo/AArch64Demo/Proofs/Proved.antt" "$req_import"; then
     echo "FAIL: aarch64-demo/AArch64Demo/Proofs/Proved.antt does not import ${req_import}" >&2
     exit 1
   fi

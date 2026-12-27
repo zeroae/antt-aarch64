@@ -1603,8 +1603,58 @@ def _rand_fp_state(rng: random.Random, has_fp16: bool) -> RegState:
     return st
 
 
+SINGLE_FP_MEM_FORMS: Tuple[Tuple[int, int, int], ...] = (
+    (0, 0, 1),
+    (1, 0, 2),
+    (2, 0, 4),
+    (3, 0, 8),
+    (0, 2, 16),
+)
+
+_DET_DP_TEMPLATES_CACHE: Dict[bool, Dict[str, List[int]]] = {}
+
+
+def _is_asimdins_gpr_write(word: int) -> bool:
+    """Return True for `asimdins` encodings that write a GPR (`SMOV`/`UMOV`)."""
+    return ((word >> 29) & 1) == 0 and ((word >> 10) & 0x3F) in (0b001011, 0b001111)
+
+
+def _template_opcode_key(enc_class: str, word: int) -> int:
+    """Mask out the register operands randomized by `_randomize_xml_template`."""
+    if enc_class == "asimdimm":
+        return word & ~0x1F
+    if enc_class in (
+        "asimdmisc", "asimdmiscfp16", "asimdall", "asimdshf", "asimdins",
+        "asisdmisc", "asisdmiscfp16", "asisdone", "asisdpair", "asisdshf",
+    ):
+        return word & ~0x3FF
+    if enc_class in ("asimdelem", "asisdelem"):
+        return word & ~(0xF << 16) & ~0x3FF
+    return word & ~(0x1F << 16) & ~0x3FF
+
+
+def _get_det_dp_templates(has_fp16: bool) -> Dict[str, List[int]]:
+    """Build and cache deduplicated single-instruction templates from `build_fpsimd_corpus`."""
+    cached = _DET_DP_TEMPLATES_CACHE.get(has_fp16)
+    if cached is not None:
+        return cached
+    by_class: Dict[str, List[int]] = {}
+    seen_keys: Dict[str, set[int]] = {}
+    for tc in build_fpsimd_corpus(has_fp16=has_fp16):
+        if len(tc.words) != 1:
+            continue
+        word = tc.words[0]
+        key = _template_opcode_key(tc.enc_class, word)
+        seen = seen_keys.setdefault(tc.enc_class, set())
+        if key not in seen:
+            seen.add(key)
+            by_class.setdefault(tc.enc_class, []).append(word)
+    _DET_DP_TEMPLATES_CACHE[has_fp16] = by_class
+    return by_class
+
+
 def _randomize_xml_template(rng: random.Random, enc_class: str, word: int) -> int:
-    """Randomize architectural register operands on a proven-valid XML SIMD template."""
+    """Randomize architectural register operands on a proven-valid SIMD template."""
     rd = rng.randrange(32)
     rn = rng.randrange(32)
     rm = rng.randrange(32)
@@ -1619,10 +1669,6 @@ def _randomize_xml_template(rng: random.Random, enc_class: str, word: int) -> in
         # Keep Rm in 0..15 (4-bit field) so both H (4-bit) and S/D (5-bit) forms remain valid.
         rm4 = rng.randrange(16)
         return (word & ~(0xF << 16) & ~0x3FF) | (rm4 << 16) | (rn << 5) | rd
-    if enc_class == "asimdext":
-        q = (word >> 30) & 1
-        imm4 = rng.randrange(16 if q else 8)
-        return (word & ~(0x1F << 16) & ~(0xF << 11) & ~0x3FF) | (rm << 16) | (imm4 << 11) | (rn << 5) | rd
     # 3-register AdvSIMD classes (asimdsame, asimdsame2, asimdsamefp16, asimddiff,
     # asimdperm, asimdtbl, asisdsame, asisdsame2, asisdsamefp16, asisddiff)
     return (word & ~(0x1F << 16) & ~0x3FF) | (rm << 16) | (rn << 5) | rd
@@ -1709,13 +1755,21 @@ def _rand_fpsimd_dp_word(
         sz = rng.choice((1, 2))
         return enc_asisdsame2(1, sz, rm, rng.randrange(2), rn, rd)
 
-    # All remaining AdvSIMD classes (and fallback): randomize register fields on XML templates.
-    templates = [
-        (en, w)
-        for en, w, feats in _XML_BY_CLASS[enc_class]
-        if ("FEAT_FP16" not in feats or has_fp16)
-    ]
-    _, base_word = rng.choice(templates)
+    # All remaining AdvSIMD classes: draw across all distinct deterministic corpus forms
+    # for `enc_class`, falling back to `_XML_BY_CLASS` only if a class has no deterministic forms.
+    det_templates = _get_det_dp_templates(has_fp16).get(enc_class, [])
+    if not allow_gpr_write and enc_class == "asimdins":
+        det_templates = [w for w in det_templates if not _is_asimdins_gpr_write(w)]
+    if det_templates:
+        base_word = rng.choice(det_templates)
+    else:
+        xml_templates = [
+            w
+            for _, w, feats in _XML_BY_CLASS[enc_class]
+            if ("FEAT_FP16" not in feats or has_fp16)
+            and (allow_gpr_write or enc_class != "asimdins" or not _is_asimdins_gpr_write(w))
+        ]
+        base_word = rng.choice(xml_templates)
     return _randomize_xml_template(rng, enc_class, base_word)
 
 
@@ -1764,13 +1818,11 @@ def _rand_fpsimd_mem_case_for_class(
     """Synthesize one valid, scratch-arena-safe randomized FP/AdvSIMD load/store vector."""
     st = _rand_fp_state(rng, has_fp16=has_fp16)
     arena_regs: List[Tuple[int, int]] = []
-    mem_init: List[Tuple[int, int]] = []
     lit_delta = 0
     lit_val = 0
 
     if enc_class == "fp_ldst_single":
-        single_forms = ((0, 0, 1), (1, 0, 2), (2, 0, 4), (3, 0, 8), (0, 2, 16))
-        sz, st_opc, nbytes = rng.choice(single_forms)
+        sz, st_opc, nbytes = rng.choice(SINGLE_FP_MEM_FORMS)
         is_load = rng.randrange(2) == 1
         opc = st_opc + (1 if is_load else 0)
         rt = rng.randrange(32)
@@ -1890,7 +1942,6 @@ def _rand_fpsimd_mem_case_for_class(
         lit_delta=lit_delta,
         lit_val=lit_val,
         arena_regs=arena_regs,
-        mem_init=mem_init,
     )
 
 
@@ -1940,7 +1991,6 @@ def build_fpsimd_fuzz_snippets(
         if (has_fp16 or c not in FP16_ONLY_CLASSES)
     ]
     base_regs = (10, 11)
-    single_forms = ((0, 0, 1), (1, 0, 2), (2, 0, 4), (3, 0, 8), (0, 2, 16))
     cases: List[TestCase] = []
 
     for i in range(count):
@@ -1957,7 +2007,7 @@ def build_fpsimd_fuzz_snippets(
                 )
             elif kind == 6:
                 # FP single load/store (unsigned offset, no writeback)
-                sz, st_opc, _ = rng.choice(single_forms)
+                sz, st_opc, _ = rng.choice(SINGLE_FP_MEM_FORMS)
                 opc = st_opc + rng.randrange(2)
                 rn = rng.choice(base_regs)
                 rt = rng.randrange(32)

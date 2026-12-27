@@ -684,10 +684,115 @@ class TestExtendedFuzzCorpus(unittest.TestCase):
         self.assertIn("Unfold.Int", res.stdout)
         self.assertIn("Unfold.Mem", res.stdout)
         self.assertIn("Unfold.FpSimd", res.stdout)
-        self.assertIn("chunks", res.stdout)
+        # 120 vectors splits into (61 int, 30 mem, 21 fp_dp, 8 fp_mem); with --chunk-size 25
+        # that requires 3 chunks for int and 2 chunks for mem.
+        self.assertRegex(res.stdout, r"Fuzz Int\s+: 61 vectors .*\(3 chunks, Unfold\.Int\)")
+        self.assertRegex(res.stdout, r"Fuzz Mem\s+: 30 vectors .*\(2 chunks, Unfold\.Mem\)")
         self.assertIn("120 fuzz vectors", res.stdout)
+        self.assertIn("generator groups:", res.stdout)
         self.assertIn("6 randomized multi-instruction snippets", res.stdout)
         self.assertIn("0 mismatches", res.stdout)
+
+    def test_advsimd_fuzz_opcode_diversity_and_cache_maint_fuzz_ops(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import random
+        from corpus import _rand_mem_case_for_class
+        from corpus_fpsimd import _rand_fpsimd_dp_word, _template_opcode_key, detect_host_features
+
+        has_fp16 = detect_host_features()["fp16"]
+        rng = random.Random(0xA64_D17E)
+
+        same_opcodes = {
+            _template_opcode_key("asimdsame", _rand_fpsimd_dp_word(rng, "asimdsame", has_fp16=has_fp16))
+            for _ in range(150)
+        }
+        misc_opcodes = {
+            _template_opcode_key("asimdmisc", _rand_fpsimd_dp_word(rng, "asimdmisc", has_fp16=has_fp16))
+            for _ in range(150)
+        }
+        self.assertGreaterEqual(
+            len(same_opcodes),
+            6,
+            f"expected diverse asimdsame opcodes beyond 2 XML templates, got {len(same_opcodes)}",
+        )
+        self.assertGreaterEqual(
+            len(misc_opcodes),
+            8,
+            f"expected diverse asimdmisc opcodes beyond 2 XML templates, got {len(misc_opcodes)}",
+        )
+
+        # Every cache_maint fuzz case must execute a real EL0 cache-maintenance instruction
+        # (DC CVAU = 0xd50b7b20|Rt, IC IVAU = 0xd50b7520|Rt, DC ZVA = 0xd50b7420|Rt).
+        cache_maint_opcodes = {0xD50B7B20, 0xD50B7520, 0xD50B7420}
+        seen_cm = set()
+        for i in range(60):
+            tc = _rand_mem_case_for_class(rng, "cache_maint", i)
+            matched = [w & 0xFFFF_FFE0 for w in tc.words if (w & 0xFFFF_FFE0) in cache_maint_opcodes]
+            self.assertTrue(
+                matched,
+                f"cache_maint fuzz case #{i} lacked a real EL0 cache-maintenance instruction: "
+                f"{[hex(w) for w in tc.words]}",
+            )
+            seen_cm.update(matched)
+        self.assertEqual(seen_cm, cache_maint_opcodes)
+
+    def test_invalid_and_conflicting_fuzz_cli_flags_rejected(self) -> None:
+        bad_invocations = [
+            ["--fuzz-vectors", "-5"],
+            ["--fuzz-vectors", "0"],
+            ["--ci", "--fuzz-vectors", "4"],
+            ["--quick", "--nightly"],
+            ["--xml-vectors", "--fuzz-vectors", "4"],
+            ["--fuzz-snippets", "5"],
+            ["--fuzz-vectors", "4", "--fuzz-snippets", "-1"],
+            ["--fuzz-vectors", "4", "--chunk-size", "-1"],
+            ["--fuzz-vectors", "4", "--chunk-size", "0"],
+        ]
+        for flags in bad_invocations:
+            with self.subTest(flags=flags):
+                res = subprocess.run(
+                    [sys.executable, str(HERE / "run.py"), *flags],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    2,
+                    f"expected exit 2 for {flags}, got {res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+                )
+
+    def test_run_chunked_batch_wraps_native_crash_with_case_triage_context(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import build_int_fuzz_corpus
+        from run import run_chunked_batch
+
+        cases = build_int_fuzz_corpus(count=10, seed=0x1111)
+        call_count = 0
+
+        def crashing_native(chunk):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise RuntimeError("native_exec failed with exit code 132: native_exec: fatal signal 4 on case 1")
+            return [c.pre for c in chunk], 0.001
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_chunked_batch(
+                label="Fuzz Int",
+                cases=cases,
+                chunk_size=4,
+                native_fn=crashing_native,
+                check_fn=lambda ch, exp: (0, 0.001, ""),
+                dump_fn=lambda ch, exp, out: [],
+            )
+        msg = str(ctx.exception)
+        self.assertIn("Fuzz Int", msg)
+        self.assertIn("chunk 2/3", msg)
+        self.assertIn("global offset 4", msg)
+        self.assertIn(cases[5].name, msg)
+        self.assertIn(f"0x{cases[5].words[0]:08x}", msg)
 
     def test_chunked_fuzz_execution_aborts_and_dumps_nf_on_mismatch(self) -> None:
         if str(HERE) not in sys.path:

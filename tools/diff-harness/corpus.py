@@ -2256,9 +2256,8 @@ def build_int_fuzz_corpus(count: int, seed: int = 0xA64_2026) -> List[TestCase]:
     return cases
 
 
-def _pick_distinct_gprs(rng: random.Random, k: int, allow_31: bool = False) -> List[int]:
-    pool = list(range(32 if allow_31 else 31))
-    return rng.sample(pool, k)
+def _pick_distinct_gprs(rng: random.Random, k: int) -> List[int]:
+    return rng.sample(range(31), k)
 
 
 def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> TestCase:
@@ -2358,11 +2357,11 @@ def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> Te
         use_sp = rng.randrange(5) == 0
         if use_sp:
             rn = 31
-            rt, rt2 = _pick_distinct_gprs(rng, 2, allow_31=False)
+            rt, rt2 = _pick_distinct_gprs(rng, 2)
             if rng.randrange(6) == 0:
                 rt2 = 31
         else:
-            rn, rt, rt2 = _pick_distinct_gprs(rng, 3, allow_31=False)
+            rn, rt, rt2 = _pick_distinct_gprs(rng, 3)
             if rng.randrange(6) == 0:
                 rt = 31
         base_off = rng.randrange(1024, 3072, 16) if use_sp else rng.randrange(1024, 3072)
@@ -2380,9 +2379,9 @@ def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> Te
         use_sp = rng.randrange(5) == 0
         if use_sp:
             rn = 31
-            rs, rt, rt_ld = _pick_distinct_gprs(rng, 3, allow_31=False)
+            rs, rt, rt_ld = _pick_distinct_gprs(rng, 3)
         else:
-            rn, rs, rt, rt_ld = _pick_distinct_gprs(rng, 4, allow_31=False)
+            rn, rs, rt, rt_ld = _pick_distinct_gprs(rng, 4)
         base_off = rng.randrange(256, 3584, 16)
         sub = rng.randrange(4)
         if sub == 0:
@@ -2404,9 +2403,9 @@ def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> Te
         use_sp = rng.randrange(5) == 0
         if use_sp:
             rn = 31
-            rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 5, allow_31=False)
+            rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 5)
         else:
-            rn, rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 6, allow_31=False)
+            rn, rs, rt, rt2, l1, l2 = _pick_distinct_gprs(rng, 6)
         base_off = rng.randrange(256, 3584, 16)
         sub = rng.randrange(4)
         if sub == 0:
@@ -2441,9 +2440,9 @@ def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> Te
         use_sp = rng.randrange(5) == 0
         if use_sp:
             rn = 31
-            rs, rt = _pick_distinct_gprs(rng, 2, allow_31=False)
+            rs, rt = _pick_distinct_gprs(rng, 2)
         else:
-            rn, rs, rt = _pick_distinct_gprs(rng, 3, allow_31=False)
+            rn, rs, rt = _pick_distinct_gprs(rng, 3)
         base_off = rng.randrange(256, 3584, 16)
         mem_val = rng.getrandbits(8 * nbytes) & mask
         hit = rng.randrange(2) == 0
@@ -2499,10 +2498,16 @@ def _rand_mem_case_for_class(rng: random.Random, enc_class: str, idx: int) -> Te
         elif sub == 2:
             words = [enc_sys(3, 7, 4, 1, rn)]  # DC ZVA
         else:
-            rt_s, rt_l = _pick_distinct_gprs(rng, 2, allow_31=False)
+            rt_s, rt_l = _pick_distinct_gprs(rng, 2)
             op2, crm, _ = rng.choice(_FUZZ_BARRIER_SPECS[:9])
+            cm_crm = rng.choice((4, 5, 11))  # DC ZVA / IC IVAU / DC CVAU
             base_off = rng.randrange(512, 3584, 8)
-            words = [enc_ldst_pos(3, 0, 0, rn, rt_s), enc_barrier(op2, crm), enc_ldst_pos(3, 1, 0, rn, rt_l)]
+            words = [
+                enc_ldst_pos(3, 0, 0, rn, rt_s),
+                enc_sys(3, 7, cm_crm, 1, rn),
+                enc_barrier(op2, crm),
+                enc_ldst_pos(3, 1, 0, rn, rt_l),
+            ]
         arena_regs = [(rn, base_off)]
     else:
         raise ValueError(f"Unknown Memory Encoding Class: {enc_class}")

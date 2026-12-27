@@ -29,6 +29,8 @@ const LIBRARIES = {
 };
 
 const EXPECTED_FILES = ["aarch64", "aarch64-user", "README.md", "LICENSE", "NOTICE"];
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const LEGACY_ANTT_INIT_FALLBACK_VERSION = "0.0.261222";
 const UNACCEPTED_AXIOM = "Prim.Axiom.lem";
 const UNACCEPTED_AXIOM_DECL = "bad_lem";
 
@@ -90,6 +92,7 @@ const anttHome = execFileSync("npx", ["-y", "@zeroae/antt", "home"], {
   cwd: ROOT,
   encoding: "utf8",
 }).trim();
+const anttPkgVersion = readJson(path.join(anttHome, "package.json")).version;
 const anttBin = path.join(anttHome, "bin", "antt.js");
 const jobs =
   process.env.ANTT_JOBS ||
@@ -102,9 +105,8 @@ function writeConsumerSources(dir, source) {
   fs.writeFileSync(path.join(dir, "src", "Check.antt"), source);
 }
 
-function writeProject(dir, name, mounts, axioms) {
+function writeProject(dir, name, mounts) {
   const project = { name, mounts, "native-extensions": ["nat"] };
-  if (axioms !== undefined) project.axioms = axioms;
   writeJson(path.join(dir, "antt-project.json"), project);
 }
 
@@ -183,15 +185,19 @@ function checkAxiomRefused(dir, projectName, axiom) {
 }
 
 // Prepares a Mode 2 consumer by invoking the installed `@zeroae/antt`'s `antt init` first.
+// Snapshots consumer `node_modules` BEFORE `antt init` and verifies zero writes after `antt init`.
 // When `antt init` auto-discovers `.antt/pkg/<name>` mounts, asserts exact expected mounts and
-// link targets; otherwise (on `@zeroae/antt@0.0.261222`), synthesizes `.antt/pkg/<name>` symlinks
-// from the unpacked `package.json#antt.libraries` and wires them into `antt-project.json`.
-function prepareMode2Consumer(dir, projectName, pkgDir) {
+// link targets; fallback synthesis from unpacked `package.json#antt.libraries` is restricted
+// exclusively to `@zeroae/antt@0.0.261222` when `antt init` emits neither mount nor `.antt/pkg/`.
+function prepareMode2Consumer(dir, projectName, pkgDir, assertNoSharedNmWrites) {
   // Mirror a real consumer with `node_modules/@zeroae/{antt,antt-aarch64}` installed locally.
-  const localScope = path.join(dir, "node_modules", "@zeroae");
+  const localNmDir = path.join(dir, "node_modules");
+  const localScope = path.join(localNmDir, "@zeroae");
   fs.mkdirSync(localScope, { recursive: true });
   fs.symlinkSync(anttHome, path.join(localScope, "antt"), "junction");
   fs.symlinkSync(pkgDir, path.join(localScope, "antt-aarch64"), "junction");
+
+  const localNmBefore = snapshotTree(localNmDir);
 
   const initRes = spawnSync("node", [anttBin, "init", projectName], {
     cwd: dir,
@@ -200,6 +206,13 @@ function prepareMode2Consumer(dir, projectName, pkgDir) {
   if (initRes.error) throw initRes.error;
   process.stdout.write(initRes.stdout + initRes.stderr);
   assert.equal(initRes.status, 0, `antt init failed in ${dir} with status ${initRes.status}`);
+
+  assert.deepEqual(
+    snapshotTree(localNmDir),
+    localNmBefore,
+    "Mode 2 (antt init): unexpected writes into consumer node_modules",
+  );
+  assertNoSharedNmWrites("Mode 2 (antt init)");
 
   const projFile = path.join(dir, "antt-project.json");
   assert.ok(fs.existsSync(projFile), `antt init did not create ${projFile}`);
@@ -215,14 +228,17 @@ function prepareMode2Consumer(dir, projectName, pkgDir) {
     "antt init must never auto-mount repo-only AArch64Demo",
   );
 
+  const pkgLinkDir = path.join(dir, ".antt", "pkg");
   const hasNativePkgDiscovery =
     project.mounts?.AArch64 === ".antt/pkg/AArch64" &&
     project.mounts?.AArch64User === ".antt/pkg/AArch64User";
 
   if (hasNativePkgDiscovery) {
-    console.log("Mode 2: verified native `antt init` .antt/pkg/<name> discovery");
+    console.log(
+      `Mode 2: verified native \`antt init\` .antt/pkg/<name> discovery (@zeroae/antt@${anttPkgVersion})`,
+    );
     for (const [libName, { folder }] of Object.entries(LIBRARIES)) {
-      const linkPath = path.join(dir, ".antt", "pkg", libName);
+      const linkPath = path.join(pkgLinkDir, libName);
       assert.ok(fs.existsSync(linkPath), `antt init did not create ${linkPath}`);
       assert.equal(
         fs.realpathSync(linkPath),
@@ -231,8 +247,22 @@ function prepareMode2Consumer(dir, projectName, pkgDir) {
       );
     }
   } else {
+    const canSynthesizeLegacyFallback =
+      anttPkgVersion === LEGACY_ANTT_INIT_FALLBACK_VERSION &&
+      project.mounts?.AArch64 === undefined &&
+      project.mounts?.AArch64User === undefined &&
+      !fs.existsSync(pkgLinkDir);
+
+    assert.ok(
+      canSynthesizeLegacyFallback,
+      `Mode 2: unexpected antt init result on @zeroae/antt@${anttPkgVersion}: ` +
+        `mounts=${JSON.stringify(project.mounts)}, .antt/pkg exists=${fs.existsSync(pkgLinkDir)}. ` +
+        `Fallback synthesis is restricted strictly to @zeroae/antt@${LEGACY_ANTT_INIT_FALLBACK_VERSION} ` +
+        `when neither AArch64 nor AArch64User mount nor .antt/pkg/ was emitted.`,
+    );
+
     console.log(
-      "Mode 2: `antt init` on this @zeroae/antt release did not populate .antt/pkg/<name>; " +
+      `Mode 2: \`antt init\` on @zeroae/antt@${anttPkgVersion} did not populate .antt/pkg/<name>; ` +
         "synthesizing .antt/pkg/<name> symlinks from unpacked package.json#antt.libraries",
     );
     const discoveredPkg = readJson(path.join(pkgDir, "package.json"));
@@ -242,26 +272,32 @@ function prepareMode2Consumer(dir, projectName, pkgDir) {
       ["AArch64", "AArch64User"],
       "unpacked package.json#antt.libraries must expose only AArch64 and AArch64User",
     );
-    fs.mkdirSync(path.join(dir, ".antt", "pkg"), { recursive: true });
+    fs.mkdirSync(pkgLinkDir, { recursive: true });
     if (!fs.existsSync(path.join(dir, ".antt", ".gitignore"))) {
       fs.writeFileSync(path.join(dir, ".antt", ".gitignore"), "*\n");
     }
     for (const [libName, relPath] of Object.entries(libs)) {
       fs.symlinkSync(
         path.resolve(pkgDir, relPath),
-        path.join(dir, ".antt", "pkg", libName),
+        path.join(pkgLinkDir, libName),
         "junction",
       );
       project.mounts[libName] = `.antt/pkg/${libName}`;
     }
     writeJson(projFile, project);
   }
+
+  return localNmBefore;
 }
 
 // 0. Assert root package.json contract
 const rootPkg = readJson(path.join(ROOT, "package.json"));
 assert.equal(rootPkg.name, "@zeroae/antt-aarch64");
-assert.equal(rootPkg.version, "0.0.1");
+assert.match(
+  rootPkg.version,
+  SEMVER_RE,
+  `root package.json version must be valid semver, got ${rootPkg.version}`,
+);
 assert.equal(rootPkg.exports, undefined, "root package.json must omit Node exports");
 assert.deepEqual(rootPkg.files, EXPECTED_FILES);
 assert.equal(rootPkg.peerDependencies?.["@zeroae/antt"], ">=0.0.261222");
@@ -294,6 +330,11 @@ try {
   run("npm", ["pack", "--pack-destination", packDir, DIST], ROOT);
   const tarballs = fs.readdirSync(packDir).filter((name) => name.endsWith(".tgz"));
   assert.equal(tarballs.length, 1, `expected one tarball in ${packDir}, found ${tarballs.length}`);
+  assert.equal(
+    tarballs[0],
+    `zeroae-antt-aarch64-${rootPkg.version}.tgz`,
+    `packed tarball filename must match root package.json version (${rootPkg.version})`,
+  );
 
   fs.mkdirSync(pkgDir, { recursive: true });
   // Symlink @zeroae/antt into node_modules/@zeroae/antt (matches npm/pnpm peerDependency layout).
@@ -343,7 +384,7 @@ try {
   // Verify clean staged package.json
   const stagedPkg = readJson(path.join(pkgDir, "package.json"));
   assert.equal(stagedPkg.name, "@zeroae/antt-aarch64");
-  assert.equal(stagedPkg.version, "0.0.1");
+  assert.equal(stagedPkg.version, rootPkg.version);
   assert.equal(stagedPkg.scripts, undefined, "staged package.json must strip scripts");
   assert.equal(stagedPkg.devDependencies, undefined, "staged package.json must strip devDependencies");
   assert.equal(stagedPkg.exports, undefined, "staged package.json must omit Node exports");
@@ -454,15 +495,14 @@ ${UNACCEPTED_AXIOM_DECL} P hp = lem {0} P hp
   console.log("\n=== Mode 2: antt init + .antt/pkg/<name> discovery (AArch64 + AArch64User, read-only 0555) ===");
   const m2Dir = path.join(tmp, "m2-both");
   fs.mkdirSync(m2Dir);
-  prepareMode2Consumer(m2Dir, "consumer_m2", pkgDir);
-  const m2LocalNmBefore = snapshotTree(path.join(m2Dir, "node_modules"));
+  const m2LocalNmBefore = prepareMode2Consumer(m2Dir, "consumer_m2", pkgDir, assertNoNodeModulesWrites);
   writeConsumerSources(m2Dir, combinedSrc);
   checkAccepted(m2Dir);
-  assertNoNodeModulesWrites("Mode 2");
+  assertNoNodeModulesWrites("Mode 2 (antt check)");
   assert.deepEqual(
     snapshotTree(path.join(m2Dir, "node_modules")),
     m2LocalNmBefore,
-    "Mode 2: unexpected writes into consumer node_modules",
+    "Mode 2 (antt check): unexpected writes into consumer node_modules",
   );
 
   // ---- AxiomNotAccepted refusal check ----

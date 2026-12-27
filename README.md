@@ -37,7 +37,7 @@ Mount the installed libraries in your project's `antt-project.json` directly fro
 }
 ```
 
-Or import headline theorem bundles in `.antt` modules:
+Then import headline theorem bundles in `.antt` modules:
 
 ```antt
 from AArch64.Proofs.Proved use allProved as aarch64_proved
