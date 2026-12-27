@@ -1,0 +1,1125 @@
+-- Symbolic 2-`PT_LOAD` `EM_AARCH64` ELF64 loading soundness, constructive `Start` existence,
+-- and initial `Footprint` / `Sees` bridge (`start_sees`) for `AArch64Demo`.
+--
+-- Covers every `e : Expr` satisfying `fits (compile e).size` and every valid `Host` (48-bit
+-- `va52 = false` or 52-bit `va52 = true`, arbitrary `Profile` and core count), `Launch`, and
+-- `World` satisfying `Ready h launch world`, constructively in `Type 0` with zero axioms.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Byte, bit, ext as Bits_ext, ofBytes, ofBytesNat, ofNat, ofNat64, toBytes, toBytesAux, toNat,
+    toNat_ofNat, trunc64, ◌#◌
+from AArch64.Base.List use filterBool, find?, range, rangeFrom
+from AArch64.Base.Table use const, get, get_const, get_ofFn, get_set_other, get_set_same, set
+from AArch64.Machine.Memory use Memory-init
+from AArch64.Proofs.Basics use length_toBytes
+from AArch64.State.Regs use UserRegs, zeroViews
+from AArch64.State.Translation use execute, read, write
+from AArch64Demo.Compiler use
+    Expr, Ready, assemble, base, compile, elfHeader, executable, fits, headerSize, progHeader,
+    programCode, stackSize, stackTop
+from AArch64Demo.Output use World-reliableOutput
+from AArch64Demo.ProofInfra.Footprint use CodeLoaded, Footprint, Unwritable, toNat_ofNat64_lt
+from AArch64Demo.ProofInfra.Sees use KernelOk, MemSees_init, RegViews-Bounded_zero, Sees
+use AArch64User.Abi.Elf as Elf
+from AArch64User.Abi.Elf use
+    Elf, File-bytes, File-get, File-ofList, File-uint, Image-contains, Image-entry, Kind, Segment,
+    Segment-byte, Segment-contains, Segment-pageEnd, Segment-pageStart, fitsWith, parse
+from AArch64User.Abi.ElfNumbers use EM_AARCH64, ET_EXEC, PT_LOAD
+from AArch64User.Abi.Flags use isTaskId
+from AArch64User.Abi.Limits use ELF_ET_DYN_BASE, maxShift, taskSize, vdsoRoom
+from AArch64User.Correct use Start
+from AArch64User.Linux.Descriptors use FdState-unless, State-fdInfo, State-fdState
+from AArch64User.Linux.Execve.Loaded use
+    EntryRegs, Launch, Launch-task, Launch-valid, ProcessImage, ProcessImage-imagePages,
+    ProcessImage-machine, ProcessImage-state, State-pageIn, WellFormed, loadable
+use AArch64User.Linux.Host as Host
+from AArch64User.Linux.Host use Host
+from AArch64User.Linux.Interface use interface
+use AArch64User.Linux.Mm.PageRange as PageRange
+from AArch64User.Linux.State use
+    FdFiles-of, FdState, FdTable-of, KernelTask-new, PageMap-space, PageState-isNormal, State,
+    UserPage, UserPage-promised, alone, space
+from AArch64User.Linux.State.PageState use normal
+from AArch64User.Machine.AddressSpace use Mapping-allows, lookup, optFilter, optIsSome
+from AArch64User.Machine.Closed use Closed
+from AArch64User.Machine.UserMachine use Agent-thread, Thread, Threads-get, absent, ready
+from AArch64User.Machine.World use World
+from AArch64User.Proofs.Basics use optFilter_some_iff, optMap_some_iff, split_bool
+from AArch64User.Proofs.Load use startExists
+from Prim use no, yes
+from Prim.Native.Nat use
+    max, shift_left, shift_left-mul, shift_right, shift_right-div, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use two-pow-pos
+from native.Bool use eqb as nat_eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, mod-eq_of_lt, mod-lt, mul-add, mul_assoc, pow-add
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, Memᴰ, [], all, any, append_assoc, foldr, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, get_or as opt_get_or, map as opt_map, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Little-endian `toBytes` / `ofBytes` and `File-ofList` slice lemmas
+
+mod_256_split : (v b : ℕ) → 0 < b → v % 256 + (v / 256 % b) * 256 ≡ v % (256 * b)
+mod_256_split v b hb =
+    let q = v / 256 in
+    let r = v % 256 in
+    let q1 = q / b in
+    let r1 = q % b in
+    let hR : r < 256 = mod-lt v omega in
+    let hR1 : r1 < b = mod-lt q hb in
+    let hV : v ≡ 256 * q + r = sym (div-add-mod v 256) in
+    let hQ : q ≡ b * q1 + r1 = sym (div-add-mod q b) in
+    let hDecomp : v ≡ (r + r1 * 256) + (256 * b) * q1 =
+      hV
+      ∙ ap (λ x. 256 * x + r) hQ
+      ∙ ap (λ x. x + r) (mul-add 256 (b * q1) r1)
+      ∙ ap (λ x. x + 256 * r1 + r) (sym (mul_assoc 256 b q1))
+      ∙ omega in
+    let hMod : ((r + r1 * 256) + (256 * b) * q1) % (256 * b) ≡ (r + r1 * 256) % (256 * b) =
+      add-mul-mod_self_left (r + r1 * 256) (256 * b) q1 in
+    let hSmall : r + r1 * 256 < 256 * b = omega (hR, hR1) in
+    sym (ap (λ x. x % (256 * b)) hDecomp ∙ hMod ∙ mod-eq_of_lt hSmall)
+
+ofBytesNat_toBytesAux : (k v : ℕ) → ofBytesNat (toBytesAux k v) ≡ v % 2 ^ (8 * k)
+unfolding ofBytesNat toBytesAux toNat
+ofBytesNat_toBytesAux zero v = omega
+ofBytesNat_toBytesAux (suc k) v =
+    let hVal : (ofNat 8 v).val ≡ v % 256 = toNat_ofNat 8 v in
+    let hShR : shift_right v 8 ≡ v / 256 = shift_right-div v 8 in
+    let ih : ofBytesNat (toBytesAux k (shift_right v 8)) ≡ shift_right v 8 % 2 ^ (8 * k) =
+      ofBytesNat_toBytesAux k (shift_right v 8) in
+    let hShL : shift_left (ofBytesNat (toBytesAux k (shift_right v 8))) 8
+        ≡ ofBytesNat (toBytesAux k (shift_right v 8)) * 256 =
+      shift_left-mul _ 8 in
+    let hPow : 2 ^ (8 * suc k) ≡ 256 * 2 ^ (8 * k) =
+      let hExp : 8 * suc k ≡ 8 + 8 * k = omega in rw hExp (pow-add 2 8 (8 * k)) in
+    rw (hVal, hShL, ih, hShR, hPow) (mod_256_split v (2 ^ (8 * k)) (two-pow-pos (8 * k)))
+
+toNat_ofBytes64_toBytes64 : (n : ℕ) → n < 2 ^ 64 → toNat (ofBytes 64 (toBytes (ofNat64 n))) ≡ n
+unfolding ofBytes toBytes toNat
+toNat_ofBytes64_toBytes64 n hLt =
+    let hVal : (ofNat64 n).val ≡ n = toNat_ofNat64_lt n hLt in
+    let hOb : ofBytesNat (toBytesAux 8 (ofNat64 n).val) ≡ n % 2 ^ 64 =
+      rw hVal (ofBytesNat_toBytesAux 8 n) in
+    toNat_ofNat 64 (ofBytesNat (toBytesAux 8 (ofNat64 n).val))
+    ∙ ap (λ x. x % 2 ^ 64) hOb
+    ∙ rw (mod-eq_of_lt hLt) (mod-eq_of_lt hLt)
+
+-- Map congruence over `rangeFrom` when two functions agree on `[off, off + len)`.
+map_rangeFrom_congr {ℓ} : {A : Type ℓ} (f g : ℕ → A) (off len : ℕ)
+    → ((i : ℕ) → off ≤ i → i < off + len → f i ≡ g i)
+    → map f (rangeFrom off len) ≡ map g (rangeFrom off len)
+unfolding rangeFrom
+map_rangeFrom_congr _ _ _ zero _ = refl
+map_rangeFrom_congr f g off (suc len) h =
+    let hHd = h off omega omega in
+    let hTl = map_rangeFrom_congr f g (suc off) len λ i h1 h2. h i omega omega in rw (hHd, hTl) refl
+
+-- Reading a slice strictly inside `bs` yields `map (λ i. get_or bs i (0 # 8)) (rangeFrom off len)`.
+File-bytes_ofList_in : (bs : List Byte) (off len : ℕ)
+    → off + len ≤ length bs
+    → File-bytes (File-ofList bs) off len ≡ map (λ i. get_or bs i (0 # 8)) (rangeFrom off len)
+unfolding File-bytes File-get File-ofList
+File-bytes_ofList_in bs off len hBound = map_rangeFrom_congr _ _ off len λ i h1 h2.
+    let hLt : ltb i (length bs) ≡ true = (ltb-eq-true_iff i (length bs)).1 omega in rw hLt refl
+
+-- Reading a slice strictly inside the left part `xs` of `xs ++ ys`.
+File-bytes_ofList_left : (xs ys : List Byte) (off len : ℕ)
+    → off + len ≤ length xs
+    → File-bytes (File-ofList (xs ++ ys)) off len
+      ≡ map (λ i. get_or xs i (0 # 8)) (rangeFrom off len)
+File-bytes_ofList_left xs ys off len hBound =
+    File-bytes_ofList_in (xs ++ ys) off len (rw length-append omega)
+    ∙ map_rangeFrom_congr _ _ off len λ i h1 h2. get_or-append xs ys (0 # 8) i omega
+
+-- Reading a slice strictly inside the right part `ys` of `xs ++ ys`.
+map_rangeFrom_shift {ℓ} : {A : Type ℓ} (f : ℕ → A) (k off len : ℕ)
+    → map (λ i. f (i - k)) (rangeFrom (k + off) len) ≡ map f (rangeFrom off len)
+unfolding rangeFrom
+map_rangeFrom_shift _ _ _ zero = refl
+map_rangeFrom_shift f k off (suc len) =
+    let hHd : f (k + off - k) ≡ f off = ap f omega in
+    let hSuc : suc (k + off) ≡ k + suc off = omega in
+    rw (hHd, hSuc, map_rangeFrom_shift f k (suc off) len) refl
+
+File-bytes_ofList_right : (xs ys : List Byte) (off len : ℕ)
+    → length xs ≤ off
+    → off + len ≤ length xs + length ys
+    → File-bytes (File-ofList (xs ++ ys)) off len
+      ≡ File-bytes (File-ofList ys) (off - length xs) len
+File-bytes_ofList_right xs ys off len hLo hHi =
+    let hShift : length xs + (off - length xs) ≡ off = omega in
+    let hEqShift : map (λ i. get_or ys (i - length xs) (0 # 8)) (rangeFrom off len)
+        ≡ map (λ j. get_or ys j (0 # 8)) (rangeFrom (off - length xs) len) =
+      ap (λ o. map (λ i. get_or ys (i - length xs) (0 # 8)) (rangeFrom o len)) (sym hShift)
+      ∙ map_rangeFrom_shift (λ j. get_or ys j (0 # 8)) (length xs) (off - length xs) len in
+    File-bytes_ofList_in (xs ++ ys) off len (rw length-append hHi)
+    ∙ map_rangeFrom_congr _ _ off len (λ i h1 h2. get_or-append_right xs ys (0 # 8) i omega)
+    ∙ hEqShift
+    ∙ sym (File-bytes_ofList_in ys (off - length xs) len omega)
+
+-- Reading all of `xs` from offset 0 recovers `xs`.
+map_get_or_full : (xs : List Byte) → map (λ i. get_or xs i (0 # 8)) (rangeFrom 0 (length xs)) ≡ xs
+unfolding rangeFrom
+map_get_or_full [] = refl
+map_get_or_full (b ∷ rest) =
+    ap (λ r. b ∷ r)
+      (map_rangeFrom_congr (λ i. get_or (b ∷ rest) i (0 # 8)) (λ i. get_or rest (i - 1) (0 # 8)) 1
+          (length rest)
+          (λ i h1 _.
+            let (j, hJ) : (j : ℕ) × (i ≡ suc j) =
+              elim i as (λ n. 1 ≤ n → (j : ℕ) × (n ≡ suc j)) [
+                | zero ↦ λ h0. absurd omega
+                | suc j ↦ λ _. (j, refl)
+              ]
+                h1 in
+            rw hJ (ap (λ x. get_or rest x (0 # 8)) omega))
+        ∙ map_rangeFrom_shift (λ j. get_or rest j (0 # 8)) 1 0 (length rest)
+        ∙ map_get_or_full rest)
+
+File-bytes_ofList_exact : (xs : List Byte) → File-bytes (File-ofList xs) 0 (length xs) ≡ xs
+File-bytes_ofList_exact xs = File-bytes_ofList_in xs 0 (length xs) omega ∙ map_get_or_full xs
+
+-- Extract a sub-list `mid` embedded in `pre ++ (mid ++ post)`.
+File-bytes_ofList_mid : (pre mid post : List Byte) (off len : ℕ)
+    → off ≡ length pre
+    → len ≡ length mid
+    → File-bytes (File-ofList (pre ++ (mid ++ post))) off len ≡ mid
+File-bytes_ofList_mid pre mid post off len hOff hLenEq =
+    let hLen : length (mid ++ post) ≡ length mid + length post = length-append mid post in
+    rw hLenEq (
+      File-bytes_ofList_right pre (mid ++ post) off (length mid) omega (rw hLen omega)
+      ∙ ap (λ o. File-bytes (File-ofList (mid ++ post)) o (length mid)) omega
+      ∙ File-bytes_ofList_left mid post 0 (length mid) omega
+      ∙ map_get_or_full mid)
+
+-- Extract a single byte `File-get (File-ofList (pre ++ (mid ++ post))) off` inside `mid`.
+File-get_ofList_mid : (pre mid post : List Byte) (off k : ℕ)
+    → off ≡ length pre + k
+    → k < length mid
+    → File-get (File-ofList (pre ++ (mid ++ post))) off ≡ get_or mid k (0 # 8)
+unfolding File-get File-ofList
+File-get_ofList_mid pre mid post off k hOff hK =
+    let hLen1 : length (pre ++ (mid ++ post)) ≡ length pre + (length mid + length post) =
+      rw (length-append, length-append) omega in
+    let hLt : ltb off (length (pre ++ (mid ++ post))) ≡ true =
+      (ltb-eq-true_iff off _).1 (rw hLen1 omega) in
+    rw hLt (
+      get_or-append_right pre (mid ++ post) (0 # 8) off omega
+      ∙ ap (λ j. get_or (mid ++ post) j (0 # 8)) omega
+      ∙ get_or-append mid post (0 # 8) k hK)
+
+-- ## 2. Exact structure and lengths of `elfHeader`, `progHeader`, `executable`, and `compile`
+
+elfHeader_length : (entry : ℕ) → length (elfHeader entry) ≡ 64
+unfolding elfHeader
+elfHeader_length entry = simp (length-append, length_toBytes) refl
+
+progHeader_length :
+    (flags offset vaddr fsz msz : ℕ) → length (progHeader flags offset vaddr fsz msz) ≡ 56
+unfolding progHeader
+progHeader_length _ _ _ _ _ = simp (length-append, length_toBytes) refl
+
+pub compile_size : (e : Expr) → (compile e).size ≡ headerSize + length (assemble (programCode e))
+unfolding compile executable File-ofList headerSize
+compile_size e =
+    let code = assemble (programCode e) in
+    let fsz = 176 + length code in
+    let stSz = stackSize fsz in
+    let stBase = stackTop - stSz in
+    rw (length-append, length-append, length-append, elfHeader_length _,
+        progHeader_length _ _ _ _ _, progHeader_length _ _ _ _ _)
+      omega
+
+-- Expected `Elf.Segment`s and `Elf` produced by `Elf.parse (compile e)`.
+pub compiledCodeSeg : (fileSize : ℕ) → Segment
+compiledCodeSeg fileSize = record {
+  addr = base;
+  memSize = fileSize;
+  offset = 0;
+  fileSize = fileSize;
+  readable = true;
+  writable = false;
+  executable = true;
+}
+
+pub compiledStackSeg : (fileSize : ℕ) → Segment
+compiledStackSeg fileSize = record {
+  addr = stackTop - stackSize fileSize;
+  memSize = stackSize fileSize;
+  offset = 0;
+  fileSize = 0;
+  readable = true;
+  writable = true;
+  executable = false;
+}
+
+pub compiledElf : (fileSize : ℕ) → Elf
+compiledElf fileSize = record {
+  kind = Kind.exec;
+  entry = base + headerSize;
+  segments = [ compiledCodeSeg fileSize, compiledStackSeg fileSize ];
+  emptySegments = [];
+  alignments = [ pageBytes, pageBytes ];
+  phdr = base + 64;
+  phnum = 2;
+  executableStack = false;
+  interpreter = none;
+}
+
+pub compiledCodeSeg_def : (fileSize : ℕ)
+    → compiledCodeSeg fileSize ≡ record {
+      addr = base;
+      memSize = fileSize;
+      offset = 0;
+      fileSize = fileSize;
+      readable = true;
+      writable = false;
+      executable = true;
+    }
+unfolding compiledCodeSeg
+compiledCodeSeg_def _ = refl
+
+pub compiledStackSeg_def : (fileSize : ℕ)
+    → compiledStackSeg fileSize ≡ record {
+      addr = stackTop - stackSize fileSize;
+      memSize = stackSize fileSize;
+      offset = 0;
+      fileSize = 0;
+      readable = true;
+      writable = true;
+      executable = false;
+    }
+unfolding compiledStackSeg
+compiledStackSeg_def _ = refl
+
+pub compiledElf_def : (fileSize : ℕ)
+    → compiledElf fileSize ≡ record {
+      kind = Kind.exec;
+      entry = base + headerSize;
+      segments = [ compiledCodeSeg fileSize, compiledStackSeg fileSize ];
+      emptySegments = [];
+      alignments = [ pageBytes, pageBytes ];
+      phdr = base + 64;
+      phnum = 2;
+      executableStack = false;
+      interpreter = none;
+    }
+unfolding compiledElf
+compiledElf_def _ = refl
+
+-- ## 3. Arithmetic bounds from `fits fileSize`
+
+fits_bounds : (fileSize : ℕ)
+    → fits fileSize
+    → (4096 ≤ stackSize fileSize)
+      × (stackSize fileSize % pageBytes ≡ 0)
+      × (stackTop % pageBytes ≡ 0)
+      × ((stackTop - stackSize fileSize) % pageBytes ≡ 0)
+      × (base + fileSize ≤ stackTop - stackSize fileSize)
+      × (Segment-pageEnd (compiledCodeSeg fileSize) ≤ stackTop - stackSize fileSize)
+      × (Segment-pageStart (compiledStackSeg fileSize) ≡ stackTop - stackSize fileSize)
+      × (Segment-pageEnd (compiledStackSeg fileSize) ≡ stackTop)
+      × (fileSize < 2 ^ 64)
+      × (stackSize fileSize < 2 ^ 64)
+      × (stackTop - stackSize fileSize < 2 ^ 64)
+unfolding base stackTop ELF_ET_DYN_BASE stackSize pageBytes compiledCodeSeg compiledStackSeg
+    Segment-pageStart Segment-pageEnd
+fits_bounds fileSize hFits = (omega, omega, omega, omega, omega hFits, omega hFits, omega hFits,
+    omega hFits, omega hFits, omega hFits, omega hFits)
+
+pub compiledElf_fitsWith : (fileSize : ℕ) → fits fileSize → fitsWith (compiledElf fileSize) 0 ≡ true
+unfolding fitsWith compiledElf Elf.Kind-eqb Elf.stop maxShift
+    AArch64User.Abi.Limits.ARCH_MMAP_RND_BITS_MAX taskSize vdsoRoom
+    AArch64User.Abi.Limits.KERNEL_IMAGE_SIZE stackTop ELF_ET_DYN_BASE
+compiledElf_fitsWith fileSize hFits =
+    let bd = fits_bounds fileSize hFits in
+    let hStop : max (max 0 (Segment-pageEnd (compiledCodeSeg fileSize)))
+          (Segment-pageEnd (compiledStackSeg fileSize))
+        ≡ 0xAAAAAAAAA000 =
+      rw bd.7 (omega (bd.5, bd.0)) in
+    rw hStop refl
+
+-- ## 4. Symbolic `Elf.parse (compile e)` and `compile_loadable`
+
+-- Parse one `progHeader` embedded at `off = length pre` inside `pre ++ progHeader ... ++ post`.
+parse_progHeader_mid : (pre post : List Byte) (flags offset vaddr fsz msz off : ℕ)
+    → off ≡ length pre
+    → offset < 2 ^ 64
+    → vaddr < 2 ^ 64
+    → fsz < 2 ^ 64
+    → msz < 2 ^ 64
+    → Elf.ProgramHeader-parse
+        (File-ofList (pre ++ progHeader flags offset vaddr fsz msz ++ post))
+        off
+      ≡ record {
+        type = PT_LOAD;
+        alignment = pageBytes;
+        segment = record {
+          addr = vaddr;
+          memSize = msz;
+          offset = offset;
+          fileSize = fsz;
+          readable = bit (ofNat 8 (ofNat 32 flags).val) 2 || bit (ofNat 8 (ofNat 32 flags).val) 1;
+          writable = bit (ofNat 8 (ofNat 32 flags).val) 1;
+          executable = bit (ofNat 8 (ofNat 32 flags).val) 0;
+        };
+      }
+unfolding Elf.ProgramHeader-parse File-uint progHeader
+parse_progHeader_mid pre post flags offset vaddr fsz msz off hOff hOff64 hVa64 hFsz64 hMsz64 =
+    let b0 = toBytes (PT_LOAD # 32) in
+    let b1 = toBytes (ofNat 32 flags) in
+    let b2 = toBytes (ofNat64 offset) in
+    let b3 = toBytes (ofNat64 vaddr) in
+    let b4 = toBytes (ofNat64 vaddr) in
+    let b5 = toBytes (ofNat64 fsz) in
+    let b6 = toBytes (ofNat64 msz) in
+    let b7 = toBytes (ofNat64 pageBytes) in
+    let tail0 = b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6 ++ b7 ++ post in
+    let ph = b0 ++ b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6 ++ b7 in
+    let full = pre ++ ph ++ post in
+    let f = File-ofList full in
+    let hFull0 : full ≡ pre ++ (b0 ++ (b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6 ++ b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull1 : full ≡ (pre ++ b0) ++ (b1 ++ (b2 ++ b3 ++ b4 ++ b5 ++ b6 ++ b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull2 : full ≡ (pre ++ b0 ++ b1) ++ (b2 ++ (b3 ++ b4 ++ b5 ++ b6 ++ b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull3 : full ≡ (pre ++ b0 ++ b1 ++ b2) ++ (b3 ++ (b4 ++ b5 ++ b6 ++ b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull5 : full ≡ (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4) ++ (b5 ++ (b6 ++ b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull6 : full ≡ (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4 ++ b5) ++ (b6 ++ (b7 ++ post)) =
+      simp append_assoc refl in
+    let hFull7 : full ≡ (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6) ++ (b7 ++ post) =
+      simp append_assoc refl in
+    let hL0 : length b0 ≡ 4 = length_toBytes _ in
+    let hL1 : length b1 ≡ 4 = length_toBytes _ in
+    let hL2 : length b2 ≡ 8 = length_toBytes _ in
+    let hL3 : length b3 ≡ 8 = length_toBytes _ in
+    let hL4 : length b4 ≡ 8 = length_toBytes _ in
+    let hL5 : length b5 ≡ 8 = length_toBytes _ in
+    let hL6 : length b6 ≡ 8 = length_toBytes _ in
+    let hL7 : length b7 ≡ 8 = length_toBytes _ in
+    let hTypeBytes : File-bytes f off 4 ≡ b0 =
+      rw hFull0 (File-bytes_ofList_mid pre b0 _ off 4 hOff (sym hL0)) in
+    let hType : toNat (ofBytes 64 (File-bytes f off 4)) ≡ PT_LOAD =
+      rw hTypeBytes unfold PT_LOAD ◌#◌ toBytes toBytesAux ofBytes ofBytesNat ofNat toNat in refl in
+    let hFlg0 : File-get f (off + 4) ≡ get_or b1 0 (0 # 8) = rw hFull1 (
+      File-get_ofList_mid (pre ++ b0) b1 _ (off + 4) 0 (rw (length-append, hL0) omega)
+        (rw hL1 omega)) in
+    let hFlgByte : File-get f (off + 4) ≡ ofNat 8 (ofNat 32 flags).val =
+      hFlg0 ∙ unfold toBytes toBytesAux in refl in
+    let hOffBytes : File-bytes f (off + 8) 8 ≡ b2 = rw hFull2 (
+      File-bytes_ofList_mid (pre ++ b0 ++ b1) b2 _ (off + 8) 8
+        (rw (length-append, length-append, hL0, hL1) omega) (sym hL2)) in
+    let hOffset : toNat (ofBytes 64 (File-bytes f (off + 8) 8)) ≡ offset =
+      rw hOffBytes (toNat_ofBytes64_toBytes64 offset hOff64) in
+    let hVaBytes : File-bytes f (off + 16) 8 ≡ b3 = rw hFull3 (
+      File-bytes_ofList_mid (pre ++ b0 ++ b1 ++ b2) b3 _ (off + 16) 8
+        (rw (length-append, length-append, length-append, hL0, hL1, hL2) omega) (sym hL3)) in
+    let hVaddr : toNat (ofBytes 64 (File-bytes f (off + 16) 8)) ≡ vaddr =
+      rw hVaBytes (toNat_ofBytes64_toBytes64 vaddr hVa64) in
+    let hFszBytes : File-bytes f (off + 32) 8 ≡ b5 = rw hFull5 (
+      File-bytes_ofList_mid (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4) b5 _ (off + 32) 8
+        (simp (length-append, hL0, hL1, hL2, hL3) omega) (sym hL5)) in
+    let hFsz : toNat (ofBytes 64 (File-bytes f (off + 32) 8)) ≡ fsz =
+      rw hFszBytes (toNat_ofBytes64_toBytes64 fsz hFsz64) in
+    let hMszBytes : File-bytes f (off + 40) 8 ≡ b6 = rw hFull6 (
+      File-bytes_ofList_mid (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4 ++ b5) b6 _ (off + 40) 8
+        (simp (length-append, hL0, hL1, hL2, hL3, hL5) omega) (sym hL6)) in
+    let hMsz : toNat (ofBytes 64 (File-bytes f (off + 40) 8)) ≡ msz =
+      rw hMszBytes (toNat_ofBytes64_toBytes64 msz hMsz64) in
+    let hAlnBytes : File-bytes f (off + 48) 8 ≡ b7 = rw hFull7 (
+      File-bytes_ofList_mid (pre ++ b0 ++ b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6) b7 post (off + 48) 8
+        (simp (length-append, hL0, hL1, hL2, hL3, hL5, hL6) omega) (sym hL7)) in
+    let hAlign : toNat (ofBytes 64 (File-bytes f (off + 48) 8)) ≡ pageBytes =
+      rw hAlnBytes (toNat_ofBytes64_toBytes64 pageBytes unfold pageBytes in omega) in
+    rw (hType, hFlgByte, hOffset, hVaddr, hFsz, hMsz, hAlign) refl
+
+-- Helper: `File-uint (compile e) off len` for fields inside the constant 64-byte `elfHeader`.
+compile_header_uint : (e : Expr) (off len : ℕ)
+    → off + len ≤ 64
+    → File-uint (compile e) off len
+      ≡ toNat (
+          ofBytes 64
+            (map (λ i. get_or (elfHeader (base + headerSize)) i (0 # 8)) (rangeFrom off len)))
+unfolding compile executable File-uint
+compile_header_uint e off len hBd =
+    let code = assemble (programCode e) in
+    let fsz = headerSize + length code in
+    let stSz = stackSize fsz in
+    let stBase = stackTop - stSz in
+    let hdr = elfHeader (base + headerSize) in
+    let ph0 = progHeader 5 0 base fsz fsz in
+    let ph1 = progHeader 6 0 stBase 0 stSz in
+    let hAssoc : ((hdr ++ ph0) ++ ph1) ++ code ≡ hdr ++ (ph0 ++ ph1 ++ code) =
+      simp append_assoc refl in
+    ap (λ bs. toNat (ofBytes 64 bs))
+      (rw hAssoc (
+        File-bytes_ofList_left hdr (ph0 ++ ph1 ++ code) off len
+          (rw (elfHeader_length (base + headerSize)) hBd)))
+
+compile_isElf : (e : Expr) → Elf.isElf (compile e) ≡ true
+unfolding Elf.isElf ◌#◌
+compile_isElf e =
+    let hSz : leb 64 (compile e).size ≡ true =
+      (leb-eq-true_iff 64 (compile e).size).1 (rw (compile_size e) unfold headerSize in omega) in
+    let hMagic : File-uint (compile e) 0 6 ≡ 0x0102464C457F =
+      compile_header_uint e 0 6 omega
+      ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+          AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+        refl in
+    let hMach : File-uint (compile e) 18 2 ≡ EM_AARCH64 =
+      compile_header_uint e 18 2 omega
+      ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+          AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+        refl in
+    rw (hSz, hMagic, hMach) unfold EM_AARCH64 in refl
+
+compile_kind : (e : Expr) → Elf.Kind-parse (compile e) ≡ some Kind.exec
+unfolding Elf.Kind-parse ◌#◌
+compile_kind e =
+    let hType : File-uint (compile e) 16 2 ≡ ET_EXEC =
+      compile_header_uint e 16 2 omega
+      ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+          AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+        refl in
+    rw hType unfold ET_EXEC in refl
+
+compile_entry : (e : Expr) → File-uint (compile e) 24 8 ≡ base + headerSize
+unfolding ◌#◌
+compile_entry e =
+    compile_header_uint e 24 8 omega
+    ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+        AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+      refl
+
+compile_phoff : (e : Expr) → Elf.phoff (compile e) ≡ 64
+unfolding Elf.phoff ◌#◌
+compile_phoff e =
+    compile_header_uint e 32 8 omega
+    ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+        AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+      refl
+
+compile_programHeaders : (e : Expr)
+    → fits (compile e).size
+    → Elf.programHeaders (compile e)
+      ≡ some [
+        record {
+          type = PT_LOAD;
+          alignment = pageBytes;
+          segment = compiledCodeSeg (compile e).size;
+        },
+        record {
+          type = PT_LOAD;
+          alignment = pageBytes;
+          segment = compiledStackSeg (compile e).size;
+        },
+      ]
+unfolding Elf.programHeaders Elf.phentsize ◌#◌
+compile_programHeaders e hFits =
+    let code = assemble (programCode e) in
+    let fsz = headerSize + length code in
+    let hFszEq : (compile e).size ≡ fsz = compile_size e in
+    let hFitsFsz : fits fsz = rw hFszEq at hFits in
+    let bd = fits_bounds fsz hFitsFsz in
+    let stSz = stackSize fsz in
+    let stBase = stackTop - stSz in
+    let hdr = elfHeader (base + headerSize) in
+    let ph0 = progHeader 5 0 base fsz fsz in
+    let ph1 = progHeader 6 0 stBase 0 stSz in
+    let hCount : File-uint (compile e) 56 2 ≡ 2 =
+      compile_header_uint e 56 2 omega
+      ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+          AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+        refl in
+    let hEnt : File-uint (compile e) 54 2 ≡ 56 =
+      compile_header_uint e 54 2 omega
+      ∙ unfold elfHeader base headerSize ET_EXEC EM_AARCH64 toBytes toBytesAux ofNat64 trunc64
+          AArch64.Base.Bits.mask64 ofNat ofBytes ofBytesNat toNat rangeFrom in
+        refl in
+    let hOff : Elf.phoff (compile e) ≡ 64 = compile_phoff e in
+    let hSzLe : leb (64 + 2 * 56) (compile e).size ≡ true =
+      (leb-eq-true_iff (64 + 2 * 56) (compile e).size).1 (rw hFszEq unfold headerSize in omega) in
+    let hAssoc0 : executable e ≡ hdr ++ ph0 ++ (ph1 ++ code) =
+      unfold executable in simp append_assoc refl in
+    let hAssoc1 : executable e ≡ (hdr ++ ph0) ++ ph1 ++ code =
+      unfold executable in simp append_assoc refl in
+    let hPh0 : Elf.ProgramHeader-parse (compile e) 64
+        ≡ record { type = PT_LOAD; alignment = pageBytes; segment = compiledCodeSeg fsz } =
+      unfold compile in
+      rw hAssoc0 (
+        parse_progHeader_mid hdr (ph1 ++ code) 5 0 base fsz fsz 64 (sym (elfHeader_length _)) omega
+          (unfold base in omega) bd.8 bd.8
+        ∙ unfold compiledCodeSeg bit ofNat toNat in refl) in
+    let hPh1 : Elf.ProgramHeader-parse (compile e) 120
+        ≡ record { type = PT_LOAD; alignment = pageBytes; segment = compiledStackSeg fsz } =
+      unfold compile in
+      rw hAssoc1 (
+        parse_progHeader_mid (hdr ++ ph0) code 6 0 stBase 0 stSz 120
+          (rw (length-append, elfHeader_length _, progHeader_length _ _ _ _ _) refl) omega bd.10
+          omega bd.9
+        ∙ unfold compiledStackSeg bit ofNat toNat in refl) in
+    rw (hCount, hEnt, hOff, hSzLe) unfold range rangeFrom in rw (hPh0, hPh1, ← hFszEq) refl
+
+compiled_mappings : (fsz : ℕ)
+    → 176 ≤ fsz
+    → fits fsz
+    → Elf.mappings [ compiledCodeSeg fsz, compiledStackSeg fsz ]
+      ≡ [ compiledCodeSeg fsz, compiledStackSeg fsz ]
+unfolding Elf.mappings Elf.Segment-over Elf.Segment-parts Elf.Segment-below Elf.Segment-above
+    filterBool compiledCodeSeg compiledStackSeg
+compiled_mappings fsz hGe hFits =
+    let bd = fits_bounds fsz hFits in
+    let hFszLe : leb fsz fsz ≡ true = (leb-eq-true_iff fsz fsz).1 omega in
+    let hFszNe0 : nat_eqb fsz 0 ≡ false = grind hGe in
+    let hStNe0 : nat_eqb (stackSize fsz) 0 ≡ false = grind bd.0 in
+    let hCodeEndLeSt : leb (Segment-pageEnd (compiledCodeSeg fsz))
+          (Segment-pageStart (compiledStackSeg fsz))
+        ≡ true =
+      rw bd.6 ((leb-eq-true_iff _ _).1 bd.5) in
+    let hStTopLeBase : leb (Segment-pageEnd (compiledStackSeg fsz)) base ≡ false =
+      rw bd.7 unfold stackTop ELF_ET_DYN_BASE base in refl in
+    let hAbove0 : nat_eqb (base + fsz - Segment-pageEnd (compiledStackSeg fsz)) 0 ≡ true =
+      rw bd.7 (grind (bd.4, bd.0)) in
+    simp (hFszLe, hFszNe0, hStNe0, hCodeEndLeSt, hStTopLeBase, hAbove0) refl
+
+compiled_ofHeaders : (e : Expr)
+    → fits (compile e).size
+    → Elf.ofHeaders (compile e) Kind.exec [
+      record { type = PT_LOAD; alignment = pageBytes; segment = compiledCodeSeg (compile e).size },
+      record { type = PT_LOAD; alignment = pageBytes; segment = compiledStackSeg (compile e).size },
+    ]
+      ≡ some (compiledElf (compile e).size)
+unfolding Elf.ofHeaders Elf.ProgramHeader-isLoad Elf.ProgramHeader-isInterpreter
+    Elf.ProgramHeader-isStack Elf.Segment-isEmpty Elf.Segment-valid Elf.Segment-inFile Elf.ordered
+    Elf.Kind-lowest Elf.firstSegmentOk Elf.Segment-addrOfOffset Elf.Kind-eqb Elf.optIsNone
+    Elf.optAll Elf.optAny Elf.findSome? filterBool find? all any PT_LOAD
+    AArch64User.Abi.ElfNumbers.PT_INTERP AArch64User.Abi.ElfNumbers.PT_GNU_STACK compiledElf
+    compiledCodeSeg compiledStackSeg
+compiled_ofHeaders e hFits =
+    let fsz = (compile e).size in
+    let hGe : 176 ≤ fsz = rw (compile_size e) unfold headerSize in omega in
+    let bd = fits_bounds fsz hFits in
+    let hStNe0 : nat_eqb (stackSize fsz) 0 ≡ false = grind bd.0 in
+    let hFszNe0 : nat_eqb fsz 0 ≡ false = grind hGe in
+    let hFszLe : leb fsz fsz ≡ true = (leb-eq-true_iff fsz fsz).1 omega in
+    let hFszLe0 : leb (0 + fsz) fsz ≡ true = (leb-eq-true_iff (0 + fsz) fsz).1 omega in
+    let hBaseMod : nat_eqb (0 % pageBytes) (base % pageBytes) ≡ true =
+      unfold base pageBytes in refl in
+    let hMap : Elf.mappings [ compiledCodeSeg fsz, compiledStackSeg fsz ]
+        ≡ [ compiledCodeSeg fsz, compiledStackSeg fsz ] =
+      compiled_mappings fsz hGe hFits in
+    let hOrd0 : leb pageBytes (Segment-pageStart (compiledCodeSeg fsz)) ≡ true =
+      unfold compiledCodeSeg Segment-pageStart base pageBytes in refl in
+    let hOrd1 : leb (Segment-pageEnd (compiledCodeSeg fsz))
+          (Segment-pageStart (compiledStackSeg fsz))
+        ≡ true =
+      rw bd.6 ((leb-eq-true_iff _ _).1 bd.5) in
+    let hEntryLt : ltb (base + headerSize) (Segment-pageEnd (compiledCodeSeg fsz)) ≡ true =
+      (ltb-eq-true_iff _ _).1
+        unfold compiledCodeSeg Segment-pageEnd base headerSize pageBytes in omega hGe in
+    let hEndSelf0 : leb (Segment-pageEnd (compiledCodeSeg fsz))
+          (Segment-pageEnd (compiledCodeSeg fsz))
+        ≡ true =
+      (leb-eq-true_iff _ _).1 omega in
+    let hEndSelf1 : leb (Segment-pageEnd (compiledStackSeg fsz))
+          (Segment-pageEnd (compiledStackSeg fsz))
+        ≡ true =
+      (leb-eq-true_iff _ _).1 omega in
+    let hZeroLeSt : leb 0 (stackSize fsz) ≡ true = (leb-eq-true_iff 0 (stackSize fsz)).1 omega in
+    let hOrTrue : (b : Bool) → (b || true) ≡ true =
+      λ b. elim b as (λ x. (x || true) ≡ true) [ true ↦ refl | false ↦ refl ] in
+    let hPhoffLt : ltb 64 (0 + fsz) ≡ true = (ltb-eq-true_iff 64 (0 + fsz)).1 (omega hGe) in
+    let hBaseOff : base + 64 - 0 ≡ base + 64 = omega in
+    simp (hStNe0, hFszNe0, hFszLe, hFszLe0, hZeroLeSt, hBaseMod, compile_entry e, compile_phoff e,
+        hMap, hOrd0, hOrd1, hEntryLt, hEndSelf0, hEndSelf1, hOrTrue)
+      (rw (hPhoffLt, hBaseOff) refl)
+
+pub compile_parse :
+    (e : Expr) → fits (compile e).size → parse (compile e) ≡ some (compiledElf (compile e).size)
+unfolding parse Elf.optFilter std.Option.bind
+compile_parse e hFits =
+    rw (compile_isElf e, compile_kind e, compile_programHeaders e hFits, compiled_ofHeaders e hFits,
+        compiledElf_fitsWith (compile e).size hFits)
+      refl
+
+pub compile_loadable : (e : Expr) (launch : Launch)
+    → fits (compile e).size
+    → Launch-valid launch ≡ true
+    → loadable (compile e) launch ≡ true
+unfolding loadable Elf.optAny Elf.optIsNone compiledElf
+compile_loadable e launch hFits hValid = rw (compile_parse e hFits, hValid) refl
+
+-- ## 5. Constructive `Start` existence (`compile_start_exists`)
+
+pub compile_start_exists : (e : Expr)
+    → fits (compile e).size
+    → (h : Host) (launch : Launch) (world : World interface (Unit {0})) → Ready h launch world
+    → (s : Closed interface State (Unit {0})) × Start h world (compile e) launch s
+compile_start_exists e hFits h launch world hReady =
+    let hLoad : loadable (compile e) launch ≡ true =
+      compile_loadable e launch hFits hReady.launchValid in
+    let hTask : isTaskId (1 # 64) ≡ true =
+      unfold isTaskId AArch64User.Abi.Flags.PID_MAX_LIMIT toNat ◌#◌ ofNat in refl in
+    let hInit : world.Initial (1 # 64) tt =
+      rw hReady.worldEq unfold World-reliableOutput AArch64Demo.Output.World-ofReplies in tt in
+    let (s, st, _) =
+      startExists (Unit {0}) h world (compile e) launch (1 # 64) tt hReady.host.settings hLoad hTask
+        hInit in
+    (s, st)
+
+-- ## 6. Initial `Footprint` and `Sees` bridge (`StartSees` and `start_sees`)
+
+-- Public bundle returned by `start_sees`, giving `AArch64Demo.Proofs.Correct` (#105) the initial
+-- `Footprint`, `Sees`, entry registers, empty pending promises, initial trace, and stack
+-- disjointness from the kernel stack and any vDSO.
+pub record StartSees (e : Expr) (s : Closed interface State (Unit {0})) : Type 0 where
+  pub fp : Footprint
+  pub codeStartEq : fp.codeStart ≡ base + headerSize
+  pub codeEq : fp.code ≡ assemble (programCode e)
+  pub stackLowEq : fp.stackLow ≡ stackTop - stackSize (compile e).size
+  pub stackTopEq : fp.stackTop ≡ stackTop
+  pub sees : Sees fp s
+  pub initRegs : UserRegs
+  pub thread0Eq : Threads-get s.threads 0 ≡ ready initRegs zeroViews
+  pub entryRegs : EntryRegs (base + headerSize) initRegs
+  pub pcEq : initRegs.pc ≡ ofNat64 (base + headerSize)
+  pub logEmpty : s.mem.log ≡ []
+  pub promEmpty : (get s.mem.local (Agent-thread 0)).prom ≡ []
+  pub traceEq : s.trace ≡ []
+  pub worldEq : s.world ≡ tt
+  pub stackBelowKernelStack : fp.stackTop ≤ s.kernel.stack.low * pageBytes
+  pub stackDisjointVdso : (va : ℕ)
+      → fp.stackLow ≤ va
+      → va < fp.stackTop
+      → PageRange.contains s.kernel.vdso (va / pageBytes) ≡ false
+
+lookup_PageMap_some_iff :
+    (pages : AArch64User.Linux.State.PageMap) (k : AArch64.State.Translation.AccessKind) (va pa : ℕ)
+    → lookup (PageMap-space pages) k va ≡ some pa
+    → (m : UserPage) × (get pages (va / pageBytes) ≡ some m)
+      × (Mapping-allows (UserPage-promised m) k ≡ true)
+      × (m.frame * pageBytes + va % pageBytes ≡ pa)
+unfolding lookup PageMap-space UserPage-promised
+lookup_PageMap_some_iff pages k va pa h =
+    let (mp, hFilt, hPa) =
+      (optMap_some_iff
+          (λ (x : AArch64User.Machine.AddressSpace.Mapping). x.frame * pageBytes + va % pageBytes) _
+          pa).0
+        h in
+    let (hGetSp, hAllows) =
+      (optFilter_some_iff (λ x. Mapping-allows x k) (get (PageMap-space pages) (va / pageBytes))
+          mp).0
+        hFilt in
+    let hGetOpt : opt_map UserPage-promised (get pages (va / pageBytes)) ≡ some mp =
+      sym (get_ofFn _ (va / pageBytes)) ∙ hGetSp in
+    let (m, hPage, hMp) =
+      (optMap_some_iff UserPage-promised (get pages (va / pageBytes)) mp).0 hGetOpt in
+    (m, hPage, ap (λ x. Mapping-allows x k) hMp ∙ hAllows,
+      ap (λ (x : AArch64User.Machine.AddressSpace.Mapping). x.frame * pageBytes + va % pageBytes)
+          hMp
+        ∙ hPa)
+
+lookup_PageMap_of_page :
+    (pages : AArch64User.Linux.State.PageMap) (k : AArch64.State.Translation.AccessKind) (va : ℕ)
+    (m : UserPage)
+    → get pages (va / pageBytes) ≡ some m
+    → Mapping-allows (UserPage-promised m) k ≡ true
+    → lookup (PageMap-space pages) k va ≡ some (m.frame * pageBytes + va % pageBytes)
+unfolding lookup PageMap-space optFilter UserPage-promised
+lookup_PageMap_of_page pages k va m hPage hAllows =
+    let hSp : get (PageMap-space pages) (va / pageBytes) ≡ some (UserPage-promised m) =
+      get_ofFn _ (va / pageBytes) ∙ rw hPage refl in
+    rw (hSp, hAllows) refl
+
+private_pages_inj :
+    (x : ProcessImage) (boot : AArch64User.Linux.State.Boot) (launch : Launch) (p q : ℕ)
+    (m m' : UserPage)
+    → WellFormed (ProcessImage-machine x boot launch)
+    → get x.pages p ≡ some m
+    → get x.pages q ≡ some m'
+    → m.frame ≡ m'.frame
+    → p ≡ q
+unfolding ProcessImage-machine ProcessImage-state State-pageIn AArch64User.Linux.State.spaces
+    std.Option.bind
+private_pages_inj x boot launch p q m m' hwf hp hq hFrame =
+    elim (hwf.privateApart 0 0 p q m m' hp hq hFrame) [
+      | inl (_, hPq) ↦ hPq
+      | inr hShared ↦
+          let hFalse : get (const false) m.frame ≡ false = get_const false m.frame in
+          absurd (cc (sym hFalse ∙ hShared))
+    ]
+
+unwritable_of_not_writable :
+    (x : ProcessImage) (boot : AArch64User.Linux.State.Boot) (launch : Launch) (va : ℕ)
+    (m : UserPage)
+    → WellFormed (ProcessImage-machine x boot launch)
+    → get x.pages (va / pageBytes) ≡ some m
+    → m.writable ≡ false
+    → Unwritable (PageMap-space x.pages) (m.frame * pageBytes + va % pageBytes)
+unfolding Mapping-allows UserPage-promised pageBytes
+unwritable_of_not_writable x boot launch va m hwf hPage hNotWr la hWr =
+    let (m', hPage', hAllows', hPa) = lookup_PageMap_some_iff x.pages write la _ hWr in
+    let hWr' : m'.writable ≡ true = grind_qf hAllows' in
+    let hFrame : m'.frame ≡ m.frame = omega hPa in
+    let hPgEq : la / 4096 ≡ va / 4096 =
+      private_pages_inj x boot launch (la / 4096) (va / 4096) m' m hwf hPage' hPage hFrame in
+    let hPageEq : get x.pages (la / 4096) ≡ some m = rw (← hPgEq) at hPage in
+    let hMEq : m' ≡ m = cc (sym hPage' ∙ hPageEq) in
+    absurd (cc (sym hWr' ∙ ap (λ (u : UserPage). u.writable) hMEq ∙ hNotWr))
+
+read_injective_of_wf :
+    (x : ProcessImage) (boot : AArch64User.Linux.State.Boot) (launch : Launch) (va₁ va₂ pa : ℕ)
+    → WellFormed (ProcessImage-machine x boot launch)
+    → lookup (PageMap-space x.pages) read va₁ ≡ some pa
+    → lookup (PageMap-space x.pages) read va₂ ≡ some pa
+    → va₁ ≡ va₂
+unfolding pageBytes
+read_injective_of_wf x boot launch va₁ va₂ pa hwf h1 h2 =
+    let (m₁, hP1, _, hPa1) = lookup_PageMap_some_iff x.pages read va₁ pa h1 in
+    let (m₂, hP2, _, hPa2) = lookup_PageMap_some_iff x.pages read va₂ pa h2 in
+    let hEq : m₁.frame * 4096 + va₁ % 4096 ≡ m₂.frame * 4096 + va₂ % 4096 = hPa1 ∙ sym hPa2 in
+    let hFrame : m₁.frame ≡ m₂.frame = omega hEq in
+    let hDiv : va₁ / 4096 ≡ va₂ / 4096 =
+      private_pages_inj x boot launch (va₁ / 4096) (va₂ / 4096) m₁ m₂ hwf hP1 hP2 hFrame in
+    omega (hEq, hDiv)
+
+codeSeg_byte : (e : Expr) (off : ℕ)
+    → off < length (assemble (programCode e))
+    → Segment-byte (compiledCodeSeg (compile e).size) (compile e) (base + headerSize + off)
+      ≡ get_or (assemble (programCode e)) off (0 # 8)
+unfolding Segment-byte compiledCodeSeg
+codeSeg_byte e off hOff =
+    let code = assemble (programCode e) in
+    let fsz = headerSize + length code in
+    let hFsz : (compile e).size ≡ fsz = compile_size e in
+    let hNe0 : nat_eqb (compile e).size 0 ≡ false = rw hFsz unfold headerSize in grind in
+    let hLtSelf : ltb (compile e).size (compile e).size ≡ false =
+      split_bool (ltb (compile e).size (compile e).size)
+        (λ ht. absurd (omega ((ltb-eq-true_iff _ _).0 ht))) λ hf. hf in
+    let hOffEq : 0 + (base + headerSize + off) - base ≡ headerSize + off = omega in
+    let hdr = elfHeader (base + headerSize) in
+    let ph0 = progHeader 5 0 base fsz fsz in
+    let ph1 = progHeader 6 0 (stackTop - stackSize fsz) 0 (stackSize fsz) in
+    let hExec : executable e ≡ (hdr ++ ph0 ++ ph1) ++ (code ++ []) =
+      unfold executable in simp (append_assoc, std.List.append-nil) refl in
+    let hHdrLen : length (hdr ++ ph0 ++ ph1) ≡ headerSize =
+      rw (length-append, length-append, elfHeader_length _, progHeader_length _ _ _ _ _,
+          progHeader_length _ _ _ _ _)
+        unfold headerSize in refl in
+    let hGet : File-get (compile e) (headerSize + off) ≡ get_or code off (0 # 8) =
+      unfold compile in
+      rw hExec (
+        File-get_ofList_mid (hdr ++ ph0 ++ ph1) code [] (headerSize + off) off (rw hHdrLen refl)
+          hOff) in
+    rw (hNe0, hLtSelf, hOffEq) hGet
+
+ofNat_64_eq_ofNat64 : (n : ℕ) → n < 2 ^ 64 → ofNat 64 n ≡ ofNat64 n
+ofNat_64_eq_ofNat64 n hLt =
+    Bits_ext (toNat_ofNat 64 n ∙ mod-eq_of_lt hLt ∙ sym (toNat_ofNat64_lt n hLt))
+
+foldr_set_live : (ds : List ℕ) (n : ℕ)
+    → Memᴰ n ds
+    → get (foldr (λ k t. set ⦃d = ℕ_discrete⦄ t k FdState.live) (const FdState.free) ds) n
+      ≡ FdState.live
+foldr_set_live [] _ m = elim m [ ]
+foldr_set_live (k ∷ rest) n (Memᴰ.head hEq) =
+    rw hEq (get_set_same ⦃d = ℕ_discrete⦄ _ k FdState.live)
+foldr_set_live (k ∷ rest) n (Memᴰ.tail m) = elim (ℕ_discrete n k) [
+  | yes hEq ↦ rw hEq (get_set_same ⦃d = ℕ_discrete⦄ _ k FdState.live)
+  | no hNe ↦ get_set_other ⦃d = ℕ_discrete⦄ _ FdState.live hNe ∙ foldr_set_live rest n m
+]
+
+processImage_kernelOk :
+    (f : Footprint) (x : ProcessImage) (boot : AArch64User.Linux.State.Boot) (launch : Launch)
+    → PageMap-space x.pages ≡ f.space
+    → AArch64Demo.Output.SeccompFilter-Passes launch.seccomp AArch64User.Abi.Sysno.Sysno.write
+    → AArch64Demo.Output.SeccompFilter-Passes launch.seccomp AArch64User.Abi.Sysno.Sysno.exit_group
+    → Memᴰ 1 launch.descriptors
+    → KernelOk f (ProcessImage-state x boot launch)
+unfolding ProcessImage-state space alone AArch64User.Linux.State.listIsEmpty Launch-task
+    KernelTask-new State-fdState State-fdInfo FdTable-of FdFiles-of FdState-unless
+    AArch64User.Linux.State.FdState-eqb
+processImage_kernelOk f x boot launch hSp hWr hEx hStdout =
+    let slots =
+      foldr (λ n t. set ⦃d = ℕ_discrete⦄ t n FdState.live) (const FdState.free)
+        launch.descriptors in
+    let hSlot1 : get slots 1 ≡ FdState.live = foldr_set_live launch.descriptors 1 hStdout in
+    let hFd1 : cond launch.lowestFds (get slots 1) (FdState-unless (get slots 1) FdState.free)
+        ≡ FdState.live =
+      rw hSlot1 (split_bool launch.lowestFds (λ ht. rw ht refl) λ hf. rw hf refl) in
+    let hInfo1 : get (const (record { kind = none; access = none; cloexec = some false })) 1
+        ≡ record { kind = none; access = none; cloexec = some false } =
+      get_const _ 1 in
+    record {
+      spaceEq = hSp;
+      isRoot = refl;
+      aloneOk = refl;
+      threadsEq = refl;
+      task0 = Launch-task launch boot.settings x.pid x.altStackFlags;
+      tasksEq = refl;
+      task0Thread = refl;
+      task0Rseq = refl;
+      task0Sigpending = refl;
+      task0ClearChildTid = refl;
+      task0RobustList = refl;
+      task0Exposed = refl;
+      seccompWrite = hWr;
+      seccompExitGroup = hEx;
+      groupExitNone = refl;
+      pendingNil = refl;
+      stoppedFalse = refl;
+      spuriouslyWokenNil = refl;
+      filesNil = refl;
+      fd1Live = hFd1;
+      fd1Info = rw hFd1 hInfo1;
+    }
+
+other_absent_singleton : {t : Thread interface State} (i : ℕ) → i ≢ 0 → Threads-get [ t ] i ≡ absent
+unfolding Threads-get
+other_absent_singleton zero hNe = absurd (hNe refl)
+other_absent_singleton (suc zero) _ = refl
+other_absent_singleton (suc (suc _)) _ = refl
+
+processImage_interp_none : (x : ProcessImage) (launch : Launch)
+    → x.program.elf.interpreter ≡ none
+    → AArch64User.Linux.Execve.Loaded.Launch-InterpreterFor launch x.program.elf x.interpreter
+    → x.interpreter ≡ none
+unfolding optIsSome
+processImage_interp_none x launch hNone hLi = go x.interpreter refl hLi
+  where
+    go : (o : Option AArch64User.Abi.Elf.Image)
+        → x.interpreter ≡ o
+        → AArch64User.Linux.Execve.Loaded.Launch-InterpreterFor launch x.program.elf o
+        → x.interpreter ≡ none
+    go none hEq _ = hEq
+    go (some _) _ (hSome, _, _) = absurd (cc (rw hNone at hSome))
+
+pub start_sees : (e : Expr)
+    → fits (compile e).size
+    → (h : Host) (launch : Launch) (world : World interface (Unit {0})) → Ready h launch world
+    → (s : Closed interface State (Unit {0})) → Start h world (compile e) launch s
+    → StartSees e s
+start_sees e hFits h launch world hReady s st =
+    let boot = Host.boot h in
+    let (x, hv, hMach, hwf) = st.machine in
+    let hWfMach : WellFormed (ProcessImage-machine x boot launch) = rw hMach at hwf in
+    let fsz = (compile e).size in
+    let code = assemble (programCode e) in
+    let hFsz : fsz ≡ headerSize + length code = compile_size e in
+    let bd = fits_bounds fsz hFits in
+    let hElf : x.program.elf ≡ compiledElf fsz = cc (sym hv.parsed.1 ∙ compile_parse e hFits) in
+    let hFile : x.program.file ≡ compile e = hv.parsed.0 in
+    let hKind : x.program.elf.kind ≡ Kind.exec =
+      ap (λ (el : Elf). el.kind) hElf ∙ unfold compiledElf in refl in
+    let hBase0 : x.program.base ≡ 0 = hv.placed.1 hKind in
+    let hInterpElf : x.program.elf.interpreter ≡ none =
+      ap (λ (el : Elf). el.interpreter) hElf ∙ unfold compiledElf in refl in
+    let hInterpNone : x.interpreter ≡ none =
+      processImage_interp_none x launch hInterpElf hv.interpreter in
+    let hSegs : x.program.elf.segments ≡ [ compiledCodeSeg fsz, compiledStackSeg fsz ] =
+      ap (λ (el : Elf). el.segments) hElf ∙ unfold compiledElf in refl in
+    let hEntryElf : x.program.elf.entry ≡ base + headerSize =
+      ap (λ (el : Elf). el.entry) hElf ∙ unfold compiledElf in refl in
+    let hEntry : Image-entry (opt_get_or x.interpreter x.program) ≡ base + headerSize =
+      unfold Image-entry in rw (hInterpNone, hBase0, hEntryElf) omega in
+    let hEntryRegs : EntryRegs (base + headerSize) x.regs = rw hEntry at hv.regs in
+    let hMemCode : Memᴰ (compiledCodeSeg fsz) x.program.elf.segments = rw hSegs (Memᴰ.head refl) in
+    let hMemStack : Memᴰ (compiledStackSeg fsz) x.program.elf.segments =
+      rw hSegs (Memᴰ.tail (Memᴰ.head refl)) in
+    let codeContains : (off : ℕ)
+        → off < length code
+        → Segment-contains (compiledCodeSeg fsz) (base + headerSize + off) ≡ true =
+      λ off hOff.
+        unfold Segment-contains Segment-pageStart Segment-pageEnd compiledCodeSeg base headerSize
+          pageBytes in
+        let h1 : leb (0x400000 / 4096 * 4096) (0x400000 + 176 + off) ≡ true =
+          (leb-eq-true_iff _ _).1 omega in
+        let h2 : ltb (0x400000 + 176 + off) ((0x400000 + fsz + 4096 - 1) / 4096 * 4096) ≡ true =
+          (ltb-eq-true_iff _ _).1 (omega (hFsz, hOff)) in
+        rw (h1, h2) refl in
+    let stackContains : (va : ℕ)
+        → stackTop - stackSize fsz ≤ va
+        → va < stackTop
+        → Segment-contains (compiledStackSeg fsz) va ≡ true =
+      λ va hLo hHi.
+        unfold Segment-contains in
+        let h1 : leb (Segment-pageStart (compiledStackSeg fsz)) va ≡ true =
+          rw bd.6 ((leb-eq-true_iff _ _).1 hLo) in
+        let h2 : ltb va (Segment-pageEnd (compiledStackSeg fsz)) ≡ true =
+          rw bd.7 ((ltb-eq-true_iff _ _).1 hHi) in
+        rw (h1, h2) refl in
+    let codeSegInfo : (off : ℕ) (hOff : off < length code)
+        → (frame : ℕ) × (get x.pages ((base + headerSize + off) / pageBytes)
+            ≡ some (record {
+              frame = frame;
+              readable = true;
+              writable = false;
+              executable = true;
+              state = normal;
+            }))
+          × (get x.contents (frame * pageBytes + (base + headerSize + off) % pageBytes)
+              ≡ get_or code off (0 # 8)) =
+      λ off hOff.
+        let (frame, hPg, hCt, _) =
+          hv.segments (compiledCodeSeg fsz) (base + headerSize + off) hMemCode
+            (codeContains off hOff) in
+        let hZeroAdd : 0 + (base + headerSize + off) ≡ base + headerSize + off = omega in
+        let hPg' : get x.pages ((base + headerSize + off) / pageBytes)
+            ≡ some (record {
+              frame = frame;
+              readable = true;
+              writable = false;
+              executable = true;
+              state = normal;
+            }) =
+          unfold compiledCodeSeg in rw (hBase0, hZeroAdd) at hPg in
+        let hCt' : get x.contents (frame * pageBytes + (base + headerSize + off) % pageBytes)
+            ≡ get_or code off (0 # 8) =
+          (rw (hBase0, hZeroAdd, hFile) at hCt) ∙ codeSeg_byte e off hOff in
+        (frame, hPg', hCt') in
+    let stackSegInfo : (va : ℕ)
+        → stackTop - stackSize fsz ≤ va
+        → va < stackTop
+        → (frame : ℕ) × (get x.pages (va / pageBytes)
+            ≡ some (record {
+              frame = frame;
+              readable = true;
+              writable = true;
+              executable = false;
+              state = normal;
+            }))
+          × (va < x.stackLow * pageBytes) =
+      λ va hLo hHi.
+        let (frame, hPg, _, hBelow) =
+          hv.segments (compiledStackSeg fsz) va hMemStack (stackContains va hLo hHi) in
+        let hZeroAdd : 0 + va ≡ va = omega in
+        (frame, unfold compiledStackSeg in rw (hBase0, hZeroAdd) at hPg,
+          rw (hBase0, hZeroAdd) at hBelow) in
+    let fp : Footprint = record {
+      space = PageMap-space x.pages;
+      codeStart = base + headerSize;
+      code = code;
+      codeEnd_lt = unfold base headerSize stackTop ELF_ET_DYN_BASE in omega (hFsz, bd.4, bd.0);
+      codeMapped = λ off hOff.
+          let (frame, hPg, _) = codeSegInfo off hOff in
+          let m : UserPage = record {
+            frame = frame;
+            readable = true;
+            writable = false;
+            executable = true;
+            state = normal;
+          } in
+          let hLk : lookup (PageMap-space x.pages) execute (base + headerSize + off)
+              ≡ some (frame * pageBytes + (base + headerSize + off) % pageBytes) =
+            lookup_PageMap_of_page x.pages execute (base + headerSize + off) m hPg
+              unfold Mapping-allows UserPage-promised PageState-isNormal in refl in
+          let hUnw : Unwritable (PageMap-space x.pages)
+              (frame * pageBytes + (base + headerSize + off) % pageBytes) =
+            unwritable_of_not_writable x boot launch (base + headerSize + off) m hWfMach hPg refl in
+          (frame * pageBytes + (base + headerSize + off) % pageBytes, hLk, hUnw);
+      stackLow = stackTop - stackSize fsz;
+      stackTop = stackTop;
+      stackOrdered = omega;
+      stackTop_lt = unfold stackTop ELF_ET_DYN_BASE in omega;
+      stackLow_align16 = unfold pageBytes in omega bd.3;
+      stackTop_align16 = unfold stackTop ELF_ET_DYN_BASE in refl;
+      stackMapped = λ va hLo hHi.
+          let (frame, hPg, _) = stackSegInfo va hLo hHi in
+          let m : UserPage = record {
+            frame = frame;
+            readable = true;
+            writable = true;
+            executable = false;
+            state = normal;
+          } in
+          let hRd : lookup (PageMap-space x.pages) read va
+              ≡ some (frame * pageBytes + va % pageBytes) =
+            lookup_PageMap_of_page x.pages read va m hPg
+              unfold Mapping-allows UserPage-promised PageState-isNormal in refl in
+          let hWr : lookup (PageMap-space x.pages) write va
+              ≡ some (frame * pageBytes + va % pageBytes) =
+            lookup_PageMap_of_page x.pages write va m hPg
+              unfold Mapping-allows UserPage-promised PageState-isNormal in refl in
+          (frame * pageBytes + va % pageBytes, hRd, hWr);
+      stackInjective =
+          λ va₁ va₂ pa _ _ _ _ h1 h2. read_injective_of_wf x boot launch va₁ va₂ pa hWfMach h1 h2;
+    } in
+    let hCodeLoaded : CodeLoaded fp x.contents = λ off hOff. (codeSegInfo off hOff).2 in
+    let hBelowKStack : stackTop ≤ x.stackLow * pageBytes =
+      let (_, _, hLt) =
+        stackSegInfo (stackTop - 1) (unfold stackTop ELF_ET_DYN_BASE in omega bd.0)
+          unfold stackTop ELF_ET_DYN_BASE in omega in
+      unfold stackTop ELF_ET_DYN_BASE in omega hLt in
+    let hDisjVdso : (va : ℕ)
+        → stackTop - stackSize fsz ≤ va
+        → va < stackTop
+        → PageRange.contains x.vdso (va / pageBytes) ≡ false =
+      λ va hLo hHi.
+        let p = va / pageBytes in
+        split_bool (PageRange.contains x.vdso p)
+          (λ hInVdso.
+            let hFalse : get (ProcessImage-imagePages x) p ≡ false = hv.vdsoApart p hInVdso in
+            let hPgLo : stackTop - stackSize fsz ≤ p * pageBytes =
+              unfold pageBytes in omega (hLo, bd.3) in
+            let hPgHi : p * pageBytes < stackTop = unfold pageBytes in omega hHi in
+            let hInSeg : Segment-contains (compiledStackSeg fsz) (p * pageBytes) ≡ true =
+              stackContains (p * pageBytes) hPgLo hPgHi in
+            let hImgCont : Image-contains x.program (p * pageBytes) ≡ true =
+              unfold Image-contains any in
+              let h0Le : leb 0 (p * pageBytes) ≡ true = (leb-eq-true_iff 0 _).1 omega in
+              let hSub0 : p * pageBytes - 0 ≡ p * pageBytes = omega in
+              rw (hBase0, hSegs, h0Le, hSub0, hInSeg)
+                (elim (Segment-contains (compiledCodeSeg fsz) (p * pageBytes))
+                  as (λ b. (b || true) ≡ true) [ true ↦ refl | false ↦ refl ]) in
+            let hTrue : get (ProcessImage-imagePages x) p ≡ true =
+              unfold ProcessImage-imagePages in get_ofFn _ p ∙ rw hImgCont refl in
+            absurd (cc (sym hTrue ∙ hFalse)))
+          λ hf. hf in
+    let hClosed : s ≡ record s { machine = ProcessImage-machine x boot launch } =
+      ap (λ m. record s { machine = m }) hMach in
+    let s0 : Closed interface State (Unit {0}) = record s {
+      machine = ProcessImage-machine x boot launch;
+    } in
+    let res0 : StartSees e s0 = record {
+      fp = fp;
+      codeStartEq = refl;
+      codeEq = refl;
+      stackLowEq = refl;
+      stackTopEq = refl;
+      sees = record {
+        runningStatus = unfold ProcessImage-machine in refl;
+        otherAbsent = λ i hNe. unfold ProcessImage-machine in other_absent_singleton i hNe;
+        kernelOk =
+            unfold ProcessImage-machine in
+            processImage_kernelOk fp x boot launch refl hReady.passWrite hReady.passExit
+              hReady.hasStdout;
+        memSees = unfold ProcessImage-machine in MemSees_init hCodeLoaded;
+        thread0WriteSafe = unfold ProcessImage-machine Threads-get in tt;
+        thread0Views = unfold ProcessImage-machine Threads-get in RegViews-Bounded_zero _;
+        thread0Uncontested = unfold ProcessImage-machine Threads-get in tt;
+      };
+      initRegs = x.regs;
+      thread0Eq = unfold ProcessImage-machine Threads-get in refl;
+      entryRegs = hEntryRegs;
+      pcEq =
+          hEntryRegs.pc ∙ ofNat_64_eq_ofNat64 (base + headerSize) unfold base headerSize in omega;
+      logEmpty = unfold ProcessImage-machine Memory-init in refl;
+      promEmpty =
+          unfold ProcessImage-machine Memory-init AArch64.Machine.Memory.initThreadView get const in
+          refl;
+      traceEq = st.trace;
+      worldEq = refl;
+      stackBelowKernelStack = unfold ProcessImage-machine ProcessImage-state in hBelowKStack;
+      stackDisjointVdso = unfold ProcessImage-machine ProcessImage-state in hDisjVdso;
+    } in
+    rw hClosed res0
