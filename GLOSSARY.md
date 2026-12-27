@@ -35,7 +35,7 @@ A future memory write appended to the global write log before its issuing thread
 _Avoid_: Speculative store, early write, write buffer entry
 
 **Certification**:
-A finite, thread-local execution witness demonstrating that a thread can fulfill all of its pending **Promises** without interference from other threads.
+A finite, thread-local execution witness (`UserCertify`) demonstrating that a thread can fulfill all of its pending **Promises** without interference from other threads. **Joint Certification** (`SeqCertify`) extends this across all threads of a **User Machine** by interleaving user-mode steps—each preserving thread-local **Certification**—until every thread's pending **Promise** set is empty.
 _Avoid_: Fulfillment proof, promise check
 
 **Execution Graph**:

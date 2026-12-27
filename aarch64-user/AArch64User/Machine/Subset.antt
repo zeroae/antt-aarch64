@@ -1,0 +1,329 @@
+-- Tight instruction-subset relations and certification non-stuckness predicate (`CertWithin`)
+-- for `AArch64User.Theorems.SubsetSuffices`, mirroring `AArch64.Proofs.Machine` without importing
+-- `AArch64.Proofs.*`.
+
+from AArch64.Base.Address use Bytes, Loc
+from AArch64.Base.Bits use Bits, ofNat32
+from AArch64.Config.CpuModel use CpuModel
+from AArch64.Decode use decode, ok as decOk, undefined, unmodelled
+from AArch64.Isa use InstrSet, Isa, aarch64IsaWithin, advancePc, cycleWithin, execInstr
+from AArch64.Machine.Memory use Memory, stepPrefetch, stepPromise
+from AArch64.Machine.Prog use Prog, Prog-map, exit, step
+from AArch64.Machine.Request use
+    fetch as reqFetch, instruction as unmInstruction, platform, raise as Exit_raise, staleCode,
+    stuck as Exit_stuck
+from AArch64.Machine.Step use CertAction, Idx
+from AArch64.State.Exception use unknown
+from AArch64.State.RegFile use View
+from AArch64.State.Regs use RegViews, Regs, UserRegs
+from AArch64.State.SystemRegs use SystemRegs
+from AArch64.State.Translation use execute
+from AArch64User.Machine.AddressSpace use AddressSpace, Permits
+from AArch64User.Machine.Closed use Closed
+from AArch64User.Machine.Interface use Event, Interface, SampleSource
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.KernelProg use KernelProg
+from AArch64User.Machine.Pins use UserMachine-accepts
+from AArch64User.Machine.Properties use Reachable
+from AArch64User.Machine.Step use
+    KernelStep, NoDanglingPromises, SampleSource-req, SeqCertify, StepLabel, UserCertify,
+    UserMachine-afterAct, UserStep, clearPrefetched, userStepCert
+from AArch64User.Machine.UserConfig use UserConfig, UserMode
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Pins, Thread, Threads-get, UserMachine, inKernel, running, seenBy, setThread,
+    space as machineSpace
+from AArch64User.Machine.World use World
+from Prim.Native.Nat use suc, ℕ
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, true
+from std.List use List, Memᴰ
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Non-stuckness with respect to rejected/unmodelled instructions (`Exit.stuck (unmInstruction _)`).
+abbrev pub Thread-NotInsnStuck : {I : Interface} {κ : Type 0} → Thread I κ → Type 0
+Thread-NotInsnStuck t =
+    (r : Regs) (d : Bool) (w : Bits 32) → t ≡ running r d (exit (Exit_stuck (unmInstruction w))) → ⊥
+
+-- Post-translation fetch continuation of `cycleWithin` (the unique seam where two `InstrSet`s
+-- differ).
+unfoldable pub fetchCont : InstrSet → CpuModel → Regs → Loc → Prog Regs
+fetchCont subset cpu regs loc = step (reqFetch loc) λ mf. elim mf [
+  | none ↦ exit (Exit_stuck staleCode)
+  | some raw ↦
+      let word = ofNat32 raw.val in
+      let decoded = decode cpu.decode word in
+      cond (subset regs word decoded)
+        (elim decoded [
+          | undefined ↦ exit (Exit_raise (unknown word))
+          | unmodelled ↦ exit (Exit_stuck (unmInstruction word))
+          | decOk instr ↦
+              Prog-map (λ p. advancePc regs.user.pc p.0 p.1) (execInstr cpu word instr regs)
+        ])
+        (exit (Exit_stuck (unmInstruction word)))
+]
+
+-- Exact step-for-step alignment between `Prog`s executing under `small` vs `large` `InstrSet`s.
+pub data Prog-SameSubset (small large : InstrSet) (cpu : CpuModel) (regs : Regs)
+    : Prog Regs → Prog Regs → Type 0 where
+  psEq : (p : Prog Regs) → Prog-SameSubset small large cpu regs p p
+  psStart :
+      Prog-SameSubset small large cpu regs (cycleWithin small cpu regs) (cycleWithin large cpu regs)
+  psFetch : (loc : Loc)
+      → Prog-SameSubset small large cpu regs
+          (fetchCont small cpu regs loc)
+          (fetchCont large cpu regs loc)
+
+-- Per-thread alignment between `small` and `large` instruction subsets.
+pub data Thread-SameSubset {I : Interface} {κ : Type 0} (small large : InstrSet)
+    : Thread I κ → Thread I κ → Type 0 where
+  same : (t : Thread I κ) → Thread-SameSubset small large t t
+  running : (cpu : CpuModel) (r : Regs) (d : Bool) {pS pL : Prog Regs}
+      → Prog-SameSubset small large cpu r pS pL
+      → Thread-SameSubset small large (running r d pS) (running r d pL)
+
+-- User-machine alignment between `small` and `large` instruction subsets (identical `kernel`,
+-- `mem`, `status`, thread count, and pointwise `Thread-SameSubset`).
+abbrev pub UserMachine-SameSubset :
+    {I : Interface} {κ : Type 0} (small large : InstrSet) (sS sL : UserMachine I κ) → Type 0
+UserMachine-SameSubset small large sS sL =
+    (sS ≡ record sL { threads = sS.threads })
+    × (length sS.threads ≡ length sL.threads)
+    × ((i : ℕ)
+        → Thread-SameSubset small large (Threads-get sS.threads i) (Threads-get sL.threads i))
+
+-- Candidate base user-machine states at or immediately following a reachable state `s` from which
+-- `UserCertify` or `SeqCertify` may start (mirroring `AArch64.Proofs.Machine.CertBase`).
+pub data CertBase {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) : UserMachine I κ → Type 0 where
+  current : CertBase isa h K s s
+  user : {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+      → Threads-get s.threads i ≡ old
+      → UserStep isa h K (seenBy K s i) i old l new m
+      → CertBase isa h K s (record (setThread s i new) { mem = m })
+  kernel :
+      {i : ℕ} {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
+      {e : Option (Event I)} {t : UserMachine I κ}
+      → Threads-get s.threads i ≡ inKernel pins views rest
+      → KernelStep h K (seenBy K s i) i pins views rest e t
+      → CertBase isa h K s t
+  act : {a : I.Act} {x : κ}
+      → Memᴰ x (K.effectOf s.kernel a).next
+      → s.status ≡ none
+      → UserMachine-accepts K s a ≡ true
+      → (hit : Loc) → NoDanglingPromises K s x
+      → CertBase isa h K s (UserMachine-afterAct K s a x hit)
+  promise : (i : ℕ) (bytes : Bytes)
+      → CertBase isa h K s
+          (record s { mem = stepPromise ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i) bytes })
+  prefetch : (i : ℕ) (loc : Loc) (tread : View) {m' : Memory ℕ}
+      → Permits (machineSpace K (seenBy K s i)) execute loc
+      → stepPrefetch ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) loc tread ≡ some m'
+      → CertBase isa h K s (record s { mem = m' })
+  forget : (i : ℕ) → CertBase isa h K s (record s { mem = clearPrefetched s.mem (Agent-thread i) })
+
+-- A strict prefix of a `UserCertify isa` witness replayed under `small`, stopping strictly before
+-- `UserCertify.done` at `(tEnd, mEnd)`.
+pub data UserCertPrefix {I : Interface} {κ : Type 0} (isa small : Isa) (h : UserConfig)
+    (sp : AddressSpace) (i : ℕ)
+    : {tL : Thread I κ} {m : Memory ℕ} {cert : List CertAction}
+      → UserCertify isa h sp i tL m cert
+      → Thread I κ
+      → Memory ℕ
+      → Thread I κ
+      → Memory ℕ
+      → Type 0 where
+  stopStep :
+      {tL tL' tS : Thread I κ} {m mL' : Memory ℕ} {a : CertAction} {rest : List CertAction}
+      {j : Idx (suc h.lastCore)} {sys : SystemRegs} {mode : UserMode h sys}
+      {ok : userStepCert isa h j sys sp i tL m a ≡ some (tL', mL')}
+      {more : UserCertify isa h sp i tL' mL' rest}
+      → UserCertPrefix isa small h sp i (UserCertify.step j sys mode ok more) tS m tS m
+  stopSample :
+      {r : Regs} {d : Bool} {x : SampleSource} {k : Bits 64 → Prog Regs} {m : Memory ℕ}
+      {v0 : Bits 64} {certs : Bits 64 → List CertAction}
+      {allSamples : (v : Bits 64) → UserCertify isa h sp i (running r d (k v)) m (certs v)}
+      {tS : Thread I κ}
+      → UserCertPrefix isa small h sp i
+          (UserCertify.sample {x = x} {v0 = v0} certs allSamples)
+          tS m tS m
+  nextStep :
+      {tL tL' tS tS' tEnd : Thread I κ} {m m' mEnd : Memory ℕ} {a : CertAction}
+      {rest : List CertAction} {j : Idx (suc h.lastCore)} {sys : SystemRegs} {mode : UserMode h sys}
+      {okL : userStepCert isa h j sys sp i tL m a ≡ some (tL', m')}
+      {more : UserCertify isa h sp i tL' m' rest}
+      → userStepCert small h j sys sp i tS m a ≡ some (tS', m')
+      → UserCertPrefix isa small h sp i more tS' m' tEnd mEnd
+      → UserCertPrefix isa small h sp i (UserCertify.step j sys mode okL more) tS m tEnd mEnd
+  nextSample :
+      {r : Regs} {d : Bool} {x : SampleSource} {kL kS : Bits 64 → Prog Regs} {m mEnd : Memory ℕ}
+      {v0 : Bits 64} {certs : Bits 64 → List CertAction}
+      {allSamples : (v : Bits 64) → UserCertify isa h sp i (running r d (kL v)) m (certs v)}
+      {tS tEnd : Thread I κ} (v : Bits 64)
+      → tS ≡ running r d (step (platform (SampleSource-req x)) kS)
+      → UserCertPrefix isa small h sp i (allSamples v) (running r d (kS v)) m tEnd mEnd
+      → UserCertPrefix isa small h sp i
+          (UserCertify.sample {x = x} {v0 = v0} certs allSamples)
+          tS m tEnd mEnd
+
+-- A strict prefix of a `SeqCertify isa` witness replayed under `small`, stopping strictly before
+-- `SeqCertify.done` (either right before a `SeqCertify` step/sample on its active thread, or at a
+-- strict prefix of one of its `UserCertify` sub-witnesses), reporting active thread state `tEnd`.
+pub data SeqCertPrefix {I : Interface} {κ : Type 0} (isa small : Isa) (h : UserConfig)
+    (K : Kernel I κ)
+    : {sL : UserMachine I κ} → SeqCertify isa h K sL → UserMachine I κ → Thread I κ → Type 0 where
+  stopStep :
+      {sL sS : UserMachine I κ} {tL' : Thread I κ} {m' : Memory ℕ} {i : ℕ}
+      {j : Idx (suc h.lastCore)} {sys : SystemRegs} {mode : UserMode h sys} {a : CertAction}
+      {ok : userStepCert isa h j sys
+          (machineSpace K (seenBy K sL i))
+          i
+          (Threads-get sL.threads i)
+          sL.mem a
+        ≡ some (tL', m')}
+      {cert : List CertAction}
+      {selfCert : UserCertify isa h (machineSpace K (seenBy K sL i)) i tL' m' cert}
+      {more : SeqCertify isa h K (record (setThread sL i tL') { mem = m' })}
+      → SeqCertPrefix isa small h K
+          (SeqCertify.step i j sys mode a ok cert selfCert more)
+          sS
+          (Threads-get sS.threads i)
+  stopSample :
+      {sL sS : UserMachine I κ} {r : Regs} {d : Bool} {x : SampleSource} {k : Bits 64 → Prog Regs}
+      {i : ℕ}
+      {atSample : Threads-get sL.threads i ≡ running r d (step (platform (SampleSource-req x)) k)}
+      {certs : Bits 64 → List CertAction}
+      {selfCerts : (v : Bits 64)
+        → UserCertify isa h (machineSpace K (seenBy K sL i)) i (running r d (k v)) sL.mem (certs v)}
+      {allSamples : (v : Bits 64)
+        → SeqCertify isa h K (record (setThread sL i (running r d (k v))) { mem = sL.mem })}
+      → SeqCertPrefix isa small h K
+          (SeqCertify.sample i atSample certs selfCerts allSamples)
+          sS
+          (Threads-get sS.threads i)
+  inSelfStep :
+      {sL sS : UserMachine I κ} {tL' tS' tEnd : Thread I κ} {m' mEnd : Memory ℕ} {i : ℕ}
+      {j : Idx (suc h.lastCore)} {sys : SystemRegs} {mode : UserMode h sys} {a : CertAction}
+      {okL : userStepCert isa h j sys
+          (machineSpace K (seenBy K sL i))
+          i
+          (Threads-get sL.threads i)
+          sL.mem a
+        ≡ some (tL', m')}
+      {cert : List CertAction}
+      {selfCert : UserCertify isa h (machineSpace K (seenBy K sL i)) i tL' m' cert}
+      {more : SeqCertify isa h K (record (setThread sL i tL') { mem = m' })}
+      → userStepCert small h j sys
+          (machineSpace K (seenBy K sS i))
+          i
+          (Threads-get sS.threads i)
+          sS.mem a
+        ≡ some (tS', m')
+      → UserCertPrefix isa small h (machineSpace K (seenBy K sL i)) i selfCert tS' m' tEnd mEnd
+      → SeqCertPrefix isa small h K (SeqCertify.step i j sys mode a okL cert selfCert more) sS tEnd
+  nextStep :
+      {sL sS : UserMachine I κ} {tL' tS' tEnd : Thread I κ} {m' : Memory ℕ} {i : ℕ}
+      {j : Idx (suc h.lastCore)} {sys : SystemRegs} {mode : UserMode h sys} {a : CertAction}
+      {okL : userStepCert isa h j sys
+          (machineSpace K (seenBy K sL i))
+          i
+          (Threads-get sL.threads i)
+          sL.mem a
+        ≡ some (tL', m')}
+      {cert : List CertAction}
+      {selfCert : UserCertify isa h (machineSpace K (seenBy K sL i)) i tL' m' cert}
+      {more : SeqCertify isa h K (record (setThread sL i tL') { mem = m' })}
+      → userStepCert small h j sys
+          (machineSpace K (seenBy K sS i))
+          i
+          (Threads-get sS.threads i)
+          sS.mem a
+        ≡ some (tS', m')
+      → SeqCertPrefix isa small h K more (record (setThread sS i tS') { mem = m' }) tEnd
+      → SeqCertPrefix isa small h K (SeqCertify.step i j sys mode a okL cert selfCert more) sS tEnd
+  inSelfSample :
+      {sL sS : UserMachine I κ} {r : Regs} {d : Bool} {x : SampleSource}
+      {kL kS : Bits 64 → Prog Regs} {i : ℕ} {tEnd : Thread I κ} {mEnd : Memory ℕ}
+      {atSample : Threads-get sL.threads i ≡ running r d (step (platform (SampleSource-req x)) kL)}
+      {certs : Bits 64 → List CertAction}
+      {selfCerts : (v : Bits 64)
+        → UserCertify isa h
+            (machineSpace K (seenBy K sL i))
+            i
+            (running r d (kL v))
+            sL.mem
+            (certs v)}
+      {allSamples : (v : Bits 64)
+        → SeqCertify isa h K (record (setThread sL i (running r d (kL v))) { mem = sL.mem })}
+      (v : Bits 64)
+      → Threads-get sS.threads i ≡ running r d (step (platform (SampleSource-req x)) kS)
+      → UserCertPrefix isa small h
+          (machineSpace K (seenBy K sL i))
+          i
+          (selfCerts v)
+          (running r d (kS v))
+          sS.mem tEnd mEnd
+      → SeqCertPrefix isa small h K
+          (SeqCertify.sample i atSample certs selfCerts allSamples)
+          sS tEnd
+  nextSample :
+      {sL sS : UserMachine I κ} {r : Regs} {d : Bool} {x : SampleSource}
+      {kL kS : Bits 64 → Prog Regs} {i : ℕ} {tEnd : Thread I κ}
+      {atSample : Threads-get sL.threads i ≡ running r d (step (platform (SampleSource-req x)) kL)}
+      {certs : Bits 64 → List CertAction}
+      {selfCerts : (v : Bits 64)
+        → UserCertify isa h
+            (machineSpace K (seenBy K sL i))
+            i
+            (running r d (kL v))
+            sL.mem
+            (certs v)}
+      {allSamples : (v : Bits 64)
+        → SeqCertify isa h K (record (setThread sL i (running r d (kL v))) { mem = sL.mem })}
+      (v : Bits 64)
+      → Threads-get sS.threads i ≡ running r d (step (platform (SampleSource-req x)) kS)
+      → SeqCertPrefix isa small h K
+          (allSamples v)
+          (record (setThread sS i (running r d (kS v))) { mem = sS.mem })
+          tEnd
+      → SeqCertPrefix isa small h K
+          (SeqCertify.sample i atSample certs selfCerts allSamples)
+          sS tEnd
+
+-- Certification non-stuckness premise for `SubsetSuffices` (mirroring `AArch64.Proofs.Machine.Defined`
+-- while keeping `Properties.Defined` untouched): no strict prefix of a `UserCertify (aarch64IsaWithin large)`
+-- or `SeqCertify (aarch64IsaWithin large)` witness starting from a `CertBase (aarch64IsaWithin small)`
+-- state paired via `UserMachine-SameSubset small large` reaches `Exit.stuck (unmInstruction _)`
+-- under `small`.
+pub record CertWithin {I : Interface} {κ ω : Type 0} (small large : InstrSet) (h : UserConfig)
+    (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) : Type 0 where
+  pub userCert : (c : Closed I κ ω)
+      → Reachable (aarch64IsaWithin small) h K W s c
+      → (sS sL : UserMachine I κ) → CertBase (aarch64IsaWithin small) h K c.machine sS
+      → UserMachine-SameSubset small large sS sL
+      → (i : ℕ) (cert : List CertAction)
+        (hCert : UserCertify
+          (aarch64IsaWithin large)
+          h
+          (machineSpace K (seenBy K sL i))
+          i
+          (Threads-get sL.threads i)
+          sL.mem cert)
+        (tEnd : Thread I κ) (mEnd : Memory ℕ)
+      → UserCertPrefix
+          (aarch64IsaWithin large)
+          (aarch64IsaWithin small)
+          h
+          (machineSpace K (seenBy K sL i))
+          i hCert
+          (Threads-get sS.threads i)
+          sS.mem tEnd mEnd
+      → Thread-NotInsnStuck tEnd
+  pub seqCert : (c : Closed I κ ω)
+      → Reachable (aarch64IsaWithin small) h K W s c
+      → (sS sL : UserMachine I κ) → CertBase (aarch64IsaWithin small) h K c.machine sS
+      → UserMachine-SameSubset small large sS sL
+      → (hSeq : SeqCertify (aarch64IsaWithin large) h K sL) (tEnd : Thread I κ)
+      → SeqCertPrefix (aarch64IsaWithin large) (aarch64IsaWithin small) h K hSeq sS tEnd
+      → Thread-NotInsnStuck tEnd
