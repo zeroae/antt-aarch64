@@ -3,25 +3,30 @@
 -- pending signals deliver handlers via `setupSigframe` or stop/kill the process, and x86's
 -- 896-bit `clobberOnReturn` and `hasTiles` are dropped.
 
-from AArch64.Base.Bits use eqb as bits_eqb, ofNat64, sub as bits_sub, ~~~◌, ◌#◌, ◌&&&◌
+from AArch64.Base.Bits use
+    Bits, eqb as bits_eqb, ofNat, ofNat64, slice, sub as bits_sub, toNat, zext, ~~~◌, ◌#◌, ◌&&&◌
 from AArch64.Base.List use contains, filterBool
 from AArch64.Base.Table use get as tableGet
 from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x8
 from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AbortCause, AccessKind
 from AArch64User.Abi.Elf use optAny, optFilter, optIsNone
 from AArch64User.Abi.Errno use
     EINTR, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
 from AArch64User.Abi.Flags use has
 from AArch64User.Abi.Signal use
-    SA_RESETHAND, SA_RESTART, SIGSEGV, SIGSTOP, SIG_DFL, SI_KERNEL, Signo
+    BUS_ADRERR, SA_RESETHAND, SA_RESTART, SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGSEGV, SIGSTOP,
+    SIG_DFL, SI_KERNEL, Signo
 from AArch64User.Abi.Sysno use among as sysno_among, number as sysno_number
 from AArch64User.Abi.Sysno.Sysno use
     clock_nanosleep, futex, kill, nanosleep, restart_syscall, rt_sigprocmask, rt_sigqueueinfo
 from AArch64User.Linux.Choose use choose
 from AArch64User.Linux.Exit use exitGroup, exitThread
 from AArch64User.Linux.Interface use ExitStatus, KernelChoice, Notice, SigInfo
-from AArch64User.Linux.Interface.Chance use orphaned, signalStolen, signalUnnoticed
+from AArch64User.Linux.Interface.Chance use countsAsMapped, orphaned, signalStolen, signalUnnoticed
 from AArch64User.Linux.Mm.Freed use fillingFreed
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-pastEof, PageState-eqb
 from AArch64User.Linux.Monad use
     M, block, callNumber, chance, drain, errnoOf, forM, modifyState, negErrno, notify, syscallArgs,
     void
@@ -33,12 +38,12 @@ from AArch64User.Linux.Signal.Pending use
     changeMask, checkTimer, dequeueSignal, forceSignal, nameWoken, setHandler, sigset, takeAtOnce,
     timerOf
 from AArch64User.Linux.State use
-    KernelTask, Restart, Sigaction, State, ThreadGroup-dying, task, updateTask
+    KernelTask, MmState, PageState, Restart, Sigaction, State, ThreadGroup-dying, task, updateTask
 from AArch64User.Machine.AddressSpace use optIsSome
 from AArch64User.Machine.Interface use U64
 from AArch64User.Machine.KernelOps use get, getModifyState, request
 from AArch64User.Machine.KernelProg use KernelReq, pure, ◌>>=◌, ◌>>◌
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Prim.Native.Nat use bit_or, shift_left, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
 from native.Bool use eqb as nat_eqb
 from native.Decide use ℕ_discrete
 from native.List use length
@@ -230,6 +235,62 @@ deliver i trap regs =
 
 unfoldable pub deliverSignal : (i : ℕ) (u : UserRegs) → M UserRegs
 deliverSignal i u = deliver i FaultFrame-none λ _. u
+
+-- ## Fault-signal delivery helpers (shared by `Linux.Vdso` and `Linux.Signal.Fault`)
+
+unfoldable pub isExecAccess : AccessKind → Bool
+isExecAccess AccessKind.execute = true
+isExecAccess _ = false
+
+unfoldable pub isWriteAccess : AccessKind → Bool
+isWriteAccess AccessKind.write = true
+isWriteAccess _ = false
+
+-- 6-bit DFSC/IFSC encoding for an ARMv8-A `AbortCause`.
+unfoldable pub abortCauseFsc : AbortCause → ℕ
+abortCauseFsc (AbortCause.addressSize l) = l % 4
+abortCauseFsc (AbortCause.translation l) = 4 + l % 4
+abortCauseFsc (AbortCause.accessFlag l) = 8 + l % 4
+abortCauseFsc (AbortCause.permission l) = 12 + l % 4
+abortCauseFsc AbortCause.alignment = 0x21
+abortCauseFsc AbortCause.external = 0x10
+abortCauseFsc AbortCause.tlbConflict = 0x30
+
+-- Assemble 64-bit `ESR_EL1` from 6-bit `EC`, `IL = 1` (32-bit A64 instruction), and 25-bit `ISS`.
+unfoldable pub esrWord : (ec : Bits 6) (iss : Bits 25) → U64
+esrWord ec iss = ofNat64 (bit_or (shift_left ec.val 26) (bit_or 0x02000000 iss.val))
+
+-- Assemble `ESR_EL1` for a synchronous instruction or data abort.
+unfoldable pub abortEsr : (kind : AccessKind) (fsc : ℕ) → U64
+abortEsr kind fsc =
+    let ec : Bits 6 = cond (isExecAccess kind) (32 # 6) (36 # 6) in
+    let wnr : ℕ = cond (isWriteAccess kind) 0x40 0 in esrWord ec (ofNat 25 (bit_or wnr (fsc % 64)))
+
+-- Force a synchronous fault signal and deliver it with `trap` (`fault_address` + optional `esr_context`).
+unfoldable pub signalFault :
+    (i : ℕ) (u : UserRegs) (trap : FaultFrame) (signo : Signo) (code : Bits 32) (address : U64)
+    → M UserRegs
+signalFault i u trap signo code address =
+    modifyState (forceSignal i signo code (zext 256 address)) >> deliver i trap λ _. u
+
+-- Deliver `SIGSEGV` (`SEGV_MAPERR`/`SEGV_ACCERR`) or `SIGBUS` (`BUS_ADRERR` past EOF) with
+-- `fault_address = la` and `esr_context`. A guard page may count as mapped or not.
+unfoldable pub signalPageFault :
+    (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind) (cause : Option AbortCause) (x : MmState)
+    → M UserRegs
+signalPageFault i u la kind cause x = choose (KernelChoice.faultCode la) >>= λ codeChoice.
+    chance countsAsMapped >>= λ counts.
+    let page = pageOf la in
+    let mapped =
+      optAny (λ m. not (PageState-eqb m.state PageState.guard) || counts) (tableGet x.pages page) in
+    let level = toNat (slice 0 2 codeChoice) in
+    let fsc : ℕ = elim cause [
+      | some c ↦ abortCauseFsc c
+      | none ↦ cond mapped (12 + level) (4 + level)
+    ] in
+    let trap : FaultFrame = record { faultAddress = la; esr = some (abortEsr kind fsc) } in
+    cond (MmState-pastEof x kind page) (signalFault i u trap SIGBUS BUS_ADRERR la)
+      (signalFault i u trap SIGSEGV (cond mapped SEGV_ACCERR SEGV_MAPERR) la)
 
 unfoldable pub deliverOrLeave : (i : ℕ) (x : State) (regs : Resume) → M UserRegs
 deliverOrLeave i x regs = leavesSignals i x >>= λ leaves.

@@ -1,0 +1,435 @@
+-- The 5 live Linux 6.18 AArch64 `__kernel_*` vDSO entrypoints (`__kernel_clock_gettime`,
+-- `__kernel_clock_getres`, `__kernel_gettimeofday`, `__kernel_getrandom`, and
+-- `__kernel_rt_sigreturn`; dropping x86-only `time` and `getcpu`).
+--
+-- The 4 data calls follow AAPCS64: arguments in `x0`..`x4`, return value in `x0`, return address
+-- in `x30` (`pc := x30`, no stack pop), 0-byte red zone, caller-saved clobber (`x0`..`x18`,
+-- `NZCV`, `v0`..`v7`, upper 64 bits of `v8`..`v15`, `v16`..`v31`), preserving callee-saved
+-- (`x19`..`x29`, `x30`, `sp`, low 64 bits of `v8`..`v15`, `fpcr`, `fpsr`, `tpidr_el0`).
+-- `__kernel_rt_sigreturn` dispatches directly to `Signal.Calls.sigreturn` with no `vdsoStack`,
+-- no `vdsoInterrupted` snapshot, and no AAPCS64 clobber.
+
+from AArch64.Base.Address use pageBytes
+from AArch64.Base.Bits use
+    Byte, add as bits_add, eqb as bits_eqb, ofBytes, ofNat64, slice, sub as bits_sub, toBytes,
+    toNat, ~~~◌, ◌#◌, ◌+++◌, ◌|||◌
+from AArch64.Base.List use contains, filterBool, find?, range, rangeFrom
+from AArch64.State.Flags use Flags, Flags-ofBits4, Flags-toNZCV
+from AArch64.State.RegFile use
+    Gpr, GprMap-get, GprMap-set, VReg, VecMap-get, VecMap-set, v0, v1, v10, v11, v12, v13, v14, v15,
+    v16, v17, v18, v19, v2, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v3, v30, v31, v4, v5,
+    v6, v7, v8, v9, x0, x1, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x2, x20, x21, x22,
+    x23, x24, x25, x26, x27, x28, x29, x3, x30, x4, x5, x6, x7, x8, x9
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AccessKind
+from AArch64User.Abi.Commands use MAX_RW_COUNT
+from AArch64User.Abi.Elf use optIsNone
+from AArch64User.Abi.Errno use EINTR
+from AArch64User.Abi.Flags use CLOCK_AUX_LAST, MAP_ANONYMOUS, MAP_DROPPABLE
+from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb, number as sysno_number
+from AArch64User.Abi.Sysno.Sysno use
+    clock_getres, clock_gettime, getrandom, gettimeofday, rt_sigreturn
+from AArch64User.Linux.Choose use choose
+from AArch64User.Linux.External.Marshal use
+    Marshalled-value, Param-marshal, Result-allows, Signature-filled, askUninterruptibly, bytesEqb,
+    disjointFrom, external, outputs, pinOutputs, pinReadBuffer
+from AArch64User.Linux.External.Signature use Param, Param-truncate, Result, lockless
+from AArch64User.Linux.Interface use KernelChoice, Notice
+from AArch64User.Linux.Interface.Chance use insideVdso, partialWrite
+from AArch64User.Linux.Mm.Freed use
+    MmState-freedUnder, MmState-lazyFree, borrowFreed, fillingFreed, returnFreed, reuseFreed
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use
+    MmState-mustFault, MmState-sharedAt, State-isUserAddress, readWrite
+pub from AArch64User.Linux.Mm.Remapping use State-seed, seedBytes
+from AArch64User.Linux.Mm.Stack use MmState-unreached
+from AArch64User.Linux.Mm.UserCopy use splitByPage
+from AArch64User.Linux.Monad use
+    M, anyBits, boundedChance, chance, copyOut, copyOutAny, demand, ensuring, forM, getMm, mapM,
+    modifyState, notify, ofWord, onFail, orUnmodelled, pin, pinRead, returnZero, toWord, u64At,
+    void, when
+from AArch64User.Linux.Return use deliverSignal, returnLive, signalPageFault, unlessGroupExit
+from AArch64User.Linux.Signal.Calls use sigreturn
+from AArch64User.Linux.Signal.Frame use vecToBytes
+from AArch64User.Linux.Signal.Pending use State-signalPending
+from AArch64User.Linux.State use KernelTask, MmState, SavedRegs, State, listIsEmpty, task
+from AArch64User.Machine.AddressSpace use Buffer, optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get, getModifyState, store
+from AArch64User.Machine.KernelProg use pure, ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb as nat_eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, flat_map, foldl, map, ◌++◌, ◌∷◌
+from std.Option use Option, bind as optBind, get_or as optGetOr, none, some
+
+-- Lookup a vDSO entrypoint by exact 64-bit virtual address.
+unfoldable pub lookupVdsoEntry : U64 → List (U64 × Sysno) → Option Sysno
+lookupVdsoEntry _ [] = none
+lookupVdsoEntry pc ((addr, call) ∷ rest) =
+    cond (bits_eqb addr pc) (some call) (lookupVdsoEntry pc rest)
+
+-- Insert or replace a `SavedRegs` snapshot keyed by stack pointer `address`.
+unfoldable pub insertSaved : (s : SavedRegs) (allSaved : List SavedRegs) → List SavedRegs
+insertSaved s allSaved = s ∷ filterBool (λ x. not (bits_eqb x.address s.address)) allSaved
+
+-- Under AAPCS64, a 32-bit `int` return in `w0` leaves bits `[63:32]` of `x0` unspecified.
+unfoldable pub asInt : (c : M U64) → M U64
+asInt c = toWord c >>= λ result. anyBits 32 >>= λ hi. pure (hi +++ slice 0 32 result)
+
+unfoldable pub returnWritten : (pages : List ℕ) → M (Unit {0})
+returnWritten pages = forM (returnFreed λ _. true) pages
+
+-- A failure comes from a system call, which does not return in a dying process.
+unfoldable pub returning : (i : ℕ) (taken : List ℕ) (c : M U64) → M U64
+returning i taken c = onFail (ensuring c (returnWritten taken)) λ _. void (unlessGroupExit i)
+
+-- ## AAPCS64 register sets & clobbering
+
+unfoldable pub allGprs : List Gpr
+allGprs = [ x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18,
+    x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30 ]
+
+-- AAPCS64 caller-saved GPRs clobbered on return (`x0` receives the return value; `x1`..`x18` are
+-- clobbered; `x19`..`x29`, `x30`, and `sp` are preserved).
+unfoldable pub callerSavedGprs : List Gpr
+callerSavedGprs =
+    [ x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18 ]
+
+-- AAPCS64 callee-saved GPRs (`x19`..`x29` plus `x30` return address).
+unfoldable pub calleeSavedGprs : List Gpr
+calleeSavedGprs = [ x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30 ]
+
+-- AAPCS64 fully caller-saved NEON registers (`v0`..`v7` and `v16`..`v31`).
+unfoldable pub callerFullVecs : List VReg
+callerFullVecs = [ v0, v1, v2, v3, v4, v5, v6, v7, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25,
+    v26, v27, v28, v29, v30, v31 ]
+
+-- AAPCS64 half-preserved NEON registers (`v8`..`v15`: low 64 bits preserved, upper 64 bits clobbered).
+unfoldable pub calleeHalfVecs : List VReg
+calleeHalfVecs = [ v8, v9, v10, v11, v12, v13, v14, v15 ]
+
+unfoldable pub clobberRegs : (u : UserRegs) → List Gpr → M UserRegs
+clobberRegs u [] = pure u
+clobberRegs u (g ∷ rest) =
+    anyBits 64 >>= λ v. clobberRegs (record u { gpr = GprMap-set u.gpr g v }) rest
+
+unfoldable pub clobberFullVecs : (u : UserRegs) → List VReg → M UserRegs
+clobberFullVecs u [] = pure u
+clobberFullVecs u (v ∷ rest) =
+    anyBits 128 >>= λ val. clobberFullVecs (record u { vec = VecMap-set u.vec v val }) rest
+
+-- Clobber upper 64 bits `[127:64]` of each register in `vs`, preserving low 64 bits `[63:0]`.
+unfoldable pub clobberUpperVecs : (u : UserRegs) → List VReg → M UserRegs
+clobberUpperVecs u [] = pure u
+clobberUpperVecs u (v ∷ rest) = anyBits 64 >>= λ hi.
+    let lo = slice 0 64 (VecMap-get u.vec v) in
+    clobberUpperVecs (record u { vec = VecMap-set u.vec v (hi +++ lo) }) rest
+
+-- AAPCS64 NEON clobber: `v0`..`v7` and `v16`..`v31` fully clobbered; upper 64 bits of `v8`..`v15`
+-- clobbered; low 64 bits of `v8`..`v15` preserved.
+unfoldable pub clobberNeon : (u : UserRegs) → M UserRegs
+clobberNeon u = clobberFullVecs u callerFullVecs >>= λ u1. clobberUpperVecs u1 calleeHalfVecs
+
+-- Arbitrary NZCV flags (zero x86 `DF`/`TF`/`AC` artifacts).
+unfoldable pub anyFlags : M Flags
+anyFlags = anyBits 4 >>= λ b. pure (Flags-ofBits4 b)
+
+-- ## Random bytes (`__kernel_getrandom`: `opaque_state` in `x3`, `opaque_len` in `x4`)
+
+-- A call for random bytes has `opaque_len == seedBytes (144)` in `x4`.
+unfoldable pub drawsRandom : (u : UserRegs) (call : Sysno) → Bool
+drawsRandom u call = sysno_eqb call getrandom && nat_eqb (toNat (GprMap-get u.gpr x4)) seedBytes
+
+-- All ones (`~0UL`) in `x4` asks for `vgetrandom_opaque_params`: `seedBytes = 144`,
+-- `PROT_READ | PROT_WRITE`, `MAP_DROPPABLE | MAP_ANONYMOUS`, written to `x3`.
+unfoldable pub describeSeed : (u : UserRegs) → M U64
+describeSeed u =
+    let r = GprMap-get u.gpr in
+    let told : List U64 = [ ofNat64 seedBytes, readWrite, MAP_DROPPABLE ||| MAP_ANONYMOUS ] in
+    demand (
+      bits_eqb (r x0) (0 # 64)
+      && bits_eqb (r x1) (0 # 64)
+      && bits_eqb (slice 0 32 (r x2)) (0 # 32)
+      && bits_eqb (~~~ (r x4)) (0 # 64))
+    >> returnZero (copyOut (r x3) (flat_map (λ x. take 4 (toBytes x)) told ++ toBytes (0 # 416)))
+
+-- The seed at `x3` overlaps no other and serves one thread at a time.
+unfoldable pub withSeed : (u : UserRegs) (c : M U64) → M U64
+withSeed u c =
+    let a = GprMap-get u.gpr x3 in
+    get >>= λ st. orUnmodelled (State-seed st (toNat a)) >>= λ place.
+    let mark : Option ℕ → State → State = λ user x. record x {
+      vdsoMap = record x.vdsoMap {
+        seeds = (place, user) ∷ filterBool (λ s. not (nat_eqb s.0 place)) x.seeds;
+      };
+    } in
+    getModifyState (mark (some (toNat a))) >>= λ old.
+    demand (
+      all old.seeds λ s. cond (nat_eqb s.0 place) (optIsNone s.1) (
+        PR.disjoint (record { first = s.0; count = seedBytes })
+          (record { first = place; count = seedBytes })))
+    >> ensuring c (modifyState (mark none))
+
+-- More may be written than the result says.
+unfoldable pub drawRandom : (a size flags : U64) → M U64
+drawRandom a size flags =
+    Param-marshal [ a, size ] a (record { start = a; size = toNat size; kind = AccessKind.write })
+      (Param.outReceived 1)
+    >>= λ room.
+        let args =
+          [ room, Marshalled-value size, Marshalled-value (Param-truncate flags Param.int) ] in
+        let row = lockless getrandom (Result.cutWith [ EINTR ] (Result.sameOrPages 1)) [] in
+        getMm >>= λ mm.
+        fillingFreed mm (outputs args) (Signature-filled row args) (
+          pinOutputs args
+          >> askUninterruptibly getrandom (λ result. Result-allows [ a, size ] result row.result)
+              args)
+        >>= λ reply. ofWord reply.result
+
+-- ## Calls (4 data calls; `__kernel_rt_sigreturn` dispatches directly in `enterVdso`)
+
+-- The buffers that a data function fills. Null is no buffer, except for `clock_gettime`.
+unfoldable pub vdsoBuffers : (u : UserRegs) (call : Sysno) → Option (List Buffer)
+vdsoBuffers u call =
+    let given : List (Gpr × ℕ) → Option (List Buffer) = λ sizes. some (
+      filterBool (λ (b : Buffer). not (bits_eqb b.start (0 # 64)))
+        (map (λ x. record { start = GprMap-get u.gpr x.0; size = x.1; kind = AccessKind.write })
+          sizes)) in
+    elim call [
+      | gettimeofday ↦ given [ (x0, 16), (x1, 8) ]
+      | clock_gettime ↦
+          some [ record { start = GprMap-get u.gpr x1; size = 16; kind = AccessKind.write } ]
+      | clock_getres ↦ given [ (x1, 16) ]
+      | getrandom ↦
+          given [ cond (drawsRandom u getrandom) (x0, toNat (GprMap-get u.gpr x1)) (x3, 64) ]
+      | _ ↦ none
+    ]
+
+unfoldable pub vdsoBody : (i : ℕ) (u : UserRegs) (call : Sysno) (taken : List ℕ) → M U64
+vdsoBody i u call taken =
+    let r = GprMap-get u.gpr in
+    let ask = returning i taken (external i call [ r x0, r x1 ]) in
+    elim call [
+      | getrandom ↦
+          cond (drawsRandom u getrandom)
+            (returning i taken (withSeed u (drawRandom (r x0) (r x1) (r x2)))) (describeSeed u)
+      | _ ↦ asInt ask
+    ]
+
+-- AAPCS64 return: `pc := x30` (`lr`), `sp` unchanged (no stack pop), `x0 := result`, caller-saved
+-- GPRs `x1`..`x18`, `NZCV`, and caller-saved NEON (`v0`..`v7`, upper 64 bits of `v8`..`v15`,
+-- `v16`..`v31`) clobbered, preserving `x19`..`x29`, `x30`, `sp`, and low 64 bits of `v8`..`v15`.
+unfoldable pub vdsoReturn : (i : ℕ) (u : UserRegs) (lr result : U64) → M UserRegs
+vdsoReturn i u lr result = anyFlags >>= λ fl.
+    let u0 = record u { pc = lr; flags = fl; gpr = GprMap-set u.gpr x0 result } in
+    clobberRegs u0 callerSavedGprs >>= λ u1. clobberNeon u1 >>= λ v. get >>= returnLive i v
+
+-- The parts that lie in other pages.
+unfoldable pub outsidePages : (pages : List ℕ) (buffers : List Buffer) → List Buffer
+outsidePages pages buffers = cond (listIsEmpty pages) buffers (
+    filterBool (λ r. not (contains ⦃d = ℕ_discrete⦄ pages (pageOf r.start)))
+      (flat_map splitByPage buffers))
+
+-- What a stopped vDSO data call needs to resume: its registers `v`, its buffers outside the pages
+-- that it `spared`, and its stack within `room` bytes below caller `u.sp` (0-byte red zone, no
+-- pushed return address). The first words are `room`, `length spared`, and `spared`.
+unfoldable pub vdsoSnapshot :
+    (u v : UserRegs) (room : ℕ) (spared : List ℕ) (x : State) → M (List Byte)
+vdsoSnapshot u v room spared x =
+    let top = toNat u.sp in
+    let low = max (toNat v.sp) (top - room) in
+    let buffers =
+      outsidePages spared
+        (optGetOr (optBind (lookupVdsoEntry u.pc x.vdsoEntries) (vdsoBuffers u)) []) in
+    mapM pinReadBuffer
+      (record { start = ofNat64 low; size = top - low; kind = AccessKind.write } ∷ buffers)
+    >>= λ bytes.
+        let words =
+          map ofNat64 (room ∷ length spared ∷ spared)
+          ++ map (GprMap-get v.gpr) allGprs
+          ++ [ v.sp, v.pc, Flags-toNZCV v.flags ] in
+        pure (flat_map toBytes words ++ vecToBytes v.vec ++ flat_map (λ bs. bs) bytes)
+
+-- If caller `u.sp` is 16-byte aligned, each callee-saved GPR value (`x19`..`x30`) is still in a
+-- register of `v` or in an 8-byte word of the stack `used` so far, or else none has moved.
+unfoldable pub keepCalleeSaved : (u v : UserRegs) (used : List Byte) → UserRegs
+keepCalleeSaved u v used =
+    let words : List U64 =
+      map (λ k. u64At used (length used % 8 + 8 * k)) (range (length used / 8)) in
+    let pool : List U64 = map (GprMap-get v.gpr) allGprs ++ words in
+    let found : Gpr → Bool = λ g. any pool (bits_eqb (GprMap-get u.gpr g)) in
+    cond (not (nat_eqb (toNat (slice 0 4 u.sp)) 0) || all calleeSavedGprs found) v
+      (record v { gpr = foldl (λ t g. GprMap-set t g (GprMap-get u.gpr g)) v.gpr calleeSavedGprs })
+
+-- A signal finds the thread anywhere in the vDSO pages, with buffers half written and caller-saved
+-- registers clobbered. At an entry point the call has not begun, so the signal sees caller `u`.
+unfoldable pub interruptVdso :
+    (u : UserRegs) (call : Sysno) (buffers : List Buffer) (room : ℕ) (spared : List ℕ) (x : State)
+    (signal : UserRegs → M UserRegs)
+    → M UserRegs
+interruptVdso u call buffers room spared x signal =
+    choose (KernelChoice.upTo x.boot.vdsoStack) >>= λ depth.
+    let sp = bits_sub u.sp (ofNat64 depth) in
+    choose (KernelChoice.upTo (x.vdso.count * pageBytes - 1)) >>= λ off.
+    let pc = bits_add (PR.address x.vdso) (ofNat64 off) in
+    anyFlags >>= λ fl.
+    let inside = record u { pc = pc; sp = sp; flags = fl } in
+    cond (optIsSome (lookupVdsoEntry pc x.vdsoEntries)) (signal u) (
+      notify (Notice.vdsoInterrupted call)
+      >> when (drawsRandom u call) (void (withSeed u (pure (0 # 64))))
+      >> forM (λ b. copyOutAny b.start b.size) (outsidePages spared buffers)
+      >> clobberRegs inside allGprs
+      >>= λ anyGpr. clobberNeon anyGpr >>= λ anyAll.
+          let used = min depth room in
+          pinRead (bits_sub u.sp (ofNat64 used)) used >>= λ usedBytes.
+          let v = keepCalleeSaved u anyAll usedBytes in
+          vdsoSnapshot u v room spared x >>= λ bytes.
+          modifyState (λ y. record y {
+            vdsoMap = record y.vdsoMap {
+              interruptedVdso =
+                  insertSaved (record { address = sp; bytes = bytes; regs = u }) y.interruptedVdso;
+            };
+          })
+          >> signal v)
+
+-- A function that has kept to `room` bytes above a freed page may now write that page, from `low`
+-- up. The result is the new room.
+unfoldable pub growVdsoStack : (low : U64) (room most : ℕ) → M ℕ
+growVdsoStack low room most = cond (nat_eqb room most) (pure room) (
+    chance partialWrite >>= λ pw.
+    cond pw (reuseFreed (pageOf low) >> copyOutAny low (most - room) >> pure most) (pure room))
+
+-- Borrow some of these pages, which then count as written. The result is the others.
+unfoldable pub takeFreed : (pages : List ℕ) (left : ℕ) → M (List ℕ)
+takeFreed pages zero = pure pages
+takeFreed pages (suc left) = choose (KernelChoice.index (length pages - 1)) >>= λ idx.
+    let page = get_or pages idx 0 in
+    forM borrowFreed (filterBool (nat_eqb page) pages)
+    >> takeFreed (filterBool (λ p. not (nat_eqb p page)) pages) left
+
+unfoldable pub spareFreed : (pages : List ℕ) → M (List ℕ)
+spareFreed pages =
+    cond (listIsEmpty pages) (pure [])
+      (choose (KernelChoice.upTo (length pages)) >>= takeFreed pages)
+
+-- The freed pages under buffers that can be filled to their end.
+unfoldable pub MmState-freedToFill : (x : MmState) (buffers : List Buffer) → List ℕ
+MmState-freedToFill x buffers =
+    flat_map (MmState-freedUnder x) (filterBool (λ b. leb b.size MAX_RW_COUNT) buffers)
+
+-- Any of the 4 AArch64 vDSO data calls may fall back to its syscall, which seccomp filters must
+-- pass. Clocks up to `CLOCK_AUX_LAST` are passed on as given.
+unfoldable pub demandUnfiltered : (call : Sysno) (first : U64) (t : KernelTask) → M (Unit {0})
+demandUnfiltered call first t = mapM (λ _. anyBits 64) (range 6) >>= λ anyArgs.
+    let clock =
+      (sysno_eqb call clock_gettime || sysno_eqb call clock_getres)
+      && leb (toNat first) CLOCK_AUX_LAST in
+    let args = cond clock (first ∷ drop 1 anyArgs) anyArgs in
+    demand (optIsNone (t.seccomp (sysno_number call) args))
+
+-- Local rseq area size and pinning helper (avoids circular/parallel dependency with `Linux.Rseq`).
+unfoldable pub vdsoRseqAreaBytes : ℕ
+vdsoRseqAreaBytes = 32
+
+unfoldable pub pinVdsoRseqArea :
+    (i : ℕ) (area : U64) (len : AArch64.Base.Bits.Bits 32) → M (Unit {0})
+pinVdsoRseqArea i area len =
+    pin area 8
+    >> pin (bits_add area (20 # 64)) 8
+    >> cond (ltb vdsoRseqAreaBytes (toNat len))
+        (pinRead area vdsoRseqAreaBytes >>= λ bs.
+          get >>= λ y. demand (bytesEqb bs (task y i).rseqBytes))
+        (pinRead (bits_add area (8 # 64)) 12 >>= λ bs. demand (bits_eqb (ofBytes 96 bs) (0 # 96)))
+
+-- The buffers avoid the function's stack and the `rseq` area. Both are private, and apart.
+unfoldable pub MmState-vdsoApart :
+    (x : MmState) (stack : Buffer) (area : U64) (buffers : List Buffer) → Bool
+MmState-vdsoApart x stack area buffers =
+    let avoid : U64 → ℕ → Bool = λ start size.
+      not (MmState-sharedAt x (toNat start) size) && all buffers (disjointFrom start size) in
+    avoid stack.start stack.size
+    && avoid area vdsoRseqAreaBytes
+    && disjointFrom area vdsoRseqAreaBytes stack
+
+-- Enter a vDSO symbol. `__kernel_rt_sigreturn` dispatches directly to `Signal.Calls.sigreturn`
+-- (no `vdsoStack`, no `vdsoInterrupted`, no AAPCS64 clobber). The 4 data calls run under AAPCS64.
+unfoldable pub enterVdso : (i : ℕ) (caller : UserRegs) (x : State) → M UserRegs
+enterVdso i caller x = orUnmodelled (lookupVdsoEntry caller.pc x.vdsoEntries) >>= λ call.
+    cond (sysno_eqb call rt_sigreturn) (sigreturn i caller) (
+      orUnmodelled (vdsoBuffers caller call) >>= λ buffers.
+      let stack : Buffer = record {
+        start = bits_sub caller.sp (ofNat64 x.boot.vdsoStack);
+        size = x.boot.vdsoStack;
+        kind = AccessKind.write;
+      } in
+      let area = (task x i).rseq in
+      let lr = GprMap-get caller.gpr x30 in
+      demand (MmState-vdsoApart x.mm stack area buffers && State-isUserAddress x lr)
+      >> let pages = MmState-freedToFill x.mm buffers in
+        let freed =
+          MmState-lazyFree x.mm (pageOf stack.start)
+          && listIsEmpty pages
+          && not (sysno_eqb call gettimeofday && nat_eqb (length buffers) 2) in
+        let refused =
+          MmState-mustFault x.mm AccessKind.write stack.start
+          && not (MmState-unreached x.mm stack) in
+        let above = cond (freed || refused) (toNat (slice 0 12 caller.sp)) x.boot.vdsoStack in
+        let most = cond refused above x.boot.vdsoStack in
+        let start = bits_sub caller.sp (ofNat64 above) in
+        pin start above
+        >> forM (λ b. pin b.start b.size) (outsidePages pages buffers)
+        >> when (not (bits_eqb area (0 # 64))) (pinVdsoRseqArea i area (task x i).rseqLen)
+        >> spareFreed pages
+        >>= λ spared.
+            let taken = filterBool (λ p. not (contains ⦃d = ℕ_discrete⦄ spared p)) pages in
+            choose (KernelChoice.bytes above) >>= λ junk.
+            store start junk >> growVdsoStack stack.start above most >>= λ room. get >>= λ y.
+            demand (not refused || MmState-mustFault y.mm AccessKind.write stack.start)
+            >> demandUnfiltered call (GprMap-get caller.gpr x0) (task y i)
+            >> boundedChance i call insideVdso
+            >>= λ hitSignal.
+                cond (hitSignal && State-signalPending y i)
+                  (returnWritten taken
+                    >> interruptVdso caller call buffers room spared y (deliverSignal i))
+                  (chance partialWrite >>= λ pw.
+                    cond (refused && pw)
+                      (choose (KernelChoice.upTo (x.boot.vdsoStack - above - 1)) >>= λ off.
+                        let la = bits_add stack.start (ofNat64 off) in
+                        returnWritten taken
+                        >> interruptVdso caller call buffers room spared y
+                            λ v. signalPageFault i v la AccessKind.write none y.mm)
+                      (toWord (vdsoBody i caller call taken) >>= λ result.
+                        when (not (listIsEmpty spared)) (void (unlessGroupExit i))
+                        >> void (growVdsoStack stack.start room most)
+                        >> when (MmState-unreached x.mm stack)
+                            (choose (KernelChoice.bytes above) >>= store start)
+                        >> when refused (
+                            get >>= λ z.
+                            demand (MmState-mustFault z.mm AccessKind.write stack.start))
+                        >> vdsoReturn i caller lr result)))
+
+-- Enter a vDSO symbol or resume a previously interrupted vDSO data call (verifying its snapshot).
+unfoldable pub runVdso : (i : ℕ) (v : UserRegs) (x : State) → M UserRegs
+runVdso i v x = cond (optIsSome (lookupVdsoEntry v.pc x.vdsoEntries)) (enterVdso i v x) (
+    orUnmodelled (find? (λ y. bits_eqb y.address v.sp) x.interruptedVdso) >>= λ s.
+    let word : ℕ → ℕ = λ k. toNat (u64At s.bytes (8 * k)) in
+    vdsoSnapshot s.regs v (word 0) (map word (rangeFrom 2 (word 1))) x >>= λ snap.
+    demand (bytesEqb snap s.bytes)
+    >> modifyState (λ y. record y {
+      vdsoMap = record y.vdsoMap {
+        interruptedVdso = filterBool (λ z. not (bits_eqb z.address s.address)) y.interruptedVdso;
+      };
+    })
+    >> enterVdso i
+        (record v {
+          pc = s.regs.pc;
+          sp = s.regs.sp;
+          gpr = s.regs.gpr;
+          vec = s.regs.vec;
+          flags = s.regs.flags;
+        })
+        x)

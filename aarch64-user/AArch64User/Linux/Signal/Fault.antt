@@ -1,0 +1,188 @@
+-- Linux 6.18 AArch64 EL0 synchronous fault-to-signal mapping (`Signal.Fault`).
+-- Maps every EL0 synchronous `AArch64.State.Exception` constructor without x86 `#DE`/`#SS`/`#GP`/
+-- UMIP/`#MF`/`xfd` baggage:
+-- - `dataAbort`/`instAbort`: alignment abort -> `SIGBUS`/`BUS_ADRALN`; execute-abort inside
+--   `x.vdso` -> `Linux.Vdso.runVdso`; otherwise demand paging (`faultIn`, `faultBelowStack`,
+--   `lazyFree`) or `SIGSEGV` (`SEGV_MAPERR`/`SEGV_ACCERR`) / `SIGBUS` (`BUS_ADRERR` past EOF)
+--   with `fault_address` and `esr_context`.
+-- - `spAlignment`/`pcAlignment` -> `SIGBUS` / `BUS_ADRALN`.
+-- - `unknown`/`trappedSys`/`trappedWfx`/`fpAccessTrap` -> `SIGILL` / `ILL_ILLOPC` at `pc`.
+-- - `brk` -> `SIGTRAP` / `TRAP_BRKPT` leaving `pc` at the `BRK` instruction.
+-- - `softwareStep` -> `SIGTRAP` / `TRAP_TRACE` at `pc`.
+-- - `fpTrap` -> `SIGFPE` (`FPE_FLTINV`/`DIV`/`OVF`/`UND`/`RES`; never integer divide-by-zero).
+
+from AArch64.Base.Bits use Bits, bit, ◌#◌
+from AArch64.Base.Table use get as tableGet
+from AArch64.Config.CpuModel use dzc, idc, ioc, ixc, ofc, ufc
+from AArch64.State.Exception use Exception, Exception-ec
+from AArch64.State.FpControl use Fpcr-ofBits64
+from AArch64.State.Regs use UserRegs
+from AArch64.State.Translation use AbortCause, AccessKind
+from AArch64User.Abi.Signal use
+    BUS_ADRALN, FPE_FLTDIV, FPE_FLTINV, FPE_FLTOVF, FPE_FLTRES, FPE_FLTUND, ILL_ILLOPC, SIGBUS,
+    SIGFPE, SIGILL, SIGSEGV, SIGTRAP, TRAP_BRKPT, TRAP_TRACE
+from AArch64User.Abi.Sysno.Sysno use mmap
+from AArch64User.Linux.Interface.Chance use fails
+from AArch64User.Linux.Mm.Allocator use Allocator
+from AArch64User.Linux.Mm.Freed use MmState-lazyFree, dropLazyFree, reuseFreed
+use AArch64User.Linux.Mm.PageRange as PR
+from AArch64User.Linux.Mm.PageRange use pageOf
+from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-pastEof, MmState-triesToGrow
+from AArch64User.Linux.Mm.Stack use MmState-mustGrowTo, extendStack
+from AArch64User.Linux.Mm.Touch use askToGrow, faultIn
+from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, unmodelled
+from AArch64User.Linux.Return use deliverSignal, exitToUser, returnLive
+pub from AArch64User.Linux.Return use abortCauseFsc, abortEsr, esrWord, signalFault, signalPageFault
+from AArch64User.Linux.Signal.Frame use FaultFrame, FaultFrame-none
+from AArch64User.Linux.Signal.Pending use KernelTask-accepts
+from AArch64User.Linux.State use State, space, task
+from AArch64User.Linux.Vdso use runVdso
+from AArch64User.Machine.AddressSpace use lingering, lookup as spaceLookup, optIsSome
+from AArch64User.Machine.Interface use U64
+from AArch64User.Machine.KernelOps use get
+from AArch64User.Machine.KernelProg use ◌>>=◌, ◌>>◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use any
+from std.Option use Option, none, some
+
+unfoldable pub isReadAccess : AccessKind → Bool
+isReadAccess AccessKind.read = true
+isReadAccess _ = false
+
+unfoldable pub isWriteAccess : AccessKind → Bool
+isWriteAccess AccessKind.write = true
+isWriteAccess _ = false
+
+unfoldable pub isExecuteAccess : AccessKind → Bool
+isExecuteAccess AccessKind.execute = true
+isExecuteAccess _ = false
+
+unfoldable pub isAlignmentAbort : AbortCause → Bool
+isAlignmentAbort AbortCause.alignment = true
+isAlignmentAbort _ = false
+
+-- A fault may end with no signal and no change here, as when Linux gives up on it or maps a page
+-- past the end, but not forever. The count is kept under `mmap`.
+unfoldable pub orRetry : (i : ℕ) (u : UserRegs) (serve : M UserRegs) → M UserRegs
+orRetry i u serve = boundedChance i mmap fails >>= λ retry. cond retry (exitToUser i u) serve
+
+-- Linux refuses to grow the stack, or grows it and starts the instruction again if the new page
+-- allows the access (a fetch counts as a load). A SEGV that is due may stand for a refusal
+-- (`pagingError`).
+unfoldable pub faultBelowStack :
+    (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind) (x : State) → M UserRegs
+faultBelowStack A i u la kind x =
+    let page = pageOf la in
+    let refuse = signalPageFault i u la kind none x.mm in
+    let due =
+      any x.pending
+        λ g. nat_eqb g.signo SIGSEGV && not g.processDirected && KernelTask-accepts (task x i) g in
+    chance fails >>= λ f1. cond (f1 && due) (deliverSignal i u) (
+      chance fails >>= λ f2. cond (f2 && not (MmState-mustGrowTo x.mm page)) refuse (
+        cond A.demandPaged (askToGrow A page >>= λ grew. cond grew (exitToUser i u) refuse) (
+          modifyMm (extendStack page)
+          >> cond (MmState-mustFault x.mm (cond (isExecuteAccess kind) AccessKind.read kind) la)
+              (signalPageFault i u la kind none (extendStack page x.mm)) (exitToUser i u))))
+
+-- Synchronous data/instruction abort handling (after alignment faults are split off):
+-- 1. Promised page fault -> demand-page `faultIn` and retry instruction.
+-- 2. Execute-abort inside `x.vdso` -> `Linux.Vdso.runVdso`.
+-- 3. Access below stack -> `faultBelowStack`.
+-- 4. Must-fault -> `signalPageFault` (`SIGSEGV`/`SIGBUS` with `fault_address` + `esr_context`).
+-- 5. Past EOF -> `orRetry` + `signalPageFault` (`SIGBUS` / `BUS_ADRERR`).
+-- 6. Write to `MADV_FREE` page -> `orRetry` + `reuseFreed`.
+-- 7. Read from lingering page -> `dropLazyFree` + `faultIn`.
+-- 8. Otherwise -> `unmodelled`.
+unfoldable pub pageFault :
+    (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind)
+    (cause : Option AbortCause)
+    → M UserRegs
+pageFault A i u la kind cause = get >>= λ x.
+    let page = pageOf la in
+    cond (optIsSome (spaceLookup (space x) kind (AArch64.Base.Bits.toNat la)))
+      (faultIn A (record { first = page; count = 1 }) >> exitToUser i u)
+      (cond (isExecuteAccess kind && PR.contains x.vdso page) (runVdso i u x) (
+        cond (MmState-triesToGrow x.mm page) (faultBelowStack A i u la kind x) (
+          cond (MmState-mustFault x.mm kind la) (signalPageFault i u la kind cause x.mm) (
+            cond (MmState-pastEof x.mm kind page)
+              (orRetry i u (signalPageFault i u la kind cause x.mm))
+              (cond (isWriteAccess kind && MmState-lazyFree x.mm page)
+                (orRetry i u (reuseFreed page >> get >>= returnLive i u))
+                (cond (isReadAccess kind && optIsSome (lingering (space x) page))
+                  (dropLazyFree page
+                    >> faultIn A (record { first = page; count = 1 })
+                    >> get
+                    >>= returnLive i u)
+                  unmodelled))))))
+
+-- Map `ESR_EL1.ISS` (`EC = 0x2C`, `TFV = bit 23`) of a trapped FP instruction to `SIGFPE` `si_code`.
+unfoldable pub fpTrapCode : (iss : Bits 25) → Option (Bits 32)
+fpTrapCode iss = cond (not (bit iss 23)) none (
+    cond (bit iss 0) (some FPE_FLTINV) (
+      cond (bit iss 1) (some FPE_FLTDIV) (
+        cond (bit iss 2) (some FPE_FLTOVF) (
+          cond (bit iss 3 || bit iss 7) (some FPE_FLTUND)
+            (cond (bit iss 4) (some FPE_FLTRES) none)))))
+
+-- Fallback when `TFV = 0`: inspect raised `FPSR` flags masked by `FPCR` trap-enable bits.
+unfoldable pub fpRegsCode : (u : UserRegs) → Option (Bits 32)
+fpRegsCode u =
+    let en = (Fpcr-ofBits64 u.fpcr).trapEnable in
+    cond (bit u.fpsr 0 && tableGet en ioc) (some FPE_FLTINV) (
+      cond (bit u.fpsr 1 && tableGet en dzc) (some FPE_FLTDIV) (
+        cond (bit u.fpsr 2 && tableGet en ofc) (some FPE_FLTOVF) (
+          cond ((bit u.fpsr 3 && tableGet en ufc) || (bit u.fpsr 7 && tableGet en idc))
+            (some FPE_FLTUND) (cond (bit u.fpsr 4 && tableGet en ixc) (some FPE_FLTRES) none))))
+
+unfoldable pub floatFault : (i : ℕ) (u : UserRegs) (iss : Bits 25) → M UserRegs
+floatFault i u iss = elim (fpTrapCode iss) [
+  | some code ↦ signalFault i u FaultFrame-none SIGFPE code u.pc
+  | none ↦ elim (fpRegsCode u) [
+    | some code ↦ signalFault i u FaultFrame-none SIGFPE code u.pc
+    | none ↦ exitToUser i u
+  ]
+]
+
+-- Map every EL0 synchronous `AArch64.State.Exception` to its Linux 6.18 AArch64 handler/signal.
+unfoldable pub fault : (A : Allocator) (i : ℕ) (u : UserRegs) (e : Exception) → M UserRegs
+fault A i u e = elim e as (λ _. M UserRegs) [
+  | Exception.svc _ ↦ unmodelled
+  | Exception.brk _ ↦ signalFault i u FaultFrame-none SIGTRAP TRAP_BRKPT u.pc
+  | Exception.unknown _ ↦ signalFault i u FaultFrame-none SIGILL ILL_ILLOPC u.pc
+  | Exception.trappedWfx _ ↦ signalFault i u FaultFrame-none SIGILL ILL_ILLOPC u.pc
+  | Exception.fpAccessTrap _ ↦ signalFault i u FaultFrame-none SIGILL ILL_ILLOPC u.pc
+  | Exception.trappedSys _ ↦ signalFault i u FaultFrame-none SIGILL ILL_ILLOPC u.pc
+  | Exception.dataAbort la cause isWrite ↦
+      let kind = cond isWrite AccessKind.write AccessKind.read in
+      cond (isAlignmentAbort cause)
+        (let trap : FaultFrame = record {
+          faultAddress = la;
+          esr = some (abortEsr kind (abortCauseFsc cause));
+        } in
+          signalFault i u trap SIGBUS BUS_ADRALN la)
+        (pageFault A i u la kind (some cause))
+  | Exception.instAbort la cause ↦
+      cond (isAlignmentAbort cause)
+        (let trap : FaultFrame = record {
+          faultAddress = la;
+          esr = some (abortEsr AccessKind.execute (abortCauseFsc cause));
+        } in
+          signalFault i u trap SIGBUS BUS_ADRALN la)
+        (pageFault A i u la AccessKind.execute (some cause))
+  | Exception.spAlignment addr ↦
+      let trap : FaultFrame = record {
+        faultAddress = addr;
+        esr = some (esrWord (Exception-ec e) (0 # 25));
+      } in
+      signalFault i u trap SIGBUS BUS_ADRALN addr
+  | Exception.pcAlignment addr ↦
+      let trap : FaultFrame = record {
+        faultAddress = addr;
+        esr = some (esrWord (Exception-ec e) (0 # 25));
+      } in
+      signalFault i u trap SIGBUS BUS_ADRALN addr
+  | Exception.fpTrap iss ↦ floatFault i u iss
+  | Exception.softwareStep ↦ signalFault i u FaultFrame-none SIGTRAP TRAP_TRACE u.pc
+]
