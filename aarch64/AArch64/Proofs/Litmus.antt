@@ -25,8 +25,8 @@ from AArch64.Machine.Memory use
 from AArch64.Machine.Request use MemOrder, dmb, full
 from AArch64.Machine.Step use
     AArch64Machine, CertAction, Config, Idx, Idx-eqb, Label, Machine-initState,
-    Machine-initState_isInit, actFetchFresh, actLoad, actStore, actTranslate, certAnswer, certDone,
-    certStart, flatTranslate, machine
+    Machine-initState_isInit, actBarrier, actFetchFresh, actLoad, actStore, actStoreExclFail,
+    actTranslate, certAnswer, certDone, certStart, flatTranslate, machine
 from AArch64.Proofs.Basics use by_cases, by_option
 from AArch64.Proofs.Bytes use
     AcquireReadStep, AcquireReleaseSync, Agent_eq_of_eqb, FwdbOwned, FwdbOwned_always,
@@ -36,7 +36,7 @@ from AArch64.Proofs.Bytes use
     readBytesFrom_coh_covers_loc, readBytesFrom_view_ge_of_not_fwd, vwr_le_preReleaseView
 from AArch64.Proofs.Machine use runActions_some_steps
 from AArch64.Proofs.Unfold.Mem use mem
-from AArch64.State.RegFile use GprMap-get, GprMap-set, View, x0, x1, x2, x3, x4, zeroView
+from AArch64.State.RegFile use GprMap-get, GprMap-set, View, x0, x1, x2, x3, x4, x5, zeroView
 from AArch64.State.Regs use UserRegs, zeroUserRegs
 from AArch64.State.SystemRegs use el0SystemRegs
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
@@ -45,7 +45,7 @@ from native.Bool use
     ltb as nat_ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use length
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -110,6 +110,14 @@ insn_str_x4_x0 = 4177526788 # 32
 
 insn_str_x4_x2 : Bits 32
 insn_str_x4_x2 = 4177526852 # 32
+
+--   `STXR W5, X3, [X1]` = 0xC8057C23 = 3355802659
+--   `DMB SY`            = 0xD5033FBF = 3573759935
+insn_stxr_w5_x3_x1 : Bits 32
+insn_stxr_w5_x3_x1 = 3355802659 # 32
+
+insn_dmb_sy : Bits 32
+insn_dmb_sy = 3573759935 # 32
 
 -- Base user register state for litmus cores: X0 = &x (8192), X2 = &y (8200), X3 = 1, X4 = 2.
 pub litmusBaseRegs : UserRegs
@@ -656,6 +664,140 @@ litmus_CoRR_valid_twin_reachable =
         (litmus2Code insn_str_x3_x0 insn_str_x3_x0 insn_ldr_x1_x0 insn_ldr_x4_x0) litmus2Users
         λ _. el0SystemRegs in
     (r.0, r.1, r.2, (litmus_CoRR_valid_twin_init, r.0, hInit, r.2), r.3.0, r.3.1)
+
+-- 2.8 `LB+addr-stxr-fail+dmb.sy` (failed `STXR` does NOT create `addr; po; [W]`, issue #75):
+--   Initial memory: `[x] = 8208` (aligned valid address), `[y] = 0`.
+--   Core 0: `LDR X1, [X0]` (reads x = 8216 at t=2); `STXR W5, X3, [X1]` (addr dep on X1, fails
+--           with W5 = 1 and view 2 without raising `vcap`); `STR X3, [X2]` (fulfills y = 1 at t=1).
+--   Core 1: `LDR X1, [X2]` (reads y = 1 at t=1); `DMB SY`; `STR X4, [X0]` (writes x = 8216 at t=2).
+--   Allowed weak outcome: `c0.X1 = 8216 ∧ c0.X5 = 1 ∧ c0.view(X5) = 2 ∧ c1.X1 = 1 ∧ prom = []`.
+pub litmus_LB_addr_stxr_fail_users : Idx 2 → UserRegs
+litmus_LB_addr_stxr_fail_users i =
+    let regs = record litmusBaseRegs { gpr = GprMap-set litmusBaseRegs.gpr x4 (8216 # 64) } in
+    cond (Idx-eqb i core0_2) (record regs { pc = 4096 # 64 }) (record regs { pc = 4112 # 64 })
+
+pub litmus_LB_addr_stxr_fail_mem : Contents
+unfolding litmusLocX
+litmus_LB_addr_stxr_fail_mem =
+    let m0 = Contents-write (const (0 # 8)) (Loc-place litmusLocX (8208 # 64)) in
+    writeInsn4
+      (writeInsn4
+        (writeInsn4
+          (writeInsn4 (writeInsn4 (writeInsn4 m0 4096 insn_ldr_x1_x0) 4100 insn_stxr_w5_x3_x1) 4104
+            insn_str_x3_x2)
+          4112 insn_ldr_x1_x2)
+        4116 insn_dmb_sy)
+      4120 insn_str_x4_x0
+
+pub litmus_LB_addr_stxr_fail_init : AArch64Machine 2
+litmus_LB_addr_stxr_fail_init =
+    Machine-initState litmus_LB_addr_stxr_fail_mem litmus_LB_addr_stxr_fail_users λ _. el0SystemRegs
+
+pub litmus_LB_addr_stxr_fail_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_LB_addr_stxr_fail_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 8216 # 64)
+    × (GprMap-get (get t.procs core0_2).regs.user.gpr x5 ≡ 1 # 64)
+    × (GprMap-get (get t.procs core0_2).regs.views.gpr x5 ≡ 2)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusLocX litmusLocY litmusBaseRegs
+    litmus_LB_addr_stxr_fail_users writeInsn4 litmus_LB_addr_stxr_fail_mem insn_ldr_x1_x0
+    insn_stxr_w5_x3_x1 insn_str_x3_x2 insn_ldr_x1_x2 insn_dmb_sy insn_str_x4_x0
+    litmus_LB_addr_stxr_fail_init
+litmus_LB_addr_stxr_fail_reachable =
+    let promY = Loc-place litmusLocY (1 # 64) in
+    let certStr : List CertAction = [ certStart, certAnswer actTranslate, certAnswer actFetchFresh,
+      certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let certStxrStr : List CertAction =
+      [ certStart, certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+        certAnswer actStoreExclFail, certDone ]
+      ++ certStr in
+    let cert0 : List CertAction =
+      [ certStart, certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+        certAnswer (actLoad 0), certDone ]
+      ++ certStxrStr in
+    let trace : List (Action 2) = [
+      -- Core 0 certifies (reading initial `[x] = 8208`, failing `STXR`, fulfilling `y = 1`) and
+      -- promises `y = 1` at t = 1
+      actPromise core0_2 promY cert0,
+      -- Core 1: LDR X1, [X2] at t = 1 (reads promised y = 1)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 1),
+      actFinish core1_2,
+      -- Core 1: DMB SY
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actBarrier,
+      actFinish core1_2,
+      -- Core 1: STR X4, [X0] immediately at t = 2 (x = 8216)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 0: LDR X1, [X0] at t = 2 (reads x = 8216 with view 2)
+      actStartCert core0_2 (
+          [ certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+            certAnswer (actLoad 2), certDone ]
+          ++ certStxrStr),
+      actAnswerCert core0_2 actTranslate (
+          [ certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actLoad 2), certDone ]
+          ++ certStxrStr),
+      actAnswerCert core0_2 actFetchFresh
+          ([ certAnswer actTranslate, certAnswer (actLoad 2), certDone ] ++ certStxrStr),
+      actAnswerCert core0_2 actTranslate ([ certAnswer (actLoad 2), certDone ] ++ certStxrStr),
+      actAnswerCert core0_2 (actLoad 2) (certDone ∷ certStxrStr),
+      actFinishCert core0_2 certStxrStr,
+      -- Core 0: STXR W5, X3, [X1] (av = 2, cv = 0) fails without raising vcap, setting W5 = 1
+      -- with Dependency View 2 while promise t = 1 remains pending
+      actStartCert core0_2 (
+          [ certAnswer actTranslate, certAnswer actFetchFresh, certAnswer actTranslate,
+            certAnswer actStoreExclFail, certDone ]
+          ++ certStr),
+      actAnswerCert core0_2 actTranslate (
+          [ certAnswer actFetchFresh, certAnswer actTranslate, certAnswer actStoreExclFail,
+            certDone ]
+          ++ certStr),
+      actAnswerCert core0_2 actFetchFresh
+          ([ certAnswer actTranslate, certAnswer actStoreExclFail, certDone ] ++ certStr),
+      actAnswerCert core0_2 actTranslate ([ certAnswer actStoreExclFail, certDone ] ++ certStr),
+      actAnswerCert core0_2 actStoreExclFail (certDone ∷ certStr),
+      actFinishCert core0_2 certStr,
+      -- Core 0: STR X3, [X2] fulfills promise at t = 1
+      actStartCert core0_2 [ certAnswer actTranslate, certAnswer actFetchFresh,
+          certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ],
+      actAnswerCert core0_2 actTranslate [ certAnswer actFetchFresh, certAnswer actTranslate,
+          certAnswer (actStore (fulfillAt 1)) ],
+      actAnswerCert core0_2 actFetchFresh
+          [ certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ],
+      actAnswerCert core0_2 actTranslate [ certAnswer (actStore (fulfillAt 1)) ],
+      actAnswer core0_2 (actStore (fulfillAt 1)),
+      actFinish core0_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_LB_addr_stxr_fail_init trace
+        (λ t.
+          (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 8216 # 64)
+          × (GprMap-get (get t.procs core0_2).regs.user.gpr x5 ≡ 1 # 64)
+          × (GprMap-get (get t.procs core0_2).regs.views.gpr x5 ≡ 2)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 1 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit litmus_LB_addr_stxr_fail_mem litmus_LB_addr_stxr_fail_users
+        λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_LB_addr_stxr_fail_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3,
+      r.3.4, r.3.5)
 
 -- ---------------------------------------------------------------------------
 -- 3. Operational Helpers for Constructive Impossibility Litmus Proofs
