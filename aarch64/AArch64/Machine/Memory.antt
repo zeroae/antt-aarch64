@@ -802,12 +802,10 @@ unfoldable pub fetchLatestVal : {π : Type 0} → Contents → List (Msg π) →
 fetchLatestVal init log loc =
     ofBytes (8 * length loc) (map (λ a. (readByteLatest init log a).0) loc)
 
--- Whether timestamp `t` in `m.log` (authored by `tid`) is still an unfulfilled promise.
--- Only processor agents issue speculative promises (`device` writes, such as `appendWorldWrites`,
--- are non-speculative external writes).
+-- Whether timestamp `t` in `m.log` (authored by `tid`) is still an unfulfilled promise in
+-- `tid`'s pending `prom` list.
 unfoldable pub isPromisedAt : {π : Type 0} → Table (Agent π) ThreadView → Agent π → View → Bool
-isPromisedAt local (processor p) t = any (get local (processor p)).prom (nat_eqb t)
-isPromisedAt _ (device _) _ = false
+isPromisedAt local tid t = any (get local tid).prom (nat_eqb t)
 
 -- Latest fulfilled (non-promised) byte written to `a`, plus timestamp and optional writer agent.
 -- Unfulfilled Promises are invisible to instruction fetch (preventing self-fulfilling instruction
@@ -865,21 +863,21 @@ readByteAtFulfilled m t a = readByteAtFulfilledAux m.initial m.local (length m.l
 unfoldable pub byteSyncFloor : {π : Type 0} → Memory π → Agent π → PAddr → View
 byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
 
--- Whether an unfulfilled promise touching byte `a` has already been synchronized into agent `i`'s
--- PoU + I-cache visibility floor (`byteSyncFloor m i a`) and is newer than the latest fulfilled
--- write to `a`. When true, instruction fetch and prefetch must block rather than fall back to a
--- pre-promise instruction byte.
-unfoldable pub byteSyncBlockedByPromise : {π : Type 0} → Memory π → Agent π → PAddr → Bool
-byteSyncBlockedByPromise m i a =
-    nat_ltb (readByteLatestFulfilled m a).1 (readByteAt m.initial m.log (byteSyncFloor m i a) a).1
+-- Whether the latest write touching byte `a` in `m.log` is still an unfulfilled promise.
+-- When true, instruction fetch and prefetch block rather than observing the unfulfilled promise
+-- or falling back to stale pre-promise code (preventing both W+X self-fulfilling instruction
+-- fetches and cross-core stale-code regressions via flag handoff or cache maintenance).
+unfoldable pub byteBlockedByPromise : {π : Type 0} → Memory π → PAddr → Bool
+byteBlockedByPromise m a =
+    nat_ltb (readByteLatestFulfilled m a).1 (readByteLatest m.initial m.log a).1
 
 -- Whether byte `a` is clean at PoU and synchronized in agent `i`'s I-cache up to its latest
--- fulfilled write, with no newer unfulfilled promise already below `byteSyncFloor`.
+-- fulfilled write, with no newer unfulfilled promise on `a`.
 unfoldable pub byteFetchFresh : {π : Type 0} → Memory π → Agent π → PAddr → Bool
 byteFetchFresh m i a =
     let info = readByteLatestFulfilled m a in
     let tw = info.1 in
-    not (byteSyncBlockedByPromise m i a)
+    not (byteBlockedByPromise m a)
     && (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
 
 unfoldable pub locFetchFresh : {π : Type 0} → Memory π → Agent π → Loc → Bool
@@ -889,7 +887,7 @@ locFetchFresh m i loc = all loc λ a. byteFetchFresh m i a
 unfoldable pub byteAllowsFresh :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsFresh p m i a =
-    cond (byteSyncBlockedByPromise m i a) false
+    cond (byteBlockedByPromise m a) false
       let info = readByteLatestFulfilled m a in
         let tw = info.1 in
         cond
@@ -911,7 +909,7 @@ locAllowsFresh p m i loc = all loc λ a. byteAllowsFresh p m i a
 unfoldable pub byteAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsStale p m i a =
-    cond (byteSyncBlockedByPromise m i a) false
+    cond (byteBlockedByPromise m a) false
       let info = readByteLatestFulfilled m a in
         let tw = info.1 in
         cond
@@ -927,7 +925,8 @@ byteAllowsStale p m i a =
 
 unfoldable pub locAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
-locAllowsStale p m i loc = any loc λ a. byteAllowsStale p m i a
+locAllowsStale p m i loc =
+    all loc (λ a. not (byteBlockedByPromise m a)) && any loc λ a. byteAllowsStale p m i a
 
 unfoldable pub bytePrefetchOk :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → View → PAddr → Bool
@@ -936,14 +935,15 @@ bytePrefetchOk p m i tread a =
     let tAt = (readByteAtFulfilled m tread a).1 in
     let tLatest = (readByteLatestFulfilled m a).1 in
     let tFloor = (readByteAt m.initial m.log floor a).1 in
-    nat_leb floor tread
+    not (byteBlockedByPromise m a)
+    && nat_leb floor tread
     && nat_leb tFloor tAt
     && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
 
 unfoldable pub bytesAllowPrefetched :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Bytes → Bool
 bytesAllowPrefetched p m i bs = all bs λ ab.
-    not (byteSyncBlockedByPromise m i ab.0)
+    not (byteBlockedByPromise m ab.0)
     && cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p m i ab.0)
 
 unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄

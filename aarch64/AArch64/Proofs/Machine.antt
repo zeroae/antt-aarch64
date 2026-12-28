@@ -21,12 +21,12 @@ from AArch64.Machine.Interp use
     actWake, actWakeCert, next, runActions
 from AArch64.Machine.Memory use
     Agent, Agent-discrete, Agent-eqb, Internal, MemEvent, Memory, Memory-clearExcl, Serve,
-    ThreadView, WriteMode, XclItem, armMemory, byteAllowsFresh, byteAllowsStale, bytePrefetchOk,
-    byteSyncBlockedByPromise, bytesAllowPrefetched, cohMax, evBarrier, evBranch, evCacheOp, evFetch,
-    evLoad, evRmw, evStore, evStoreExcl, exclusive, fulfill, fulfillAt, immediate, intPrefetch,
-    intPromise, isAcquire, isRelease, locAllowsFresh, locAllowsStale, locEq, noPromisesUntil,
-    nthOpt, processor, readByteAtFulfilled, readByteLatestFulfilled, read_from, serveBarrier,
-    serveBranch, serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched,
+    ThreadView, WriteMode, XclItem, armMemory, byteAllowsFresh, byteAllowsStale,
+    byteBlockedByPromise, bytePrefetchOk, bytesAllowPrefetched, cohMax, evBarrier, evBranch,
+    evCacheOp, evFetch, evLoad, evRmw, evStore, evStoreExcl, exclusive, fulfill, fulfillAt,
+    immediate, intPrefetch, intPromise, isAcquire, isRelease, locAllowsFresh, locAllowsStale, locEq,
+    noPromisesUntil, nthOpt, processor, readByteAtFulfilled, readByteLatestFulfilled, read_from,
+    serveBarrier, serveBranch, serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched,
     serveFetchStale, serveLoad, serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail,
     serveStoreExclOk, stepBarrier, stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched,
     stepFetchStale, stepLoad, stepPrefetch as memPrefetch, stepPromise as memPromise,
@@ -1357,10 +1357,9 @@ machine_oota_recertify_check = (refl, refl, refl, tt)
 
 -- 1c) Regression check (#99): W+X self-fulfilling instruction-fetch promise scenario is rejected.
 --     Initial code at `PC = 4096` is `NOP` (`0xD503201F`), `X1 = 4096`, `W0 = 0xB9000020`
---     (`STR W0, [X1]`). Promising `STR W0, [X1]` at `PC` and attempting to fetch it via
---     `actFetchFresh` before fulfillment fails: `actFetchFresh` fetches the initial `NOP` instead
---     of the unfulfilled promise, so the self-fulfilling certification witness is rejected (`none`)
---     and executing `NOP` leaves `prom = [ 1 ]` unfulfilled.
+--     (`STR W0, [X1]`). Promising `STR W0, [X1]` at `PC` blocks fetching `PC` completely while the
+--     promise is unfulfilled (`stepFetchFresh` returns `none` and `stepFetchStale` returns `false`),
+--     so neither the self-fulfilling certification witness nor a stale-NOP certification can fetch.
 pub machine_wx_self_fulfill_fetch_rejected_check :
     let cfg : Config 1 = record {
       cpu = λ _. CpuModel-baseline;
@@ -1380,18 +1379,10 @@ pub machine_wx_self_fulfill_fetch_rejected_check :
     let promStr = Loc-place pcLoc strW0X1 in
     let selfFulfillCert : List CertAction = [ certStart, certAnswer actTranslate,
       certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
-    let nopCert : List CertAction =
-      [ certStart, certAnswer actTranslate, certAnswer actFetchFresh, certDone ] in
     let mProm = memPromise ⦃d = Idx-discrete⦄ s₀.memory (processor c0) promStr in
     (next aarch64Isa cfg s₀ (actPromise c0 promStr selfFulfillCert) ≡ none)
-    × (next aarch64Isa cfg s₀ (actPromise c0 promStr nopCert) ≡ none)
-    × (elim (runCert aarch64Isa cfg c0 (get s₀.procs c0) mProm nopCert) [
-      | none ↦ false
-      | some pm ↦
-          Bits_eqb pm.0.regs.user.pc (4100 # 64)
-          && elim (get pm.1.local (processor c0)).prom [ [] ↦ false | _ ↦ true ]
-    ]
-        ≡ true)
+    × (stepFetchFresh ⦃d = Idx-discrete⦄ Profile-permissive mProm (processor c0) pcLoc ≡ none)
+    × (stepFetchStale ⦃d = Idx-discrete⦄ Profile-permissive mProm (processor c0) pcLoc ≡ false)
 unfolding mem
 machine_wx_self_fulfill_fetch_rejected_check = (refl, refl, refl)
 
@@ -1606,7 +1597,7 @@ byteAllowsFresh_profileMonotone {p₁} {p₂} hLe m i a h =
                     Profile-allows p₂ ch false
               ]))
           ≡ true}
-      (byteSyncBlockedByPromise m i a) (λ _ hB. absurd (cc hB))
+      (byteBlockedByPromise m a) (λ _ hB. absurd (cc hB))
       (λ _ hNB.
         let info = readByteLatestFulfilled m a in
         let tw = info.1 in
@@ -1705,7 +1696,7 @@ byteAllowsStale_profileMonotone {p₁} {p₂} hLe m i a h =
                     Profile-allows p₂ ch true
               ]))
           ≡ true}
-      (byteSyncBlockedByPromise m i a) (λ _ hB. absurd (cc hB))
+      (byteBlockedByPromise m a) (λ _ hB. absurd (cc hB))
       (λ _ hNB.
         let info = readByteLatestFulfilled m a in
         let tw = info.1 in
@@ -1754,8 +1745,11 @@ locAllowsStale_profileMonotone :
     → locAllowsStale p₂ m i loc ≡ true
 unfolding locAllowsStale
 locAllowsStale_profileMonotone {p₁} {p₂} hLe m i loc h =
-    any_mono loc (λ a. byteAllowsStale p₁ m i a) (λ a. byteAllowsStale p₂ m i a)
-      (λ a. byteAllowsStale_profileMonotone hLe m i a) h
+    let parts = and_true_elim _ _ h in
+    let h2 =
+      any_mono loc (λ a. byteAllowsStale p₁ m i a) (λ a. byteAllowsStale p₂ m i a)
+        (λ a. byteAllowsStale_profileMonotone hLe m i a) parts.1 in
+    rw (parts.0, h2) refl
 
 stepFetchStale_profileMonotone :
     {π : Type 0} ⦃d : Discrete π⦄ {p₁ p₂ : Profile} (hLe : Profile-Le p₁ p₂) (m : Memory π)
@@ -1774,11 +1768,11 @@ unfolding bytesAllowPrefetched
 bytesAllowPrefetched_profileMonotone {p₁} {p₂} hLe m i bs h =
     all_mono bs
       (λ ab.
-        not (byteSyncBlockedByPromise m i ab.0)
+        not (byteBlockedByPromise m ab.0)
         && cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true
             (byteAllowsStale p₁ m i ab.0))
       (λ ab.
-        not (byteSyncBlockedByPromise m i ab.0)
+        not (byteBlockedByPromise m ab.0)
         && cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true
             (byteAllowsStale p₂ m i ab.0))
       (λ ab h1.
