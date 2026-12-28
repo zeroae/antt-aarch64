@@ -23,7 +23,7 @@ from AArch64User.Abi.Sysno use Sysno
 from AArch64User.Linux.Choose use choose
 from AArch64User.Linux.External.Marshal use
     TimeLimit, TimeLimit-request, askWhile, pinTimespec, readTimeLimit, waitWithTimeout
-from AArch64User.Linux.External.Signature use Check, Param, Param-truncate, Result
+from AArch64User.Linux.External.Signature use Check, Param, Param-truncate, Result, Result-prompt
 from AArch64User.Linux.Interface use Arg
 from AArch64User.Linux.Interface.Arg use fileOffset, input, value
 from AArch64User.Linux.Interface.Chance use countsAsMapped, futexRetry, spuriousWake, wakeFindsFile
@@ -576,6 +576,14 @@ unfoldable pub State-isWritableExternal : (x : State) (key : FutexKey) → Bool
 State-isWritableExternal x key =
     State-isExternalFutex x key && optIsSome (spaceLookup (space x) write (toNat key.address))
 
+-- How the world may answer. A signal ends a wait, or a wait for a lock, with one errno, and a call
+-- that does not wait with none. Only a wait with a limit asks for `restart_syscall`.
+unfoldable pub FutexOp-result : (timed : Bool) → FutexOp → Result
+FutexOp-result true (FutexOp.wait _ _) = Result.cutWith [ ERESTART_RESTARTBLOCK ] Result.small
+FutexOp-result false (FutexOp.wait _ _) = Result.cutWith [ ERESTARTSYS ] Result.small
+FutexOp-result _ (FutexOp.lockPi _) = Result.cutWith [ ERESTARTNOINTR ] Result.small
+FutexOp-result _ _ = Result-prompt Result.small
+
 -- An unused time or second address is zero. An unused last argument is the full mask, or zero for a
 -- requeue. An unlock sends the word that it saw as the time. Looking up the first word may fail
 -- before the second address is checked.
@@ -586,12 +594,13 @@ externalFutex i x key command v limit to last op =
     let int : U64 → Arg = λ w. value (Param-truncate w Param.int) in
     let args : Arg → Arg → U64 → List Arg =
       λ a b c. [ State-futexFileArg x key, int (ofNat64 command), int v, a, b, int c ] in
-    let ask = askWhile i Sysno.futex Result.small in
+    let limited = not (bits_eqb limit (0 # 64)) in
+    let ask = askWhile i Sysno.futex (FutexOp-result limited op) in
     let plain : (State → Bool) → Arg → M U64 =
       λ kept time. ask kept (args time (int (0 # 64)) (zext 64 key.mask)) in
     let timed : (State → Bool) → M U64 = λ kept.
-      cond (bits_eqb limit (0 # 64)) (plain kept (int (0 # 64)))
-        (pinTimespec limit >>= λ ts. plain kept (input ts)) in
+      cond limited (pinTimespec limit >>= λ ts. plain kept (input ts))
+        (plain kept (int (0 # 64))) in
     let other = record key { address = to } in
     let both : (State → Bool) → U64 → M U64 =
       λ kept c. ask kept (args (int limit) (State-futexFileArg x other) c) in
@@ -717,9 +726,10 @@ futexWaitv i a count flags limit clock =
         let outside : State → Bool = λ y. all waits λ w. State-isExternalFutex y w.0 in
         let words = flat_map (λ w. [ State-futexFileArg x w.0, value (zext 64 w.1) ]) waits in
         cond (outside x)
-          (askWhile i Sysno.futex_waitv (Result.passing (Check.range 0 (count - 1))) outside (
-            input (flat_map (λ d. d.timespec) (Option-to_list time))
-            ∷ value (ofNat64 clock)
-            ∷ words))
+          (askWhile i Sysno.futex_waitv
+            (Result.cutWith [ ERESTARTSYS ] (Result.passing (Check.range 0 (count - 1)))) outside
+            (input (flat_map (λ d. d.timespec) (Option-to_list time))
+              ∷ value (ofNat64 clock)
+              ∷ words))
           (demand (all waits λ w. nat_eqb (countP (λ y. FutexKey-overlaps y.0 w.0) waits) 1)
             >> retryWaiting i ERESTARTSYS (tryWaitv i waits) time)
