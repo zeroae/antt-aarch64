@@ -4,10 +4,11 @@
 -- - `dataAbort`/`instAbort`: alignment abort -> `SIGBUS`/`BUS_ADRALN` (`fault_address = la`);
 --   synchronous external abort -> `SIGBUS`/`BUS_OBJERR` (`do_sea` -> `arm64_notify_die`:
 --   `si_addr = la`, `fault_address = 0`, `esr_context`); address-size and TLB-conflict aborts ->
---   `SIGKILL`/`SI_KERNEL` (`do_bad` -> `arm64_notify_die`); paging aborts (`translation`,
---   `accessFlag`, `permission`) -> execute-abort inside `x.vdso` (`Linux.Vdso.runVdso`), demand
---   paging (`faultIn`, `faultBelowStack`, `lazyFree`), or `SIGSEGV` (`SEGV_MAPERR`/`SEGV_ACCERR`)
---   / `SIGBUS` (`BUS_ADRERR` past EOF) with `fault_address` and `esr_context`.
+--   immediate group exit with `SIGKILL` (`do_bad` -> `arm64_notify_die` -> `force_sig(SIGKILL)`);
+--   paging aborts (`translation`, `accessFlag`, `permission`) -> execute-abort inside `x.vdso`
+--   (`Linux.Vdso.runVdso`), demand paging (`faultIn`, `faultBelowStack`, `lazyFree`), or `SIGSEGV`
+--   (`SEGV_MAPERR`/`SEGV_ACCERR`) / `SIGBUS` (`BUS_ADRERR` past EOF) with `fault_address` and
+--   `esr_context`.
 -- - `spAlignment`/`pcAlignment` -> `SIGBUS` / `BUS_ADRALN` (`si_addr = addr`, `fault_address = 0`).
 -- - `unknown`/`fpAccessTrap` -> `SIGILL` / `ILL_ILLOPC` at `pc`.
 -- - `trappedWfx` -> skip instruction (`pc += 4`, matching Linux `wfi_handler`).
@@ -36,12 +37,12 @@ from AArch64User.Linux.Mm.PageRange use pageOf
 from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-pastEof, MmState-triesToGrow
 from AArch64User.Linux.Mm.Stack use MmState-mustGrowTo, extendStack
 from AArch64User.Linux.Mm.Touch use askToGrow, faultIn
-from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, modifyState, unmodelled, void
+from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, unmodelled, void
 from AArch64User.Linux.Return use
     deliver, deliverSignal, exitToUser, isExecAccess, isWriteAccess, returnLive
 pub from AArch64User.Linux.Return use abortCauseFsc, abortEsr, esrWord, signalFault, signalPageFault
 from AArch64User.Linux.Signal.Frame use FaultFrame, FaultFrame-none
-from AArch64User.Linux.Signal.Pending use KernelTask-accepts, State-dumping, postInternal
+from AArch64User.Linux.Signal.Pending use KernelTask-accepts, postInternal
 from AArch64User.Linux.State use State, space, task
 from AArch64User.Linux.Vdso use runVdso
 from AArch64User.Machine.AddressSpace use lingering, lookup as spaceLookup, optIsSome
@@ -168,9 +169,10 @@ isEmulatedSys word =
 -- - `alignment` -> `SIGBUS` / `BUS_ADRALN` (`do_bad_area`: `fault_address = la`, `esr_context`).
 -- - `external` -> `SIGBUS` / `BUS_OBJERR` (`do_sea` -> `arm64_notify_die`: `si_addr = la`,
 --   `fault_address = 0`, `esr_context`).
--- - `addressSize _` / `tlbConflict` -> immediate group kill with `SIGKILL` (`do_bad` ->
---   `arm64_notify_die` -> `force_sig(SIGKILL)` -> `signal_group_exit(SIGKILL)`, preempting queued
---   signals, group stops, and in-progress core dumps).
+-- - `addressSize _` / `tlbConflict` -> immediate group exit with `SIGKILL` (`do_bad` ->
+--   `arm64_notify_die` -> `force_sig(SIGKILL)` -> `complete_signal` sets `SIGNAL_GROUP_EXIT`,
+--   preempting queued signals and group stops while preserving an already-in-progress group exit,
+--   core dump, or `execve` via `exitGroup` matching `zap_process`/`zap_other_threads` + `legacy_queue`).
 -- - `translation _` / `accessFlag _` / `permission _` -> demand-paging `pageFault`.
 unfoldable pub abortFault :
     (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (cause : AbortCause) (kind : AccessKind)
@@ -178,9 +180,7 @@ unfoldable pub abortFault :
 abortFault A i u la cause kind =
     let trap : U64 → FaultFrame =
       λ fa. record { faultAddress = some fa; esr = some (abortEsr kind (abortCauseFsc cause)) } in
-    let fatalKill : M UserRegs =
-      modifyState (λ x. cond (State-dumping x) (record x { groupExit = none }) x)
-      >> exitGroup i (ExitStatus.killed SIGKILL) in
+    let fatalKill : M UserRegs = exitGroup i (ExitStatus.killed SIGKILL) in
     elim cause as (λ _. M UserRegs) [
       | AbortCause.alignment ↦ signalFault i u (trap la) SIGBUS BUS_ADRALN la
       | AbortCause.external ↦ signalFault i u (trap (0 # 64)) SIGBUS BUS_OBJERR la

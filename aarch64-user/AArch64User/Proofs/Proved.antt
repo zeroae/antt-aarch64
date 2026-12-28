@@ -5719,31 +5719,30 @@ pub non_paging_abort_routing_check :
           (0x82000010 # 64) in
     -- 2. `AbortCause.addressSize _` (FSC 0..3) and `AbortCause.tlbConflict` (FSC 0x30) on mapped
     --    RW/RX pages, vDSO, pending lower-rank signals (`SIGQUIT`, handled `SIGBUS`), group stop,
-    --    and core dump in progress -> immediate `ExitStatus.killed SIGKILL`.
-    let pendingQuit : LinuxIface.SigInfo = record {
-      target = 100 # 64;
-      processDirected = false;
-      signo = Sig.SIGQUIT;
-      code = some Sig.SI_TKILL;
-      fields = 0 # 256;
-      queued = none;
-    } in
-    let pendingBus : LinuxIface.SigInfo = record {
-      target = 100 # 64;
-      processDirected = false;
-      signo = Sig.SIGBUS;
-      code = some Sig.BUS_ADRALN;
-      fields = 0 # 256;
-      queued = none;
-    } in
+    --    and observable-exit (`endProcess`) -> immediate `ExitStatus.killed SIGKILL`; during a
+    --    2-thread core dump (`groupExit = some (killed SIGSEGV)`), the faulting sibling exits
+    --    while preserving `killed SIGSEGV` (matching Linux v6.18 `zap_process` + `legacy_queue`).
+    let mkPending : Sig.Signo → AArch64.Base.Bits.Bits 32 → LinuxIface.SigInfo = λ sig code.
+      record {
+        target = 100 # 64;
+        processDirected = false;
+        signo = sig;
+        code = some code;
+        fields = 0 # 256;
+        queued = none;
+      } in
     let stPendQuit = record stMapped {
       current = record stMapped.current {
-        signals = record stMapped.current.signals { pending = [ pendingQuit ] };
+        signals = record stMapped.current.signals {
+          pending = [ mkPending Sig.SIGQUIT Sig.SI_TKILL ];
+        };
       };
     } in
     let stPendBus = record stMapped {
       current = record stMapped.current {
-        signals = record stMapped.current.signals { pending = [ pendingBus ] };
+        signals = record stMapped.current.signals {
+          pending = [ mkPending Sig.SIGBUS Sig.BUS_ADRALN ];
+        };
       };
     } in
     let stStopped = record stMapped {
@@ -5751,13 +5750,26 @@ pub non_paging_abort_routing_check :
         signals = record stMapped.current.signals { stopped = true };
       };
     } in
+    let stObservable = LinuxState.updateTask 0 (λ t. record t { exposed = true }) stMapped in
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
     let stDumping = record stMapped {
       current = record stMapped.current {
         group = record stMapped.current.group {
+          threads = [ 0, 1 ];
+          tasks = stMapped.current.group.tasks ++ [ t1 ];
           groupExit = some (LinuxIface.ExitStatus.killed Sig.SIGSEGV);
         };
       };
     } in
+    let dumpPreservedOk : Bool =
+      elim (runFault stDumping u0
+        (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.addressSize 3))) [
+          | SigOutcome.sigExited none stAfter ↦ elim stAfter.current.group.groupExit [
+            | some (LinuxIface.ExitStatus.killed signo) ↦ eqb signo Sig.SIGSEGV
+            | _ ↦ false
+          ]
+          | _ ↦ false
+        ] in
     let killOk : Bool =
       checkKillOn stMapped u0
         (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 0) false)
@@ -5777,8 +5789,9 @@ pub non_paging_abort_routing_check :
           (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 2) true)
       && checkKillOn stStopped u0
           (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
-      && checkKillOn stDumping u0
-          (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.addressSize 3)) in
+      && checkKillOn stObservable u0
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
+      && dumpPreservedOk in
     -- 3. Genuine paging aborts (`translation`, `accessFlag`, `permission`) on the same mapped pages
     --    still route through `pageFault` and retry cleanly.
     let pagingRetryOk : Bool =
