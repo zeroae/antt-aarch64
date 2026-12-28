@@ -620,6 +620,7 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
                 self.assertNotEqual(status, 0, stdout.getvalue())
                 self.assertIn("--xml-vectors", stderr.getvalue())
                 self.assertIn("no silicon-valid", stderr.getvalue())
+                self.assertIn(f"({len(vectors)} built)", stderr.getvalue())
                 self.assertNotIn("XML simd_dp", stdout.getvalue())
                 self.assertNotIn("PASS:", stdout.getvalue())
 
@@ -1302,6 +1303,8 @@ allFp16GatedWhenDisabled = refl
             ["--inject-failure", "--xml-vectors"],
             ["--shards", "-1"],
             ["--jobs", "-1"],
+            ["--shards", "-1", "--shards", "3"],
+            ["--jobs", "-1", "--jobs", "3"],
             ["--fuzz-vectors", "-5"],
             ["--fuzz-vectors", "0"],
             ["--ci", "--fuzz-vectors", "4"],
@@ -1317,6 +1320,7 @@ allFp16GatedWhenDisabled = refl
             with self.subTest(flags=flags):
                 res = subprocess.run(
                     [sys.executable, str(HERE / "run.py"), *flags],
+                    env={**os.environ, "ANTT_BIN": ""},
                     text=True,
                     capture_output=True,
                 )

@@ -1799,6 +1799,13 @@ def run_fuzz_mode(
 # Main CLI
 # ---------------------------------------------------------------------------
 
+def non_negative_int(value: str) -> int:
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Tier 1 native AArch64 Differential Harness")
     modes = parser.add_mutually_exclusive_group()
@@ -1850,15 +1857,13 @@ def main() -> int:
         default=0xA64_2026,
         help="Deterministic PRNG seed (decimal or 0x hex)",
     )
-    parser.add_argument("--shards", type=int, default=0, help="Shard count (0 or omitted uses min(nproc, 16))")
-    parser.add_argument("--jobs", type=int, default=0, help="Parallel antt jobs (0 or omitted uses nproc)")
+    parser.add_argument(
+        "--shards", type=non_negative_int, default=0, help="Shard count (0 or omitted uses min(nproc, 16))"
+    )
+    parser.add_argument("--jobs", type=non_negative_int, default=0, help="Parallel antt jobs (0 or omitted uses nproc)")
     parser.add_argument("--no-benchmark", action="store_true", help="Skip `antt report` snippet scaling table")
     args = parser.parse_args()
 
-    if args.shards < 0:
-        parser.error("--shards must be a non-negative integer")
-    if args.jobs < 0:
-        parser.error("--jobs must be a non-negative integer")
     if args.inject_failure and args.xml_vectors:
         parser.error("--inject-failure cannot be combined with --xml-vectors")
 
