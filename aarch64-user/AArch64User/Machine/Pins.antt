@@ -28,8 +28,8 @@ from AArch64User.Machine.KernelProg use
     store, unpin
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pin, Pins, Thread, Thread-isAbsent, Threads-get, UserMachine, absent, inKernel,
-    loc as machineLoc, memAvoids, memContents, memViewAt, reach as machineReach, running, seenBy,
-    setThread, space as machineSpace
+    loc as machineLoc, memAvoids, memContents, memUnseen, memViewAt, reach as machineReach, running,
+    seenBy, setThread, space as machineSpace
 from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌-◌, ◌/◌
 from native.Bool use eqb as nat_eqb
 from native.Decide use ℕ_discrete
@@ -80,16 +80,17 @@ underLoose pins loc =
 -- A new loose pin adds no contested bytes. Those under a loose pin held `before` stay contested,
 -- also where the new one covers them, and the others are forgotten, since they count no more.
 unfoldable pub KernelReq-contestedAfter :
-    {I : Interface} {κ : Type 0} (before : Pins) → KernelReq I κ → Loc
-KernelReq-contestedAfter before (pinLoose _) = underLoose before before.contested
-KernelReq-contestedAfter before _ = before.contested
+    {I : Interface} {κ : Type 0} (before : Pins) (contested : Loc) → KernelReq I κ → Loc
+KernelReq-contestedAfter before contested (pinLoose _) = underLoose before contested
+KernelReq-contestedAfter _ contested _ = contested
 
 unfoldable pub KernelReq-pinsAfter :
     {I : Interface} {κ : Type 0} (space : AddressSpace) (pins : Pins) (q : KernelReq I κ) → Pins
 KernelReq-pinsAfter space pins q = record {
   held = KernelReq-pinnedAfter space pins.held q;
   written = pins.written;
-  contested = KernelReq-contestedAfter pins q;
+  contested = KernelReq-contestedAfter pins pins.contested q;
+  raced = KernelReq-contestedAfter pins pins.raced q;
 }
 
 -- `exec` and `resetViews` reset all per-register Dependency Views to `zeroViews`; other requests
@@ -242,16 +243,28 @@ Thread-updates space _ _ _ (inKernel _ _ (ask (rmw a _) _)) =
     Buffer-loc (Buffer-word32 a write) space
 Thread-updates _ _ _ _ _ = []
 
+-- The bytes that `KernelStep.copyOut` may write besides those of the pending store to `target`: what
+-- the thread has copied out before and still has pinned. Without a pin on all of `target`, nothing
+-- is copied out.
+unfoldable pub Thread-rewrites : {I : Interface} {κ : Type 0} (target : Loc) (t : Thread I κ) → Loc
+Thread-rewrites target (inKernel pins views rest) =
+    let held = Thread-pinnedForWrite (inKernel pins views rest) in
+    cond (all target (contains ⦃d = ℕ_discrete⦄ held))
+      (filterBool (contains ⦃d = ℕ_discrete⦄ held) pins.written) []
+Thread-rewrites _ _ = []
+
 -- The bytes a thread is about to write directly via `Req.store`, `Req.storeExcl` or
--- `KernelReq.store` (which may execute with `WriteMode.immediate`, bypassing `prom`).
+-- `KernelReq.store` (which may execute with `WriteMode.immediate`, bypassing `prom`), with those
+-- that a `KernelStep.copyOut` in its place may write again.
 -- Conservatively treats `Req.storeExcl` as potentially writing `Bytes-loc bs` regardless of whether
 -- the exclusive reservation succeeds.
 unfoldable pub Thread-stores :
     {I : Interface} {κ : Type 0} (space : AddressSpace) → Thread I κ → Loc
 Thread-stores _ (running _ _ (step (reqStore bs _ _ _ _) _)) = Bytes-loc bs
 Thread-stores _ (running _ _ (step (reqStoreExcl bs _ _ _ _) _)) = Bytes-loc bs
-Thread-stores space (inKernel _ _ (ask (store a bytes) _)) =
-    Buffer-loc (Buffer-forStore a bytes) space
+Thread-stores space (inKernel pins views (ask (store a bytes) k)) =
+    let target = Buffer-loc (Buffer-forStore a bytes) space in
+    target ++ Thread-rewrites target (inKernel pins views (ask (store a bytes) k))
 Thread-stores _ _ = []
 
 -- Thread `j` has a pending Promise or imminent store to a pin that does not yield, writes one that
@@ -277,7 +290,7 @@ UserMachine-racesWith K s j junk x =
 
 -- Thread `j` has a pending Promise or imminent store to this byte of a loose pin or, if it is input,
 -- may write it. This may claim too much: a `KernelStep.copyOut` may leave out a byte that is
--- contested for `j` too, and then no one stores it.
+-- raced for `j` too, and then no one stores it.
 unfoldable pub UserMachine-contests :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (a : PAddr)
     (x : Pin)
@@ -292,16 +305,41 @@ UserMachine-contests K s j a x =
         || contains ⦃d = ℕ_discrete⦄ (Thread-stores sp t) a
         || (Pin-isLooseInput x && contains ⦃d = ℕ_discrete⦄ writes a))
 
--- Those of the bytes that are under a loose pin become contested.
-unfoldable pub Thread-contest : {I : Interface} {κ : Type 0} (loc : Loc) → Thread I κ → Thread I κ
-Thread-contest loc (inKernel pins views rest) =
-    inKernel (record pins { contested = underLoose pins loc ++ pins.contested }) views rest
-Thread-contest _ t = t
+-- The byte of a loose pin of thread `i` may become contested: thread `j` may store to it, or it is
+-- input, and a store that the thread has not seen has landed already, so that the kernel may find
+-- another value when it reads again. Landed stores do not count for output: the kernel's own store
+-- comes after them (`Thread-raced`).
+unfoldable pub UserMachine-contestable :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i j : ℕ) (a : PAddr)
+    (x : Pin)
+    → Bool
+UserMachine-contestable K s i j a x =
+    UserMachine-contests K s j a x
+    || (Pin-isLooseInput x && contains ⦃d = ℕ_discrete⦄ x.loc a && memUnseen s.mem i a)
+
+-- Those of the bytes that are under a loose pin become contested. If another store to them `races`
+-- with the thread, that one may be the last.
+unfoldable pub Thread-contest :
+    {I : Interface} {κ : Type 0} (races : Bool) (loc : Loc) → Thread I κ → Thread I κ
+Thread-contest races loc (inKernel pins views rest) =
+    inKernel
+      (record pins {
+        contested = underLoose pins loc ++ pins.contested;
+        raced = cond races (underLoose pins loc) [] ++ pins.raced;
+      })
+      views rest
+Thread-contest _ _ t = t
 
 -- The contested bytes that are still under a loose pin.
 unfoldable pub Thread-contested : {I : Interface} {κ : Type 0} → Thread I κ → Loc
 Thread-contested (inKernel pins _ _) = underLoose pins pins.contested
 Thread-contested _ = []
+
+-- Those of the contested bytes that `KernelStep.copyOut` may leave out.
+unfoldable pub Thread-raced : {I : Interface} {κ : Type 0} → Thread I κ → Loc
+Thread-raced (inKernel pins views rest) =
+    filterBool (contains ⦃d = ℕ_discrete⦄ pins.raced) (Thread-contested (inKernel pins views rest))
+Thread-raced _ = []
 
 -- The input among these pins of thread `i` at timestamp view `ts`, with `junk` where others may be
 -- filling it.
