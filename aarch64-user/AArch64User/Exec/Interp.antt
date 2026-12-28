@@ -40,7 +40,8 @@ from AArch64User.Machine.Pins use
 from AArch64User.Machine.Step use
     Activity, NoDanglingPromises, SeqCertify, StepLabel, UserCertify, UserMachine-afterAct,
     UserMachine-afterExec, UserMachine-afterFork, UserMachine-copyingTo, applyCopyOut,
-    bytesAgreeOutside, clearPrefetched, drainMem, flushCodeMem, isPagingAbort, zipLocBytes
+    bytesAgreeOutside, clearExclThreads, clearPrefetched, drainMem, flushCodeMem, isPagingAbort,
+    zipLocBytes
 from AArch64User.Machine.UserConfig use UserConfig, UserMode, admitsSysReg
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pins, Thread, Thread-born, Thread-entering, Thread-isRunning, Threads-get,
@@ -95,6 +96,7 @@ pub record KernelOracle (I : Interface) : Type 0 where
   pub choice : Option ((c : I.Choice) × I.Answer c)
   pub reply : Option ((q : I.Request) × I.Reply q)
   pub junk : Bytes
+  pub cleared : List ℕ
 
 unfoldable pub KernelOracle-default : {I : Interface} → KernelOracle I
 KernelOracle-default = record {
@@ -105,6 +107,7 @@ KernelOracle-default = record {
   choice = none;
   reply = none;
   junk = [];
+  cleared = [];
 }
 
 -- ## User-mode executable step helpers
@@ -277,32 +280,34 @@ stepRmwUnknown _ _ _ _ _ _ _ = none
 
 unfoldable pub spawn :
     {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (n : ℕ → I.Notice)
-    (admit : ℕ → κ → Option κ) (child : UserRegs) (hold : Option (κ → Bool))
+    (admit : ℕ → κ → Option κ) (child : UserRegs) (hold : Option (κ → Bool)) (cleared : List ℕ)
     → Option (Bool × Option (Event I) × UserMachine I κ)
-spawn s i n admit child hold =
+spawn s i n admit child hold cleared =
     let j = length s.threads in
     elim (admit j s.kernel) [
       | none ↦ some (false, none, s)
       | some x ↦ some (true, some (notice i (n j)),
           record (setThread s j (Thread-born child hold)) {
             kernel = x;
-            mem = clearPrefetched (drainMem s.mem j) (Agent-thread j);
+            mem = clearExclThreads (clearPrefetched (drainMem s.mem j) (Agent-thread j)) cleared;
           })
     ]
 
 unfoldable pub fork :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : ℕ)
-    (child : ForkChild I κ) (junk : Bytes)
+    (child : ForkChild I κ) (junk : Bytes) (cleared : List ℕ)
     → Option (Bool × Option (Event I) × UserMachine I κ)
-fork K s i child junk =
+fork K s i child junk cleared =
     cond child.inModel
       (let j = length s.threads in
         elim (ForkChild-join child j s.kernel) [
           | none ↦ some (false, none, s)
           | some x ↦
               cond (all (Bytes-loc junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s)))
-                (some (true, some (notice i (child.notice (some j) s.kernel)),
-                  UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk)))
+                (let base =
+                    UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk) in
+                  some (true, some (notice i (child.notice (some j) s.kernel)),
+                    record base { mem = clearExclThreads base.mem cleared }))
                 none
         ])
       (some (true, some (notice i (child.notice none s.kernel)), s))
@@ -319,10 +324,13 @@ answerKernel {I = I} ⦃dChoice = dChoice⦄ _ s _ (KernelReq.choose x) o = elim
     | yes eq ↦ let a = subst I.Answer eq ca.1 in cond (I.allows x a) (some (a, none, s)) none
   ]
 ]
-answerKernel _ s _ (KernelReq.getModify f) _ =
-    some (s.kernel, none, record s { kernel = f s.kernel })
-answerKernel _ s _ (KernelReq.scanNonzero f) o =
-    some (tt, none, record s { kernel = f (UserMachine-nonzero s o.ts) s.kernel })
+answerKernel _ s _ (KernelReq.getModify f) o =
+    some (s.kernel, none, record s { kernel = f s.kernel; mem = clearExclThreads s.mem o.cleared })
+answerKernel _ s _ (KernelReq.scanNonzero f) o = some (tt, none,
+    record s {
+      kernel = f (UserMachine-nonzero s o.ts) s.kernel;
+      mem = clearExclThreads s.mem o.cleared;
+    })
 answerKernel K s _ (KernelReq.pinRead buffer) o =
     some (map (get (memViewAt s.mem o.ts)) (machineLoc K s buffer), none, s)
 answerKernel _ s _ (KernelReq.pin _) _ = some (tt, none, s)
@@ -340,7 +348,8 @@ answerKernel K s i (KernelReq.load a f) o =
         | none ↦ none
         | some res ↦
             let w = ofNat32 res.0.val in
-            some (w, none, record s { kernel = f w s.kernel; mem = res.2 })
+            some
+              (w, none, record s { kernel = f w s.kernel; mem = clearExclThreads res.2 o.cleared })
       ]
 answerKernel K s i (KernelReq.store a bytes) o =
     elim (stepStore ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)
@@ -355,7 +364,10 @@ answerKernel K s i (KernelReq.rmw a f) o =
       zeroView newVal o.tread o.mode) [
         | none ↦ none
         | some res ↦ some ((ofNat32 res.0.val, s.kernel), none,
-            record s { kernel = (f (ofNat32 res.0.val, s.kernel)).1; mem = res.2 })
+            record s {
+              kernel = (f (ofNat32 res.0.val, s.kernel)).1;
+              mem = clearExclThreads res.2 o.cleared;
+            })
       ]
 answerKernel _ s i KernelReq.drain _ =
     cond (promEmpty s.mem i) (some (tt, none, record s { mem = drainMem s.mem i })) none
@@ -367,12 +379,12 @@ answerKernel _ s i (KernelReq.flushCode drops) _ =
       (some (tt, none, record s { mem = flushCodeMem s.mem i (drops s.kernel) })) none
 answerKernel _ s _ KernelReq.resetViews _ = some (tt, none, s)
 answerKernel _ s _ (KernelReq.block isReady) _ = cond (isReady s.kernel) (some (tt, none, s)) none
-answerKernel _ s i (KernelReq.spawn n admit child hold) _ = spawn s i n admit child hold
-answerKernel K s i (KernelReq.fork child) o = fork K s i child o.junk
+answerKernel _ s i (KernelReq.spawn n admit child hold) o = spawn s i n admit child hold o.cleared
+answerKernel K s i (KernelReq.fork child) o = fork K s i child o.junk o.cleared
 answerKernel _ _ _ (KernelReq.exec _ _) _ = none
 answerKernel _ s i (KernelReq.notify what) _ = some (tt, some (notice i what), s)
-answerKernel _ s i (KernelReq.send q f) _ =
-    some (tt, some (request i q), record s { kernel = f s.kernel })
+answerKernel _ s i (KernelReq.send q f) o = some (tt, some (request i q),
+    record s { kernel = f s.kernel; mem = clearExclThreads s.mem o.cleared })
 answerKernel {I = I} ⦃dReq = dReq⦄ _ s i (KernelReq.receive q admit isReady) o = elim o.reply [
   | none ↦ cond (isReady s.kernel) (some (none, none, s)) none
   | some qa ↦ elim (dReq qa.0 q) [
@@ -381,7 +393,8 @@ answerKernel {I = I} ⦃dReq = dReq⦄ _ s i (KernelReq.receive q admit isReady)
         let a = subst I.Reply eq qa.1 in
         elim (admit a s.kernel) [
           | none ↦ none
-          | some x ↦ some (some a, some (reply i q a), record s { kernel = x })
+          | some x ↦ some (some a, some (reply i q a),
+              record s { kernel = x; mem = clearExclThreads s.mem o.cleared })
         ]
   ]
 ]
@@ -420,7 +433,7 @@ unfoldable pub kernelStep :
     (rest : KernelProg I κ UserRegs) (o : KernelOracle I)
     → Option (Option (Event I) × UserMachine I κ)
 kernelStep _ s i _ views (ret u) _ = some (none, setThread s i (ready u views))
-kernelStep _ s i _ _ (kExit (KernelExit.thread last)) _ =
+kernelStep _ s i _ _ (kExit (KernelExit.thread last)) o =
     let end = last s.kernel in
     elim end.status [
       | none ↦
@@ -428,7 +441,9 @@ kernelStep _ s i _ _ (kExit (KernelExit.thread last)) _ =
             (some (optMap (notice i) end.notice,
               record (setThread s i Thread.absent) {
                 kernel = end.state;
-                mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
+                mem =
+                    clearExclThreads (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i))
+                      o.cleared;
               }))
             none
       | some status ↦
@@ -469,8 +484,8 @@ pub data UserMachineAction (I : Interface) (κ : Type 0) (h : UserConfig) : Type
   interrupt : (i : ℕ) (cert : List CertAction) → UserMachineAction I κ h
   signal : (i : ℕ) (cert : List CertAction) → UserMachineAction I κ h
   kernel : (i : ℕ) (oracle : KernelOracle I) → UserMachineAction I κ h
-  exec : (i : ℕ) (image : NewImage κ) → UserMachineAction I κ h
-  act : (a : I.Act) (index : ℕ) (hit : Loc) → UserMachineAction I κ h
+  exec : (i : ℕ) (image : NewImage κ) (cleared : List ℕ) → UserMachineAction I κ h
+  act : (a : I.Act) (index : ℕ) (hit : Loc) (cleared : List ℕ) → UserMachineAction I κ h
   contest : (i j : ℕ) (a : PAddr) → UserMachineAction I κ h
   reread : (i : ℕ) (ts : PAddr → View) (junk : Bytes) → UserMachineAction I κ h
   promise : (i : ℕ) (bytes : Bytes) (cert : List CertAction) → UserMachineAction I κ h
@@ -495,18 +510,18 @@ abbrev pub KernelReq-Valid :
     (o : KernelOracle I) (t : UserMachine I κ)
     → KernelReq I κ
     → Type 0
-KernelReq-Valid K si _ _ t (KernelReq.getModify _) = NoDanglingPromises K si t.kernel
+KernelReq-Valid K si _ _ t (KernelReq.getModify _) = NoDanglingPromises K si t.kernel t.mem
 KernelReq-Valid K si i o t (KernelReq.scanNonzero _) =
-    ViewConsistent si.mem i o.ts × NoDanglingPromises K si t.kernel
+    ViewConsistent si.mem i o.ts × NoDanglingPromises K si t.kernel t.mem
 KernelReq-Valid _ si i o _ (KernelReq.pinRead _) = ViewConsistent si.mem i o.ts
 KernelReq-Valid _ si i o _ (KernelReq.pinLoose _) = ViewConsistent si.mem i o.ts
 KernelReq-Valid _ si i o _ (KernelReq.peek _) = ViewConsistent si.mem i o.ts
-KernelReq-Valid K si _ _ t (KernelReq.load _ _) = NoDanglingPromises K si t.kernel
-KernelReq-Valid K si _ _ t (KernelReq.rmw _ _) = NoDanglingPromises K si t.kernel
-KernelReq-Valid K si _ _ t (KernelReq.spawn _ _ _ _) = NoDanglingPromises K si t.kernel
-KernelReq-Valid K si _ _ t (KernelReq.fork _) = NoDanglingPromises K si t.kernel
-KernelReq-Valid K si _ _ t (KernelReq.send _ _) = NoDanglingPromises K si t.kernel
-KernelReq-Valid K si _ _ t (KernelReq.receive _ _ _) = NoDanglingPromises K si t.kernel
+KernelReq-Valid K si _ _ t (KernelReq.load _ _) = NoDanglingPromises K si t.kernel t.mem
+KernelReq-Valid K si _ _ t (KernelReq.rmw _ _) = NoDanglingPromises K si t.kernel t.mem
+KernelReq-Valid K si _ _ t (KernelReq.spawn _ _ _ _) = NoDanglingPromises K si t.kernel t.mem
+KernelReq-Valid K si _ _ t (KernelReq.fork _) = NoDanglingPromises K si t.kernel t.mem
+KernelReq-Valid K si _ _ t (KernelReq.send _ _) = NoDanglingPromises K si t.kernel t.mem
+KernelReq-Valid K si _ _ t (KernelReq.receive _ _ _) = NoDanglingPromises K si t.kernel t.mem
 KernelReq-Valid _ _ _ _ _ _ = Unit {0}
 
 -- Proof-level obligations for a `KernelStep` producing resulting machine state `t`.
@@ -516,7 +531,7 @@ abbrev pub KernelProg-Valid :
     → KernelProg I κ UserRegs
     → Type 0
 KernelProg-Valid _ _ _ _ _ (ret _) = Unit {0}
-KernelProg-Valid K si _ _ t (kExit (KernelExit.thread _)) = NoDanglingPromises K si t.kernel
+KernelProg-Valid K si _ _ t (kExit (KernelExit.thread _)) = NoDanglingPromises K si t.kernel t.mem
 KernelProg-Valid _ _ _ _ _ (kExit _) = Unit {0}
 KernelProg-Valid K si i o t (ask q _) = KernelReq-Valid K si i o t q
 
@@ -592,21 +607,26 @@ UserMachineAction-Valid ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ isa h K s (Use
           ]
       | _ ↦ Unit {0}
     ]
-UserMachineAction-Valid {I = I} {κ = κ} isa h K s (UserMachineAction.exec i y) =
+UserMachineAction-Valid {I = I} {κ = κ} isa h K s (UserMachineAction.exec i y cleared) =
     elim (Threads-get s.threads i) [
       | inKernel pins views (ask (KernelReq.exec g n) k) ↦
           let si = seenBy K s i in
-          let t = setThread (UserMachine-afterExec si i y) i (
-            inKernel
-              (KernelReq-pinsAfter {I = I} {κ = κ} (machineReach K si) pins (KernelReq.exec g n))
-              (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n)) (k y.regs)) in
-          K.Loads si.kernel i g y × NoDanglingPromises K si y.state × SeqCertify isa h K t
+          let base = UserMachine-afterExec si i y in
+          let m' = clearExclThreads base.mem cleared in
+          let t =
+            setThread (record base { mem = m' }) i
+              (inKernel
+                (KernelReq-pinsAfter {I = I} {κ = κ} (machineReach K si) pins (KernelReq.exec g n))
+                (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n)) (k y.regs)) in
+          K.Loads si.kernel i g y × NoDanglingPromises K si y.state m' × SeqCertify isa h K t
       | _ ↦ Unit {0}
     ]
-UserMachineAction-Valid isa h K s (UserMachineAction.act a index hit) =
+UserMachineAction-Valid isa h K s (UserMachineAction.act a index hit cleared) =
     elim (nthOpt (K.effectOf s.kernel a).next index) [
       | none ↦ Unit {0}
-      | some x ↦ NoDanglingPromises K s x × SeqCertify isa h K (UserMachine-afterAct K s a x hit)
+      | some x ↦
+          let s' = UserMachine-afterAct K s a x hit cleared in
+          NoDanglingPromises K s x s'.mem × SeqCertify isa h K s'
     ]
 UserMachineAction-Valid _ _ _ _ (UserMachineAction.contest _ _ _) = Unit {0}
 UserMachineAction-Valid _ _ _ s (UserMachineAction.reread i ts _) = ViewConsistent s.mem i ts
@@ -694,26 +714,29 @@ next ⦃dReq = dReq⦄ ⦃dChoice = dChoice⦄ _ _ K s (UserMachineAction.kernel
           ]
       | _ ↦ none
     ]
-next {I = I} {κ = κ} _ _ K s (UserMachineAction.exec i y) = elim (Threads-get s.threads i) [
+next {I = I} {κ = κ} _ _ K s (UserMachineAction.exec i y cleared) = elim (Threads-get s.threads i) [
   | inKernel pins views (ask (KernelReq.exec g n) k) ↦
       let si = seenBy K s i in
       cond (promEmpty si.mem i)
-        (let t = setThread (UserMachine-afterExec si i y) i (
-            inKernel
-              (KernelReq-pinsAfter {I = I} {κ = κ} (machineReach K si) pins (KernelReq.exec g n))
-              (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n)) (k y.regs)) in
+        (let base = UserMachine-afterExec si i y in
+          let t =
+            setThread (record base { mem = clearExclThreads base.mem cleared }) i
+              (inKernel
+                (KernelReq-pinsAfter {I = I} {κ = κ} (machineReach K si) pins (KernelReq.exec g n))
+                (KernelReq-viewsAfter {I = I} {κ = κ} views (KernelReq.exec g n)) (k y.regs)) in
           some ((Activity.progress i, some (notice i n)), t))
         none
   | _ ↦ none
 ]
-next _ _ K s (UserMachineAction.act a index hit) = elim s.status [
+next _ _ K s (UserMachineAction.act a index hit cleared) = elim s.status [
   | some _ ↦ none
   | none ↦
       cond (UserMachine-accepts K s a)
         (elim (nthOpt (K.effectOf s.kernel a).next index) [
           | none ↦ none
           | some x ↦
-              some ((Activity.background, some (Event.act a)), UserMachine-afterAct K s a x hit)
+              some ((Activity.background, some (Event.act a)),
+                UserMachine-afterAct K s a x hit cleared)
         ])
         none
 ]
