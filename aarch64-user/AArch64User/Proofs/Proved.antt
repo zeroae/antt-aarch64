@@ -478,34 +478,56 @@ pub address_space_check :
           | [ a, b, c, d ] ↦ eqb a 40960 && eqb b 40961 && eqb c 40962 && eqb d 40963
           | _ ↦ false
         ]
-        | fault _ ↦ false
+        | fault _ _ ↦ false
       ])
       -- Cross-page 2-byte read from 8191 (page 1 end -> 45055) to 8192 (page 2 start -> 81920)
       && (elim (spaceTranslate sp (8191 # 64) 2 (Access-load el0 false false false)) [
         | ok loc _ ↦ elim loc [ [ a, b ] ↦ eqb a 45055 && eqb b 81920 | _ ↦ false ]
-        | fault _ ↦ false
+        | fault _ _ ↦ false
       ])
-      -- Atomic access succeeds on RW (page 2), permission-faults on RX (page 1)
+      -- Atomic access succeeds on RW (page 2), permission-faults on RX (page 1) at exact VA 4096
       && (elim (spaceTranslate sp (8192 # 64) 4 (Access-atomic el0 false false true)) [
         | ok _ _ ↦ true
-        | fault _ ↦ false
+        | fault _ _ ↦ false
       ])
       && (elim (spaceTranslate sp (4096 # 64) 4 (Access-atomic el0 false false true)) [
-        | fault (permission _) ↦ true
+        | fault fa (permission _) ↦ bits_eqb fa (4096 # 64)
         | _ ↦ false
       ])
-      -- Unmapped page 5 -> translation fault
+      -- Unmapped page 5 -> translation fault at exact VA 20480
       && (elim (spaceTranslate sp (20480 # 64) 4 (Access-load el0 false false true)) [
-        | fault (translation _) ↦ true
+        | fault fa (translation _) ↦ bits_eqb fa (20480 # 64)
         | _ ↦ false
       ])
-      -- Lingering frame on page 3: read resolves to frame 30, write faults with permission
+      -- Lingering frame on page 3: read resolves to frame 30, write faults with permission at 12288
       && (elim (spaceTranslate sp (12288 # 64) 1 (Access-load el0 false false true)) [
         | ok loc _ ↦ elim loc [ [ a ] ↦ eqb a 122880 | _ ↦ false ]
-        | fault _ ↦ false
+        | fault _ _ ↦ false
       ])
       && (elim (spaceTranslate sp (12288 # 64) 1 (Access-store el0 false false true)) [
-        | fault (permission _) ↦ true
+        | fault fa (permission _) ↦ bits_eqb fa (12288 # 64)
+        | _ ↦ false
+      ])
+      -- Cross-page faults (#87):
+      -- a) Page 2 RW -> page 3 non-writable: 8-byte store at 0x2FFC faults at 0x3000 (permission)
+      && (elim (spaceTranslate sp (0x2FFC # 64) 8 (Access-store el0 false false false)) [
+        | fault fa (permission _) ↦ bits_eqb fa (0x3000 # 64)
+        | _ ↦ false
+      ])
+      -- b) Page 1 RX (readable) -> page 2 RW: 8-byte store at 0x1FFC faults at 0x1FFC (permission)
+      && (elim (spaceTranslate sp (0x1FFC # 64) 8 (Access-store el0 false false false)) [
+        | fault fa (permission _) ↦ bits_eqb fa (0x1FFC # 64)
+        | _ ↦ false
+      ])
+      -- c) Page 2 RW -> page 3 (lingers, readable), page 3 -> page 4 unmapped: 8-byte load at
+      --    0x3FFC faults at 0x4000 (translation)
+      && (elim (spaceTranslate sp (0x3FFC # 64) 8 (Access-load el0 false false false)) [
+        | fault fa (translation _) ↦ bits_eqb fa (0x4000 # 64)
+        | _ ↦ false
+      ])
+      -- d) Page 0 unmapped -> page 1 RX: 8-byte load at 0xFFC faults at 0xFFC (translation)
+      && (elim (spaceTranslate sp (0xFFC # 64) 8 (Access-load el0 false false false)) [
+        | fault fa (translation _) ↦ bits_eqb fa (0xFFC # 64)
         | _ ↦ false
       ]))
     ≡ true
@@ -2216,7 +2238,7 @@ userStep_not_background :
 userStep_not_background (UserStep.start _ _ _) h = cc h
 userStep_not_background (UserStep.answer _) h = cc h
 userStep_not_background (UserStep.sample _) h = cc h
-userStep_not_background (UserStep.pageFault _ _) h = cc h
+userStep_not_background (UserStep.pageFault _ _ _ _) h = cc h
 userStep_not_background UserStep.commit h = cc h
 userStep_not_background UserStep.wfe h = cc h
 userStep_not_background (UserStep.svc _) h = cc h
@@ -6137,6 +6159,158 @@ unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZ
     readSlice readSliceOrZero defaultChoiceAnswer
 non_paging_abort_routing_check = refl
 
+-- Drive one `Prog Regs` against a real `AddressSpace` and single fetched instruction word,
+-- returning `some exc` if it raises a synchronous `Exception`.
+pub driveCycleSpace :
+    AddressSpace
+    → AArch64.Base.Bits.Bits 32
+    → AArch64.Machine.Prog.Prog Regs
+    → Option AArch64.State.Exception.Exception
+driveCycleSpace sp w (step (reqTranslate va sz acc) k) =
+    driveCycleSpace sp w (k (spaceTranslate sp va sz acc))
+driveCycleSpace sp w (step (reqFetch loc) k) =
+    driveCycleSpace sp w (k (some (AArch64.Base.Bits.ofNat (8 * length loc) w.val)))
+driveCycleSpace _ _ (exit (Exit.raise e)) = some e
+driveCycleSpace _ _ _ = none
+
+-- Ticket #87: Cross-page 8-byte load/store at `0x200FFC` (page `0x200` RW, page `0x201` unmapped
+-- or RO) raises `Exception.dataAbort (0x201000 # 64) ...`, and `LinuxKernel.fault` targets page
+-- `0x201` (delivering `SIGSEGV` with `si_addr = fault_address = 0x201000` or demand-paging
+-- page `0x201`) instead of looping on page `0x200`.
+pub cross_page_dataAbort_far_check :
+    let mkAct : AArch64.Base.Bits.Bits 64 → LinuxState.Sigaction =
+      λ h. record { handler = h; flags = Sig.SA_SIGINFO; restorer = 0 # 64; mask = 0 # 64 } in
+    let acts =
+      set ⦃d = ℕ_discrete⦄ sampleSigState.current.signals.actions Sig.SIGSEGV
+        (mkAct (0x402400 # 64)) in
+    let rxPage : LinuxState.UserPage = record {
+      frame = 0x401;
+      readable = true;
+      writable = false;
+      executable = true;
+      state = LinuxState.PageState.normal;
+    } in
+    let roPage : LinuxState.UserPage = record {
+      frame = 0x201;
+      readable = true;
+      writable = false;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let rwPage : ℕ → LinuxState.UserPage = λ f. record {
+      frame = f;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    -- Unmapped page `0x201` (513), mapped RW page `0x200` (512), mapped RX `0x401`, and signal
+    -- stack pages `0x204`..`0x205` (516..517) disjoint from `0x201`.
+    let pagesBase1 = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.pages 0x401 (some rxPage) in
+    let pagesBase2 = set ⦃d = ℕ_discrete⦄ pagesBase1 0x204 (some (rwPage 0x204)) in
+    let pagesBase = set ⦃d = ℕ_discrete⦄ pagesBase2 0x205 (some (rwPage 0x205)) in
+    let pagesUnmap = set ⦃d = ℕ_discrete⦄ pagesBase 0x201 none in
+    let reBase1 = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.rightsExact 0x401 true in
+    let reBase2 = set ⦃d = ℕ_discrete⦄ reBase1 0x204 true in
+    let reBase = set ⦃d = ℕ_discrete⦄ reBase2 0x205 true in
+    let reUnmap = set ⦃d = ℕ_discrete⦄ reBase 0x201 true in
+    let stUnmapped = record sampleSigState {
+      current = record sampleSigState.current {
+        signals = record sampleSigState.current.signals { actions = acts };
+      };
+      mm = record sampleSigState.mm {
+        vm = record sampleSigState.mm.vm { pages = pagesUnmap; rightsExact = reUnmap };
+      };
+    } in
+    -- Mapped RO page `0x201` (513) for cross-page store permission fault.
+    let pagesRo = set ⦃d = ℕ_discrete⦄ pagesBase 0x201 (some roPage) in
+    let stRo = record stUnmapped {
+      mm = record stUnmapped.mm {
+        vm = record stUnmapped.mm.vm { pages = pagesRo; rightsExact = reUnmap };
+      };
+    } in
+    -- Demand-paged state: page `0x200` already touched, page `0x201` mapped RW and untouched.
+    let touchedOnly200 = set ⦃d = ℕ_discrete⦄ (const false) 0x200 true in
+    let stDemand = record sampleSigState {
+      mm = record sampleSigState.mm {
+        touched = touchedOnly200;
+        vm = record sampleSigState.mm.vm { pages = pagesBase; rightsExact = reBase };
+      };
+    } in
+    let demandAlloc = record MmAlloc.any { demandPaged = true } in
+    let u0 : UserRegs = record zeroUserRegs {
+      pc = 0x401000 # 64;
+      sp = 0x205F00 # 64;
+      gpr = GprMap-set zeroUserRegs.gpr x1 (0x200FFC # 64);
+    } in
+    let r0 : Regs = initRegs u0 AArch64.State.SystemRegs.el0SystemRegs in
+    let wLdrX0X1 = 0xF9400020 # 32 in
+    let wStrX0X1 = 0xF9000020 # 32 in
+    let ldExc =
+      driveCycleSpace
+        (LinuxState.space stUnmapped)
+        wLdrX0X1
+        (AArch64.Isa.instructionCycle CpuModel-baseline r0) in
+    let stExc =
+      driveCycleSpace
+        (LinuxState.space stUnmapped)
+        wStrX0X1
+        (AArch64.Isa.instructionCycle CpuModel-baseline r0) in
+    let stRoExc =
+      driveCycleSpace
+        (LinuxState.space stRo)
+        wStrX0X1
+        (AArch64.Isa.instructionCycle CpuModel-baseline r0) in
+    let checkSegvOpt : LinuxState.State
+        → Option AArch64.State.Exception.Exception
+        → AArch64.Base.Bits.Bits 32
+        → AArch64.Base.Bits.Bits 64
+        → Bool =
+      λ st mExc expectCode expectAddr. elim mExc [
+        | none ↦ false
+        | some exc ↦
+            elim (runSigProgWith nonZeroBytesChoice 50 st zeroViews []
+              (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+                | SigOutcome.sigOk uH _ _ bufs ↦
+                    let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+                    bits_eqb uH.pc (0x402400 # 64)
+                    && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGSEGV)
+                    && bits_eqb
+                        (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                        expectCode
+                    && bits_eqb (Monad.u64At fb 16) expectAddr
+                    && bits_eqb (Monad.u64At fb Sigframe.faultAddress) expectAddr
+                | _ ↦ false
+              ]
+      ] in
+    let checkDemand201Opt : Option AArch64.State.Exception.Exception → Bool = λ mExc. elim mExc [
+      | none ↦ false
+      | some exc ↦
+          elim (runSigProgWith nonZeroBytesChoice 50 stDemand zeroViews []
+            (LinuxKernel.fault demandAlloc 0 u0 exc)) [
+              | SigOutcome.sigOk uRetry st' _ _ ↦
+                  bits_eqb uRetry.pc u0.pc && get st'.mm.touched 0x201
+              | _ ↦ false
+            ]
+    ] in
+    (ldExc ≡ some (excDataAbort (0x201000 # 64) (translation 3) false))
+    × (stExc ≡ some (excDataAbort (0x201000 # 64) (translation 3) true))
+    × (stRoExc ≡ some (excDataAbort (0x201000 # 64) (permission 3) true))
+    × (checkSegvOpt stUnmapped ldExc Sig.SEGV_MAPERR (0x201000 # 64) ≡ true)
+    × (checkSegvOpt stRo stRoExc Sig.SEGV_ACCERR (0x201000 # 64) ≡ true)
+    × (checkDemand201Opt ldExc ≡ true)
+    -- `validPageFaultOffset` allows offset 0 and crossed 4 KiB page boundaries within `[la, la + sz)`
+    -- while rejecting out-of-range and interior-byte offsets (`off = 3` on 4-byte aligned fetch,
+    -- `off = 5` on 8-byte cross-page load, `off = 8` out of range).
+    × (AArch64User.Machine.Step.validPageFaultOffset (0x401000 # 64) 4 0 ≡ true)
+    × (AArch64User.Machine.Step.validPageFaultOffset (0x401000 # 64) 4 3 ≡ false)
+    × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 4 ≡ true)
+    × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 5 ≡ false)
+    × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 8 ≡ false)
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
+    readSlice readSliceOrZero defaultChoiceAnswer driveCycleSpace
+cross_page_dataAbort_far_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
 -- vDSO choice oracle with configurable `insideVdso` flag, non-zero clobber bits (`0x5A...` /
 -- `0xF` for NZCV) so AAPCS64 clobber vs preservation checks are strictly non-tautological.
 pub vdsoChoiceAnswer :
@@ -8752,7 +8926,7 @@ emptyThread_notInsnStuck {sub = sub} (etStart cpu r d) _ _ w h =
       {P = λ b.
         cond b
             (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont sub cpu r loc
             ])
             (exit (Exit.raise (excPcAlignment r.user.pc)))
@@ -8850,8 +9024,9 @@ emptyKernel_mayReachLoc_4_false (AArch64User.Machine.Kernel.MayReachBytes.cons (
     absurd cc
 
 emptyKernel_spaceTranslate_4 : (la : U64) (acc : AArch64.State.Translation.Access)
-    → spaceTranslate (const none) la 4 acc ≡ fault (translation 3)
+    → spaceTranslate (const none) la 4 acc ≡ fault la (translation 3)
 unfolding AArch64User.Machine.AddressSpace.translate AArch64User.Machine.AddressSpace.translateBytes
+    AArch64User.Machine.AddressSpace.firstFaultByte AArch64User.Machine.AddressSpace.faultCauseAt
     AArch64User.Machine.AddressSpace.translateByte AArch64User.Machine.AddressSpace.lookup
     AArch64User.Machine.AddressSpace.optFilter AArch64User.Machine.AddressSpace.optIsSome
     AArch64.Base.Table.get AArch64.Base.Table.const AArch64.Base.List.rangeFrom list_all
@@ -8887,7 +9062,7 @@ emptyThread_not_sample {sub = sub} {x = x} {k = k} (etStart cpu r0 d0) h =
       {P = λ b.
         cond b
             (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont sub cpu r0 loc
             ])
             (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -8950,7 +9125,7 @@ emptyThread_userStep {sub = sub} {s = s} {i = i} {m = m} hOld
           {P = λ b.
             (cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont sub cpu r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -8964,17 +9139,17 @@ emptyThread_userStep {sub = sub} {s = s} {i = i} {m = m} hOld
                   (k0 : AArch64.Machine.Request.Resp q0 → AArch64.Machine.Prog.Prog Regs)
                   → reqTranslate r0.user.pc 4 (Access-fetch el0) ≡ q0
                   → step (reqTranslate r0.user.pc 4 (Access-fetch el0)) (λ t. elim t [
-                    | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                    | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                     | ok loc _ ↦ fetchCont sub cpu r0 loc
                   ])
                     ≡ step q0 k0
                   → EmptyThread sub (running r1 d (k0 a0))) [
                     | UserAnswer.translate {la = la} {sz = sz} {acc = acc} ↦ λ k0 eqQ0 hStep.
                         let eqSz : 4 ≡ sz = cc eqQ0 in
-                        let eqA : spaceTranslate (const none) la sz acc ≡ fault (translation 3) =
+                        let eqA : spaceTranslate (const none) la sz acc ≡ fault la (translation 3) =
                           rw (← eqSz) (emptyKernel_spaceTranslate_4 la acc) in
-                        let hK = prog_step_translate_inj hStep (fault (translation 3)) in
-                        rw (eqA, ← hK) (etFault r d (excInstAbort r0.user.pc (translation 3)))
+                        let hK = prog_step_translate_inj hStep (fault la (translation 3)) in
+                        rw (eqA, ← hK) (etFault r d (excInstAbort la (translation 3)))
                     | UserAnswer.unpromised {sz = sz} strays ↦ λ _ eqQ0 _.
                         let eqSz : 4 ≡ sz = cc eqQ0 in
                         absurd (emptyKernel_mayReachLoc_4_false (rw (← eqSz) at strays))
@@ -8984,13 +9159,16 @@ emptyThread_userStep {sub = sub} {s = s} {i = i} {m = m} hOld
           (λ _ hEq. absurd cc) eqP
 emptyThread_userStep hOld (UserStep.sample _) = absurd (emptyThread_not_sample hOld refl)
 emptyThread_userStep {sub = sub} hOld
-      (UserStep.pageFault {r = r} {d = d} {la = la} {sz = sz} {acc = acc} {k = k} cause _) =
+      (UserStep.pageFault {r = r} {d = d} {la = la} {sz = sz} {acc = acc} {k = k} off _ cause _) =
     go hOld refl
   where
+    fa : U64
+    fa = AArch64User.Machine.Step.offsetVa la off
+
     go : {th : Thread testInterface Bool}
         → EmptyThread sub th
         → th ≡ running r d (step (reqTranslate la sz acc) k)
-        → EmptyThread sub (running r true (k (fault cause)))
+        → EmptyThread sub (running r true (k (fault fa cause)))
     go etAbsent h = absurd cc
     go (etReady _ _) h = absurd cc
     go (etInKernel _ _) h = absurd cc
@@ -9001,16 +9179,16 @@ emptyThread_userStep {sub = sub} hOld
           {P = λ b.
             (cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault c ↦ exit (Exit.raise (excInstAbort r0.user.pc c))
+                  | fault f c ↦ exit (Exit.raise (excInstAbort f c))
                   | ok loc _ ↦ fetchCont sub cpu r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
               ≡ step (reqTranslate la sz acc) k)
-            → EmptyThread sub (running r true (k (fault cause)))}
+            → EmptyThread sub (running r true (k (fault fa cause)))}
           (eqb (Prim.Native.Nat.bit_and r0.user.pc.val 3) 0)
           (λ _ hEq.
-            let hK = prog_step_translate_inj hEq (fault cause) in
-            rw (← hK) (etFault r true (excInstAbort r0.user.pc cause)))
+            let hK = prog_step_translate_inj hEq (fault fa cause) in
+            rw (← hK) (etFault r true (excInstAbort fa cause)))
           (λ _ hEq. absurd cc) eqP
 emptyThread_userStep {sub = sub} hOld (UserStep.commit {saved = saved} {r = r} {d = d}) =
     go hOld refl
@@ -9029,7 +9207,7 @@ emptyThread_userStep {sub = sub} hOld (UserStep.commit {saved = saved} {r = r} {
           {P = λ b.
             cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont sub cpu r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -9056,7 +9234,7 @@ emptyThread_userStep {sub = sub} hOld (UserStep.wfe {saved = saved} {d = d}) = g
           {P = λ b.
             cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont sub cpu r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -9165,7 +9343,7 @@ emptyThread_modelled {sub = sub} {x = x} {n = n} {i = i} (etStart cpu r d) =
         running r d (
           cond b
             (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont sub cpu r loc
             ])
             (exit (Exit.raise (excPcAlignment r.user.pc)))))}
@@ -9252,7 +9430,7 @@ emptyThread_userStepCert {sub = sub} {j = j} {sys = sys} {i = i} {t' = t'} {m = 
             (running r d (
               cond b
                 (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont sub cpu r loc
                 ])
                 (exit (Exit.raise (excPcAlignment r.user.pc)))))
@@ -9272,7 +9450,7 @@ emptyThread_userStepCert {sub = sub} {j = j} {sys = sys} {i = i} {t' = t'} {m = 
             (running r d (
               cond b
                 (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont sub cpu r loc
                 ])
                 (exit (Exit.raise (excPcAlignment r.user.pc)))))
@@ -9286,7 +9464,7 @@ emptyThread_userStepCert {sub = sub} {j = j} {sys = sys} {i = i} {t' = t'} {m = 
               userStepCert (AArch64.Isa.aarch64IsaWithin sub) sampleConfig48 j sys (const none) i
                   (running r d (
                     step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                      | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                      | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                       | ok loc _ ↦ fetchCont sub cpu r loc
                     ]))
                   m (certAnswer a)
@@ -9587,8 +9765,8 @@ rx_promise_userStep_not_log {i = zero} hNow (UserStep.answer _) _ = absurd (cc h
 rx_promise_userStep_not_log {i = suc _} hNow (UserStep.answer _) _ = absurd (cc hNow)
 rx_promise_userStep_not_log {i = zero} hNow (UserStep.sample _) _ = absurd (cc hNow)
 rx_promise_userStep_not_log {i = suc _} hNow (UserStep.sample _) _ = absurd (cc hNow)
-rx_promise_userStep_not_log {i = zero} hNow (UserStep.pageFault _ _) _ = absurd (cc hNow)
-rx_promise_userStep_not_log {i = suc _} hNow (UserStep.pageFault _ _) _ = absurd (cc hNow)
+rx_promise_userStep_not_log {i = zero} hNow (UserStep.pageFault _ _ _ _) _ = absurd (cc hNow)
+rx_promise_userStep_not_log {i = suc _} hNow (UserStep.pageFault _ _ _ _) _ = absurd (cc hNow)
 rx_promise_userStep_not_log {i = zero} hNow UserStep.commit _ = absurd (cc hNow)
 rx_promise_userStep_not_log {i = suc _} hNow UserStep.commit _ = absurd (cc hNow)
 rx_promise_userStep_not_log {i = zero} hNow stepWfe _ = absurd (cc hNow)
@@ -9843,25 +10021,25 @@ testSpace_translate_fetch_not_page1 : (pc : U64)
     → pc.val / 4096 ≢ 1
     → (cause : AArch64.State.Translation.AbortCause) × (spaceTranslate testSpace pc 4
           (Access-fetch el0)
-        ≡ fault cause)
-unfolding spaceTranslate AArch64User.Machine.AddressSpace.translateBytes AArch64.Base.List.rangeFrom
-    Access-fetch AArch64.Base.Bits.toNat
+        ≡ fault pc cause)
+unfolding spaceTranslate AArch64User.Machine.AddressSpace.translateBytes
+    AArch64User.Machine.AddressSpace.firstFaultByte AArch64User.Machine.AddressSpace.faultCauseAt
+    AArch64.Base.List.rangeFrom Access-fetch AArch64.Base.Bits.toNat
 testSpace_translate_fetch_not_page1 pc hNe1 =
     let h0 = testSpace_translateByte_exec_not_page1 pc.val hNe1 in
-    let res : (cause : AArch64.State.Translation.AbortCause) × (cond
-            (list_all [ pc.val, suc pc.val, suc (suc pc.val), suc (suc (suc pc.val)) ] λ va.
-              AArch64User.Machine.AddressSpace.optIsSome
-                (get testSpace (va / AArch64.Base.Address.pageBytes)))
-            (fault (permission 3)) (fault (translation 3))
-          ≡ fault cause) =
+    let res : (cause : AArch64.State.Translation.AbortCause) × (fault pc (
+            cond
+              (AArch64User.Machine.AddressSpace.optIsSome
+                (get testSpace (pc.val / AArch64.Base.Address.pageBytes)))
+              (permission 3) (translation 3))
+          ≡ fault pc cause) =
       AArch64.Proofs.Basics.by_cases
         {P = λ b.
-          (cause : AArch64.State.Translation.AbortCause) × (cond b (fault (permission 3))
-              (fault (translation 3))
-            ≡ fault cause)}
-        (list_all [ pc.val, suc pc.val, suc (suc pc.val), suc (suc (suc pc.val)) ] λ va.
-          AArch64User.Machine.AddressSpace.optIsSome
-            (get testSpace (va / AArch64.Base.Address.pageBytes)))
+          (cause : AArch64.State.Translation.AbortCause) × (fault pc
+              (cond b (permission 3) (translation 3))
+            ≡ fault pc cause)}
+        (AArch64User.Machine.AddressSpace.optIsSome
+          (get testSpace (pc.val / AArch64.Base.Address.pageBytes)))
         (λ _. (permission 3, refl)) λ _. (translation 3, refl) in
     (res.0, rw h0 res.1)
 
@@ -10347,7 +10525,7 @@ wxThread_notInsnStuck (wtStart j r _ _) _ _ w h =
       {P = λ b.
         cond b
             (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r loc
             ])
             (exit (Exit.raise (excPcAlignment r.user.pc)))
@@ -10378,7 +10556,7 @@ wxThread_not_sample {x = x} {k = k} (wtStart j r0 _ _) h =
       {P = λ b.
         cond b
             (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r0 loc
             ])
             (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -10532,7 +10710,7 @@ wxThread_modelled {x = x} {n = n} {i = i} (wtStart j r d _) =
         running r d (
           cond b
             (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-              | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+              | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
               | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r loc
             ])
             (exit (Exit.raise (excPcAlignment r.user.pc)))))}
@@ -10724,7 +10902,7 @@ wxThread_userStep {s = s} {i = i} {m = m} hm hOld
           {P = λ b.
             (cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
@@ -10739,7 +10917,7 @@ wxThread_userStep {s = s} {i = i} {m = m} hm hOld
                   (k0 : AArch64.Machine.Request.Resp q0 → AArch64.Machine.Prog.Prog Regs)
                   → reqTranslate r0.user.pc 4 (Access-fetch el0) ≡ q0
                   → step (reqTranslate r0.user.pc 4 (Access-fetch el0)) (λ t. elim t [
-                    | fault cause ↦ exit (Exit.raise (excInstAbort r0.user.pc cause))
+                    | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                     | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r0 loc
                   ])
                     ≡ step q0 k0
@@ -10765,9 +10943,10 @@ wxThread_userStep {s = s} {i = i} {m = m} hm hOld
                           | no hNe1 ↦
                               let (cause, hTr0) =
                                 testSpace_translate_fetch_not_page1 r0.user.pc hNe1 in
-                              let hTr : spaceTranslate testSpace la sz acc ≡ fault cause =
+                              let hTr : spaceTranslate testSpace la sz acc
+                                  ≡ fault r0.user.pc cause =
                                 rw (← eqLa, ← eqSz, ← eqAcc) hTr0 in
-                              let hK = prog_step_translate_inj hStep (fault cause) in
+                              let hK = prog_step_translate_inj hStep (fault r0.user.pc cause) in
                               (rw (hTr, ← hK) (wtFault r d (excInstAbort r0.user.pc cause)), hm)
                         ]
                     | UserAnswer.unpromised {la = la} {sz = sz} {acc = acc} {loc = loc} strays ↦
@@ -10838,13 +11017,16 @@ wxThread_userStep {s = s} {i = i} {m = m} hm hOld
           k eqQ eqP
 wxThread_userStep _ hOld (UserStep.sample _) = absurd (wxThread_not_sample hOld refl)
 wxThread_userStep hm hOld
-      (UserStep.pageFault {r = r} {d = d} {la = la} {sz = sz} {acc = acc} {k = k} cause _) =
+      (UserStep.pageFault {r = r} {d = d} {la = la} {sz = sz} {acc = acc} {k = k} off _ cause _) =
     (go hOld refl, hm)
   where
+    fa : U64
+    fa = AArch64User.Machine.Step.offsetVa la off
+
     go : {th : Thread testInterface Bool}
         → WxThread th
         → th ≡ running r d (step (reqTranslate la sz acc) k)
-        → WxThread (running r true (k (fault cause)))
+        → WxThread (running r true (k (fault fa cause)))
     go wtAbsent h = absurd (cc h)
     go (wtReady _ _) h = absurd (cc h)
     go (wtInKernel _ _) h = absurd (cc h)
@@ -10859,16 +11041,16 @@ wxThread_userStep hm hOld
           {P = λ b.
             (cond b
                 (step (reqTranslate r0.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault c ↦ exit (Exit.raise (excInstAbort r0.user.pc c))
+                  | fault f c ↦ exit (Exit.raise (excInstAbort f c))
                   | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu j) r0 loc
                 ])
                 (exit (Exit.raise (excPcAlignment r0.user.pc)))
               ≡ step (reqTranslate la sz acc) k)
-            → WxThread (running r true (k (fault cause)))}
+            → WxThread (running r true (k (fault fa cause)))}
           (eqb (Prim.Native.Nat.bit_and r0.user.pc.val 3) 0)
           (λ _ hEq.
-            let hK = prog_step_translate_inj hEq (fault cause) in
-            rw (← hK) (wtFault r true (excInstAbort r0.user.pc cause)))
+            let hK = prog_step_translate_inj hEq (fault fa cause) in
+            rw (← hK) (wtFault r true (excInstAbort fa cause)))
           (λ _ hEq. absurd (cc hEq)) eqP
 wxThread_userStep hm _ (UserStep.commit {r = r}) = (wtReady r.user r.views, hm)
 wxThread_userStep hm _ (UserStep.wfe {saved = saved}) =
@@ -11060,7 +11242,7 @@ wxThread_userStepCert {j = j} {sys = sys} {i = i} {t' = t'} {m = m} {m' = m'} {a
             (running r d (
               cond b
                 (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu jc) r loc
                 ])
                 (exit (Exit.raise (excPcAlignment r.user.pc)))))
@@ -11082,7 +11264,7 @@ wxThread_userStepCert {j = j} {sys = sys} {i = i} {t' = t'} {m = m} {m' = m'} {a
             (running r d (
               cond b
                 (step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                  | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                  | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                   | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu jc) r loc
                 ])
                 (exit (Exit.raise (excPcAlignment r.user.pc)))))
@@ -11098,7 +11280,7 @@ wxThread_userStepCert {j = j} {sys = sys} {i = i} {t' = t'} {m = m} {m' = m'} {a
                   testSpace i
                   (running r d (
                     step (reqTranslate r.user.pc 4 (Access-fetch el0)) λ t. elim t [
-                      | fault cause ↦ exit (Exit.raise (excInstAbort r.user.pc cause))
+                      | fault fa cause ↦ exit (Exit.raise (excInstAbort fa cause))
                       | ok loc _ ↦ fetchCont nopOnlyInstrs (sampleConfig48.cfg.cpu jc) r loc
                     ]))
                   m (certAnswer a0)
