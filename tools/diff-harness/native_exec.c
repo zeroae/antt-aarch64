@@ -463,11 +463,14 @@ int main(void) {
 
     while ((line_len = getline(&line, &line_cap, stdin)) != -1) {
         char *cur = line;
+        while (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n') {
+            cur++;
+        }
+        if (*cur == '\0') {
+            continue;
+        }
         int64_t n64 = 0;
         if (!parse_i64(&cur, &n64)) {
-            if (*cur == '\0') {
-                continue;
-            }
             fprintf(stderr, "invalid instruction count token\n");
             rc = 2;
             break;

@@ -225,6 +225,19 @@ class TestNativeExec(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("out of JIT region bounds", res.stderr)
 
+    def test_malformed_single_token_input_line_rejected(self) -> None:
+        # Blank/whitespace-only lines are ignored cleanly.
+        blank = subprocess.run([str(NATIVE_BIN)], input="   \n\t\r\n", text=True, capture_output=True)
+        self.assertEqual(blank.returncode, 0, f"stderr={blank.stderr!r}")
+        self.assertEqual(blank.stdout, "")
+
+        # Single-token malformed lines must exit 2 instead of being skipped as blank lines.
+        for bad_line in ("abc\n", "1x\n", "99999999999999999999999\n"):
+            with self.subTest(bad_line=bad_line):
+                res = subprocess.run([str(NATIVE_BIN)], input=bad_line, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 2, f"stderr={res.stderr!r}")
+                self.assertIn("invalid instruction count token", res.stderr)
+
     def test_fatal_signal_handler_unmapped_sp_and_garbage_tpidr(self) -> None:
         # UDF #0 (0x00000000) triggers SIGILL (4) while JIT holds unmapped SP and garbage TPIDR_EL0.
         # Must run on sigaltstack with TLS-free raw syscalls, exit 128+4=132, and print case 0.
