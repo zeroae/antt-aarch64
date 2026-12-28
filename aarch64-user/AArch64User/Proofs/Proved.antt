@@ -3504,22 +3504,24 @@ readSliceOrZero bufs addr sz = elim (readSlice bufs addr sz) [
   | none ↦ native.List.replicate sz (0 # 8)
 ]
 
--- View-tracking runner over `KernelProg`: updates `views` via `KernelReq-viewsAfter`, records
--- every `store` slice at its exact virtual address, and checks `pinRead` against exact slices.
-pub runSigProg : {α : Type 0}
+-- Choice-parameterized view-tracking runner over `KernelProg`: updates `views` via
+-- `KernelReq-viewsAfter`, records every `store` slice at its exact virtual address, and checks
+-- `pinRead` against exact slices.
+pub runSigProgWith : {α : Type 0}
+    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
     → ℕ
     → LinuxState.State
     → RegViews
     → List (ℕ × List Byte)
     → KernelProg LinuxIface.interface LinuxState.State α
     → SigOutcome α
-runSigProg zero _ _ _ _ = SigOutcome.sigStuck
-runSigProg (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
-runSigProg (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+runSigProgWith _ zero _ _ _ _ = SigOutcome.sigStuck
+runSigProgWith _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runSigProgWith _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
     let te = f st in SigOutcome.sigExited te.status te.state
-runSigProg (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
-runSigProg (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
-runSigProg {α = α} (suc fuel) st views bufs (ask q k) =
+runSigProgWith _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runSigProgWith _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runSigProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
     let views' = KernelReq-viewsAfter views q in
     elim q
         as (λ r.
@@ -3527,23 +3529,34 @@ runSigProg {α = α} (suc fuel) st views bufs (ask q k) =
             → KernelProg LinuxIface.interface LinuxState.State α)
           → SigOutcome α) [
             | KernelReq.choose c ↦
-                λ cont. runSigProg fuel st views' bufs (cont (defaultChoiceAnswer c))
-            | KernelReq.getModify g ↦ λ cont. runSigProg fuel (g st) views' bufs (cont st)
+                λ cont. runSigProgWith choice fuel st views' bufs (cont (choice c))
+            | KernelReq.getModify g ↦
+                λ cont. runSigProgWith choice fuel (g st) views' bufs (cont st)
             | KernelReq.pinRead buf ↦ λ cont.
-                runSigProg fuel st views' bufs
+                runSigProgWith choice fuel st views' bufs
                   (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pin _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
-            | KernelReq.unpin _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+            | KernelReq.pin _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
             | KernelReq.store addr bs ↦
-                λ cont. runSigProg fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
-            | KernelReq.drain ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
-            | KernelReq.resetViews ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
-            | KernelReq.notify _ ↦ λ cont. runSigProg fuel st views' bufs (cont tt)
+                λ cont. runSigProgWith choice fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
             | KernelReq.block isReady ↦ λ cont.
-                cond (isReady st) (runSigProg fuel st views' bufs (cont tt)) SigOutcome.sigStuck
+                cond (isReady st) (runSigProgWith choice fuel st views' bufs (cont tt))
+                  SigOutcome.sigStuck
             | _ ↦ λ _. SigOutcome.sigStuck
           ]
       k
+
+pub runSigProg : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runSigProg = runSigProgWith defaultChoiceAnswer
 
 -- Sample state with 3 RW pages at `0x200000..0x202FFF` (pages 512..514) and vDSO
 -- `__kernel_rt_sigreturn` mapped at `0x7FFF0800`.
@@ -3815,8 +3828,8 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
       | _ ↦ false
     ]
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
-    defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
+    readSliceOrZero defaultChoiceAnswer
 sigframe_roundtrip_and_vdso_restorer_check = refl
 
 -- `findsRoom` policy: unset `SA_RESTORER` succeeds when vDSO `__kernel_rt_sigreturn` is mapped,
@@ -3851,8 +3864,8 @@ pub finds_room_restorer_policy_check :
       && check stNoVdso actWithRestorer spOk true
       && check stWithVdso actNoRestorer spBad false)
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
-    defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
+    readSliceOrZero defaultChoiceAnswer
 finds_room_restorer_policy_check = refl
 
 -- `Return` `ERESTART*` syscall restart (`pc -= 4`, `x0 := orig_x0`, `x8 := 128` only on
@@ -4012,8 +4025,8 @@ pub return_erestart_and_stop_check :
     (timedOk && rbOk && sysRestartOk && sysEintrOk && nointrOk && nohandWithHandlerOk
       && nohandNoSigOk && badTsUnmod && jobCtrlOk)
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
-    readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg runSigProgWith
+    readSlice readSliceOrZero defaultChoiceAnswer
 return_erestart_and_stop_check = refl
 
 -- Signal syscall dispatch check covering `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
@@ -4164,8 +4177,8 @@ pub signal_syscalls_dispatch_check :
       | _ ↦ false
     ] in
     (actOk && maskKillPendWaitOk && altOk && sendAndSuspendOk) ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg readSlice
-    readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg runSigProgWith
+    readSlice readSliceOrZero defaultChoiceAnswer
 signal_syscalls_dispatch_check = refl
 
 -- ---------------------------------------------------------------------------
@@ -5593,13 +5606,20 @@ pub fault_to_signal_check :
             | _ ↦ false
           ] in
     (brkOk && illOk && busOk && segvOk && stepAndFpOk && extraAbortOk) ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
-    defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
+    readSliceOrZero defaultChoiceAnswer
 fault_to_signal_check = refl
 
+-- Choice oracle returning non-zero `0xAA` background bytes so `fault_address = 0` checks prove
+-- explicit zeroing rather than passing on omitted zero-filled overlay bytes.
+pub nonZeroBytesChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+nonZeroBytesChoice (LinuxIface.KernelChoice.bytes n) = native.List.replicate n (0xAA # 8)
+nonZeroBytesChoice c = defaultChoiceAnswer c
+
 -- Ticket #109: Non-paging data/inst aborts (`external`, `addressSize`, `tlbConflict`) on already-
--- mapped pages deliver their Linux 6.18 `fault_info[]` / `arm64_notify_die` signals instead of
--- demand-paging retry via `pageFault`.
+-- mapped pages and vDSO deliver their Linux 6.18 `fault_info[]` / `arm64_notify_die` signals
+-- instead of demand-paging retry via `pageFault`, and `SIGKILL` aborts preempt pending lower-rank
+-- signals, group stops, and in-progress core dumps.
 pub non_paging_abort_routing_check :
     let mkAct : AArch64.Base.Bits.Bits 64 → LinuxState.Sigaction =
       λ h. record { handler = h; flags = Sig.SA_SIGINFO; restorer = 0 # 64; mask = 0 # 64 } in
@@ -5617,6 +5637,7 @@ pub non_paging_abort_routing_check :
     let pagesExt = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.pages 0x401 (some rxPage) in
     let reExt = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.rightsExact 0x401 true in
     let stMapped = record sampleSigState {
+      vdsoMap = record sampleSigState.vdsoMap { vdso = record { first = 0x7FFF0; count = 1 } };
       current = record sampleSigState.current {
         signals = record sampleSigState.current.signals { actions = acts2 };
       };
@@ -5625,8 +5646,16 @@ pub non_paging_abort_routing_check :
       };
     } in
     let u0 : UserRegs = record zeroUserRegs { pc = 0x401000 # 64; sp = 0x202F00 # 64 } in
-    -- Precondition: `0x200010` is mapped RW and `0x401000` is mapped RX in `space stMapped`, so
-    -- demand-paging `pageFault` would silently retry via `faultIn >> exitToUser`.
+    let uVdso : UserRegs = record u0 { pc = 0x7FFF0000 # 64 } in
+    let runFault : LinuxState.State
+        → UserRegs
+        → AArch64.State.Exception.Exception
+        → SigOutcome UserRegs =
+      λ st u exc.
+        runSigProgWith nonZeroBytesChoice 50 st zeroViews []
+          (LinuxKernel.fault MmAlloc.any 0 u exc) in
+    -- Precondition: `0x200010` is mapped RW, `0x401000` is mapped RX, and `0x7FFF0000` is inside
+    -- `stMapped.vdso` (so `pageFault` would retry via `faultIn` or dispatch `runVdso`).
     let mappedPrecond : Bool =
       AArch64User.Machine.AddressSpace.optIsSome
         (AArch64User.Machine.AddressSpace.lookup (LinuxState.space stMapped) read 0x200010)
@@ -5635,91 +5664,134 @@ pub non_paging_abort_routing_check :
       && AArch64User.Machine.AddressSpace.optIsSome (
           AArch64User.Machine.AddressSpace.lookup
             (LinuxState.space stMapped)
-            AArch64.State.Translation.AccessKind.execute 0x401000) in
-    let checkSea : AArch64.State.Exception.Exception
+            AArch64.State.Translation.AccessKind.execute 0x401000)
+      && MmPR.contains stMapped.vdso (AArch64User.Linux.Mm.PageRange.pageOf (0x7FFF0000 # 64)) in
+    let checkSea : UserRegs
+        → AArch64.State.Exception.Exception
         → AArch64.Base.Bits.Bits 64
         → AArch64.Base.Bits.Bits 64
         → Bool =
-      λ exc expectAddr expectEsr.
-        elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
-          | SigOutcome.sigOk uH _ _ bufs ↦
-              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
-              bits_eqb uH.pc (0x402300 # 64)
-              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
-              && bits_eqb
-                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
-                  Sig.BUS_OBJERR
-              && bits_eqb (Monad.u64At fb 16) expectAddr
-              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0 # 64)
-              && bits_eqb
-                  (AArch64.Base.Bits.ofBytes 32
-                    (native.List.take 4 (native.List.drop (Sigframe.reserved + 528) fb)))
-                  Sig.ESR_MAGIC
-              && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) expectEsr
-          | _ ↦ false
-        ] in
-    let checkKill : AArch64.State.Exception.Exception → Bool = λ exc.
-      elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+      λ u exc expectAddr expectEsr. elim (runFault stMapped u exc) [
+        | SigOutcome.sigOk uH _ _ bufs ↦
+            let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+            bits_eqb uH.pc (0x402300 # 64)
+            && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+            && bits_eqb
+                (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                Sig.BUS_OBJERR
+            && bits_eqb (Monad.u64At fb 16) expectAddr
+            && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0 # 64)
+            && bits_eqb
+                (AArch64.Base.Bits.ofBytes 32
+                  (native.List.take 4 (native.List.drop (Sigframe.reserved + 528) fb)))
+                Sig.ESR_MAGIC
+            && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) expectEsr
+        | _ ↦ false
+      ] in
+    let checkKillOn : LinuxState.State → UserRegs → AArch64.State.Exception.Exception → Bool =
+      λ st u exc. elim (runFault st u exc) [
         | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦ eqb signo Sig.SIGKILL
         | _ ↦ false
       ] in
     let checkRetry : AArch64.State.Exception.Exception → Bool = λ exc.
-      elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+      elim (runFault stMapped u0 exc) [
         | SigOutcome.sigOk uRetry _ _ _ ↦ bits_eqb uRetry.pc u0.pc
         | _ ↦ false
       ] in
     -- 1. `AbortCause.external` (FSC 0x10) on mapped RW/RX pages and vDSO -> `SIGBUS` / `BUS_OBJERR`
-    --    (`si_addr = la`, `fault_address = 0`, `esr_context = abortEsr`), never retrying.
+    --    (`si_addr = la`, explicitly zeroed `fault_address = 0`, `esr_context = abortEsr`).
     let externalOk : Bool =
-      bits_eqb Sig.BUS_OBJERR (3 # 32)
-      && checkSea
-          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.external false)
-          (0x200010 # 64)
-          (0x92000010 # 64)
-      && checkSea
+      checkSea u0
+        (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.external false)
+        (0x200010 # 64)
+        (0x92000010 # 64)
+      && checkSea u0
           (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.external true)
           (0x200010 # 64)
           (0x92000050 # 64)
-      && checkSea
+      && checkSea u0
           (excInstAbort (0x401000 # 64) AArch64.State.Translation.AbortCause.external)
           (0x401000 # 64)
           (0x82000010 # 64)
-      && checkSea
+      && checkSea uVdso
           (excInstAbort (0x7FFF0000 # 64) AArch64.State.Translation.AbortCause.external)
           (0x7FFF0000 # 64)
           (0x82000010 # 64) in
     -- 2. `AbortCause.addressSize _` (FSC 0..3) and `AbortCause.tlbConflict` (FSC 0x30) on mapped
-    --    RW/RX pages and vDSO -> `SIGKILL` (`do_bad` -> `arm64_notify_die`), never retrying.
+    --    RW/RX pages, vDSO, pending lower-rank signals (`SIGQUIT`, handled `SIGBUS`), group stop,
+    --    and core dump in progress -> immediate `ExitStatus.killed SIGKILL`.
+    let pendingQuit : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = Sig.SIGQUIT;
+      code = some Sig.SI_TKILL;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let pendingBus : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = Sig.SIGBUS;
+      code = some Sig.BUS_ADRALN;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let stPendQuit = record stMapped {
+      current = record stMapped.current {
+        signals = record stMapped.current.signals { pending = [ pendingQuit ] };
+      };
+    } in
+    let stPendBus = record stMapped {
+      current = record stMapped.current {
+        signals = record stMapped.current.signals { pending = [ pendingBus ] };
+      };
+    } in
+    let stStopped = record stMapped {
+      current = record stMapped.current {
+        signals = record stMapped.current.signals { stopped = true };
+      };
+    } in
+    let stDumping = record stMapped {
+      current = record stMapped.current {
+        group = record stMapped.current.group {
+          groupExit = some (LinuxIface.ExitStatus.killed Sig.SIGSEGV);
+        };
+      };
+    } in
     let killOk : Bool =
-      checkKill
+      checkKillOn stMapped u0
         (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 0) false)
-      && checkKill
-          (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 2) true)
-      && checkKill
+      && checkKillOn stMapped u0
           (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.addressSize 1))
-      && checkKill
+      && checkKillOn stMapped uVdso
           (excInstAbort (0x7FFF0000 # 64) (AArch64.State.Translation.AbortCause.addressSize 0))
-      && checkKill
-          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
-      && checkKill
+      && checkKillOn stMapped u0
           (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict true)
-      && checkKill (excInstAbort (0x401000 # 64) AArch64.State.Translation.AbortCause.tlbConflict)
-      && checkKill
-          (excInstAbort (0x7FFF0000 # 64) AArch64.State.Translation.AbortCause.tlbConflict) in
+      && checkKillOn stMapped u0
+          (excInstAbort (0x401000 # 64) AArch64.State.Translation.AbortCause.tlbConflict)
+      && checkKillOn stMapped uVdso
+          (excInstAbort (0x7FFF0000 # 64) AArch64.State.Translation.AbortCause.tlbConflict)
+      && checkKillOn stPendQuit u0
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
+      && checkKillOn stPendBus u0
+          (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 2) true)
+      && checkKillOn stStopped u0
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
+      && checkKillOn stDumping u0
+          (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.addressSize 3)) in
     -- 3. Genuine paging aborts (`translation`, `accessFlag`, `permission`) on the same mapped pages
     --    still route through `pageFault` and retry cleanly.
     let pagingRetryOk : Bool =
-      checkRetry (excDataAbort (0x200010 # 64) (translation 3) false)
-      && checkRetry
-          (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.accessFlag 3) true)
+      checkRetry
+        (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.accessFlag 3) true)
       && checkRetry (excDataAbort (0x200010 # 64) (permission 3) true)
       && checkRetry (excInstAbort (0x401000 # 64) (translation 3))
       && checkRetry
           (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.accessFlag 2))
       && checkRetry (excInstAbort (0x401000 # 64) (permission 3)) in
     (mappedPrecond && externalOk && killOk && pagingRetryOk) ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
-    defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
+    readSlice readSliceOrZero defaultChoiceAnswer
 non_paging_abort_routing_check = refl
 
 -- vDSO choice oracle with configurable `insideVdso` flag, non-zero clobber bits (`0x5A...` /

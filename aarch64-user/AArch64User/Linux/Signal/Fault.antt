@@ -24,9 +24,10 @@ from AArch64.State.Translation use AbortCause, AccessKind
 from AArch64.Syntax.Alias use sysRegCntfrqEl0, sysRegCntvctEl0, sysRegCtrEl0
 from AArch64User.Abi.Signal use
     BUS_ADRALN, BUS_OBJERR, FPE_FLTDIV, FPE_FLTINV, FPE_FLTOVF, FPE_FLTRES, FPE_FLTUND, FPE_FLTUNK,
-    ILL_ILLOPC, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, SI_KERNEL, TRAP_BRKPT, TRAP_TRACE
+    ILL_ILLOPC, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGTRAP, TRAP_BRKPT, TRAP_TRACE
 from AArch64User.Abi.Sysno.Sysno use mmap
-from AArch64User.Linux.Interface use SigInfo
+from AArch64User.Linux.Exit use exitGroup
+from AArch64User.Linux.Interface use ExitStatus, SigInfo
 from AArch64User.Linux.Interface.Chance use fails
 from AArch64User.Linux.Mm.Allocator use Allocator
 from AArch64User.Linux.Mm.Freed use MmState-lazyFree, dropLazyFree, reuseFreed
@@ -35,12 +36,12 @@ from AArch64User.Linux.Mm.PageRange use pageOf
 from AArch64User.Linux.Mm.Pages use MmState-mustFault, MmState-pastEof, MmState-triesToGrow
 from AArch64User.Linux.Mm.Stack use MmState-mustGrowTo, extendStack
 from AArch64User.Linux.Mm.Touch use askToGrow, faultIn
-from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, unmodelled, void
+from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, modifyState, unmodelled, void
 from AArch64User.Linux.Return use
     deliver, deliverSignal, exitToUser, isExecAccess, isWriteAccess, returnLive
 pub from AArch64User.Linux.Return use abortCauseFsc, abortEsr, esrWord, signalFault, signalPageFault
 from AArch64User.Linux.Signal.Frame use FaultFrame, FaultFrame-none
-from AArch64User.Linux.Signal.Pending use KernelTask-accepts, postInternal
+from AArch64User.Linux.Signal.Pending use KernelTask-accepts, State-dumping, postInternal
 from AArch64User.Linux.State use State, space, task
 from AArch64User.Linux.Vdso use runVdso
 from AArch64User.Machine.AddressSpace use lingering, lookup as spaceLookup, optIsSome
@@ -56,10 +57,6 @@ from std.Option use Option, none, some
 unfoldable pub isReadAccess : AccessKind → Bool
 isReadAccess AccessKind.read = true
 isReadAccess _ = false
-
-unfoldable pub isAlignmentAbort : AbortCause → Bool
-isAlignmentAbort AbortCause.alignment = true
-isAlignmentAbort _ = false
 
 -- A fault may end with no signal and no change here, as when Linux gives up on it or maps a page
 -- past the end, but not forever. The count is kept under `mmap`.
@@ -171,7 +168,9 @@ isEmulatedSys word =
 -- - `alignment` -> `SIGBUS` / `BUS_ADRALN` (`do_bad_area`: `fault_address = la`, `esr_context`).
 -- - `external` -> `SIGBUS` / `BUS_OBJERR` (`do_sea` -> `arm64_notify_die`: `si_addr = la`,
 --   `fault_address = 0`, `esr_context`).
--- - `addressSize _` / `tlbConflict` -> `SIGKILL` / `SI_KERNEL` (`do_bad` -> `arm64_notify_die`).
+-- - `addressSize _` / `tlbConflict` -> immediate group kill with `SIGKILL` (`do_bad` ->
+--   `arm64_notify_die` -> `force_sig(SIGKILL)` -> `signal_group_exit(SIGKILL)`, preempting queued
+--   signals, group stops, and in-progress core dumps).
 -- - `translation _` / `accessFlag _` / `permission _` -> demand-paging `pageFault`.
 unfoldable pub abortFault :
     (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (cause : AbortCause) (kind : AccessKind)
@@ -179,11 +178,14 @@ unfoldable pub abortFault :
 abortFault A i u la cause kind =
     let trap : U64 → FaultFrame =
       λ fa. record { faultAddress = some fa; esr = some (abortEsr kind (abortCauseFsc cause)) } in
+    let fatalKill : M UserRegs =
+      modifyState (λ x. cond (State-dumping x) (record x { groupExit = none }) x)
+      >> exitGroup i (ExitStatus.killed SIGKILL) in
     elim cause as (λ _. M UserRegs) [
       | AbortCause.alignment ↦ signalFault i u (trap la) SIGBUS BUS_ADRALN la
       | AbortCause.external ↦ signalFault i u (trap (0 # 64)) SIGBUS BUS_OBJERR la
-      | AbortCause.addressSize _ ↦ signalFault i u (trap (0 # 64)) SIGKILL SI_KERNEL la
-      | AbortCause.tlbConflict ↦ signalFault i u (trap (0 # 64)) SIGKILL SI_KERNEL la
+      | AbortCause.addressSize _ ↦ fatalKill
+      | AbortCause.tlbConflict ↦ fatalKill
       | AbortCause.translation _ ↦ pageFault A i u la kind (some cause)
       | AbortCause.accessFlag _ ↦ pageFault A i u la kind (some cause)
       | AbortCause.permission _ ↦ pageFault A i u la kind (some cause)
