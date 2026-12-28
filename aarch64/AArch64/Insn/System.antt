@@ -2,14 +2,15 @@
 -- registers (`MRS`/`MSR`), generic `SYS`/`SYSL` (`DC`/`IC`), and `Privileged` EL0 traps.
 
 from AArch64.Base.Address use Bytes, Loc-place, PAddr
-from AArch64.Base.Bits use Bits, ofNat64, zeroBits
+from AArch64.Base.Bits use Bits, ofNat64, zeroBits, ~~~◌, ◌&&&◌, ◌|||◌
 from AArch64.Config.Choice use storesReorder, tearDcZva
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Mem use splitToBytes, storeSlicesOrdered
 from AArch64.Insn.Sem use
-    Sem, getHidden, getSys, lift1, pureVal, raise, readFlags, readFpcr, readFpsr, readTpidrEl0,
-    readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqPlatform, reqStore, reqTranslate,
-    ret, setHidden, stop, stuck, writeFlags, writeFpcr, writeFpsr, writeTpidrEl0, writeXZr, ◌>>=◌
+    Sem, getHidden, getSys, lift1, pureVal, raise, readDaif, readFlags, readFpcr, readFpsr,
+    readTpidrEl0, readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqPlatform, reqStore,
+    reqTranslate, ret, setHidden, stop, stuck, writeDaif, writeFlags, writeFpcr, writeFpsr,
+    writeTpidrEl0, writeXZr, ◌>>=◌
 from AArch64.Machine.Request use
     BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh,
     osh, other, plain, readSysReg, st, sy, wfe, wfi
@@ -18,8 +19,8 @@ from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
 from AArch64.State.FpControl use Fpcr-maskBits64, Fpsr-maskBits64
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.SystemRegs use
-    cntkctl_el0pcten, cntkctl_el0vcten, cpacr_fpen, sctlr_dze, sctlr_ntwe, sctlr_ntwi, sctlr_uci,
-    sctlr_uct
+    Daif-ofBits64, Daif-toBits64, cntkctl_el0pcten, cntkctl_el0vcten, cpacr_fpen, sctlr_dze,
+    sctlr_ntwe, sctlr_ntwi, sctlr_uci, sctlr_uct, sctlr_uma
 from AArch64.State.Translation use
     Access-load, Access-store, alignment, device, el0, fault, normal, ok as trOk
 from AArch64.Syntax.Alias use
@@ -33,7 +34,7 @@ from AArch64.Syntax.Instr use
     hvc, mrs, msrImm, msrReg, opDmb, opDsb, opIsb, smc, svc as instrSvc, sys, sysl, udf
 from AArch64.Syntax.Operand use RegOrZr
 from Prim.Native.Nat use bit_and, bit_or, min, shift_left, shift_right, ◌%◌, ◌*◌, ◌-◌
-from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
 from native.List use length
 from std.Bool use cond, false, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
@@ -78,7 +79,8 @@ execBarrier opDmb crm = let p = decodeBarrierOption crm in reqBarrier (dmb p.0 p
 execBarrier opDsb crm = let p = decodeBarrierOption crm in reqBarrier (dsb p.0 p.1)
 
 -- Pure `CpuModel.idRegs` Linux-exposed EL1 feature/ID register reads (never routed through
--- `PlatformReq`).
+-- `PlatformReq`); all other unallocated, disabled, or EL1-only `MRS` encodings raise
+-- `Exception.trappedSys` (`EC 0x18`, per Arm ARM DDI0487 `ESR_EL1.EC = 0b011000`).
 unfoldable pub execMrsEl1Id : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
 execMrsEl1Id cpu word sr rt =
     let id = sr.val in
@@ -149,12 +151,14 @@ execMrs cpu word sr rt =
                           cond (cntkctl_el0pcten s)
                             (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
                             (raise (trappedSys word)))
-                        (cond (nat_eqb id sysRegDaif.val) (raise (trappedSys word))
-                          -- Other EL0-space (op0=3, op1=3 -> 0xd800..0xdfff): PlatformReq.readSysReg
-                          (cond (nat_leb 55296 id && nat_ltb id 57344)
-                            (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
-                            -- Pure Linux-exposed EL1 ID registers, or EL0 trap
-                            (execMrsEl1Id cpu word sr rt))))))))))))
+                        (cond (nat_eqb id sysRegDaif.val)
+                          (getSys >>= λ s.
+                            cond (sctlr_uma s)
+                              (readDaif >>= λ d. writeXZr rt.code (lift1 Daif-toBits64 d))
+                              (raise (trappedSys word)))
+                          -- Pure Linux-exposed EL1 ID registers; all unallocated/disabled
+                          -- `op0=3, op1=3` encodings (incl. PMU) and EL1-only regs trap (`EC 0x18`).
+                          (execMrsEl1Id cpu word sr rt)))))))))))
 
 -- EL0 `MSR sysreg, Xt` execution (masks RES0/unimplemented bits on `FPCR` and `FPSR`).
 unfoldable pub execMsrReg : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
@@ -171,9 +175,14 @@ execMsrReg cpu word sr rt =
             cond (nat_eqb (cpacr_fpen s).val 3)
               (readXZr rt.code >>= λ v. writeFpsr (lift1 Fpsr-maskBits64 v))
               (raise (fpAccessTrap word)))
-          (cond (nat_eqb id sysRegTpidrEl0.val) (readXZr rt.code >>= writeTpidrEl0)
-            -- All other system registers trap on EL0 write (including TPIDRRO_EL0 and ID regs)
-            (raise (trappedSys word)))))
+          (cond (nat_eqb id sysRegTpidrEl0.val) (readXZr rt.code >>= writeTpidrEl0) (
+            cond (nat_eqb id sysRegDaif.val)
+              (getSys >>= λ s.
+                cond (sctlr_uma s) (readXZr rt.code >>= λ v. writeDaif (lift1 Daif-ofBits64 v))
+                  (raise (trappedSys word)))
+              -- All other system registers trap (`EC 0x18` per Arm ARM DDI0487 `ESR_EL1.EC = 0b011000`)
+              -- on EL0 write (including read-only `TPIDRRO_EL0`, unallocated, and EL1-only regs).
+              (raise (trappedSys word))))))
 
 -- Shared EL0 VA cache-maintenance helper (`DC CVAU`/`CVAC`/`CVAP`/`CIVAC`, `IC IVAU`):
 -- gated by `SCTLR_EL1.UCI`, translates with read permission (`Access-load`), reports `WnR = 1`
@@ -248,13 +257,20 @@ execSystem cpu word (msrReg sr rt) = execMsrReg cpu word sr rt
 execSystem cpu word (sys op1 crn crm op2 rt) = execSys cpu word op1 crn crm op2 rt
 execSystem _ word (sysl _ _ _ _ _) = raise (trappedSys word)
 
--- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) are
--- system-access traps (`EC 0x18`, matching `MRS DAIF` when `SCTLR_EL1.UMA = 0`); all other
--- privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
+-- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) honor
+-- `SCTLR_EL1.UMA` (updating `PSTATE.DAIF` when `UMA = 1`, else raising `trappedSys` `EC 0x18`);
+-- all other privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
 unfoldable pub execPrivileged : Bits 32 → Privileged → Sem (Unit {0})
-execPrivileged word (msrImm op1 _ op2) =
-    cond (nat_eqb op1.val 3 && (nat_eqb op2.val 6 || nat_eqb op2.val 7)) (raise (trappedSys word))
-      (raise (unknown word))
+execPrivileged word (msrImm op1 crm op2) =
+    cond (nat_eqb op1.val 3 && nat_eqb op2.val 6)
+      (getSys >>= λ s.
+        cond (sctlr_uma s) (readDaif >>= λ d. writeDaif (lift1 (λ cur. cur ||| crm) d))
+          (raise (trappedSys word)))
+      (cond (nat_eqb op1.val 3 && nat_eqb op2.val 7)
+        (getSys >>= λ s.
+          cond (sctlr_uma s) (readDaif >>= λ d. writeDaif (lift1 (λ cur. cur &&& ~~~ crm) d))
+            (raise (trappedSys word)))
+        (raise (unknown word)))
 execPrivileged word eret = raise (unknown word)
 execPrivileged word (hvc _) = raise (unknown word)
 execPrivileged word (smc _) = raise (unknown word)
