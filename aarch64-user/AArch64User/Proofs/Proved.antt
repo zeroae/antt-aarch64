@@ -7944,6 +7944,650 @@ unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState run
     readSliceOrZero vdsoChoiceAnswer vdsoChoiceOne defaultChoiceAnswer vdsoWorldReply mockWorldReply
 vdso_aapcs64_and_sigreturn_check = refl
 
+-- Choice oracle with `Chance.notMigrated = true` so `rseqReturn` takes the late-fill path
+-- (`when late fill`) and `refreshRseq` skips `updateRseqCpu` (`stayed = true`).
+pub notMigratedChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+notMigratedChoice (LinuxIface.KernelChoice.chance LinuxIface.Chance.notMigrated) = true
+notMigratedChoice c = nonZeroBytesChoice c
+
+-- Parameterized vDSO runner allowing custom choice oracles (e.g. `upTo` / `verdict` / `notMigrated`).
+pub runVdsoProgWith : {α : Type 0}
+    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runVdsoProgWith _ zero _ _ _ _ = SigOutcome.sigStuck
+runVdsoProgWith _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runVdsoProgWith _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runVdsoProgWith _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runVdsoProgWith _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runVdsoProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦
+                λ cont. runVdsoProgWith choice fuel st views' bufs (cont (choice c))
+            | KernelReq.getModify g ↦
+                λ cont. runVdsoProgWith choice fuel (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runVdsoProgWith choice fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pinLoose buf ↦ λ cont.
+                runVdsoProgWith choice fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦
+                λ cont. runVdsoProgWith choice fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.send _ f ↦ λ cont. runVdsoProgWith choice fuel (f st) views' bufs (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (vdsoWorldReply req) [
+              | none ↦ SigOutcome.sigStuck
+              | some reply ↦ elim (admit reply st) [
+                | some st' ↦ runVdsoProgWith choice fuel st' views' bufs (cont (some reply))
+                | none ↦ SigOutcome.sigStuck
+              ]
+            ]
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runVdsoProgWith choice fuel st views' bufs (cont tt))
+                  SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
+-- Runner that applies `onCpu` to state upon `KernelChoice.cpu _` so concurrent state changes
+-- (e.g. a sibling thread reclaiming an `rseq` page or setting `groupExit` right as `updateRseqCpu`
+-- runs during `rseqReturn`'s late fill) can be tested deterministically.
+pub runSigProgWithCpuHook : {α : Type 0}
+    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+    → (LinuxState.State → LinuxState.State)
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runSigProgWithCpuHook _ _ zero _ _ _ _ = SigOutcome.sigStuck
+runSigProgWithCpuHook _ _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runSigProgWithCpuHook _ _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runSigProgWithCpuHook _ _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runSigProgWithCpuHook _ _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runSigProgWithCpuHook {α = α} choice onCpu (suc fuel) st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦ λ cont.
+                let st' : LinuxState.State = elim c [
+                  | LinuxIface.KernelChoice.cpu _ ↦ onCpu st
+                  | _ ↦ st
+                ] in
+                runSigProgWithCpuHook choice onCpu fuel st' views' bufs (cont (choice c))
+            | KernelReq.getModify g ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runSigProgWithCpuHook choice onCpu fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦ λ cont.
+                runSigProgWithCpuHook choice onCpu fuel st views' ((toNat addr, bs) ∷ bufs)
+                  (cont tt)
+            | KernelReq.drain ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦
+                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt))
+                  SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
+-- Ticket #208: Regression check for `returnLive`/`exitToUser`/`exitLeaving`, `rseqReturn` late
+-- fill, and `vdsoReturn`/`enterVdso` checking `unlessGroupExit` after the last memory touch
+-- (including `touchingBuffers` OOM refusal under `demandPaged = true` and pre-existing `groupExit`).
+pub return_rseq_vdso_oom_group_exit_check :
+    let oomAlloc = MmAlloc.limited 100 0 in
+    let grantAlloc = MmAlloc.limited 100 10 in
+    let withRseq : LinuxState.State → LinuxState.State =
+      LinuxState.updateTask 0 λ t. record t { rseq = 0x202000 # 64; rseqLen = 32 # 32 } in
+    let stUntouchedRseq =
+      withRseq
+        (record sampleSigState { mm = record sampleSigState.mm { touched = const false } }) in
+    let stTouched514 = record stUntouchedRseq {
+      mm = record stUntouchedRseq.mm { touched = set ⦃d = ℕ_discrete⦄ (const false) 514 true };
+    } in
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let sigUsr1 : LinuxIface.SigInfo = record {
+      signo = 10;
+      code = none;
+      fields = 0 # 256;
+      queued = none;
+      processDirected = true;
+      target = 0 # 64;
+    } in
+    let mkMulti : LinuxState.State → LinuxState.State = λ st. record st {
+      current = record st.current {
+        group = record st.current.group {
+          threads = [ 0, 1 ];
+          tasks = st.current.group.tasks ++ [ t1 ];
+        };
+      };
+    } in
+    let stLeavingPending = record (mkMulti stUntouchedRseq) {
+      current = record (mkMulti stUntouchedRseq).current {
+        signals = record (mkMulti stUntouchedRseq).current.signals { pending = [ sigUsr1 ] };
+      };
+    } in
+    let withExit : LinuxIface.ExitStatus → LinuxState.State → LinuxState.State = λ status st.
+      record st {
+        current = record st.current { group = record st.current.group { groupExit = some status } };
+      } in
+    let untouch514 : LinuxState.State → LinuxState.State = λ st. record st {
+      mm = record st.mm { touched = set ⦃d = ℕ_discrete⦄ st.mm.touched 514 false };
+    } in
+    let lrVal = 0x401234 # 64 in
+    let spVal = 0x202F00 # 64 in
+    let uSent : UserRegs = record zeroUserRegs {
+      pc = 0x401000 # 64;
+      sp = spVal;
+      flags = record { n = true; z = false; c = true; v = false };
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set zeroUserRegs.gpr x0 (0x1111222233334444 # 64))
+              x1
+              (0x5555666677778888 # 64))
+            x30 lrVal;
+      tpidr_el0 = 0xDEAD0000 # 64;
+    } in
+    let regsMatch : UserRegs → UserRegs → Bool = λ a b.
+      bits_eqb a.pc b.pc
+      && bits_eqb a.sp b.sp
+      && bits_eqb
+          (AArch64.State.Flags.Flags-toNZCV a.flags)
+          (AArch64.State.Flags.Flags-toNZCV b.flags)
+      && bits_eqb (GprMap-get a.gpr x0) (GprMap-get b.gpr x0)
+      && bits_eqb (GprMap-get a.gpr x1) (GprMap-get b.gpr x1)
+      && bits_eqb (GprMap-get a.gpr x30) (GprMap-get b.gpr x30)
+      && bits_eqb a.tpidr_el0 b.tpidr_el0 in
+    let isKilled : Sig.Signo → SigOutcome UserRegs → Bool = λ expectSig out. elim out [
+      | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦ eqb signo expectSig
+      | _ ↦ false
+    ] in
+    let isMultiKilled : Sig.Signo → SigOutcome UserRegs → Bool = λ expectSig out. elim out [
+      | SigOutcome.sigExited none stAfter ↦ elim stAfter.groupExit [
+        | some (LinuxIface.ExitStatus.killed signo) ↦ eqb signo expectSig
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    -- vDSO `__kernel_clock_gettime` states:
+    -- (1) untouched buffer `0x200100` (frame 512), touched stack (frame 514)
+    -- (2) touched buffer (frame 512), untouched stack `0x202F00` (frame 514)
+    -- (3) touched buffer & stack, untouched `rseq` at `0x201000` (frame 513)
+    let stVdsoUntouchedBuf = record sampleVdsoState {
+      mm = record sampleVdsoState.mm { touched = set ⦃d = ℕ_discrete⦄ (const false) 514 true };
+    } in
+    let stVdsoUntouchedStack = record sampleVdsoState {
+      mm = record sampleVdsoState.mm { touched = set ⦃d = ℕ_discrete⦄ (const false) 512 true };
+    } in
+    let stVdsoUntouchedRseq =
+      LinuxState.updateTask 0
+        (λ t. record t { rseq = 0x201000 # 64; rseqLen = 32 # 32 })
+        (record sampleVdsoState {
+          mm = record sampleVdsoState.mm {
+            touched = set ⦃d = ℕ_discrete⦄ (set ⦃d = ℕ_discrete⦄ (const false) 512 true) 514 true;
+          };
+        }) in
+    let uClk : UserRegs = record zeroUserRegs {
+      pc = 0x7FFF0000 # 64;
+      sp = spVal;
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set (GprMap-set zeroUserRegs.gpr x0 (1 # 64)) x1 (0x200100 # 64))
+              x19
+              (0x1919191919191919 # 64))
+            x30 lrVal;
+    } in
+    let enterK : MmAlloc.Allocator
+        → KernelEntry
+        → UserRegs
+        → KernelProg LinuxIface.interface LinuxState.State UserRegs =
+      λ alloc entry u. (LinuxKernel.kernel alloc LinuxState.Scope-alone).enter 0 u entry in
+    -- 1. `exitToUser` (via `interrupt` and `trappedWfx`) & `exitLeaving` with untouched `rseq` OOM
+    (isKilled Sig.SIGKILL (
+        runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
+          (enterK oomAlloc KernelEntry.interrupt uSent))
+      ≡ true)
+    × (isKilled Sig.SIGKILL (
+          runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
+            (enterK oomAlloc (KernelEntry.fault (trappedWfx (0xD503207F # 32))) uSent))
+        ≡ true)
+    × (isKilled Sig.SIGKILL (
+          runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
+            (AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc (Return.exitLeaving 0 uSent)))
+        ≡ true)
+    × (isMultiKilled Sig.SIGKILL (
+          runSigProgWith nonZeroBytesChoice 120 stLeavingPending zeroViews []
+            (AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc (Return.exitLeaving 0 uSent)))
+        ≡ true)
+    × (isKilled Sig.SIGQUIT (
+          runSigProgWith nonZeroBytesChoice 60
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleSigState)
+            zeroViews []
+            (Return.returnLive 0 uSent
+              (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleSigState)))
+        ≡ true)
+    -- 2. `rseqReturn` late fill (`Chance.notMigrated = true`): OOM on `updateRseqCpu` store and
+    --    concurrent `groupExit` during `updateRseqCpu` both end with exit instead of returning live
+    × (isKilled Sig.SIGKILL (
+          runSigProgWithCpuHook notMigratedChoice untouch514 140 stTouched514 zeroViews [] (
+            AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc
+              (Return.rseqReturn 0 uSent (0 # 64))))
+        ≡ true)
+    × (isKilled Sig.SIGQUIT (
+          runSigProgWithCpuHook notMigratedChoice
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT))
+            140 stTouched514 zeroViews []
+            (AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc
+              (Return.rseqReturn 0 uSent (0 # 64))))
+        ≡ true)
+    -- 3. vDSO `__kernel_clock_gettime` with untouched buffer, untouched stack, untouched `rseq`,
+    --    and pre-existing `groupExit`
+    × (isKilled Sig.SIGKILL (
+          runVdsoProgWith (vdsoChoiceAnswer false) 160 stVdsoUntouchedBuf zeroViews [] (
+            enterK oomAlloc
+              (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
+              uClk))
+        ≡ true)
+    × (isKilled Sig.SIGKILL (
+          runVdsoProgWith (vdsoChoiceAnswer false) 160 stVdsoUntouchedStack zeroViews [] (
+            enterK oomAlloc
+              (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
+              uClk))
+        ≡ true)
+    × (isKilled Sig.SIGKILL (
+          runVdsoProgWith (vdsoChoiceAnswer false) 160 stVdsoUntouchedRseq zeroViews [] (
+            enterK oomAlloc
+              (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
+              uClk))
+        ≡ true)
+    × (isKilled Sig.SIGQUIT (
+          runVdsoProgWith
+            (vdsoChoiceAnswer false)
+            160
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleVdsoState)
+            zeroViews []
+            (enterK MmAlloc.any
+              (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
+              uClk))
+        ≡ true)
+    -- 4. With no group exit (`grantAlloc`), all three paths return the exact same registers as before
+    × (elim (runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
+          (enterK grantAlloc KernelEntry.interrupt uSent)) [
+            | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack uSent
+            | _ ↦ false
+          ]
+        ≡ true)
+    × (elim (runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
+          (AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc (Return.exitLeaving 0 uSent))) [
+            | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack uSent
+            | _ ↦ false
+          ]
+        ≡ true)
+    × (elim (runSigProgWith notMigratedChoice 140 stTouched514 zeroViews [] (
+          AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc
+            (Return.rseqReturn 0 uSent (0 # 64)))) [
+              | SigOutcome.sigOk uBack _ _ _ ↦
+                  regsMatch uBack (record uSent { gpr = GprMap-set uSent.gpr x0 (0 # 64) })
+              | _ ↦ false
+            ]
+        ≡ true)
+    × (elim (runVdsoProgWith (vdsoChoiceAnswer false) 160 stVdsoUntouchedBuf zeroViews [] (
+          enterK grantAlloc
+            (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
+            uClk)) [
+              | SigOutcome.sigOk uBack _ _ bufs ↦
+                  let ts = readSliceOrZero bufs 0x200100 16 in
+                  bits_eqb uBack.pc lrVal
+                  && bits_eqb uBack.sp spVal
+                  && bits_eqb (AArch64.Base.Bits.slice 0 32 (GprMap-get uBack.gpr x0)) (0 # 32)
+                  && bits_eqb (GprMap-get uBack.gpr x19) (0x1919191919191919 # 64)
+                  && bits_eqb (Monad.u64At ts 0) (42 # 64)
+                  && bits_eqb (Monad.u64At ts 8) (123456 # 64)
+              | _ ↦ false
+            ]
+        ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runSigProgWith
+    runSigProgWithCpuHook runVdsoProgWith readSlice readSliceOrZero nonZeroBytesChoice
+    notMigratedChoice vdsoChoiceAnswer defaultChoiceAnswer vdsoWorldReply mockWorldReply
+return_rseq_vdso_oom_group_exit_check =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Choice oracle that borrows all freed pages (`upTo most ↦ most` for small page counts) so
+-- `spareFreed` puts every `MADV_FREE` buffer page into `taken` (`spared = []`).
+pub vdsoBorrowAllChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+vdsoBorrowAllChoice (LinuxIface.KernelChoice.upTo most) = cond (eqb most 1023) 0x40 most
+vdsoBorrowAllChoice c = vdsoChoiceAnswer false c
+
+-- Ticket #208 (merged #209): Regression check for `__kernel_getrandom` parameter discovery
+-- (`describeSeed`, `x4 = ~0UL`) releasing borrowed writable `MADV_FREE` pages in `taken` so
+-- `borrowed[page]` returns to `false` and a subsequent `fork` (`dupMm`) sees the page as written
+-- (`PageState.normal`) instead of `PageState.lazyFree`.
+pub vdso_describe_seed_borrowed_madv_free_check :
+    let lazyPage515 : LinuxState.UserPage = record {
+      frame = 515;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let lazyPage516 : LinuxState.UserPage = record {
+      frame = 516;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let base = sampleVdsoState in
+    let p1 = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 515 (some lazyPage515) in
+    let p2 = set ⦃d = ℕ_discrete⦄ p1 516 (some lazyPage516) in
+    let re1 = set ⦃d = ℕ_discrete⦄ base.mm.vm.rightsExact 515 true in
+    let re2 = set ⦃d = ℕ_discrete⦄ re1 516 true in
+    let stLazy = record base {
+      mm = record base.mm { vm = record base.mm.vm { pages = p2; rightsExact = re2 } };
+    } in
+    let lrVal = 0x401234 # 64 in
+    let spVal = 0x202F00 # 64 in
+    let mkDescRegs : U64 → UserRegs = λ bufAddr. record zeroUserRegs {
+      pc = 0x7FFF0600 # 64;
+      sp = spVal;
+      gpr =
+          GprMap-set
+            (GprMap-set (GprMap-set zeroUserRegs.gpr x3 bufAddr) x4 (0xFFFFFFFFFFFFFFFF # 64))
+            x30 lrVal;
+    } in
+    let isNormalPage : Option LinuxState.UserPage → Bool = λ optP. elim optP [
+      | some m ↦ MmPages.PageState-eqb m.state LinuxState.PageState.normal
+      | none ↦ false
+    ] in
+    -- 1. Single writable `MADV_FREE` page at `0x203000` (page 515)
+    let singleOk : Bool =
+      elim (runVdsoProgWith vdsoBorrowAllChoice 160 stLazy zeroViews [] (
+        LinuxKernel.fault MmAlloc.any 0
+          (mkDescRegs (0x203000 # 64))
+          (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
+            | SigOutcome.sigOk uRet stAfter _ bufs ↦
+                let params = readSliceOrZero bufs 0x203000 64 in
+                let childMm =
+                  AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
+                bits_eqb uRet.pc lrVal
+                && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+                && eqb (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 params))) 144
+                && not (get stAfter.mm.borrowed 515)
+                && isNormalPage (get stAfter.mm.vm.pages 515)
+                && isNormalPage (get childMm.vm.pages 515)
+            | _ ↦ false
+          ] in
+    -- 2. Two-page straddling writable `MADV_FREE` buffer at `0x203FE0` (pages 515 and 516)
+    let straddleOk : Bool =
+      elim (runVdsoProgWith vdsoBorrowAllChoice 180 stLazy zeroViews [] (
+        LinuxKernel.fault MmAlloc.any 0
+          (mkDescRegs (0x203FE0 # 64))
+          (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
+            | SigOutcome.sigOk uRet stAfter _ _ ↦
+                let childMm =
+                  AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
+                bits_eqb uRet.pc lrVal
+                && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+                && not (get stAfter.mm.borrowed 515)
+                && not (get stAfter.mm.borrowed 516)
+                && isNormalPage (get childMm.vm.pages 515)
+                && isNormalPage (get childMm.vm.pages 516)
+            | _ ↦ false
+          ] in
+    (singleOk ≡ true) × (straddleOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProgWith
+    readSlice readSliceOrZero vdsoBorrowAllChoice vdsoChoiceAnswer defaultChoiceAnswer
+    vdsoWorldReply mockWorldReply
+vdso_describe_seed_borrowed_madv_free_check = (refl, refl)
+
+-- Ticket #208 (merged #210): Regression check for `Exit.exitGroup` fast path keeping an already-set
+-- `groupExit` status (first-status-wins, matching Linux 6.18 `do_group_exit` under `siglock`) while
+-- preserving `setGroupExit`'s replacement of `ExitStatus.replaced` and reporting its own status
+-- when no competing exit occurred.
+pub exit_group_first_status_wins_check :
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let stMulti = record sampleSigState {
+      current = record sampleSigState.current {
+        group = record sampleSigState.current.group {
+          threads = [ 0, 1 ];
+          tasks = sampleSigState.current.group.tasks ++ [ t1 ];
+          groupExit = none;
+        };
+      };
+    } in
+    let withExit : LinuxIface.ExitStatus → LinuxState.State → LinuxState.State = λ status st.
+      record st {
+        current = record st.current { group = record st.current.group { groupExit = some status } };
+      } in
+    let otherSpace : LinuxState.Space = record {
+      vm = sampleSigState.mm.vm;
+      vdsoMap = sampleSigState.vdsoMap;
+      users = [ sampleSigState.current ];
+    } in
+    let stNonAloneSingle = record sampleSigState { otherSpaces = [ otherSpace ] } in
+    let dummyProg : LinuxIface.NextProgram = record {
+      path = [];
+      file = [];
+      interpreter = [];
+      auxv = [];
+      args = [];
+      env = [];
+      blocked = 0 # 64;
+      fixedLayout = false;
+      descriptors = [];
+    } in
+    -- Step `exitGroup 0 myStatus` through its initial `get` on `x` (where `groupExit = none` and
+    -- `exitObservable = false`), then run the resulting `KernelExit.thread` on `y`.
+    let stepExitGroup : LinuxIface.ExitStatus
+        → LinuxState.State
+        → LinuxState.State
+        → Option (AArch64User.Machine.KernelProg.ThreadEnd LinuxIface.interface LinuxState.State) =
+      λ myStatus x y. elim (LinuxExit.exitGroup {α = UserRegs} 0 myStatus) [
+        | ask q k ↦
+            elim q
+                as (λ r.
+                  (AArch64User.Machine.KernelProg.KernelReq-Ans r
+                    → KernelProg LinuxIface.interface LinuxState.State UserRegs)
+                  → Option (
+                      AArch64User.Machine.KernelProg.ThreadEnd LinuxIface.interface
+                        LinuxState.State)) [
+                          | KernelReq.getModify _ ↦ λ cont. elim (cont x) [
+                            | kProgExit (KernelExit.thread f) ↦ some (f y)
+                            | _ ↦ none
+                          ]
+                          | _ ↦ λ _. none
+                        ]
+              k
+        | _ ↦ none
+      ] in
+    let isExitedStatus : AArch64.Base.Bits.Bits 8
+        → Option (AArch64User.Machine.KernelProg.ThreadEnd LinuxIface.interface LinuxState.State)
+        → Bool =
+      λ code res. elim res [
+        | some te ↦ elim te.status [
+          | some (LinuxIface.ExitStatus.exited c) ↦ bits_eqb c code
+          | _ ↦ false
+        ]
+        | none ↦ false
+      ] in
+    let isKilledStatus : Sig.Signo
+        → Option (AArch64User.Machine.KernelProg.ThreadEnd LinuxIface.interface LinuxState.State)
+        → Bool =
+      λ sig res. elim res [
+        | some te ↦ elim te.status [ some (LinuxIface.ExitStatus.killed s) ↦ eqb s sig | _ ↦ false ]
+        | none ↦ false
+      ] in
+    let isFinishedExited : AArch64.Base.Bits.Bits 8
+        → Option (AArch64User.Machine.KernelProg.ThreadEnd LinuxIface.interface LinuxState.State)
+        → Bool =
+      λ code res. elim res [
+        | some te ↦ elim te.notice [
+          | some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.exited c)) ↦
+              bits_eqb c code && elim te.state.rootStatus [
+                | some (LinuxIface.ExitStatus.exited rc) ↦ bits_eqb rc code
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ]
+        | none ↦ false
+      ] in
+    -- 1. Concurrent `exited 42` beats `exitGroup 0 (exited 7)`
+    (isExitedStatus (42 # 8) (
+        stepExitGroup
+          (LinuxIface.ExitStatus.exited (7 # 8))
+          stMulti
+          (withExit (LinuxIface.ExitStatus.exited (42 # 8)) stMulti))
+      ≡ true)
+    -- 2. Concurrent `killed SIGKILL` beats `exitGroup 0 (exited 7)`
+    × (isKilledStatus Sig.SIGKILL (
+          stepExitGroup
+            (LinuxIface.ExitStatus.exited (7 # 8))
+            stMulti
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGKILL) stMulti))
+        ≡ true)
+    -- 3. Concurrent fork + `exited 99` (`alone y = false`): `threadEnd` reports `99`
+    × (isFinishedExited (99 # 8) (
+          stepExitGroup
+            (LinuxIface.ExitStatus.exited (7 # 8))
+            sampleSigState
+            (withExit (LinuxIface.ExitStatus.exited (99 # 8)) stNonAloneSingle))
+        ≡ true)
+    -- 4. `ExitStatus.replaced` (in-flight `execve`) can still be replaced by a kill/exit
+    × (isKilledStatus Sig.SIGKILL (
+          stepExitGroup
+            (LinuxIface.ExitStatus.killed Sig.SIGKILL)
+            stMulti
+            (withExit (LinuxIface.ExitStatus.replaced dummyProg) stMulti))
+        ≡ true)
+    -- 5. No competing exit (`y.groupExit = none`): reports its own status `7` as before
+    × (isExitedStatus
+          (7 # 8)
+          (stepExitGroup (LinuxIface.ExitStatus.exited (7 # 8)) sampleSigState sampleSigState)
+        ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState
+exit_group_first_status_wins_check = (refl, refl, refl, refl, refl)
+
+-- Ticket #208 (merged #211): Regression check for `Exit.exitThread`/`Exit.threadEnd` calling
+-- `removeTask` twice: `lastStacks` records only the exiting thread's real `altStack.size` (no
+-- spurious `0 # 64` from the fallback task on the second call), while the thread is still removed
+-- from `ending` (including when `dying = true` and `releasePiLocks` is skipped).
+pub exit_thread_last_stacks_and_ending_check :
+    let alt0 : LinuxState.AltStack = record {
+      base = 0x201000 # 64;
+      size = 0x4000 # 64;
+      flags = 0 # 32;
+    } in
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let t2 = LinuxState.KernelTask-new 2 (102 # 64) (0 # 64) (0 # 64) in
+    let stAlt = LinuxState.updateTask 0 (λ t. record t { altStack = alt0 }) sampleSigState in
+    let stMultiAlt = record stAlt {
+      current = record stAlt.current {
+        group = record stAlt.current.group {
+          threads = [ 0, 1 ];
+          tasks = stAlt.current.group.tasks ++ [ t1 ];
+        };
+      };
+    } in
+    let stMultiAltDying = record stMultiAlt {
+      current = record stMultiAlt.current {
+        group = record stMultiAlt.current.group {
+          groupExit = some (LinuxIface.ExitStatus.killed Sig.SIGKILL);
+        };
+      };
+    } in
+    let stMultiWithOtherEnding = record stMultiAltDying {
+      current = record stMultiAltDying.current {
+        group = record stMultiAltDying.current.group {
+          threads = [ 0, 1, 2 ];
+          ending = [ t2 ];
+          lastStacks = [ 0x2000 # 64 ];
+        };
+      };
+    } in
+    let stMultiZeroAlt = record sampleSigState {
+      current = record sampleSigState.current {
+        group = record sampleSigState.current.group {
+          threads = [ 0, 1 ];
+          tasks = sampleSigState.current.group.tasks ++ [ t1 ];
+        };
+      };
+    } in
+    let u64ListEq : List U64 → List U64 → Bool = LinuxKernel.u64ListEqb in
+    -- 1. Non-dying non-last thread with `altStack.size = 0x4000`: `lastStacks = [0x4000]`, `ending = []`
+    (elim (runSigProgWith nonZeroBytesChoice 80 stMultiAlt zeroViews []
+        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
+          | SigOutcome.sigExited none stAfter ↦
+              u64ListEq stAfter.lastStacks [ 0x4000 # 64 ]
+              && eqb (length stAfter.ending) 0
+              && eqb (length stAfter.threads) 1
+              && eqb (length stAfter.tasks) 1
+          | _ ↦ false
+        ]
+      ≡ true)
+    -- 2. Dying non-last thread (`releasePiLocks` skipped): `lastStacks = [0x4000]`, `ending = []`
+    × (elim (runSigProgWith nonZeroBytesChoice 80 stMultiAltDying zeroViews []
+          (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.killed Sig.SIGKILL))) [
+            | SigOutcome.sigExited none stAfter ↦
+                u64ListEq stAfter.lastStacks [ 0x4000 # 64 ]
+                && eqb (length stAfter.ending) 0
+                && eqb (length stAfter.threads) 1
+            | _ ↦ false
+          ]
+        ≡ true)
+    -- 3. Dying non-last thread with pre-existing `ending = [t2]` and `lastStacks = [0x2000]`:
+    --    `t0` removed from `ending` (keeping `t2`), `lastStacks = [0x4000, 0x2000]` (no `0`)
+    × (elim (runSigProgWith nonZeroBytesChoice 80 stMultiWithOtherEnding zeroViews []
+          (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.killed Sig.SIGKILL))) [
+            | SigOutcome.sigExited none stAfter ↦
+                u64ListEq stAfter.lastStacks [ 0x4000 # 64, 0x2000 # 64 ]
+                && eqb (length stAfter.ending) 1
+                && elim stAfter.ending [ [ t ] ↦ eqb t.thread 2 | _ ↦ false ]
+            | _ ↦ false
+          ]
+        ≡ true)
+    -- 4. Non-last thread with disabled `sigaltstack` (`size = 0`): `lastStacks = [0]`, `ending = []`
+    × (elim (runSigProgWith nonZeroBytesChoice 80 stMultiZeroAlt zeroViews []
+          (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
+            | SigOutcome.sigExited none stAfter ↦
+                u64ListEq stAfter.lastStacks [ 0 # 64 ] && eqb (length stAfter.ending) 0
+            | _ ↦ false
+          ]
+        ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
+    defaultChoiceAnswer
+exit_thread_last_stacks_and_ending_check = (refl, refl, refl, refl)
+
 -- ---------------------------------------------------------------------------
 -- Ticket #82: Multi-threaded process lifecycle (`Abi.Wait`, `Children`, `Wait`, `Fork`,
 -- `Execve.Call`, `clone`/`clone3`/`execve`/`execveat`/`wait4`/`waitid`/`getpid`/`gettid`)
