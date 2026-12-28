@@ -156,16 +156,17 @@ pub from AArch64User.Proofs.Lent use
     Memory-ViewsBounded_viewConsistent, Req-Modelled_viewsBounded, Step-absent, Step-threads,
     Step_preserves_Ready, Step_preserves_SeqCertify, Step_preserves_ViewsBounded,
     Thread-contest_absent, Thread-contest_nil, Thread-contest_ready, Thread-contest_running,
-    Thread-contest_unpinned, ThreadView-ViewsBounded_mono, Threads-get_contest, UserAnswer-exact,
-    UserAnswer-rmwReadOnlyExact, UserAnswer-rmwUpdateExact, UserMachine-Pins,
-    UserMachine-Ready_Memory_init, UserMachine-fills_within, UserMachine-input_length,
-    UserMachine-input_one, UserMachine-mem_lent, UserMachine-next_of_accepts,
-    UserMachine-undisturbed, UserStep_preserves_ViewsBounded, addr_of_bytes, addr_of_place,
-    allPromEmpty_clearExcl, allPromEmpty_clearExclThreads, bytesAgreeOutside_disjoint_eq,
-    bytesAgreeOutside_loc_eq, bytesAgreeOutside_nil_eq, bytesAgreeOutside_refl,
-    clearExclThreads_log, clearExclThreads_xclb_mem, clearExclThreads_xclb_of_none,
-    clearExclThreads_xclb_other, fillFrames_get, fills_at, fills_memContents_uncontested, locEq_eq,
-    locEq_refl, memContents_applyCopyOut, mem_without, of_overlap, overlap_eq_false,
+    Thread-contest_unpinned, Thread-stores_of_copyingTo, ThreadView-ViewsBounded_mono,
+    Threads-get_contest, UserAnswer-exact, UserAnswer-rmwReadOnlyExact, UserAnswer-rmwUpdateExact,
+    UserMachine-Pins, UserMachine-Ready_Memory_init, UserMachine-fills_within,
+    UserMachine-input_length, UserMachine-input_one, UserMachine-mem_lent,
+    UserMachine-next_of_accepts, UserMachine-undisturbed, UserStep_preserves_ViewsBounded,
+    addr_of_bytes, addr_of_place, allPromEmpty_clearExcl, allPromEmpty_clearExclThreads,
+    bytesAgreeOutside_disjoint_eq, bytesAgreeOutside_loc_eq, bytesAgreeOutside_nil_eq,
+    bytesAgreeOutside_refl, clearExclThreads_log, clearExclThreads_xclb_mem,
+    clearExclThreads_xclb_of_none, clearExclThreads_xclb_other, fillFrames_get, fills_at,
+    fills_memContents_uncontested, locEq_eq, locEq_refl, memContents_applyCopyOut,
+    memUnseen_of_two_values, memUnseen_own, mem_without, of_overlap, overlap_eq_false,
     readBytesFrom_bounded, seqCertifyOfUserCertify, seqCertify_Memory_init,
     userStepAnswer_other_local, userStepCert_other_prom, without_mem
 pub from AArch64User.Proofs.Load use
@@ -2405,6 +2406,160 @@ pub overlapping_loose_pins_stay_contested_check :
     × (disturbed fresh ≡ none)
 unfolding all testSpace testInterface testRequest
 overlapping_loose_pins_stay_contested_check = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- A request is the input that the call has read, and a changed one adds what it finds now.
+pub rereadInterface : Interface
+rereadInterface = record {
+  Request = List Byte;
+  Reply = λ _. Unit {0};
+  changed = λ before now. before ++ now;
+  Notice = Unit {0};
+  Act = Bytes;
+  modelled = λ _. true;
+  Status = Unit {0};
+  Program = Unit {0};
+  Choice = Unit {0};
+  Answer = λ _. Unit {0};
+  allows = λ _ _. true;
+}
+
+pub rereadKernel : Kernel rereadInterface Bool
+unfolding rereadInterface
+rereadKernel = record {
+  viewOf = λ _ x. x;
+  space = λ _. testSpace;
+  ahead = λ _. const none;
+  unpromised = λ _ _ _. Unpromised.faults;
+  forgets = λ _ _. false;
+  enter = λ _ u _. ret u;
+  signalPending = λ _ _. false;
+  effectOf = λ sig ws. record { reads = []; writes = ws; next = [ sig ] };
+  Loads = λ _ _ _ _. ⊥;
+}
+
+-- The machine after `actions`, if `Interp.next` allows them all, with the last request shown.
+pub rereadRun :
+    Option (List Byte)
+    → UserMachine rereadInterface Bool
+    → List (UserMachineAction rereadInterface Bool sampleConfig48)
+    → Option (Option (List Byte) × UserMachine rereadInterface Bool)
+unfolding rereadInterface
+rereadRun shown s [] = some (shown, s)
+rereadRun _ s (a ∷ rest) =
+    elim (interpNext ⦃dReq = hlevel AArch64.Base.Bits.discrete⦄ ⦃dChoice = λ _ _. yes refl⦄
+      aarch64Isa sampleConfig48 rereadKernel s a) [
+        | none ↦ none
+        | some after ↦
+            let shown : Option (List Byte) = elim after.0.1 [
+              | some (AArch64User.Machine.Interface.Event.request _ q) ↦ some q
+              | _ ↦ none
+            ] in
+            rereadRun shown after.1 rest
+      ]
+
+pub rereadShown :
+    UserMachine rereadInterface Bool
+    → List (UserMachineAction rereadInterface Bool sampleConfig48)
+    → Option (List Byte)
+rereadShown s actions = elim (rereadRun none s actions) [ some (shown, _) ↦ shown | none ↦ none ]
+
+-- Pin the byte 8192 and wait for the reply to what it held, perhaps after a drain.
+pub rereadProg :
+    AArch64.State.Translation.AccessKind
+    → (drains : Bool) → KernelProg rereadInterface Bool UserRegs
+unfolding rereadInterface
+rereadProg kind drains =
+    ask (KernelReq.pinLoose (record { start = 8192 # 64; size = 1; kind = kind })) λ input.
+      let wait : KernelProg rereadInterface Bool UserRegs =
+        ask (KernelReq.receive input (λ _ _. none) λ _. false) λ _. ret zeroUserRegs in
+      cond drains (ask drain λ _. wait) wait
+
+-- Regression check (#200): thread 0 pins loose input that a store has reached already, reads the
+-- old value, and waits for a reply. Until it must see the store, the byte can become contested,
+-- and the kernel may then read it again. `[ 0, 5 ]` is the old value and what it finds.
+pub landed_store_contests_loose_input_check :
+    let addr : PAddr = 8192 in
+    let m0 = Memory-init (const (0 # 8)) in
+    let landed = appendImmediateWrite m0 (Agent-thread 1) [ (addr, 5 # 8) ] in
+    let machine : KernelProg rereadInterface Bool UserRegs
+        → AArch64.Machine.Memory.Memory ℕ
+        → UserMachine rereadInterface Bool =
+      λ prog m. record {
+        threads = [ inKernel Pins-empty zeroViews prog, ready zeroUserRegs zeroViews ];
+        kernel = false;
+        mem = m;
+        status = none;
+      } in
+    let asksAtOnce = rereadProg read false in
+    let drainsFirst = rereadProg read true in
+    let goesOn : UserMachineAction rereadInterface Bool sampleConfig48 =
+      UserMachineAction.kernel 0 KernelOracle-default in
+    let contest : UserMachineAction rereadInterface Bool sampleConfig48 =
+      UserMachineAction.contest 0 1 addr in
+    let rereadAt : ℕ → UserMachineAction rereadInterface Bool sampleConfig48 =
+      λ t. UserMachineAction.reread 0 (λ _. t) [] in
+    -- Both timestamps are open to thread 0.
+    ViewConsistent landed 0 (λ _. 0)
+    × ViewConsistent landed 0 (λ _. 1)
+    × (rereadShown (machine asksAtOnce landed) [ goesOn, contest, rereadAt 1 ]
+        ≡ some [ 0 # 8, 5 # 8 ])
+    -- As in `drainThenSend`, which orders the stores after the call has read its input.
+    × (rereadShown (machine drainsFirst landed) [ goesOn, contest, goesOn, rereadAt 1 ]
+        ≡ some [ 0 # 8, 5 # 8 ])
+    -- So does a store of the world, for a thread that is alone.
+    × (rereadShown
+          (record (machine asksAtOnce
+            (AArch64User.Machine.Step.appendWorldWrites m0 [ (addr, 5 # 8) ])) {
+              threads = [ inKernel Pins-empty zeroViews asksAtOnce ];
+            })
+          [ goesOn, contest, rereadAt 1 ]
+        ≡ some [ 0 # 8, 5 # 8 ])
+    -- A value that is back at the old one was another one between.
+    × (rereadShown
+          (machine asksAtOnce (appendImmediateWrite landed (Agent-thread 1) [ (addr, 0 # 8) ]))
+          [ goesOn, contest, rereadAt 1 ]
+        ≡ some [ 0 # 8, 5 # 8 ])
+unfolding all sampleConfig48 testSpace rereadInterface rereadKernel rereadRun rereadShown rereadProg
+landed_store_contests_loose_input_check = (λ _. refl, λ _. refl, refl, refl, refl, refl)
+
+-- The other side of `landed_store_contests_loose_input_check`: nothing is contested if thread 0 can
+-- read one value only, nor under loose output, which is not read.
+pub seen_store_contests_nothing_check :
+    let addr : PAddr = 8192 in
+    let m0 = Memory-init (const (0 # 8)) in
+    let landed = appendImmediateWrite m0 (Agent-thread 1) [ (addr, 5 # 8) ] in
+    let contested : AArch64.State.Translation.AccessKind
+        → Bool
+        → List (UserMachineAction rereadInterface Bool sampleConfig48)
+        → AArch64.Machine.Memory.Memory ℕ
+        → Bool =
+      λ kind drains before m.
+        elim (rereadRun none
+          (record {
+            threads = [ inKernel Pins-empty zeroViews (rereadProg kind drains),
+                ready zeroUserRegs zeroViews ];
+            kernel = false;
+            mem = m;
+            status = none;
+          })
+          (before ++ [ UserMachineAction.contest 0 1 addr ])) [ some _ ↦ true | none ↦ false ] in
+    let goesOn : UserMachineAction rereadInterface Bool sampleConfig48 =
+      UserMachineAction.kernel 0 KernelOracle-default in
+    -- Thread 0 has seen the store, before it pins or by the drain after.
+    (contested read false [ goesOn ] (drainMem landed 0) ≡ false)
+    × (contested read true [ goesOn, goesOn ] landed ≡ false)
+    -- Its own store, one to another byte, and one that leaves the value.
+    × (contested read false [ goesOn ] (appendImmediateWrite m0 (Agent-thread 0) [ (addr, 5 # 8) ])
+        ≡ false)
+    × (contested read false [ goesOn ] (appendImmediateWrite m0 (Agent-thread 1) [ (8193, 5 # 8) ])
+        ≡ false)
+    × (contested read false [ goesOn ] (appendImmediateWrite m0 (Agent-thread 1) [ (addr, 0 # 8) ])
+        ≡ false)
+    -- Loose output, and a byte that is not pinned yet.
+    × (contested trWrite false [ goesOn ] landed ≡ false)
+    × (contested read false [] landed ≡ false)
+unfolding all sampleConfig48 testSpace rereadInterface rereadKernel rereadRun rereadProg
+seen_store_contests_nothing_check = (refl, refl, refl, refl, refl, refl, refl)
 
 -- Helpers for constructive impossibility proofs over `UserCertify`, `KernelStep`, and `KernelAnswer`.
 getModify_noDangling :
@@ -10917,6 +11072,66 @@ pub interp_user_svc_kernel_refl_check :
 unfolding all sampleConfig48 sampleCore0 testSpace testInterface testKernel testInterpKernel
     testReq_discrete testChoice_discrete interpRunList
 interp_user_svc_kernel_refl_check = refl
+
+-- Regression check (#199): thread 1 has copied out the byte 8192, and its store to 8193 is pending.
+-- `KernelStep.copyOut` may write 8192 again meanwhile, so that byte counts as a pending store
+-- against a loose output pin of thread 0.
+pub rewritten_output_contests_and_races_check :
+    let junk : Contents = const (0 # 8) in
+    let m = appendImmediateWrite (Memory-init junk) (Agent-thread 1) [ (8192, 1 # 8) ] in
+    let pf : Prefetched = record { loc = [ 8192 ]; bytes = [ (8192, 0 # 8) ] } in
+    let output : ℕ → Pin = λ a. record {
+      buffer = record { start = ofNat64 a; size = 1; kind = trWrite };
+      loc = [ a ];
+      loose = true;
+    } in
+    let storing : List Pin → Loc → ℕ → ℕ → Thread testInterface Bool = λ held written a b.
+      inKernel
+        (record { held = held; written = written; contested = [] })
+        zeroViews
+        (ask (KernelReq.store (ofNat64 a) [ ofNat 8 b ]) λ _. ret zeroUserRegs) in
+    let machine : Thread testInterface Bool
+        → AArch64.Machine.Memory.Memory ℕ
+        → UserMachine testInterface Bool =
+      λ t mem. record {
+        threads = [ storing [ output 8192 ] [] 8192 7, t ];
+        kernel = false;
+        mem = mem;
+        status = none;
+      } in
+    let mCode = record m { prefetched = const [ pf ] } in
+    let both = storing [ output 8192, output 8193 ] [ 8192 ] 8193 9 in
+    let unpinned = storing [ output 8193 ] [ 8192 ] 8193 9 in
+    let s = machine both m in
+    let pieces : ℕ → List Bytes → UserMachineAction testInterface Bool sampleConfig48 =
+      λ i bs. UserMachineAction.kernel i (record KernelOracle-default { pieces = some bs }) in
+    let allowed : UserMachine testInterface Bool
+        → List (UserMachineAction testInterface Bool sampleConfig48)
+        → Bool =
+      λ s0 actions.
+        elim (interpRunList ⦃dReq = testReq_discrete⦄ ⦃dChoice = testChoice_discrete⦄ aarch64Isa
+          sampleConfig48 testKernel s0 actions) [ some _ ↦ true | none ↦ false ] in
+    let contest : UserMachineAction testInterface Bool sampleConfig48 =
+      UserMachineAction.contest 0 1 8192 in
+    -- The rewrite: junk, the value that was there, then the pending store.
+    (allowed s [ pieces 1 [ [ (8192, 255 # 8) ], [ (8192, 1 # 8) ], [ (8193, 9 # 8) ] ] ] ≡ true)
+    -- So thread 0 may leave the byte out, once it is contested.
+    × (allowed s [ pieces 0 [] ] ≡ false)
+    × (allowed s [ contest, pieces 0 [] ] ≡ true)
+    × (UserMachine-contests testKernel s 1 8192 (output 8192) ≡ true)
+    -- Output that yields is not raced with, and output held as fetched code is.
+    × (UserMachine-racesWith testKernel s 1 junk (output 8192) ≡ false)
+    × (UserMachine-racesWith testKernel (machine both mCode) 1 junk (output 8192) ≡ true)
+    -- Without its pin, thread 1 cannot write the byte again.
+    × (allowed
+          (machine unpinned m)
+          [ pieces 1 [ [ (8192, 255 # 8) ], [ (8192, 1 # 8) ], [ (8193, 9 # 8) ] ] ]
+        ≡ false)
+    × (UserMachine-contests testKernel (machine unpinned m) 1 8192 (output 8192) ≡ false)
+    × (UserMachine-racesWith testKernel (machine unpinned mCode) 1 junk (output 8192) ≡ false)
+unfolding all sampleConfig48 testSpace testInterface testKernel testReq_discrete testChoice_discrete
+    interpRunList
+rewritten_output_contests_and_races_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- Concrete `refl` + `userInterpreterExact` round-trip check exercising `Interp.next` on certified
 -- `Step.promise`, plus `UserConfig-userMode` and `Thread-isAbsent_iff`.
