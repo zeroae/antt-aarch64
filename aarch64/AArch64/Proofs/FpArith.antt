@@ -33,8 +33,7 @@ use AArch64.State.SystemRegs as SysRegs
 use AArch64.Syntax.Instr as Instr
 from native.Int use neg_of_nat, of_nat
 from std.Bool use Bool, false, true
-from std.List use [], ◌∷◌
-from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
 
 -- Slice 1: FpControl RoundMode, Fpcr/Fpsr 64-bit pack/unpack, and CpuModel-aware masking.
@@ -816,15 +815,18 @@ pub float_env_trap_and_qc_check :
     -- `joinView depView oldDstView` (`max(5, 11) = 11`) on partial-lane commit (`commitOthers = true`)
     -- and plain `depView` (`5`) when no lane traps.
     let observeCommitView : Prog.Prog Regs.Regs → RegFile.View × RegFile.View = λ p. elim p [
-      | Prog.step (Req.branch depVw) kb ↦ (depVw,
-          elim (kb tt) [
-            | Prog.step (Req.choice _) k ↦ elim (k true) [
+      | Prog.step (Req.branch _) kFpcr ↦ elim (kFpcr tt) [
+        | Prog.step (Req.branch depVw) kb ↦ (depVw,
+            elim (kb tt) [
+              | Prog.step (Req.choice _) k ↦ elim (k true) [
+                | Prog.step (Req.branch vw) _ ↦ vw
+                | _ ↦ 0
+              ]
               | Prog.step (Req.branch vw) _ ↦ vw
               | _ ↦ 0
-            ]
-            | Prog.step (Req.branch vw) _ ↦ vw
-            | _ ↦ 0
-          ])
+            ])
+        | _ ↦ (0, 0)
+      ]
       | _ ↦ (0, 0)
     ] in
     let vecTrapViewProg =
@@ -872,7 +874,9 @@ pub float_env_trap_and_qc_check :
     × (pTrapTfv ≡ Prog.exit (Req.raise (Exc.fpTrap (8388609 # 25))))
     × (pTrapChip ≡ Prog.exit (Req.raise (Exc.fpTrap customSyndrome)))
     × (pTrapFree ≡ Prog.exit (Req.raise (Exc.fpTrap (9999 # 25))))
-    × (pUntrappedOfc ≡ Prog.step (Req.branch 3) λ _. Prog.done expectedUntrappedOfc)
+    × (pUntrappedOfc ≡ Prog.step
+          (Req.branch 0)
+          λ _. Prog.step (Req.branch 3) λ _. Prog.done expectedUntrappedOfc)
     × (part.0 ≡ 14627333966017855488 # 64)
     × (part.1 ≡ FpControl.flagIxc)
     × (part.2 ≡ FpControl.flagIoc)
@@ -949,7 +953,7 @@ pub float_trap_priority_and_fz_check :
         (ScalarFp.execFloatDp2 cpuTrapAll word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
           RegFile.v0)
         rIdIoe) in
-    (pFzUfe ≡ Prog.step (Req.branch 0) λ _. Prog.done expFzUfe)
+    (pFzUfe ≡ Prog.step (Req.branch 0) λ _. Prog.step (Req.branch 0) λ _. Prog.done expFzUfe)
     × (pFmaxSub ≡ Prog.exit (Req.raise (Exc.fpTrap (8388616 # 25))))
     × (pFmaxnmSub ≡ Prog.exit (Req.raise (Exc.fpTrap (8388616 # 25))))
     × (pOfIxe ≡ Prog.exit (Req.raise (Exc.fpTrap (8388612 # 25))))
@@ -1023,31 +1027,39 @@ pub fpsr_dep_view_check :
 unfolding fpsimd
 fpsr_dep_view_check = (refl, refl, refl, refl)
 
--- Ticket #73 Slice 2: On any `CpuModel` with an enabled `cpu.fpTraps` bit, `commitScalarFp` and
--- `commitVectorFp` emit `Req.branch depView` BEFORE branching on trap vs commit (covering both
--- operand views and `FPCR`'s view), while RAZ/WI `CpuModel-baseline` emits no `Req.branch`.
+-- Ticket #73 Slice 2: Two-stage FP trap control-dependency gate:
+--   1) On a trap-capable `CpuModel` (`cpuHasFpTraps cpu`), `withFpEnv` emits `Req.branch fpcr.view`
+--      before inspecting `fpcr.trapEnable`, closing the `FPCR`-view leak while emitting NO operand
+--      `Req.branch` when `FPCR` disables all traps.
+--   2) When masked `fpcr.trapEnable` enables any trap, `commitScalarFp` and `commitVectorFp` emit
+--      `Req.branch depView` before branching on trap vs commit.
+--   3) On RAZ/WI `CpuModel-baseline`, ZERO `Req.branch` steps are emitted (`Prog.done` directly).
 pub fp_trap_branch_view_check :
     let word = 505554976 # 32 in
     let cpuBase = CpuModel.CpuModel-baseline in
     let cpuTrapIoc = record cpuBase {
       fpTraps = Table.set ⦃d = CpuModel.FloatException-discrete⦄ cpuBase.fpTraps CpuModel.ioc true;
     } in
-    let leadingBranchView : Prog.Prog Regs.Regs → Option RegFile.View =
-      λ p. elim p [ Prog.step (Req.branch vw) _ ↦ some vw | _ ↦ none ] in
+    let branchTrace : Prog.Prog Regs.Regs → List RegFile.View × Bool = λ p0. elim p0 [
+      | Prog.done _ ↦ ([], true)
+      | Prog.step (Req.branch v1) k1 ↦ elim (k1 tt) [
+        | Prog.done _ ↦ ([ v1 ], true)
+        | Prog.step (Req.branch v2) k2 ↦ elim (k2 tt) [
+          | Prog.done _ ↦ ([ v1, v2 ], true)
+          | _ ↦ ([ v1, v2 ], false)
+        ]
+        | _ ↦ ([ v1 ], false)
+      ]
+      | _ ↦ ([], false)
+    ] in
     let rWithIoe =
       Regs.initRegs (record Regs.zeroUserRegs { fpcr = 256 # 64 }) SysRegs.el0SystemRegs in
     let resIoc : Ieee.FloatResult (Bits 64) =
       Ieee.mkResult (9221120237041090560 # 64) FpControl.flagIoc in
-    let resOfc : Ieee.FloatResult (Bits 64) =
-      Ieee.mkResult (9218868437227405312 # 64) FpControl.flagOfc in
     let scalarOp : CpuModel.CpuModel → Ieee.FloatResult (Bits 64) → Sem.Sem (Unit {0}) = λ cpu res.
       FloatEnv.withFpEnv cpu word λ fpcrSv.
         FloatEnv.commitScalarFp cpu fpcrSv.0 res 5
           λ v. Sem.writeVecScalar RegFile.v0 (Sem.sval v 5) in
-    -- 1) Scalar trap-enabled: emits `Req.branch 5` before both trapping and non-trapping paths.
-    let pScTrap = Sem.exec (scalarOp cpuTrapIoc resIoc) rWithIoe in
-    let pScNoTrap = Sem.exec (scalarOp cpuTrapIoc resOfc) rWithIoe in
-    -- 2) Vector trap-enabled: emits `Req.branch 5` before both trapping and non-trapping paths.
     let oldVec64 = 14627333968358195200 # 64 in
     let laneOk : Ieee.FloatResult (Bits 32) = Ieee.mkResult (1065353216 # 32) FpControl.flagIxc in
     let laneTrap : Ieee.FloatResult (Bits 32) = Ieee.mkResult (2143289344 # 32) FpControl.flagIoc in
@@ -1055,45 +1067,58 @@ pub fp_trap_branch_view_check :
       FloatEnv.withFpEnv cpu word λ fpcrSv.
         FloatEnv.commitVectorFp 64 32 cpu fpcrSv.0 oldVec64 11 lanes 5
           λ v vw. Sem.writeVecScalar RegFile.v0 (Sem.sval v vw) in
+    let mkState : Bits 64 → RegFile.View → Bits 128 → RegFile.View → Regs.Regs =
+      λ fpcrVal fpcrVw v1Val v1Vw.
+        let r0 =
+          Regs.initRegs
+            (record Regs.zeroUserRegs {
+              fpcr = fpcrVal;
+              vec =
+                  RegFile.VecMap-set
+                    (RegFile.VecMap-set Regs.zeroUserRegs.vec RegFile.v1 v1Val)
+                    RegFile.v2
+                    (1065353216 # 128);
+            })
+            SysRegs.el0SystemRegs in
+        record r0 {
+          views = record r0.views {
+            vec = RegFile.VecMap-set r0.views.vec RegFile.v1 v1Vw;
+            fpcr = fpcrVw;
+          };
+        } in
+    -- 1) Trap-enabled scalar & vector (`FPCR.IOE = 1`, `views.fpcr = 0`, `depView = 5`):
+    --    emit Stage 1 `Req.branch 0` then Stage 2 `Req.branch 5` before trapping.
+    let pScTrap = Sem.exec (scalarOp cpuTrapIoc resIoc) rWithIoe in
     let pVecTrap = Sem.exec (vecOp cpuTrapIoc [ laneOk, laneTrap ]) rWithIoe in
-    let pVecNoTrap = Sem.exec (vecOp cpuTrapIoc [ laneOk, laneOk ]) rWithIoe in
-    -- 3) `FPCR` view > 0 (`views.fpcr = 7`) on `cpuTrapIoc`: BOTH `IOE=0` and `IOE=1` emit
-    --    `Req.branch 7` before inspecting `fpcr.trapEnable`, closing the `FPCR`-view leak.
-    let mkFpcrViewState : Bits 64 → Regs.Regs = λ fpcrVal.
-      let r0 =
-        Regs.initRegs
-          (record Regs.zeroUserRegs {
-            fpcr = fpcrVal;
-            vec =
-                RegFile.VecMap-set
-                  (RegFile.VecMap-set Regs.zeroUserRegs.vec RegFile.v1 (2141192193 # 128))
-                  RegFile.v2
-                  (1065353216 # 128);
-          })
-          SysRegs.el0SystemRegs in
-      record r0 {
-        views = record r0.views { vec = RegFile.VecMap-set r0.views.vec RegFile.v1 2; fpcr = 7 };
-      } in
+    -- 2) Trap-capable CPU with `FPCR = 0` (`views.fpcr = 0`) and operand `V1` at view 5:
+    --    emits ONLY Stage 1 `Req.branch 0` then `Prog.done` (NO false `Req.branch 5`!).
+    let pTrapsOff =
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpuTrapIoc word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
+          RegFile.v0)
+        (mkState (0 # 64) 0 (1075838976 # 128) 5) in
+    -- 3) `FPCR` view > 0 (`views.fpcr = 7`, `V1` at view 2): BOTH `IOE=0` and `IOE=1` emit
+    --    Stage 1 `Req.branch 7`; `IOE=0` then finishes `Prog.done`, while `IOE=1` emits Stage 2
+    --    `Req.branch 7` before trapping.
     let pFpcrIoe0 =
       Sem.exec
         (ScalarFp.execFloatDp2 cpuTrapIoc word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
           RegFile.v0)
-        (mkFpcrViewState (0 # 64)) in
+        (mkState (0 # 64) 7 (2141192193 # 128) 2) in
     let pFpcrIoe1 =
       Sem.exec
         (ScalarFp.execFloatDp2 cpuTrapIoc word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1
           RegFile.v0)
-        (mkFpcrViewState (256 # 64)) in
-    -- 4) Default RAZ/WI `CpuModel-baseline`: emits ZERO `Req.branch` on both scalar and vector.
+        (mkState (256 # 64) 7 (2141192193 # 128) 2) in
+    -- 4) Default RAZ/WI `CpuModel-baseline`: ZERO `Req.branch` and completes in `Prog.done`.
     let pScBase = Sem.exec (scalarOp cpuBase resIoc) rWithIoe in
     let pVecBase = Sem.exec (vecOp cpuBase [ laneOk, laneTrap ]) rWithIoe in
-    (leadingBranchView pScTrap ≡ some 5)
-    × (leadingBranchView pScNoTrap ≡ some 5)
-    × (leadingBranchView pVecTrap ≡ some 5)
-    × (leadingBranchView pVecNoTrap ≡ some 5)
-    × (leadingBranchView pFpcrIoe0 ≡ some 7)
-    × (leadingBranchView pFpcrIoe1 ≡ some 7)
-    × (leadingBranchView pScBase ≡ none)
-    × (leadingBranchView pVecBase ≡ none)
+    (branchTrace pScTrap ≡ ([ 0, 5 ], false))
+    × (branchTrace pVecTrap ≡ ([ 0, 5 ], false))
+    × (branchTrace pTrapsOff ≡ ([ 0 ], true))
+    × (branchTrace pFpcrIoe0 ≡ ([ 7 ], true))
+    × (branchTrace pFpcrIoe1 ≡ ([ 7, 7 ], false))
+    × (branchTrace pScBase ≡ ([], true))
+    × (branchTrace pVecBase ≡ ([], true))
 unfolding fpsimd
-fp_trap_branch_view_check = (refl, refl, refl, refl, refl, refl, refl, refl)
+fp_trap_branch_view_check = (refl, refl, refl, refl, refl, refl, refl)

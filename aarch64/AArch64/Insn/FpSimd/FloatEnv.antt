@@ -15,8 +15,8 @@ from AArch64.Insn.Sem use
     ret, sval, writeFpsr, writeVec, ◌>>=◌, ◌>>◌
 from AArch64.State.Exception use fpAccessTrap, fpTrap
 from AArch64.State.FpControl use
-    FpFlags, FpFlags-any, FpFlags-toFpsrBits, Fpcr, Fpcr-unpackMasked, Fpsr-bitsApplyFlags, flagDzc,
-    flagIdc, flagIoc, flagIxc, flagOfc, flagUfc, noFlags, orFlags
+    FpFlags, FpFlags-any, FpFlags-ofTable, FpFlags-toFpsrBits, Fpcr, Fpcr-unpackMasked,
+    Fpsr-bitsApplyFlags, flagDzc, flagIdc, flagIoc, flagIxc, flagOfc, flagUfc, noFlags, orFlags
 from AArch64.State.RegFile use VReg, View, joinView
 from AArch64.State.SystemRegs use cpacr_fpen
 from Prim.Native.Nat use bit_or, suc, ℕ
@@ -36,9 +36,26 @@ withFpEnabled word body = checkFpEnabled word >> body
 unfoldable pub readFpcrUnpacked : CpuModel → Sem (SVal Fpcr)
 readFpcrUnpacked cpu = mapSem (lift1 (Fpcr-unpackMasked cpu)) readFpcr
 
+-- Return `true` iff `cpu.fpTraps` implements at least one trappable FP exception.
+unfoldable pub cpuHasFpTraps : CpuModel → Bool
+cpuHasFpTraps cpu = FpFlags-any (FpFlags-ofTable cpu.fpTraps)
+
+-- Return `true` iff masked `fpcr.trapEnable` enables at least one FP exception trap.
+unfoldable pub fpcrHasFpTraps : Fpcr → Bool
+fpcrHasFpTraps fpcr = FpFlags-any (FpFlags-ofTable fpcr.trapEnable)
+
+-- Emit `Req.branch depView` before branching on trap vs commit whenever masked `fpcr` enables
+-- any FP exception trap.
+unfoldable pub guardFpTrap : {A : Type 0} → Fpcr → View → Sem A → Sem A
+guardFpTrap fpcr depView body = cond (fpcrHasFpTraps fpcr) (commitBranch depView >> body) body
+
 -- Guard FP/AdvSIMD instruction execution with `CPACR_EL1.FPEN` check and masked `FPCR` unpack.
+-- On a trap-capable `CpuModel` (`cpuHasFpTraps cpu`), emits `Req.branch fpcrSv.1` before
+-- inspecting `fpcr.trapEnable` so `FPCR`'s Dependency View orders any subsequent trap branch
+-- without creating false operand control dependencies when `FPCR` disables all traps.
 unfoldable pub withFpEnv : {A : Type 0} → CpuModel → Bits 32 → (SVal Fpcr → Sem A) → Sem A
-withFpEnv cpu word body = checkFpEnabled word >> readFpcrUnpacked cpu >>= body
+withFpEnv cpu word body = checkFpEnabled word >> readFpcrUnpacked cpu >>= λ fpcrSv.
+    cond (cpuHasFpTraps cpu) (commitBranch fpcrSv.1 >> body fpcrSv) (body fpcrSv)
 
 -- Extract trapped FP exception flags from a `FloatResult` according to `fpcr.trapEnable`.
 -- Flush-to-zero underflow (`res.ufcFlushed = true`) never generates a trapped exception.
@@ -87,32 +104,19 @@ accumulateFpsr fl setQc depView = readFpsr >>= λ cur.
 unfoldable pub accumulateQc : Bool → View → Sem (Unit {0})
 accumulateQc setQc depView = accumulateFpsr noFlags setQc depView
 
--- Return `true` iff `cpu.fpTraps` implements at least one trappable FP exception.
--- Gating `Req.branch` on `cpu.fpTraps` (static in `CpuModel`) rather than `FPCR.trapEnable`
--- keeps RAZ/WI `CpuModel-baseline` (all `false`) trace-identical while closing both operand-view
--- and `FPCR`-view control-dependency leaks under `ViewRespecting`.
-unfoldable pub cpuHasFpTraps : CpuModel → Bool
-cpuHasFpTraps cpu =
-    get cpu.fpTraps ioc
-    || get cpu.fpTraps dzc
-    || get cpu.fpTraps ofc
-    || get cpu.fpTraps ufc
-    || get cpu.fpTraps ixc
-    || get cpu.fpTraps idc
-
--- Commit a scalar FP result: when `cpu.fpTraps` enables any trap, emit `Req.branch depView`
--- before branching on whether `res` traps (preserving `ViewRespecting`). If any raised flag has
--- its trap enabled in `fpcr` (impossible when `cpu.fpTraps` is all `false` / RAZ-WI), raise
--- `Exception.fpTrap` WITHOUT invoking `writeDst` or updating `FPSR`; otherwise commit
--- `writeDst res.val` and accumulate `res.flags` into `FPSR`.
+-- Commit a scalar FP result: when masked `fpcr.trapEnable` enables any trap (impossible on
+-- RAZ/WI `cpu.fpTraps = const false`), emit `Req.branch depView` before branching on whether
+-- `res` traps (preserving `ViewRespecting` alongside `withFpEnv`'s `FPCR`-view branch). If any
+-- raised flag has its trap enabled in `fpcr`, raise `Exception.fpTrap` WITHOUT invoking
+-- `writeDst` or updating `FPSR`; otherwise commit `writeDst res.val` and accumulate `res.flags`
+-- into `FPSR`.
 unfoldable pub commitScalarFp :
     {A : Type 0} → CpuModel → Fpcr → FloatResult A → View → (A → Sem (Unit {0})) → Sem (Unit {0})
 commitScalarFp cpu fpcr res depView writeDst =
     let trapped = firstTrappedFlag (trappedFlags fpcr res) in
-    let body =
+    guardFpTrap fpcr depView (
       cond (FpFlags-any trapped) (raiseFpTrap cpu trapped)
-        (writeDst res.val >> accumulateFpsr res.flags false depView) in
-    cond (cpuHasFpTraps cpu) (commitBranch depView >> body) body
+        (writeDst res.val >> accumulateFpsr res.flags false depView))
 
 -- Partition per-lane vector FP results into:
 --   0) `partialDst`: `oldDst` with ONLY non-trapping lanes updated (trapping lanes untouched)
@@ -143,8 +147,9 @@ partialVectorResult totalW elemW fpcr oldDst lanes =
     partialVectorAux totalW elemW fpcr 0 oldDst noFlags noFlags lanes
 
 -- Commit a multi-lane vector FP result:
--- - When `cpu.fpTraps` enables any trap, emits `Req.branch depView` before branching on whether
---   any lane traps (preserving `ViewRespecting`).
+-- - When masked `fpcr.trapEnable` enables any trap, emits `Req.branch depView` before branching
+--   on whether any lane traps (preserving `ViewRespecting` alongside `withFpEnv`'s `FPCR`-view
+--   branch).
 -- - When no lane traps (always true when `cpu.fpTraps` is all `false`), commits all lanes with
 --   `depView` and accumulates all `FPSR` flags with zero `Req.choice` calls (and zero
 --   `Req.branch` calls on RAZ/WI `cpu.fpTraps = const false`).
@@ -165,7 +170,7 @@ commitVectorFp totalW elemW cpu fpcr oldDst oldDstView lanes depView writeDst =
     let dstBits = part.0 in
     let nonTrapFl = part.1 in
     let allTrapped = part.2 in
-    let body =
+    guardFpTrap fpcr depView (
       cond (FpFlags-any allTrapped)
         (reqChoice fpTrapCommitsOtherLanes >>= λ commitOthers.
           cond commitOthers
@@ -173,8 +178,7 @@ commitVectorFp totalW elemW cpu fpcr oldDst oldDstView lanes depView writeDst =
               >> accumulateFpsr nonTrapFl false depView
               >> raiseFpTrap cpu allTrapped)
             (raiseFpTrap cpu allTrapped))
-        (writeDst dstBits depView >> accumulateFpsr nonTrapFl false depView) in
-    cond (cpuHasFpTraps cpu) (commitBranch depView >> body) body
+        (writeDst dstBits depView >> accumulateFpsr nonTrapFl false depView))
 
 -- Commit a saturating AdvSIMD integer operation `(val, sat)`, OR-ing `sat` into sticky `FPSR.qc`.
 unfoldable pub commitSatQc :
