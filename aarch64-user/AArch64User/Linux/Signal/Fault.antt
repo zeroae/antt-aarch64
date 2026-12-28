@@ -41,7 +41,9 @@ from AArch64User.Linux.Mm.Touch use askToGrow, faultIn
 from AArch64User.Linux.Monad use M, boundedChance, chance, modifyMm, unmodelled, void
 from AArch64User.Linux.Return use
     deliver, deliverSignal, exitToUser, isExecAccess, isWriteAccess, returnLive
-pub from AArch64User.Linux.Return use abortCauseFsc, abortEsr, esrWord, signalFault, signalPageFault
+pub from AArch64User.Linux.Return use
+    abortCauseFsc, abortEsr, abortWnr, esrWord, isPermissionFsc, sanitizeAbortEsr, sanitizeEsr,
+    signalFault, signalPageFault
 from AArch64User.Linux.Signal.Frame use FaultFrame, FaultFrame-none
 from AArch64User.Linux.Signal.Pending use KernelTask-accepts, postInternal
 from AArch64User.Linux.State use State, space, task
@@ -66,13 +68,16 @@ unfoldable pub orRetry : (i : ℕ) (u : UserRegs) (serve : M UserRegs) → M Use
 orRetry i u serve = boundedChance i mmap fails >>= λ retry. cond retry (exitToUser i u) serve
 
 -- Linux refuses to grow the stack, or grows it and starts the instruction again if the new page
--- allows the access (a fetch counts as a load). A SEGV that is due may stand for a refusal
--- (`pagingError`).
+-- allows the access (preserving `AccessKind.execute` so fetches below a non-executable stack
+-- deliver `SEGV_ACCERR` with the original translation ESR). A SEGV that is due may stand for a
+-- refusal (`pagingError`).
 unfoldable pub faultBelowStack :
-    (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind) (x : State) → M UserRegs
-faultBelowStack A i u la kind x =
+    (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind)
+    (cause : Option AbortCause) (x : State)
+    → M UserRegs
+faultBelowStack A i u la kind cause x =
     let page = pageOf la in
-    let refuse = signalPageFault i u la kind none x.mm in
+    let refuse = signalPageFault i u la kind cause x.mm in
     let due =
       any x.pending
         λ g. nat_eqb g.signo SIGSEGV && not g.processDirected && KernelTask-accepts (task x i) g in
@@ -80,8 +85,8 @@ faultBelowStack A i u la kind x =
       chance fails >>= λ f2. cond (f2 && not (MmState-mustGrowTo x.mm page)) refuse (
         cond A.demandPaged (askToGrow A page >>= λ grew. cond grew (exitToUser i u) refuse) (
           modifyMm (extendStack page)
-          >> cond (MmState-mustFault x.mm (cond (isExecAccess kind) AccessKind.read kind) la)
-              (signalPageFault i u la kind none (extendStack page x.mm)) (exitToUser i u))))
+          >> cond (MmState-mustFault x.mm kind la)
+              (signalPageFault i u la kind cause (extendStack page x.mm)) (exitToUser i u))))
 
 -- Synchronous data/instruction paging abort handling (`translation`, `accessFlag`, `permission`):
 -- 1. Promised page fault -> demand-page `faultIn` and retry instruction.
@@ -101,7 +106,7 @@ pageFault A i u la kind cause = get >>= λ x.
     cond (optIsSome (spaceLookup (space x) kind (AArch64.Base.Bits.toNat la)))
       (faultIn A (record { first = page; count = 1 }) >> exitToUser i u)
       (cond (isExecAccess kind && PR.contains x.vdso page) (runVdso i u x) (
-        cond (MmState-triesToGrow x.mm page) (faultBelowStack A i u la kind x) (
+        cond (MmState-triesToGrow x.mm page) (faultBelowStack A i u la kind cause x) (
           cond (MmState-mustFault x.mm kind la) (signalPageFault i u la kind cause x.mm) (
             cond (MmState-pastEof x.mm kind page)
               (orRetry i u (signalPageFault i u la kind cause x.mm))
@@ -187,12 +192,18 @@ unfoldable pub abortFault :
     (A : Allocator) (i : ℕ) (u : UserRegs) (la : U64) (cause : AbortCause) (kind : AccessKind)
     → M UserRegs
 abortFault A i u la cause kind =
-    let trap : U64 → FaultFrame =
-      λ fa. record { faultAddress = some fa; esr = some (abortEsr kind (abortCauseFsc cause)) } in
+    let rawEsr = abortEsr kind (abortCauseFsc cause) in
     let fatalKill : M UserRegs = exitGroup i (ExitStatus.killed SIGKILL) in
     elim cause as (λ _. M UserRegs) [
-      | AbortCause.alignment ↦ signalFault i u (trap la) SIGBUS BUS_ADRALN la
-      | AbortCause.external ↦ signalFault i u (trap (0 # 64)) SIGBUS BUS_OBJERR la
+      | AbortCause.alignment ↦ get >>= λ x.
+          let trap : FaultFrame = record {
+            faultAddress = some la;
+            esr = some (sanitizeAbortEsr x.mm la rawEsr);
+          } in
+          signalFault i u trap SIGBUS BUS_ADRALN la
+      | AbortCause.external ↦
+          let trap : FaultFrame = record { faultAddress = some (0 # 64); esr = some rawEsr } in
+          signalFault i u trap SIGBUS BUS_OBJERR la
       | AbortCause.addressSize _ ↦ fatalKill
       | AbortCause.tlbConflict ↦ fatalKill
       | AbortCause.translation _ ↦ pageFault A i u la kind (some cause)

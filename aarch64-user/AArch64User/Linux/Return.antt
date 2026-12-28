@@ -4,7 +4,8 @@
 -- 896-bit `clobberOnReturn` and `hasTiles` are dropped.
 
 from AArch64.Base.Bits use
-    Bits, eqb as bits_eqb, ofNat, ofNat64, slice, sub as bits_sub, toNat, zext, ~~~◌, ◌#◌, ◌&&&◌
+    Bits, eqb as bits_eqb, ofNat, ofNat64, slice, sub as bits_sub, toNat, zext, ~~~◌, ◌#◌, ◌&&&◌,
+    ◌|||◌
 from AArch64.Base.List use contains, filterBool
 from AArch64.Base.Table use get as tableGet
 from AArch64.State.RegFile use GprMap-get, GprMap-set, x0, x8
@@ -28,7 +29,7 @@ from AArch64User.Linux.Interface.Chance use
     countsAsMapped, notMigrated, orphaned, signalStolen, signalUnnoticed
 from AArch64User.Linux.Mm.Freed use fillingFreed
 from AArch64User.Linux.Mm.PageRange use pageOf
-from AArch64User.Linux.Mm.Pages use MmState-pastEof, PageState-eqb
+from AArch64User.Linux.Mm.Pages use MmState-isUserAddress, MmState-pastEof, PageState-eqb
 from AArch64User.Linux.Monad use
     M, block, callNumber, chance, drain, errnoOf, forM, modifyState, negErrno, notify, syscallArgs,
     void, when
@@ -41,13 +42,14 @@ from AArch64User.Linux.Signal.Pending use
     changeMask, checkTimer, dequeueSignal, forceSignal, nameWoken, setHandler, setSigpending,
     sigset, takeAtOnce, timerOf
 from AArch64User.Linux.State use
-    KernelTask, MmState, PageState, Restart, Sigaction, State, ThreadGroup-dying, task, updateTask
-from AArch64User.Machine.AddressSpace use optIsSome
+    KernelTask, MmState, PageState, Restart, Sigaction, State, ThreadGroup-dying, UserPage-promised,
+    task, updateTask
+from AArch64User.Machine.AddressSpace use Mapping-hasAccess, optIsSome
 from AArch64User.Machine.Interface use U64
 from AArch64User.Machine.KernelOps use get, getModifyState, request
 from AArch64User.Machine.KernelProg use KernelReq, pure, ◌>>=◌, ◌>>◌
 from Prim.Native.Nat use bit_or, shift_left, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
-from native.Bool use eqb as nat_eqb
+from native.Bool use eqb as nat_eqb, leb
 from native.Decide use ℕ_discrete
 from native.List use length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -247,9 +249,24 @@ unfoldable pub isExecAccess : AccessKind → Bool
 isExecAccess AccessKind.execute = true
 isExecAccess _ = false
 
+-- True for accesses that write memory (`write` stores and `atomic` RMWs).
+-- Note: `abortWnr` narrows `atomic` to `WnR = 1` only on permission faults (`0x0C..0x0F`).
 unfoldable pub isWriteAccess : AccessKind → Bool
 isWriteAccess AccessKind.write = true
+isWriteAccess AccessKind.atomic = true
 isWriteAccess _ = false
+
+-- Whether a 6-bit DFSC/IFSC value (`fsc % 64`) encodes a stage-1 permission fault (`0x0C..0x0F`).
+unfoldable pub isPermissionFsc : ℕ → Bool
+isPermissionFsc fsc = let f = fsc % 64 in leb 12 f && leb f 15
+
+-- Whether a synchronous abort of `kind` with fault status `fsc` sets `ESR_EL1.WnR = 1`.
+-- Stores always set `WnR = 1`; LSE atomics set `WnR = 1` on permission faults (`0x0C..0x0F`) and
+-- `WnR = 0` on translation, alignment, and other faults (matching `translateAtomicAligned`).
+unfoldable pub abortWnr : (kind : AccessKind) (fsc : ℕ) → Bool
+abortWnr AccessKind.write _ = true
+abortWnr AccessKind.atomic fsc = isPermissionFsc fsc
+abortWnr _ _ = false
 
 -- 6-bit DFSC/IFSC encoding for an ARMv8-A `AbortCause`.
 unfoldable pub abortCauseFsc : AbortCause → ℕ
@@ -269,7 +286,22 @@ esrWord ec iss = ofNat64 (bit_or (shift_left ec.val 26) (bit_or 0x02000000 iss.v
 unfoldable pub abortEsr : (kind : AccessKind) (fsc : ℕ) → U64
 abortEsr kind fsc =
     let ec : Bits 6 = cond (isExecAccess kind) (32 # 6) (36 # 6) in
-    let wnr : ℕ = cond (isWriteAccess kind) 0x40 0 in esrWord ec (ofNat 25 (bit_or wnr (fsc % 64)))
+    let wnr : ℕ = cond (abortWnr kind fsc) 0x40 0 in esrWord ec (ofNat 25 (bit_or wnr (fsc % 64)))
+
+-- Sanitize a synchronous abort `ESR_EL1` for a non-TTBR0 (kernel) faulting address, matching
+-- Linux 6.18 `arch/arm64/mm/fault.c` (`set_thread_esr`):
+-- - Data abort (`EC = 0x24`): keep only `EC`, `IL`, `CM`, and `WnR`, and set `DFSC = 0x04`.
+-- - Instruction abort (`EC = 0x20`): keep only `EC` and `IL`, and set `IFSC = 0x04`.
+-- - Any other `EC`: fail safe to `0` (matching Linux's `default: esr = 0`).
+unfoldable pub sanitizeEsr : (isTtbr0 : Bool) (esr : U64) → U64
+sanitizeEsr true esr = esr
+sanitizeEsr false esr =
+    let ec = slice 26 6 esr in
+    cond (bits_eqb ec (36 # 6)) ((esr &&& (0xFE000140 # 64)) ||| (0x04 # 64))
+      (cond (bits_eqb ec (32 # 6)) ((esr &&& (0xFE000000 # 64)) ||| (0x04 # 64)) (0 # 64))
+
+unfoldable pub sanitizeAbortEsr : (x : MmState) (la esr : U64) → U64
+sanitizeAbortEsr x la esr = sanitizeEsr (MmState-isUserAddress x la) esr
 
 -- Force a synchronous fault signal and deliver it with `trap` (`fault_address` + optional `esr_context`).
 unfoldable pub signalFault :
@@ -279,21 +311,25 @@ signalFault i u trap signo code address =
     modifyState (forceSignal i signo code (zext 256 address)) >> deliver i trap λ _. u
 
 -- Deliver `SIGSEGV` (`SEGV_MAPERR`/`SEGV_ACCERR`) or `SIGBUS` (`BUS_ADRERR` past EOF) with
--- `fault_address = la` and `esr_context`. A guard page may count as mapped or not.
+-- `fault_address = la` and sanitized `esr_context`. A guard page may count as mapped or not.
 unfoldable pub signalPageFault :
     (i : ℕ) (u : UserRegs) (la : U64) (kind : AccessKind) (cause : Option AbortCause) (x : MmState)
     → M UserRegs
 signalPageFault i u la kind cause x = choose (KernelChoice.faultCode la) >>= λ codeChoice.
     chance countsAsMapped >>= λ counts.
     let page = pageOf la in
-    let mapped =
-      optAny (λ m. not (PageState-eqb m.state PageState.guard) || counts) (tableGet x.pages page) in
+    let entry = tableGet x.pages page in
+    let mapped = optAny (λ m. not (PageState-eqb m.state PageState.guard) || counts) entry in
     let level = toNat (slice 0 2 codeChoice) in
     let fsc : ℕ = elim cause [
       | some c ↦ abortCauseFsc c
-      | none ↦ cond mapped (12 + level) (4 + level)
+      | none ↦ elim entry [
+        | some m ↦ cond (Mapping-hasAccess (UserPage-promised m)) 15 7
+        | none ↦ 4 + level
+      ]
     ] in
-    let trap : FaultFrame = record { faultAddress = some la; esr = some (abortEsr kind fsc) } in
+    let esr : U64 = sanitizeAbortEsr x la (abortEsr kind fsc) in
+    let trap : FaultFrame = record { faultAddress = some la; esr = some esr } in
     cond (MmState-pastEof x kind page) (signalFault i u trap SIGBUS BUS_ADRERR la)
       (signalFault i u trap SIGSEGV (cond mapped SEGV_ACCERR SEGV_MAPERR) la)
 
