@@ -510,10 +510,17 @@ def _resolve_antt_binary_and_lib(repo_root: Path = REPO_ROOT) -> tuple[Path, Pat
     raise RuntimeError(f"Could not locate native @zeroae/antt binary under {antt_home.parent}")
 
 
+_NF_NAT_LIST_RE = re.compile(r"^\[\]$|^[0-2](?:\s*∷\s*[0-2])*\s*∷\s*\[\]$")
+
+
 def _parse_nf_nat_list(stdout: str) -> list[int]:
     """Parse `1 ∷ 0 ∷ 2 ∷ []` output from `antt nf --whole` into integer DecodeTags."""
-    # Extract all standalone decimal integers from the normalized list expression.
-    return [int(tok) for tok in re.findall(r"\b[0-2]\b", stdout)]
+    text = stdout.strip()
+    if not _NF_NAT_LIST_RE.fullmatch(text):
+        raise ValueError(f"Unexpected non-normalized antt nf output: {stdout!r}")
+    if text == "[]":
+        return []
+    return [int(tok) for tok in re.findall(r"[0-2]", text)]
 
 
 def evaluate_probes_antt(

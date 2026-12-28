@@ -15,6 +15,7 @@ from audit import (  # noqa: E402
     AllowlistEntry,
     AuditProbe,
     DecodeTag,
+    _parse_nf_nat_list,
     audit_classes,
     build_audit_probes,
     main as audit_main,
@@ -255,6 +256,19 @@ class AuditTests(unittest.TestCase):
                     expected_keys,
                 )
                 self.assertTrue(all(d.actual == actual_tag for d in matching))
+
+    def test_parse_nf_nat_list_rejects_unreduced_or_out_of_range_output(self) -> None:
+        self.assertEqual(_parse_nf_nat_list("[]\n"), [])
+        self.assertEqual(_parse_nf_nat_list("1 ∷ 0 ∷ 2 ∷ []\n"), [1, 0, 2])
+        for bad_out in (
+            "tagOf (decode (cfgById 0) (ofNat32 3573751839)) ∷ []\n",
+            "3 ∷ []\n",
+            "1 ∷ 2\n",
+            "",
+        ):
+            with self.subTest(bad_out=bad_out):
+                with self.assertRaises(ValueError):
+                    _parse_nf_nat_list(bad_out)
 
     def test_live_audit_implemented_classes_zero_unexpected_discrepancies(self) -> None:
         spec = self._require_spec()
