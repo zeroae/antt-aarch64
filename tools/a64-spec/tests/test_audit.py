@@ -9,9 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
-if str(TOOL_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOL_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
+for p in (TOOL_DIR, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 from audit import (  # noqa: E402
     ASL_ALLOWLIST,

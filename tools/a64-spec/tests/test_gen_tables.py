@@ -9,10 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
 REPO_ROOT = TOOL_DIR.parent.parent
-if str(TOOL_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOL_DIR))
+for p in (TOOL_DIR, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 from gen_tables import (  # noqa: E402
     DEFAULT_TABLE_CLASSES,

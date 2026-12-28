@@ -9,9 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
-if str(TOOL_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOL_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
+for p in (TOOL_DIR, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 from live_spec import require_live_spec  # noqa: E402
 from manifest import (  # noqa: E402

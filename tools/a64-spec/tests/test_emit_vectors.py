@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
 REPO_ROOT = TOOL_DIR.parent.parent
 DIFF_HARNESS_DIR = REPO_ROOT / "tools" / "diff-harness"
-for p in (TOOL_DIR, DIFF_HARNESS_DIR):
+for p in (TOOL_DIR, TESTS_DIR, DIFF_HARNESS_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
