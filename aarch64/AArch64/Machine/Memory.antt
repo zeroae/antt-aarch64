@@ -796,14 +796,18 @@ unfoldable pub readByteLatest :
     {π : Type 0} → Contents → List (Msg π) → PAddr → Byte × View × Option (Agent π)
 readByteLatest init log a = readByteLatestAux init (length log) log a
 
--- Latest little-endian value at `loc` in `Memory π`.
+-- Latest little-endian value at `loc` across all `log` writes (including unfulfilled Promises;
+-- used by `latestAt` / proof helpers, not by instruction fetch).
 unfoldable pub fetchLatestVal : {π : Type 0} → Contents → List (Msg π) → (loc : Loc) → Loc-Value loc
 fetchLatestVal init log loc =
     ofBytes (8 * length loc) (map (λ a. (readByteLatest init log a).0) loc)
 
--- Whether timestamp `t` is currently unfulfilled in agent `tid`'s pending `prom` list.
+-- Whether timestamp `t` in `m.log` (authored by `tid`) is still an unfulfilled promise.
+-- Only processor agents issue speculative promises (`device` writes, such as `appendWorldWrites`,
+-- are non-speculative external writes).
 unfoldable pub isPromisedAt : {π : Type 0} → Table (Agent π) ThreadView → Agent π → View → Bool
-isPromisedAt local tid t = any (get local tid).prom (nat_eqb t)
+isPromisedAt local (processor p) t = any (get local (processor p)).prom (nat_eqb t)
+isPromisedAt _ (device _) _ = false
 
 -- Latest fulfilled (non-promised) byte written to `a`, plus timestamp and optional writer agent.
 -- Unfulfilled Promises are invisible to instruction fetch (preventing self-fulfilling instruction
@@ -817,12 +821,12 @@ unfoldable pub readByteLatestFulfilledAux : {π : Type 0}
     → Byte × View × Option (Agent π)
 readByteLatestFulfilledAux init _ _ [] a = (get init a, zeroView, none)
 readByteLatestFulfilledAux init _ zero (_ ∷ _) a = (get init a, zeroView, none)
-readByteLatestFulfilledAux init local (suc k) (m ∷ ms) a =
-    cond (isPromisedAt local m.tid (suc k)) (readByteLatestFulfilledAux init local k ms a)
-      (elim (byteAfter m.bytes a) [
-        | some b ↦ (b, suc k, some m.tid)
-        | none ↦ readByteLatestFulfilledAux init local k ms a
-      ])
+readByteLatestFulfilledAux init local (suc k) (m ∷ ms) a = elim (byteAfter m.bytes a) [
+  | some b ↦
+      cond (isPromisedAt local m.tid (suc k)) (readByteLatestFulfilledAux init local k ms a)
+        (b, suc k, some m.tid)
+  | none ↦ readByteLatestFulfilledAux init local k ms a
+]
 
 unfoldable pub readByteLatestFulfilled :
     {π : Type 0} → Memory π → PAddr → Byte × View × Option (Agent π)
@@ -845,9 +849,11 @@ unfoldable pub readByteAtFulfilledAux : {π : Type 0}
 readByteAtFulfilledAux init _ _ [] _ a = (get init a, zeroView)
 readByteAtFulfilledAux init _ zero (_ ∷ _) _ a = (get init a, zeroView)
 readByteAtFulfilledAux init local (suc k) (m ∷ ms) t a =
-    cond (nat_leb (suc k) t && not (isPromisedAt local m.tid (suc k)))
+    cond (nat_leb (suc k) t)
       (elim (byteAfter m.bytes a) [
-        | some b ↦ (b, suc k)
+        | some b ↦
+            cond (isPromisedAt local m.tid (suc k)) (readByteAtFulfilledAux init local k ms t a)
+              (b, suc k)
         | none ↦ readByteAtFulfilledAux init local k ms t a
       ])
       (readByteAtFulfilledAux init local k ms t a)
@@ -855,13 +861,26 @@ readByteAtFulfilledAux init local (suc k) (m ∷ ms) t a =
 unfoldable pub readByteAtFulfilled : {π : Type 0} → Memory π → View → PAddr → Byte × View
 readByteAtFulfilled m t a = readByteAtFulfilledAux m.initial m.local (length m.log) m.log t a
 
+-- Synchronized PoU + I-cache visibility floor for byte `a` on agent `i`.
+unfoldable pub byteSyncFloor : {π : Type 0} → Memory π → Agent π → PAddr → View
+byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
+
+-- Whether an unfulfilled promise touching byte `a` has already been synchronized into agent `i`'s
+-- PoU + I-cache visibility floor (`byteSyncFloor m i a`) and is newer than the latest fulfilled
+-- write to `a`. When true, instruction fetch and prefetch must block rather than fall back to a
+-- pre-promise instruction byte.
+unfoldable pub byteSyncBlockedByPromise : {π : Type 0} → Memory π → Agent π → PAddr → Bool
+byteSyncBlockedByPromise m i a =
+    nat_ltb (readByteLatestFulfilled m a).1 (readByteAt m.initial m.log (byteSyncFloor m i a) a).1
+
 -- Whether byte `a` is clean at PoU and synchronized in agent `i`'s I-cache up to its latest
--- fulfilled write.
+-- fulfilled write, with no newer unfulfilled promise already below `byteSyncFloor`.
 unfoldable pub byteFetchFresh : {π : Type 0} → Memory π → Agent π → PAddr → Bool
 byteFetchFresh m i a =
     let info = readByteLatestFulfilled m a in
     let tw = info.1 in
-    nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a))
+    not (byteSyncBlockedByPromise m i a)
+    && (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
 
 unfoldable pub locFetchFresh : {π : Type 0} → Memory π → Agent π → Loc → Bool
 locFetchFresh m i loc = all loc λ a. byteFetchFresh m i a
@@ -870,16 +889,19 @@ locFetchFresh m i loc = all loc λ a. byteFetchFresh m i a
 unfoldable pub byteAllowsFresh :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsFresh p m i a =
-    let info = readByteLatestFulfilled m a in
-    let tw = info.1 in
-    cond
-      (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
-      true
-      (elim info.2 [
-        | none ↦ true
-        | some writer ↦
-            let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in Profile-allows p ch false
-      ])
+    cond (byteSyncBlockedByPromise m i a) false
+      let info = readByteLatestFulfilled m a in
+        let tw = info.1 in
+        cond
+          (nat_eqb tw zeroView
+            || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
+          true
+          (elim info.2 [
+            | none ↦ true
+            | some writer ↦
+                let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in
+                Profile-allows p ch false
+          ])
 
 unfoldable pub locAllowsFresh :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
@@ -889,37 +911,40 @@ locAllowsFresh p m i loc = all loc λ a. byteAllowsFresh p m i a
 unfoldable pub byteAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsStale p m i a =
-    let info = readByteLatestFulfilled m a in
-    let tw = info.1 in
-    cond
-      (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
-      false
-      (elim info.2 [
-        | none ↦ false
-        | some writer ↦
-            let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in Profile-allows p ch true
-      ])
+    cond (byteSyncBlockedByPromise m i a) false
+      let info = readByteLatestFulfilled m a in
+        let tw = info.1 in
+        cond
+          (nat_eqb tw zeroView
+            || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
+          false
+          (elim info.2 [
+            | none ↦ false
+            | some writer ↦
+                let ch = cond (Agent-eqb writer i) staleOwnCode staleCode in
+                Profile-allows p ch true
+          ])
 
 unfoldable pub locAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
 locAllowsStale p m i loc = any loc λ a. byteAllowsStale p m i a
 
--- Synchronized PoU + I-cache visibility floor for byte `a` on agent `i`.
-unfoldable pub byteSyncFloor : {π : Type 0} → Memory π → Agent π → PAddr → View
-byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
-
 unfoldable pub bytePrefetchOk :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → View → PAddr → Bool
 bytePrefetchOk p m i tread a =
+    let floor = byteSyncFloor m i a in
     let tAt = (readByteAtFulfilled m tread a).1 in
     let tLatest = (readByteLatestFulfilled m a).1 in
-    nat_leb (byteSyncFloor m i a) tread && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
+    let tFloor = (readByteAt m.initial m.log floor a).1 in
+    nat_leb floor tread
+    && nat_leb tFloor tAt
+    && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
 
 unfoldable pub bytesAllowPrefetched :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Bytes → Bool
-bytesAllowPrefetched p m i bs =
-    all bs λ ab.
-      cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p m i ab.0)
+bytesAllowPrefetched p m i bs = all bs λ ab.
+    not (byteSyncBlockedByPromise m i ab.0)
+    && cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p m i ab.0)
 
 unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
     → Profile

@@ -12,10 +12,12 @@ from AArch64.Config.Profile use Policy, Policy-allows, Profile, Profile-allows
 from AArch64.Isa use Isa
 from AArch64.Machine.Memory use
     Agent, Agent-discrete, Memory, Memory-clearExcl, Msg, ThreadView, WriteMode, byteAllowsFresh,
-    byteAllowsStale, cohMax, exclusive, exclusiveAux, fetchLatestFulfilledVal, fulfill, immediate,
-    isAcqRel, isAcquire, isGlobalDomain, isRelease, locAllowsFresh, locAllowsStale, locEq,
-    noPromisesUntil, readByteLatestFulfilled, readBytesFrom, read_from, serveBarrier, serveBranch,
-    serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched, serveFetchStale, serveLoad,
+    byteAllowsStale, byteSyncBlockedByPromise, byteSyncFloor, cohMax, device, exclusive,
+    exclusiveAux, fetchLatestFulfilledVal, fulfill, immediate, isAcqRel, isAcquire, isGlobalDomain,
+    isPromisedAt, isRelease, locAllowsFresh, locAllowsStale, locEq, noPromisesUntil, processor,
+    readByteAt, readByteLatest, readByteLatestAux, readByteLatestFulfilled,
+    readByteLatestFulfilledAux, readBytesFrom, read_from, serveBarrier, serveBranch, serveCacheOp,
+    serveClearExcl, serveFetchFresh, serveFetchPrefetched, serveFetchStale, serveLoad,
     serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail, serveStoreExclOk, stepBarrier,
     stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale, stepLoad,
     stepRmwReadOnly, stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk
@@ -25,6 +27,7 @@ from AArch64.Machine.Request use
     platform
 from AArch64.Machine.Step use CertAction, Idx, ReqAction
 from AArch64.Proofs.Basics use Bits_eqb_refl
+from AArch64.Proofs.Bytes use readByteAt_time_le_latest
 from AArch64.State.Exception use Exception
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.Regs use RegViews, Regs, UserRegs
@@ -718,42 +721,81 @@ policy_allows_true_of_not_false Policy.never h = absurd (cc h)
 policy_allows_true_of_not_false Policy.sometimes h = absurd (cc h)
 policy_allows_true_of_not_false Policy.always _ = refl
 
+allPromEmpty_isPromisedAt_false :
+    {m : Memory ℕ} → AllPromEmpty m → (ag : Agent ℕ) (t : View) → isPromisedAt m.local ag t ≡ false
+unfolding isPromisedAt std.List.any Agent-thread
+allPromEmpty_isPromisedAt_false hProm (processor j) _ = rw (hProm j) refl
+allPromEmpty_isPromisedAt_false _ (device _) _ = refl
+
+allPromEmpty_readByteLatestFulfilledAux : {m : Memory ℕ}
+    → AllPromEmpty m
+    → (k : ℕ) (log : List (Msg ℕ)) (a : PAddr)
+    → readByteLatestFulfilledAux m.initial m.local k log a ≡ readByteLatestAux m.initial k log a
+unfolding readByteLatestFulfilledAux readByteLatestAux
+allPromEmpty_readByteLatestFulfilledAux _ _ [] _ = refl
+allPromEmpty_readByteLatestFulfilledAux _ zero (_ ∷ _) _ = refl
+allPromEmpty_readByteLatestFulfilledAux {m = m} hProm (suc k) (msg ∷ ms) a =
+    let hp = allPromEmpty_isPromisedAt_false {m = m} hProm msg.tid (suc k) in
+    let ih = allPromEmpty_readByteLatestFulfilledAux {m = m} hProm k ms a in rw (hp, ih) refl
+
+allPromEmpty_byteSyncNotBlocked : {m : Memory ℕ}
+    → AllPromEmpty m
+    → (ag : Agent ℕ) (a : PAddr) → byteSyncBlockedByPromise m ag a ≡ false
+unfolding byteSyncBlockedByPromise readByteLatestFulfilled readByteLatest
+allPromEmpty_byteSyncNotBlocked {m = m} hProm ag a =
+    let hEq : (readByteLatestFulfilled m a).1 ≡ (readByteLatest m.initial m.log a).1 =
+      ap (λ p. p.1)
+        (allPromEmpty_readByteLatestFulfilledAux {m = m} hProm (length m.log) m.log a) in
+    let hLe = readByteAt_time_le_latest m (byteSyncFloor m ag a) a in
+    split_bool
+      (nat_ltb (readByteLatestFulfilled m a).1
+        (readByteAt m.initial m.log (byteSyncFloor m ag a) a).1)
+      (λ hT.
+        let hlt = (ltb-eq-true_iff _ _).0 hT in let bot : ⊥ = omega (hlt, hLe, hEq) in elim bot [ ])
+      λ hF. hF
+
 byteAllowsStale_of_not_fresh : {p : Profile} {m : Memory ℕ} {ag : Agent ℕ} (a : PAddr)
+    → AllPromEmpty m
     → byteAllowsFresh ⦃d = ℕ_discrete⦄ p m ag a ≡ false
     → byteAllowsStale ⦃d = ℕ_discrete⦄ p m ag a ≡ true
 unfolding byteAllowsFresh byteAllowsStale Profile-allows zeroView
-byteAllowsStale_of_not_fresh {p = p} {m = m} {ag = ag} a hF =
+byteAllowsStale_of_not_fresh {p = p} {m = m} {ag = ag} a hProm hF =
+    let hNB = allPromEmpty_byteSyncNotBlocked {m = m} hProm ag a in
+    let hF0 = rw hNB at hF in
     let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     let fresh =
       native.Bool.eqb tw 0
       || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau ag) a)) in
-    split_bool fresh (λ hT. absurd (cc (rw hT at hF)))
-      λ hN.
-        let h1 = rw hN at hF in
-        rw hN (
-          split_option info.2 (λ hNone. absurd (cc (rw hNone at h1)))
-            λ writer hSome.
-              let h2 = rw hSome at h1 in rw hSome (policy_allows_true_of_not_false _ h2))
+    rw hNB (
+      split_bool fresh (λ hT. absurd (cc (rw hT at hF0)))
+        λ hN.
+          let h1 = rw hN at hF0 in
+          rw hN (
+            split_option info.2 (λ hNone. absurd (cc (rw hNone at h1)))
+              λ writer hSome.
+                let h2 = rw hSome at h1 in rw hSome (policy_allows_true_of_not_false _ h2)))
 
 locAllowsFresh_or_stale : (p : Profile) (m : Memory ℕ) (ag : Agent ℕ) (loc : Loc)
+    → AllPromEmpty m
     → (locAllowsFresh ⦃d = ℕ_discrete⦄ p m ag loc ≡ true)
       ⊎ (locAllowsStale ⦃d = ℕ_discrete⦄ p m ag loc ≡ true)
 unfolding locAllowsFresh locAllowsStale all std.List.any
-locAllowsFresh_or_stale _ _ _ [] = inl refl
-locAllowsFresh_or_stale p m ag (a ∷ rest) =
+locAllowsFresh_or_stale _ _ _ [] _ = inl refl
+locAllowsFresh_or_stale p m ag (a ∷ rest) hProm =
     split_bool (byteAllowsFresh ⦃d = ℕ_discrete⦄ p m ag a)
-      (λ hT. elim (locAllowsFresh_or_stale p m ag rest) [
+      (λ hT. elim (locAllowsFresh_or_stale p m ag rest hProm) [
         | inl hRest ↦ inl (rw (hT, hRest) refl)
         | inr hSt ↦ inr (rw hSt grind_qf)
       ])
-      λ hF. inr (rw (byteAllowsStale_of_not_fresh a hF) refl)
+      λ hF. inr (rw (byteAllowsStale_of_not_fresh a hProm hF) refl)
 
 locFetch_progress : (p : Profile) (m : Memory ℕ) (ag : Agent ℕ) (loc : Loc)
+    → AllPromEmpty m
     → ((val : Loc-Value loc) × (stepFetchFresh ⦃d = ℕ_discrete⦄ p m ag loc ≡ some val))
       ⊎ (stepFetchStale ⦃d = ℕ_discrete⦄ p m ag loc ≡ true)
 unfolding stepFetchFresh stepFetchStale
-locFetch_progress p m ag loc = elim (locAllowsFresh_or_stale p m ag loc) [
+locFetch_progress p m ag loc hProm = elim (locAllowsFresh_or_stale p m ag loc hProm) [
   | inl hFr ↦ inl (fetchLatestFulfilledVal m loc, rw hFr refl)
   | inr hSt ↦ inr hSt
 ]
@@ -1307,7 +1349,7 @@ userAnswer_nonSample _ K s i _ (Req.translate la sz acc) _ _ _ hProm =
     (AArch64User.Machine.AddressSpace.translate (machineSpace K (seenBy K s i)) la sz acc, s.mem,
       UserAnswer.translate, hProm)
 userAnswer_nonSample h _ s i _ (Req.fetch loc) _ _ _ hProm =
-    elim (locFetch_progress h.cfg.profile s.mem (Agent-thread i) loc) [
+    elim (locFetch_progress h.cfg.profile s.mem (Agent-thread i) loc hProm) [
       | inl (val, hF) ↦ (some val, s.mem, UserAnswer.fetch (serveFetchFresh hF), hProm)
       | inr hSt ↦ (none, s.mem, UserAnswer.fetch (serveFetchStale hSt), hProm)
     ]
