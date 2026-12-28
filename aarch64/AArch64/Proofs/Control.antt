@@ -35,7 +35,7 @@ use AArch64.Syntax.Operand as Operand
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from native.List use length
 from std.Bool use Bool, false, true
-from std.List use List, [], map, reverse, ◌∷◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
@@ -283,7 +283,8 @@ driveControl w platVal (Prog.step (Req.cacheOp op v) k) =
     let res = driveControl w platVal (k tt) in (evCacheOp op v ∷ res.0, res.1)
 driveControl w platVal (Prog.step (Req.platform preq) k) =
     let res = driveControl w platVal (k platVal) in (evPlatform preq ∷ res.0, res.1)
-driveControl w platVal (Prog.step (Req.choice _) k) = driveControl w platVal (k false)
+driveControl w platVal (Prog.step (Req.choice Choice.tearDcZva) k) =
+    driveControl w platVal (k false)
 driveControl w platVal (Prog.step (Req.store bs _ av _ _) k) =
     let res = driveControl w platVal (k tt) in
     (evStore (Addr.Bytes-loc bs) (length bs) av ∷ res.0, res.1)
@@ -1185,6 +1186,19 @@ dcZvaUsers i =
 pub dcZvaInitMachine : Step.AArch64Machine 2
 dcZvaInitMachine = Step.Machine-initState dcZvaInitMem dcZvaUsers λ _. SysRegs.el0SystemRegs
 
+-- Shared Core 0 `DC ZVA` prefix up to `Req.choice tearDcZva` and Core 1 observer reads at `t = 1`.
+pub dcZvaCore0Prefix : List (Interp.Action 2)
+dcZvaCore0Prefix = [ Interp.actStart dcZvaCore0, Interp.actAnswer dcZvaCore0 Step.actTranslate,
+    Interp.actAnswer dcZvaCore0 Step.actFetchFresh, Interp.actAnswer dcZvaCore0 Step.actTranslate ]
+
+pub dcZvaCore1Reads : List (Interp.Action 2)
+dcZvaCore1Reads = [ Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1,
+    Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1 ]
+
 -- Issue #43 concurrent reachability proof under `Profile-permissive`:
 -- Core 0 begins `DC ZVA X0` (`tearDcZva = true`, `storesReorder = false`) and commits only the
 -- first torn 1-byte SCA store (`8192 ↦ 0x00`, `t = 1`). Core 1 concurrently loads `[8192..8199]`
@@ -1203,33 +1217,15 @@ pub dc_zva_partial_zero_reachable :
     × ((Table.get t.memory.local (Mem.processor dcZvaCore0)).prom ≡ [])
     × ((Table.get t.memory.local (Mem.processor dcZvaCore1)).prom ≡ [])
 unfolding mem loadWordsCtrl dcZvaCore0 dcZvaCore1 dcZvaMachineCfg dcZvaInitMem dcZvaUsers
-    dcZvaInitMachine
+    dcZvaInitMachine dcZvaCore0Prefix dcZvaCore1Reads
 dc_zva_partial_zero_reachable =
     let cfg = dcZvaMachineCfg Profile.Profile-permissive in
-    let trace : List (Interp.Action 2) = [
-      -- Core 0: start `DC ZVA X0`, tear forward, commit first 1-byte zero store at 8192 (t = 1)
-      Interp.actStart dcZvaCore0,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate,
-      Interp.actAnswer dcZvaCore0 Step.actFetchFresh,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate,
-      Interp.actAnswer dcZvaCore0 (Step.actChoice true),
-      Interp.actAnswer dcZvaCore0 (Step.actChoice false),
-      Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate),
-      -- Core 1: `LDR X1, [X0]` at t = 1 observes byte 8192 == 0x00 and bytes 8193..8199 == 0x11
-      Interp.actStart dcZvaCore1,
-      Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 Step.actFetchFresh,
-      Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 (Step.actLoad 1),
-      Interp.actFinish dcZvaCore1,
-      -- Core 1: `LDR X4, [X2]` at t = 1 observes bytes 8200..8207 still untouched (0x22..22)
-      Interp.actStart dcZvaCore1,
-      Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 Step.actFetchFresh,
-      Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 (Step.actLoad 1),
-      Interp.actFinish dcZvaCore1,
-    ] in
+    let trace : List (Interp.Action 2) =
+      dcZvaCore0Prefix
+      ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice true),
+          Interp.actAnswer dcZvaCore0 (Step.actChoice false),
+          Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate) ]
+      ++ dcZvaCore1Reads in
     let r =
       ProofsMachine.runActions_some_steps Isa.aarch64Isa cfg dcZvaInitMachine trace
         (λ t.
@@ -1248,10 +1244,8 @@ dc_zva_partial_zero_reachable =
 -- `Req.store` (`length log ≡ 1`) that zeroes `[8192..8255]` atomically.
 pub dc_zva_strict_machine_check :
     let cfg = dcZvaMachineCfg Profile.Profile-strict in
-    let traceRejected : List (Interp.Action 2) = [ Interp.actStart dcZvaCore0,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate, Interp.actAnswer dcZvaCore0 Step.actFetchFresh,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate,
-      Interp.actAnswer dcZvaCore0 (Step.actChoice true) ] in
+    let traceRejected : List (Interp.Action 2) =
+      dcZvaCore0Prefix ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice true) ] in
     (Interp.runActions Isa.aarch64Isa cfg dcZvaInitMachine traceRejected ≡ none)
     × ((ls : List (Step.Label 2)) × (t : Step.AArch64Machine 2) × Lts.Steps
           (Step.machine Isa.aarch64Isa cfg)
@@ -1263,20 +1257,14 @@ pub dc_zva_strict_machine_check :
               [ 8248, 8249, 8250, 8251, 8252, 8253, 8254, 8255 ]
             ≡ 0 # 64))
 unfolding mem loadWordsCtrl dcZvaCore0 dcZvaCore1 dcZvaMachineCfg dcZvaInitMem dcZvaUsers
-    dcZvaInitMachine
+    dcZvaInitMachine dcZvaCore0Prefix dcZvaCore1Reads
 dc_zva_strict_machine_check =
     let cfg = dcZvaMachineCfg Profile.Profile-strict in
-    let traceStrict : List (Interp.Action 2) = [ Interp.actStart dcZvaCore0,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate, Interp.actAnswer dcZvaCore0 Step.actFetchFresh,
-      Interp.actAnswer dcZvaCore0 Step.actTranslate,
-      Interp.actAnswer dcZvaCore0 (Step.actChoice false),
-      Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate), Interp.actFinish dcZvaCore0,
-      Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1,
-      Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
-      Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1 ] in
+    let traceStrict : List (Interp.Action 2) =
+      dcZvaCore0Prefix
+      ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice false),
+          Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate), Interp.actFinish dcZvaCore0 ]
+      ++ dcZvaCore1Reads in
     let r =
       ProofsMachine.runActions_some_steps Isa.aarch64Isa cfg dcZvaInitMachine traceStrict
         (λ t.
