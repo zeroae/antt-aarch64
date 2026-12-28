@@ -20,12 +20,12 @@ from AArch64.State.RegFile use View, zeroView
 from AArch64.State.Regs use RegViews, UserRegs, zeroViews
 from AArch64.State.Translation use AccessKind, atomic, execute, read, write
 from AArch64User.Machine.AddressSpace use
-    AddressSpace, Buffer, Buffer-accessible, Buffer-loc, Buffer-word32, Unreachable
+    AddressSpace, Buffer, Buffer-accessible, Buffer-forStore, Buffer-loc, Buffer-word32, Unreachable
 from AArch64User.Machine.Interface use Interface
 from AArch64User.Machine.Kernel use Kernel
 from AArch64User.Machine.KernelProg use
     KernelProg, KernelReq, ask, exec, pin, pinLoose, pinRead, ranges, receive, resetViews, rmw,
-    unpin
+    store, unpin
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pin, Pins, Thread, Thread-isAbsent, Threads-get, UserMachine, absent, inKernel,
     loc as machineLoc, memAvoids, memContents, memViewAt, reach as machineReach, running, seenBy,
@@ -73,19 +73,23 @@ KernelReq-pinnedAfter space before (pinLoose buffer) =
 KernelReq-pinnedAfter _ before (unpin kept) = filterBool (λ x. kept x.buffer) before
 KernelReq-pinnedAfter _ before _ = before
 
--- A new loose pin has no contested bytes.
+unfoldable pub underLoose : (pins : Pins) (loc : Loc) → Loc
+underLoose pins loc =
+    filterBool (λ a. any pins.held λ x. x.loose && contains ⦃d = ℕ_discrete⦄ x.loc a) loc
+
+-- A new loose pin adds no contested bytes. Those under a loose pin held `before` stay contested,
+-- also where the new one covers them, and the others are forgotten, since they count no more.
 unfoldable pub KernelReq-contestedAfter :
-    {I : Interface} {κ : Type 0} (space : AddressSpace) (before : Loc) → KernelReq I κ → Loc
-KernelReq-contestedAfter space before (pinLoose buffer) =
-    filterBool (λ x. not (contains ⦃d = ℕ_discrete⦄ (Buffer-loc buffer space) x)) before
-KernelReq-contestedAfter _ before _ = before
+    {I : Interface} {κ : Type 0} (before : Pins) → KernelReq I κ → Loc
+KernelReq-contestedAfter before (pinLoose _) = underLoose before before.contested
+KernelReq-contestedAfter before _ = before.contested
 
 unfoldable pub KernelReq-pinsAfter :
     {I : Interface} {κ : Type 0} (space : AddressSpace) (pins : Pins) (q : KernelReq I κ) → Pins
 KernelReq-pinsAfter space pins q = record {
   held = KernelReq-pinnedAfter space pins.held q;
   written = pins.written;
-  contested = KernelReq-contestedAfter space pins.contested q;
+  contested = KernelReq-contestedAfter pins q;
 }
 
 -- `exec` and `resetViews` reset all per-register Dependency Views to `zeroViews`; other requests
@@ -181,6 +185,12 @@ unfoldable pub KernelProg-uses :
 KernelProg-uses (ask (pinLoose _) _) = []
 KernelProg-uses rest = ranges rest
 
+-- `pinRead` reads its buffer whatever the kind, which says how the call uses it later.
+unfoldable pub KernelProg-pinReads :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) → KernelProg I κ UserRegs → Loc
+KernelProg-pinReads space (ask (pinRead buffer) _) = Buffer-loc buffer space
+KernelProg-pinReads _ _ = []
+
 -- The bytes a thread is about to use or has pinned, for one kind of access. In user code only
 -- fetches count, as reads. Loose input does not count.
 unfoldable pub Thread-accesses :
@@ -190,7 +200,8 @@ Thread-accesses space (inKernel pins _ rest) kind =
     let allPins =
       map (λ x. Buffer-pin x space) (KernelProg-uses rest)
       ++ filterBool (λ x. not (Pin-isLooseInput x)) pins.held in
-    flat_map (λ x. x.loc) (filterBool (λ x. AccessKind-eqb x.buffer.kind kind) allPins)
+    cond (AccessKind-eqb kind read) (KernelProg-pinReads space rest) []
+    ++ flat_map (λ x. x.loc) (filterBool (λ x. AccessKind-eqb x.buffer.kind kind) allPins)
 Thread-accesses _ _ _ = []
 
 -- Whether an RMW update function `upd` writes a different value when reading `old`.
@@ -229,18 +240,23 @@ Thread-updates space _ _ _ (inKernel _ _ (ask (rmw a _) _)) =
     Buffer-loc (Buffer-word32 a write) space
 Thread-updates _ _ _ _ _ = []
 
--- The bytes a user thread is about to write directly via `Req.store` or `Req.storeExcl` (which
--- may execute with `WriteMode.immediate`, bypassing `prom`). Conservatively treats `Req.storeExcl`
--- as potentially writing `Bytes-loc bs` regardless of whether the exclusive reservation succeeds.
-unfoldable pub Thread-stores : {I : Interface} {κ : Type 0} → Thread I κ → Loc
-Thread-stores (running _ _ (step (reqStore bs _ _ _ _) _)) = Bytes-loc bs
-Thread-stores (running _ _ (step (reqStoreExcl bs _ _ _ _) _)) = Bytes-loc bs
-Thread-stores _ = []
+-- The bytes a thread is about to write directly via `Req.store`, `Req.storeExcl` or
+-- `KernelReq.store` (which may execute with `WriteMode.immediate`, bypassing `prom`).
+-- Conservatively treats `Req.storeExcl` as potentially writing `Bytes-loc bs` regardless of whether
+-- the exclusive reservation succeeds.
+unfoldable pub Thread-stores :
+    {I : Interface} {κ : Type 0} (space : AddressSpace) → Thread I κ → Loc
+Thread-stores _ (running _ _ (step (reqStore bs _ _ _ _) _)) = Bytes-loc bs
+Thread-stores _ (running _ _ (step (reqStoreExcl bs _ _ _ _) _)) = Bytes-loc bs
+Thread-stores space (inKernel _ _ (ask (store a bytes) _)) =
+    Buffer-loc (Buffer-forStore a bytes) space
+Thread-stores _ _ = []
 
--- Thread `j` has a pending Promise or imminent user store to a pin that does not yield, writes one
--- that is not loose, or reads one that the kernel may be filling. An atomic update reads and
--- writes, and may find `junk` in such bytes (or any view-admissible timestamp in `s.mem` on read
--- pins).
+-- Thread `j` has a pending Promise or imminent store to a pin that does not yield, writes one that
+-- is not loose, or reads one that the kernel may be filling. An atomic update reads and writes, and
+-- may find `junk` in such bytes (or any view-admissible timestamp in `s.mem` on read pins). A store
+-- to bytes that `j` has pinned for writing (`KernelStep.copyOut`) counts as that pin does, so it is
+-- no race with a loose pin, but contests it.
 unfoldable pub UserMachine-racesWith :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (junk : Contents)
     (x : Pin)
@@ -251,33 +267,31 @@ UserMachine-racesWith K s j junk x =
     let sp = machineReach K (seenBy K s j) in
     let uses : AccessKind → Bool =
       λ kind. overlap x.loc (Thread-updates sp s.mem j maybeJunk t ++ Thread-accesses sp t kind) in
-    let mayStore : Bool =
-      not (memAvoids s.mem (Agent-thread j) x.loc) || overlap x.loc (Thread-stores t) in
+    let stores =
+      filterBool (λ a. not (contains ⦃d = ℕ_discrete⦄ (Thread-pinnedForWrite t) a))
+        (Thread-stores sp t) in
+    let mayStore : Bool = not (memAvoids s.mem (Agent-thread j) x.loc) || overlap x.loc stores in
     (not (UserMachine-yields s x) && mayStore)
     || (not x.loose && uses write)
     || (AccessKind-eqb x.buffer.kind write && uses read)
 
 -- ## Loose pins
 
--- Thread `j` has a pending Promise or imminent user store to this byte of a loose pin or, if it is
--- input, may write it.
+-- Thread `j` has a pending Promise or imminent store to this byte of a loose pin or, if it is input,
+-- may write it.
 unfoldable pub UserMachine-contests :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (a : PAddr)
     (x : Pin)
     → Bool
 UserMachine-contests K s j a x =
     let t = Threads-get s.threads j in
-    let writes =
-      Thread-updates (machineReach K (seenBy K s j)) s.mem j none t ++ Thread-pinnedForWrite t in
+    let sp = machineReach K (seenBy K s j) in
+    let writes = Thread-updates sp s.mem j none t ++ Thread-pinnedForWrite t in
     x.loose
     && contains ⦃d = ℕ_discrete⦄ x.loc a
     && (not (memAvoids s.mem (Agent-thread j) [ a ])
-        || contains ⦃d = ℕ_discrete⦄ (Thread-stores t) a
+        || contains ⦃d = ℕ_discrete⦄ (Thread-stores sp t) a
         || (Pin-isLooseInput x && contains ⦃d = ℕ_discrete⦄ writes a))
-
-unfoldable pub underLoose : (pins : Pins) (loc : Loc) → Loc
-underLoose pins loc =
-    filterBool (λ a. any pins.held λ x. x.loose && contains ⦃d = ℕ_discrete⦄ x.loc a) loc
 
 -- Those of the bytes that are under a loose pin become contested.
 unfoldable pub Thread-contest : {I : Interface} {κ : Type 0} (loc : Loc) → Thread I κ → Thread I κ
