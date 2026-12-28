@@ -12,9 +12,9 @@ use AArch64.Machine.Request as Req
 from AArch64.Proofs.Unfold.Mem use mem
 from Prim.Native.Nat use ℕ
 from native.Decide use ℕ_discrete
-from std.Bool use Bool, Bool-discrete, false, true
-from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Bool use Bool, Bool-discrete, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- Slice 1: mixed-size byte-slice helpers (`read_from`, `fwdb` + `xclView`, `exclusive`, `fulfill`, `noPromisesUntil`).
@@ -1224,3 +1224,78 @@ pub mem_fetch_blocked_by_synced_promise_check :
 unfolding mem
 mem_fetch_blocked_by_synced_promise_check =
     (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Run a sequence of memory steps, failing as soon as one step is blocked.
+pub runMemSteps : List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) → Mem.Memory ℕ → Option (Mem.Memory ℕ)
+runMemSteps [] m = some m
+runMemSteps (step ∷ rest) m = elim (step m) [ none ↦ none | some m' ↦ runMemSteps rest m' ]
+
+-- Regression check (#143): a full `DSB NSH` never completes `DC CVAU` for another agent, and it
+-- leaves the clean pending for a later global full `DSB` by the same agent.
+-- Every sequence runs through `runMemSteps`, so a blocked step gives `none`, never a stale verdict.
+pub mem_dsb_nsh_dc_cvau_check :
+    let codeLoc : Addr.Loc = [ 4096, 4097, 4098, 4099 ] in
+    let flagLoc : Addr.Loc = [ 8192 ] in
+    let oldInsn = 3573751839 # 32 in
+    let newInsn = 3573751871 # 32 in
+    let m0 : Mem.Memory ℕ =
+      Mem.Memory-init
+        (Addr.Contents-write (Table.const (0 # 8)) (Addr.Loc-place codeLoc oldInsn)) in
+    let p0 : Mem.Agent ℕ = Mem.processor 0 in
+    let p1 : Mem.Agent ℕ = Mem.processor 1 in
+    let pPerm = Profile.Profile-permissive in
+    let store : Mem.Agent ℕ → Addr.Bytes → Mem.Memory ℕ → Option (Mem.Memory ℕ) =
+      λ i bs m. Mem.stepStore ⦃d = ℕ_discrete⦄ m i bs Req.plain 0 0 0 Mem.immediate in
+    let cacheOp : Mem.Agent ℕ → Req.CacheOp → Mem.Memory ℕ → Option (Mem.Memory ℕ) =
+      λ i op m. Mem.stepCacheOp ⦃d = ℕ_discrete⦄ m i op 0 in
+    let barrier : Mem.Agent ℕ → Req.Barrier → Mem.Memory ℕ → Option (Mem.Memory ℕ) =
+      λ i b m. Mem.stepBarrier ⦃d = ℕ_discrete⦄ m i b in
+    -- `LDR flag` on p1, taking the flag write at t=2 (the step fails unless it returns 1)
+    let loadFlag : Mem.Memory ℕ → Option (Mem.Memory ℕ) = λ m.
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ m p1 flagLoc Req.plain false 0 0 2) [
+        | none ↦ none
+        | some r ↦ cond (AArch64.Base.Bits.eqb r.0 (1 # 8)) (some r.2) none
+      ] in
+    let fullDsb : Req.ShareDomain → Req.Barrier = λ dom. Req.dsb dom Req.full in
+    let clean : List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) =
+      [ store p0 (Addr.Loc-place codeLoc newInsn), cacheOp p0 (Req.dcCvau 4096) ] in
+    -- `IC IVAU; DSB ISH; ISB` on agent `i`
+    let refetch : Mem.Agent ℕ → List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) =
+      λ i. [ cacheOp i (Req.icIvau 4096), barrier i (fullDsb Req.ish), barrier i Req.isb ] in
+    let fresh : Mem.Agent ℕ → List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) → Option Bool = λ i steps.
+      elim (runMemSteps steps m0) [ none ↦ none | some m ↦ some (Mem.locFetchFresh m i codeLoc) ] in
+    let crossNsh = clean ++ [ barrier p0 (fullDsb Req.nsh) ] ++ refetch p1 in
+    let handoff : Req.ShareDomain → List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) = λ dom.
+      clean ++ [ barrier p0 (fullDsb dom), store p0 [ (8192, 1 # 8) ], loadFlag ] ++ refetch p1 in
+    let icNsh : Mem.Agent ℕ → List (Mem.Memory ℕ → Option (Mem.Memory ℕ)) = λ i.
+      clean ++ [ barrier p0 (fullDsb Req.ish), cacheOp p0 (Req.icIvau 4096),
+        barrier p0 (fullDsb Req.nsh), barrier i Req.isb ] in
+    -- 1) `DSB NSH` on p0 leaves p1 unsynchronized: p1 may fetch stale code
+    (fresh p1 crossNsh ≡ some false)
+    × (elim (runMemSteps crossNsh m0) [
+      | none ↦ none
+      | some m ↦ some (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm m p1 codeLoc)
+    ]
+        ≡ some true)
+    -- 2) Every global full `DSB` on p0 publishes the clean to p1
+    × (fresh p1 (clean ++ [ barrier p0 (fullDsb Req.ish) ] ++ refetch p1) ≡ some true)
+    × (fresh p1 (clean ++ [ barrier p0 (fullDsb Req.osh) ] ++ refetch p1) ≡ some true)
+    × (fresh p1 (clean ++ [ barrier p0 (fullDsb Req.sy) ] ++ refetch p1) ≡ some true)
+    -- 3) The clean stays pending across `DSB NSH`, so a later `DSB ISH` on p0 publishes it
+    × (fresh p1
+          (clean ++ [ barrier p0 (fullDsb Req.nsh), barrier p0 (fullDsb Req.ish) ] ++ refetch p1)
+        ≡ some true)
+    -- ... but another agent's `DSB ISH` does not
+    × (fresh p1
+          (clean ++ [ barrier p0 (fullDsb Req.nsh), barrier p1 (fullDsb Req.ish) ] ++ refetch p1)
+        ≡ some false)
+    -- 4) Flag handoff (#162): p1 observing p0's later flag write does not complete the clean
+    × (fresh p1 (handoff Req.nsh) ≡ some false)
+    × (fresh p1 (handoff Req.ish) ≡ some true)
+    -- 5) Conservative over-approximation: `DSB NSH` does not complete the clean for p0 either
+    × (fresh p0 (clean ++ [ barrier p0 (fullDsb Req.nsh) ] ++ refetch p0) ≡ some false)
+    -- 6) `DSB NSH` still completes `IC IVAU` for the issuing agent only
+    × (fresh p0 (icNsh p0) ≡ some true)
+    × (fresh p1 (icNsh p1) ≡ some false)
+unfolding mem runMemSteps
+mem_dsb_nsh_dc_cvau_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
