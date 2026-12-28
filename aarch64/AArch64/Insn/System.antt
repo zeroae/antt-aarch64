@@ -19,7 +19,7 @@ from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
 from AArch64.State.FpControl use Fpcr-maskBits64, Fpsr-maskBits64
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.SystemRegs use
-    Daif-ofBits64, Daif-toBits64, cntkctl_el0pcten, cntkctl_el0pten, cntkctl_el0vcten,
+    Daif-ofBits64, Daif-toBits64, SystemRegs, cntkctl_el0pcten, cntkctl_el0pten, cntkctl_el0vcten,
     cntkctl_el0vten, cpacr_fpen, sctlr_dze, sctlr_ntwe, sctlr_ntwi, sctlr_uci, sctlr_uct, sctlr_uma
 from AArch64.State.Translation use
     Access-load, Access-store, alignment, device, el0, fault, normal, ok as trOk
@@ -82,10 +82,20 @@ execBarrier opDsb crm = let p = decodeBarrierOption crm in reqBarrier (dsb p.0 p
 unfoldable pub withUma : Bits 32 → Sem (Unit {0}) → Sem (Unit {0})
 withUma word body = getSys >>= λ s. cond (sctlr_uma s) body (raise (trappedSys word))
 
+-- Extract a 4-bit architectural feature nibble `[lo+3:lo]` from a 64-bit ID register.
+unfoldable pub idField : ℕ → Bits 64 → ℕ
+idField lo reg = (slice lo 4 reg).val
+
+-- Gate an unmodelled EL0 system register on its `SystemRegs` enable bit (`EC 0x18` when disabled,
+-- `Unmodelled.sysReg` when enabled).
+unfoldable pub gateEl0Unmod : Bits 32 → Bits 16 → (SystemRegs → Bool) → Sem (Unit {0})
+gateEl0Unmod word sr enabled =
+    getSys >>= λ s. cond (enabled s) (stuck (sysReg sr)) (raise (trappedSys word))
+
 -- Whether `FEAT_PMUv3` is advertised in `ID_AA64DFR0_EL1.PMUVer[11:8]` (`1..14`, not `0`/`0xF`).
 unfoldable pub hasPmuV3 : CpuModel → Bool
 hasPmuV3 cpu =
-    let v = (slice 8 4 cpu.idRegs.id_aa64dfr0_el1).val in not (nat_eqb v 0) && not (nat_eqb v 15)
+    let v = idField 8 cpu.idRegs.id_aa64dfr0_el1 in not (nat_eqb v 0) && not (nat_eqb v 15)
 
 -- EL0 PMUv3 encodings (`op0=3, op1=3`) that trap with `EC 0x18` when `FEAT_PMUv3` is present and
 -- disabled at EL0 (`PMUSERENR_EL0 = 0`), respecting RO (`PMCEID0/1_EL0`) and WO (`PMSWINC_EL0`).
@@ -93,58 +103,83 @@ unfoldable pub isEl0PmuTrapped : Bool → ℕ → Bool
 isEl0PmuTrapped isRead id =
     let isCrm12 =
       cond isRead
-        ((nat_leb 56544 id && nat_leb id 56547)
-          || nat_eqb id 56549
-          || nat_eqb id 56550
-          || nat_eqb id 56551)
-        (nat_leb 56544 id && nat_leb id 56549) in
-    let isCrm13 = nat_leb 56552 id && nat_leb id 56554 in
-    let isOvsSet = nat_eqb id 56563 in
-    let isEvCntr = nat_leb 57152 id && nat_leb id 57182 in
-    let isEvTyper = nat_leb 57184 id && nat_leb id 57215 in
+        ((nat_leb 0xDCE0 id && nat_leb id 0xDCE3) || (nat_leb 0xDCE5 id && nat_leb id 0xDCE7))
+        (nat_leb 0xDCE0 id && nat_leb id 0xDCE5) in
+    let isCrm13 = nat_leb 0xDCE8 id && nat_leb id 0xDCEA in
+    let isOvsSet = nat_eqb id 0xDCF3 in
+    let isEvCntr = nat_leb 0xDF40 id && nat_leb id 0xDF5E in
+    let isEvTyper = nat_leb 0xDF60 id && nat_leb id 0xDF7F in
     isCrm12 || isCrm13 || isOvsSet || isEvCntr || isEvTyper
 
+-- EL0 AMUv1 read encodings (`op0=3, op1=3, CRn=13`) that trap with `EC 0x18` when `FEAT_AMUv1` is
+-- present (`ID_AA64PFR0_EL1.AMU[47:44] != 0`) and disabled at EL0 (`AMUSERENR_EL0.EN = 0`).
+unfoldable pub isEl0AmuTrapped : ℕ → Bool
+isEl0AmuTrapped id =
+    (nat_leb 0xDE90 id && nat_leb id 0xDE92)
+    || (nat_leb 0xDE94 id && nat_leb id 0xDE96)
+    || (nat_leb 0xDE98 id && nat_leb id 0xDE99)
+    || (nat_leb 0xDEA0 id && nat_leb id 0xDEBF)
+    || (nat_leb 0xDEE0 id && nat_leb id 0xDEFF)
+
+-- Feature ID register space (`op0=3, op1 ∈ {0,1,3}, CRn=0, CRm ∈ 0..7`) whose failing EL0 `MRS`
+-- reads report `EC 0x18` under `FEAT_IDST` (`ID_AA64MMFR2_EL1.IDS[39:36] != 0`).
+unfoldable pub isFeatureIdSpace : ℕ → Bool
+isFeatureIdSpace id =
+    (nat_leb 0xC000 id && nat_leb id 0xC03F)
+    || (nat_leb 0xC800 id && nat_leb id 0xC83F)
+    || (nat_leb 0xD800 id && nat_leb id 0xD83F)
+
 -- Known post-ARMv8.2-A EL0 system registers whose presence is advertised in `cpu.idRegs`:
--- when advertised, return `Unmodelled.sysReg` rather than falsely predicting `SIGILL` on newer CPUs
--- (preserving ARMv9.2-A monotonicity per ADR-0001-008); when absent, raise `Exception.unknown`.
+-- when advertised, stop at `Unmodelled.sysReg` rather than falsely predicting `SIGILL` on newer
+-- CPUs (preserving ARMv9.2-A monotonicity per ADR-0001-008); when absent, raise `Exception.unknown`.
 unfoldable pub isLaterExtEl0SysReg : CpuModel → Bool → ℕ → Bool
 isLaterExtEl0SysReg cpu isRead id =
-    let hasDit = not (nat_eqb (slice 48 4 cpu.idRegs.id_aa64pfr0_el1).val 0) in
-    let hasSsbs = not (nat_eqb (slice 4 4 cpu.idRegs.id_aa64pfr1_el1).val 0) in
-    let hasMte2 = nat_leb 2 (slice 8 4 cpu.idRegs.id_aa64pfr1_el1).val in
-    let hasRng = not (nat_eqb (slice 60 4 cpu.idRegs.id_aa64isar0_el1).val 0) in
-    let hasEcv = not (nat_eqb (slice 60 4 cpu.idRegs.id_aa64mmfr0_el1).val 0) in
-    let hasSme = not (nat_eqb (slice 24 4 cpu.idRegs.id_aa64pfr1_el1).val 0) in
-    let hasCsv22 = nat_leb 2 (slice 56 4 cpu.idRegs.id_aa64pfr0_el1).val in
-    (nat_eqb id 55829 && hasDit)
-    || (nat_eqb id 55830 && hasSsbs)
-    || (nat_eqb id 55831 && hasMte2)
-    || (isRead && (nat_eqb id 55584 || nat_eqb id 55585) && hasRng)
-    || (isRead && (nat_eqb id 57093 || nat_eqb id 57094) && hasEcv)
-    || (nat_eqb id 56965 && hasSme)
-    || (nat_eqb id 56967 && hasCsv22)
+    let hasDit = not (nat_eqb (idField 48 cpu.idRegs.id_aa64pfr0_el1) 0) in
+    let hasSsbs2 = nat_leb 2 (idField 4 cpu.idRegs.id_aa64pfr1_el1) in
+    let hasMte = not (nat_eqb (idField 8 cpu.idRegs.id_aa64pfr1_el1) 0) in
+    let hasRng = not (nat_eqb (idField 60 cpu.idRegs.id_aa64isar0_el1) 0) in
+    let hasSme = not (nat_eqb (idField 24 cpu.idRegs.id_aa64pfr1_el1) 0) in
+    let csv2 = idField 56 cpu.idRegs.id_aa64pfr0_el1 in
+    let csv2Frac = idField 32 cpu.idRegs.id_aa64pfr1_el1 in
+    let hasScxtnum = nat_leb 2 csv2 || (nat_eqb csv2 1 && nat_leb 2 csv2Frac) in
+    (nat_eqb id 0xDA15 && hasDit)
+    || (nat_eqb id 0xDA16 && hasSsbs2)
+    || (nat_eqb id 0xDA17 && hasMte)
+    || (isRead && (nat_eqb id 0xD920 || nat_eqb id 0xD921) && hasRng)
+    || ((nat_eqb id 0xDA12 || nat_eqb id 0xDE85) && hasSme)
+    || (nat_eqb id 0xDE87 && hasScxtnum)
 
--- Architectural EL0 fallback for unallocated, disabled-timer/PMU, later-extension, and EL1-only
--- `MRS`/`MSR` encodings (Arm ARM DDI0487 C5.1.2.1 & `ESR_EL1`):
--- - Disabled EL0 timer (`CNTP_*_EL0`/`CNTV_*_EL0` with `EL0PTEN`/`EL0VTEN = 0`) and disabled PMUv3
---   (`PMUVer ∈ 1..14`, `PMUSERENR_EL0 = 0`) raise `Exception.trappedSys` (`EC 0x18`).
--- - Unmodelled enabled EL0 timers, `MRS PMUSERENR_EL0` with `FEAT_PMUv3`, and advertised post-v8.2
---   EL0 registers (`DIT`, `SSBS`, `TCO`, `RNDR*`, `CNT*CTSS_EL0`, `TPIDR2_EL0`, `SCXTNUM_EL0`) stop
---   at `Unmodelled.sysReg`.
--- - All unallocated, read-only write, absent-feature, and EL1-only encodings are `UNDEFINED`
+-- Architectural EL0 fallback for unallocated, disabled-timer/PMU/AMU, later-extension, `FEAT_IDST`,
+-- and EL1-only `MRS`/`MSR` encodings (Arm ARM DDI0487 C5.1.2.1 & `ESR_EL1`):
+-- - Disabled EL0 timers (`CNTP_*_EL0` `0xDF10..0xDF12`, `CNTV_*_EL0` `0xDF18..0xDF1A`), advertised
+--   ECV self-synchronized counters (`CNTPCTSS_EL0` `0xDF05`, `CNTVCTSS_EL0` `0xDF06`), disabled
+--   PMUv3 (`PMUVer ∈ 1..14`, `PMUSERENR_EL0 = 0`), disabled AMUv1 (`AMU != 0`, `AMUSERENR_EL0 = 0`),
+--   and `FEAT_IDST` feature-ID reads (`IDS != 0`) raise `Exception.trappedSys` (`EC 0x18`).
+-- - Unmodelled enabled EL0 timers/ECV counters, `MRS PMUSERENR_EL0` (`0xDCF0`) / `MRS AMUSERENR_EL0`
+--   (`0xDE93`) when present, and advertised post-v8.2 EL0 regs (`DIT` `0xDA15`, `SSBS` `0xDA16`,
+--   `TCO` `0xDA17`, `RNDR`/`RNDRRS` `0xD920`/`0xD921`, `SVCR` `0xDA12`, `TPIDR2_EL0` `0xDE85`,
+--   `SCXTNUM_EL0` `0xDE87`) stop at `Unmodelled.sysReg`.
+-- - All other unallocated, read-only write, absent-feature, and EL1-only encodings are `UNDEFINED`
 --   (`Exception.unknown`, `EC 0x00`).
 unfoldable pub execSysRegFallback : CpuModel → Bool → Bits 32 → Bits 16 → Sem (Unit {0})
 execSysRegFallback cpu isRead word sr =
     let id = sr.val in
-    let isPhysTimer = nat_leb 57104 id && nat_leb id 57106 in
-    let isVirtTimer = nat_leb 57112 id && nat_leb id 57114 in
-    cond isPhysTimer
-      (getSys >>= λ s. cond (cntkctl_el0pten s) (stuck (sysReg sr)) (raise (trappedSys word)))
-      (cond isVirtTimer
-        (getSys >>= λ s. cond (cntkctl_el0vten s) (stuck (sysReg sr)) (raise (trappedSys word)))
-        (cond (hasPmuV3 cpu && isRead && nat_eqb id 56560) (stuck (sysReg sr)) (
-          cond (hasPmuV3 cpu && isEl0PmuTrapped isRead id) (raise (trappedSys word))
-            (cond (isLaterExtEl0SysReg cpu isRead id) (stuck (sysReg sr)) (raise (unknown word))))))
+    let hasEcv = not (nat_eqb (idField 60 cpu.idRegs.id_aa64mmfr0_el1) 0) in
+    let hasAmu = not (nat_eqb (idField 44 cpu.idRegs.id_aa64pfr0_el1) 0) in
+    let hasIdst = not (nat_eqb (idField 36 cpu.idRegs.id_aa64mmfr2_el1) 0) in
+    let isPhysTimer = nat_leb 0xDF10 id && nat_leb id 0xDF12 in
+    let isVirtTimer = nat_leb 0xDF18 id && nat_leb id 0xDF1A in
+    cond isPhysTimer (gateEl0Unmod word sr cntkctl_el0pten) (
+      cond isVirtTimer (gateEl0Unmod word sr cntkctl_el0vten) (
+        cond (hasEcv && isRead && nat_eqb id 0xDF05) (gateEl0Unmod word sr cntkctl_el0pcten) (
+          cond (hasEcv && isRead && nat_eqb id 0xDF06) (gateEl0Unmod word sr cntkctl_el0vcten) (
+            cond (hasPmuV3 cpu && isRead && nat_eqb id 0xDCF0) (stuck (sysReg sr)) (
+              cond (hasPmuV3 cpu && isEl0PmuTrapped isRead id) (raise (trappedSys word)) (
+                cond (hasAmu && isRead && nat_eqb id 0xDE93) (stuck (sysReg sr)) (
+                  cond (hasAmu && isRead && isEl0AmuTrapped id) (raise (trappedSys word)) (
+                    cond (isLaterExtEl0SysReg cpu isRead id) (stuck (sysReg sr)) (
+                      cond (hasIdst && isRead && isFeatureIdSpace id) (raise (trappedSys word))
+                        (raise (unknown word)))))))))))
 
 -- Pure `CpuModel.idRegs` Linux-exposed EL1 feature/ID register reads (never routed through
 -- `PlatformReq`); all other encodings dispatch to `execSysRegFallback`.
