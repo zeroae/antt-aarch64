@@ -925,12 +925,16 @@ class TestExtendedFuzzCorpus(unittest.TestCase):
         rng = random.Random(0xA64_D17E)
 
         min_forms_by_class = {
-            "asimdsame": 6,
-            "asimdmisc": 8,
+            "asimdsame": 50,
+            "asimdsamefp16": 20,
+            "asimdmisc": 50,
             "asimdmiscfp16": 5,
             "asimdshf": 5,
             "asimddiff": 5,
             "asimdelem": 5,
+            "asisdsame": 25,
+            "asisdsamefp16": 6,
+            "asisdmisc": 25,
             "asisdshf": 5,
             "asisdmiscfp16": 5,
             "asimdimm": 5,
@@ -1005,6 +1009,257 @@ class TestExtendedFuzzCorpus(unittest.TestCase):
             )
             seen_cm.update(matched)
         self.assertEqual(seen_cm, cache_maint_opcodes)
+
+    def test_extra_advsimd_same_and_misc_templates_cover_all_six_classes_and_fp16_gating(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus_fpsimd import (
+            FP16_ONLY_CLASSES,
+            _build_extra_advsimd_dp_templates,
+            _template_opcode_key,
+        )
+
+        extra_no16 = _build_extra_advsimd_dp_templates(has_fp16=False)
+        extra_fp16 = _build_extra_advsimd_dp_templates(has_fp16=True)
+
+        self.assertTrue(FP16_ONLY_CLASSES.isdisjoint(extra_no16.keys()))
+
+        def assert_class_templates(
+            enc_class: str,
+            expected_count: int,
+            samples: tuple[tuple[str, int], ...],
+            fp16_only: bool = False,
+        ) -> None:
+            if fp16_only:
+                self.assertNotIn(enc_class, extra_no16)
+                self.assertIn(enc_class, extra_fp16)
+                templates = extra_fp16[enc_class]
+            else:
+                self.assertIn(enc_class, extra_no16)
+                self.assertEqual(extra_fp16[enc_class], extra_no16[enc_class])
+                templates = extra_no16[enc_class]
+            self.assertEqual(len(templates), expected_count)
+            keys = {_template_opcode_key(enc_class, w) for w in templates}
+            self.assertEqual(len(keys), expected_count)
+            for name, word in samples:
+                self.assertIn(
+                    _template_opcode_key(enc_class, word),
+                    keys,
+                    f"missing {name} (0x{word:08x}) from {enc_class} extra templates",
+                )
+
+        assert_class_templates(
+            "asimdsame",
+            371,
+            (
+                ("ADD.4S", 0x4EA28420),
+                ("MUL.4S", 0x4EA29C20),
+                ("FADD.4S", 0x4E22D420),
+                ("FMLA.4S", 0x4E22CC20),
+                ("CMEQ.4S", 0x6EA28C20),
+                ("AND.16B", 0x4E221C20),
+                ("ADDP.2D", 0x4EE2BC20),
+                ("PMUL.16B", 0x6E229C20),
+            ),
+        )
+        assert_class_templates(
+            "asimdsamefp16",
+            48,
+            (
+                ("FADD.8H", 0x4E421420),
+                ("FMLA.4H", 0x0E420C20),
+                ("FDIV.8H", 0x6E423C20),
+                ("FMINP.4H", 0x2EC23420),
+            ),
+            fp16_only=True,
+        )
+        assert_class_templates(
+            "asimdmisc",
+            262,
+            (
+                ("CNT.16B", 0x4E205820),
+                ("ABS.4S", 0x4EA0B820),
+                ("CLZ.4S", 0x6EA04820),
+                ("FCVTNS.4S", 0x4E21A820),
+                ("FCVTZU.2D", 0x6EE1B820),
+                ("FCVTN.4H", 0x0E216820),
+                ("FCVTL.4S", 0x0E217820),
+                ("FSQRT.4S", 0x6EA1F820),
+                ("URECPE.4S", 0x4EA1C820),
+                ("RBIT.16B", 0x6E605820),
+                ("SHLL.4S", 0x2E613820),
+            ),
+        )
+        assert_class_templates(
+            "asisdsame",
+            66,
+            (
+                ("ADD D", 0x5EE28420),
+                ("SUB D", 0x7EE28420),
+                ("CMEQ D", 0x7EE28C20),
+                ("SQADD B", 0x5E220C20),
+                ("SQDMULH S", 0x5EA2B420),
+                ("FMULX D", 0x5E62DC20),
+                ("FABD S", 0x7EA2D420),
+            ),
+        )
+        assert_class_templates(
+            "asisdsamefp16",
+            9,
+            (
+                ("FMULX H", 0x5E421C20),
+                ("FACGT H", 0x7EC22C20),
+                ("FRSQRTS H", 0x5EC23C20),
+            ),
+            fp16_only=True,
+        )
+        assert_class_templates(
+            "asisdmisc",
+            73,
+            (
+                ("ABS D", 0x5EE0B820),
+                ("NEG D", 0x7EE0B820),
+                ("SUQADD H", 0x5E603820),
+                ("SQABS S", 0x5EA07820),
+                ("SQXTUN B", 0x7E212820),
+                ("SQXTN S", 0x5EA14820),
+                ("UQXTN H", 0x7E614820),
+                ("FCVTXN S", 0x7E616820),
+                ("FCVTNS D", 0x5E61A820),
+                ("FCVTZU S", 0x7EA1B820),
+                ("SCVTF D", 0x5E61D820),
+                ("FRECPX S", 0x5EA1F820),
+            ),
+        )
+
+    def test_extra_advsimd_same_and_misc_templates_decode_ok_and_pass_silicon_diff(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import random
+        from corpus import TestCase
+        from corpus_fpsimd import (
+            _build_extra_advsimd_dp_templates,
+            _rand_fp_state,
+            _randomize_xml_template,
+            detect_host_features,
+        )
+        from run import (
+            AARCH64_DIR,
+            RUN_PROJ_DIR,
+            antt_env,
+            ensure_lib_symlink,
+            ensure_native_exec,
+            resolve_antt_binary,
+            resolve_cache_dir,
+            run_native_batch,
+            run_sharded_fp_check,
+            setup_run_project,
+        )
+
+        antt_bin, lib_dir = resolve_antt_binary()
+        cache_dir = resolve_cache_dir()
+        ensure_lib_symlink(AARCH64_DIR, lib_dir)
+        ensure_native_exec()
+        has_fp16 = detect_host_features()["fp16"]
+
+        non_fp16_classes = ("asimdsame", "asimdmisc", "asisdsame", "asisdmisc")
+        fp16_classes = ("asimdsamefp16", "asisdsamefp16")
+        extra_no16 = _build_extra_advsimd_dp_templates(has_fp16=False)
+        extra_fp16 = _build_extra_advsimd_dp_templates(has_fp16=True)
+
+        non_fp16_words = [w for c in non_fp16_classes for w in extra_no16[c]]
+        fp16_words = [w for c in fp16_classes for w in extra_fp16[c]]
+
+        # 1. Verify EVERY template decodes as `DecodeResult.ok` under `AArch64.Decode.decode`
+        #    with matching `DecodeConfig`, and FP16 templates decode as `undefined` when `fp16 = false`.
+        src_dir = setup_run_project(
+            lib_dir,
+            shard_names=[],
+            all_mod=None,
+            extra_mods=["SameMiscDecode"],
+        )
+        decode_mod = """from AArch64.Base.Bits use ofNat32
+from AArch64.Config.DecodeConfig use DecodeConfig, DecodeConfig-baseline
+from AArch64.Decode use DecodeResult, decode, ok, undefined, unmodelled
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use List, [], all, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+unfoldable isOk : DecodeResult → Bool
+isOk (ok _) = true
+isOk undefined = false
+isOk unmodelled = false
+
+unfoldable isUndef : DecodeResult → Bool
+isUndef undefined = true
+isUndef (ok _) = false
+isUndef unmodelled = false
+
+unfoldable cfgNo16 : DecodeConfig
+cfgNo16 = record DecodeConfig-baseline { fp16 = false }
+
+unfoldable cfgFp16 : DecodeConfig
+cfgFp16 = record DecodeConfig-baseline { fp16 = true }
+
+nonFp16Words : List ℕ
+nonFp16Words = [ """ + ", ".join(str(w) for w in non_fp16_words) + """ ]
+
+fp16Words : List ℕ
+fp16Words = [ """ + ", ".join(str(w) for w in fp16_words) + """ ]
+
+allNonFp16DecodeOk : all nonFp16Words (λ w. isOk (decode cfgNo16 (ofNat32 w))) ≡ true
+unfolding fpsimd isOk cfgNo16 nonFp16Words
+allNonFp16DecodeOk = refl
+
+allFp16DecodeOk : all fp16Words (λ w. isOk (decode cfgFp16 (ofNat32 w))) ≡ true
+unfolding fpsimd isOk cfgFp16 fp16Words
+allFp16DecodeOk = refl
+
+allFp16GatedWhenDisabled : all fp16Words (λ w. isUndef (decode cfgNo16 (ofNat32 w))) ≡ true
+unfolding fpsimd isUndef cfgNo16 fp16Words
+allFp16GatedWhenDisabled = refl
+"""
+        (src_dir / "SameMiscDecode.antt").write_text(decode_mod, encoding="utf-8")
+        jobs = max(1, os.cpu_count() or 4)
+        dec_res = subprocess.run(
+            [str(antt_bin), "check", "-j", str(jobs), "--no-advice", "Run/SameMiscDecode.antt"],
+            cwd=RUN_PROJ_DIR,
+            env=antt_env(cache_dir),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            dec_res.returncode,
+            0,
+            f"AArch64.Decode check failed:\n{dec_res.stdout}\n{dec_res.stderr}",
+        )
+
+        # 2. Differentially execute EVERY host-active template across all 6 classes against
+        #    native AArch64 silicon with randomized register operands and FP/AdvSIMD pre-state.
+        active_classes = non_fp16_classes + (fp16_classes if has_fp16 else ())
+        active_extra = extra_fp16 if has_fp16 else extra_no16
+        rng = random.Random(0x119_5A3E)
+        cases: list[TestCase] = []
+        for cls in active_classes:
+            for idx, tmpl in enumerate(active_extra[cls]):
+                word = _randomize_xml_template(rng, cls, tmpl)
+                cases.append(
+                    TestCase(
+                        name=f"tmpl_{cls}_{idx:03d}",
+                        enc_class=cls,
+                        desc=f"{cls} template #{idx} 0x{word:08x}",
+                        words=[word],
+                        pre=_rand_fp_state(rng, has_fp16=has_fp16),
+                        uses_fp=True,
+                    )
+                )
+        expected, _ = run_native_batch(cases)
+        rc, _, out = run_sharded_fp_check(
+            antt_bin, lib_dir, cache_dir, cases, expected, has_fp16, min(jobs * 2, 16), jobs
+        )
+        self.assertEqual(rc, 0, f"Differential silicon check failed across {len(cases)} templates:\n{out}")
 
     def test_invalid_and_conflicting_fuzz_cli_flags_rejected(self) -> None:
         bad_invocations = [
