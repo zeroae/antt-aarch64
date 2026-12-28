@@ -152,9 +152,19 @@ def extract_archive(
     return resolved_dest / prefix if prefix else resolved_dest
 
 
+def resolve_cache_dir(cache_dir: Path | None = None) -> Path:
+    """Resolve the active cache directory (explicit arg > A64_SPEC_CACHE_DIR > DEFAULT_CACHE_DIR)."""
+    if cache_dir is not None:
+        return cache_dir.resolve()
+    env_dir = os.environ.get("A64_SPEC_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return DEFAULT_CACHE_DIR.resolve()
+
+
 def ensure_spec_xml(
     cache_dir: Path | None = None,
-    manifest: SpecManifest = DEFAULT_MANIFEST,
+    manifest: SpecManifest | None = None,
     repo_root: Path = REPO_ROOT,
     offline: bool = False,
     downloader: Downloader = default_downloader,
@@ -164,38 +174,35 @@ def ensure_spec_xml(
     Downloads on demand when missing (unless `offline=True`), verifies the pinned
     SHA-256 digest before extraction, and caches strictly in a gitignored directory.
     """
-    if cache_dir is None:
-        env_dir = os.environ.get("A64_SPEC_CACHE_DIR")
-        cache_dir = Path(env_dir) if env_dir else DEFAULT_CACHE_DIR
-
+    active_manifest = manifest if manifest is not None else DEFAULT_MANIFEST
+    cache_dir = resolve_cache_dir(cache_dir)
     validate_cache_dir(cache_dir, repo_root=repo_root)
-    cache_dir = cache_dir.resolve()
-    archive_path = cache_dir / manifest.filename
+    archive_path = cache_dir / active_manifest.filename
     extracted_root = cache_dir / "extracted"
-    xml_dir = extracted_root / manifest.extracted_subdir
+    xml_dir = extracted_root / active_manifest.extracted_subdir
     marker_path = xml_dir / ".verified.sha256"
 
     # Fast cache hit if already extracted and verified for this exact digest.
     if (
         (xml_dir / "encodingindex.xml").is_file()
         and marker_path.is_file()
-        and marker_path.read_text(encoding="utf-8").strip() == manifest.sha256
+        and marker_path.read_text(encoding="utf-8").strip() == active_manifest.sha256
     ):
         return xml_dir
 
     # If the archive is already cached, verify its digest before reusing it.
     cache_dir.mkdir(parents=True, exist_ok=True)
     if archive_path.is_file():
-        verify_sha256(archive_path, manifest.sha256)
+        verify_sha256(archive_path, active_manifest.sha256)
     else:
         if offline:
             raise FetchError(
                 f"Offline mode requested, but cached archive is missing at {archive_path}"
             )
-        part_path = cache_dir / f"{manifest.filename}.part"
+        part_path = cache_dir / f"{active_manifest.filename}.part"
         try:
-            downloader(manifest.url, part_path)
-            verify_sha256(part_path, manifest.sha256)
+            downloader(active_manifest.url, part_path)
+            verify_sha256(part_path, active_manifest.sha256)
             part_path.replace(archive_path)
         except Exception:
             if part_path.exists():
@@ -205,12 +212,12 @@ def ensure_spec_xml(
     # Extract cleanly into a fresh subdir to avoid partial stale XMLs.
     if xml_dir.exists():
         shutil.rmtree(xml_dir)
-    extract_archive(archive_path, extracted_root, prefix=manifest.extracted_subdir)
+    extract_archive(archive_path, extracted_root, prefix=active_manifest.extracted_subdir)
     if not (xml_dir / "encodingindex.xml").is_file():
         raise FetchError(
             f"Extracted directory {xml_dir} is missing encodingindex.xml"
         )
-    marker_path.write_text(manifest.sha256 + "\n", encoding="utf-8")
+    marker_path.write_text(active_manifest.sha256 + "\n", encoding="utf-8")
     return xml_dir
 
 
@@ -236,11 +243,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    xml_dir = ensure_spec_xml(cache_dir=args.cache_dir, offline=args.offline)
+    cache_dir = resolve_cache_dir(args.cache_dir)
+    xml_dir = ensure_spec_xml(
+        cache_dir=cache_dir,
+        manifest=DEFAULT_MANIFEST,
+        offline=args.offline,
+    )
     if args.verify_only:
-        archive = (args.cache_dir or DEFAULT_CACHE_DIR).resolve() / DEFAULT_MANIFEST.filename
-        if archive.is_file():
-            verify_sha256(archive, DEFAULT_MANIFEST.sha256)
+        archive = cache_dir / DEFAULT_MANIFEST.filename
+        if not archive.is_file():
+            raise FetchError(
+                f"Cannot verify archive SHA-256: cached archive is missing at {archive}"
+            )
+        verify_sha256(archive, DEFAULT_MANIFEST.sha256)
     print(xml_dir)
     return 0
 

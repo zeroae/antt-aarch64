@@ -31,9 +31,8 @@ TOOL_DIR = Path(__file__).resolve().parent
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 
-from fetch import ensure_spec_xml  # noqa: E402
+from fetch import ensure_spec_xml, resolve_cache_dir  # noqa: E402
 from manifest import (  # noqa: E402
-    DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FEATURE_TO_ANTT,
     IMPLEMENTED_CLASSES,
@@ -72,30 +71,60 @@ CONFIG_EXPRS: dict[str, str] = {
     ),
 }
 
+@dataclass(frozen=True)
+class AllowlistEntry:
+    expected_actual: DecodeTag
+    reason: str
+
+
 # Small code-reviewed allowlist for complex ASL-computed decode predicates and intentional
 # ADR-0001-005 generic EL0/EL1 decode decisions (no Python ASL interpreter required).
-# Key: (iclass, encname_or_wildcard, probe_kind) -> reviewed justification.
-ASL_ALLOWLIST: dict[tuple[str, str, str], str] = {
+# Key: (iclass, encname_or_wildcard, probe_kind) -> AllowlistEntry(expected_actual, reason).
+ASL_ALLOWLIST: dict[tuple[str, str, str], AllowlistEntry] = {
     (
         "ldst_regoff",
         "PRFM_P_ldst_regoff",
         "neg_constraint",
-    ): "ARMv8.2-A PRFM accepts all 5-bit prfop (Rt[4:0]); 2026-06 XML added Rt != 11xxx for ARMv8.9 FEAT_RPRFM.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ARMv8.2-A PRFM accepts all 5-bit prfop (Rt[4:0]); "
+            "2026-06 XML added Rt != 11xxx for ARMv8.9 FEAT_RPRFM."
+        ),
+    ),
     (
         "ldst_regoff",
         "RPRFM_R_ldst_regoff",
         "non_baseline",
-    ): "ARMv8.9 FEAT_RPRFM overlaps ARMv8.2-A PRFM prfop=11xxx space; ARMv8.2-A decodes PRFM across all Rt[4:0].",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ARMv8.9 FEAT_RPRFM overlaps ARMv8.2-A PRFM prfop=11xxx space; "
+            "ARMv8.2-A decodes PRFM across all Rt[4:0]."
+        ),
+    ),
     (
         "pstate",
         "MSR_SI_pstate",
         "neg_constraint",
-    ): "ADR-0001-005 decodes MSR (imm) generically across all (op1, CRm, op2) with Rt=31 for EL1 extensibility.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ADR-0001-005 decodes MSR (imm) generically across all (op1, CRm, op2) "
+            "with Rt=31 for EL1 extensibility."
+        ),
+    ),
     (
         "pstate",
         "*",
         "non_baseline",
-    ): "ADR-0001-005 generic MSR (imm) intentionally covers op1=000 ARMv8.4 FEAT_FlagM/FlagM2 PSTATE slots.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ADR-0001-005 generic MSR (imm) intentionally covers op1=000 "
+            "ARMv8.4 FEAT_FlagM/FlagM2 PSTATE slots."
+        ),
+    ),
 }
 
 # Candidate bit patterns mixed into unconstrained variable fields when synthesizing probe words.
@@ -497,7 +526,7 @@ def evaluate_probes_antt(
         return []
 
     antt_bin, lib_dir = _resolve_antt_binary_and_lib(repo_root)
-    base_cache = (cache_dir or DEFAULT_CACHE_DIR).resolve()
+    base_cache = resolve_cache_dir(cache_dir)
     proj_dir = base_cache / "audit-proj"
     src_dir = proj_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -645,13 +674,14 @@ def evaluate_probes_antt(
     return flat
 
 
-def _lookup_allowlist(probe: AuditProbe) -> str | None:
+def _lookup_allowlist(probe: AuditProbe, actual: DecodeTag) -> str | None:
     for key in (
         (probe.iclass, probe.encname, probe.kind),
         (probe.iclass, "*", probe.kind),
     ):
-        if key in ASL_ALLOWLIST:
-            return ASL_ALLOWLIST[key]
+        entry = ASL_ALLOWLIST.get(key)
+        if entry is not None:
+            return entry.reason if actual == entry.expected_actual else None
     return None
 
 
@@ -686,7 +716,7 @@ def audit_classes(
         counts[probe.kind] = counts.get(probe.kind, 0) + 1
         if actual == probe.expected:
             continue
-        reason = _lookup_allowlist(probe)
+        reason = _lookup_allowlist(probe, actual)
         if reason is not None:
             allowlisted.append(
                 AuditDiscrepancy(probe, actual, allowlisted=True, allowlist_reason=reason)

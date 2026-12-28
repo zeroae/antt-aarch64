@@ -4,24 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 TOOL_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = TOOL_DIR.parent.parent
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 
+import fetch  # noqa: E402
 from fetch import (  # noqa: E402
     ChecksumMismatchError,
+    FetchError,
     UnsafeArchiveMemberError,
     UnsafeCachePathError,
     ensure_spec_xml,
     extract_archive,
+    resolve_cache_dir,
     validate_cache_dir,
     verify_sha256,
 )
@@ -29,6 +35,7 @@ from manifest import (  # noqa: E402
     ARCHIVE_FILENAME,
     ARCHIVE_SHA256,
     ARCHIVE_URL,
+    DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     SPEC_RELEASE,
     SpecManifest,
@@ -158,6 +165,79 @@ class ManifestFetchTests(unittest.TestCase):
                 )
             self.assertFalse((cache_dir / "test.tar.gz").exists())
             self.assertFalse((cache_dir / "test.tar.gz.part").exists())
+
+    def test_resolve_cache_dir_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            explicit = Path(td) / "explicit"
+            env_dir = Path(td) / "from-env"
+            with mock.patch.dict(os.environ, {"A64_SPEC_CACHE_DIR": str(env_dir)}, clear=False):
+                self.assertEqual(resolve_cache_dir(explicit), explicit.resolve())
+                self.assertEqual(resolve_cache_dir(None), env_dir.resolve())
+            with mock.patch.dict(os.environ, {"A64_SPEC_CACHE_DIR": ""}, clear=False):
+                self.assertEqual(resolve_cache_dir(None), DEFAULT_CACHE_DIR.resolve())
+            env_without = {k: v for k, v in os.environ.items() if k != "A64_SPEC_CACHE_DIR"}
+            with mock.patch.dict(os.environ, env_without, clear=True):
+                self.assertEqual(resolve_cache_dir(None), DEFAULT_CACHE_DIR.resolve())
+
+    def test_verify_only_honors_env_cache_dir_and_detects_corrupt_or_missing_archive(self) -> None:
+        subdir = "ISA_A64_xml_A_profile-2026-06"
+        raw, digest = _make_tar_gz({f"{subdir}/encodingindex.xml": b"<encodingindex/>"})
+        manifest = SpecManifest(
+            release="2026-06",
+            filename="test.tar.gz",
+            url="https://example.invalid/test.tar.gz",
+            sha256=digest,
+            extracted_subdir=subdir,
+        )
+
+        def fake_downloader(url: str, dest: Path) -> None:
+            dest.write_bytes(raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            env_cache = Path(td) / "env-cache"
+            explicit_cache = Path(td) / "explicit-cache"
+            xml_env = ensure_spec_xml(
+                cache_dir=env_cache,
+                manifest=manifest,
+                repo_root=REPO_ROOT,
+                downloader=fake_downloader,
+            )
+            xml_explicit = ensure_spec_xml(
+                cache_dir=explicit_cache,
+                manifest=manifest,
+                repo_root=REPO_ROOT,
+                downloader=fake_downloader,
+            )
+
+            with (
+                mock.patch.object(fetch, "DEFAULT_MANIFEST", manifest),
+                mock.patch.dict(os.environ, {"A64_SPEC_CACHE_DIR": str(env_cache)}, clear=False),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = fetch.main(["--verify-only", "--offline"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), str(xml_env))
+
+                # Corrupt the cached archive while leaving extracted XML and marker intact.
+                archive_path = env_cache / manifest.filename
+                archive_path.write_bytes(raw + b"corrupted")
+                with self.assertRaises(ChecksumMismatchError):
+                    fetch.main(["--verify-only", "--offline"])
+
+                # Explicit --cache-dir must override A64_SPEC_CACHE_DIR.
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = fetch.main(
+                        ["--verify-only", "--offline", "--cache-dir", str(explicit_cache)]
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(buf2.getvalue().strip(), str(xml_explicit))
+
+                # Missing archive in active cache dir must fail clearly under --verify-only.
+                archive_path.unlink()
+                with self.assertRaises(FetchError):
+                    fetch.main(["--verify-only", "--offline"])
 
     def test_repo_tracks_zero_xml_files(self) -> None:
         res = subprocess.run(
