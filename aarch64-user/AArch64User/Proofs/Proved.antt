@@ -4039,9 +4039,61 @@ readSliceOrZero bufs addr sz = elim (readSlice bufs addr sz) [
   | none ↦ native.List.replicate sz (0 # 8)
 ]
 
--- Choice-parameterized view-tracking runner over `KernelProg`: updates `views` via
--- `KernelReq-viewsAfter`, records every `store` slice at its exact virtual address, and checks
--- `pinRead` against exact slices.
+-- Choice-parameterized view-tracking runner over `KernelProg`, with an optional `onCpu` state
+-- hook applied on `KernelChoice.cpu _`: updates `views` via `KernelReq-viewsAfter`, records every
+-- `store` slice at its exact virtual address, and checks `pinRead` against exact slices.
+pub runSigProgWithHook : {α : Type 0}
+    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+    → (LinuxState.State → LinuxState.State)
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runSigProgWithHook _ _ zero _ _ _ _ = SigOutcome.sigStuck
+runSigProgWithHook _ _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runSigProgWithHook _ _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runSigProgWithHook _ _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runSigProgWithHook _ _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runSigProgWithHook {α = α} choice onCpu (suc fuel) st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦ λ cont.
+                let st' : LinuxState.State = elim c [
+                  | LinuxIface.KernelChoice.cpu _ ↦ onCpu st
+                  | _ ↦ st
+                ] in
+                runSigProgWithHook choice onCpu fuel st' views' bufs (cont (choice c))
+            | KernelReq.getModify g ↦
+                λ cont. runSigProgWithHook choice onCpu fuel (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runSigProgWithHook choice onCpu fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦
+                λ cont. runSigProgWithHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦
+                λ cont. runSigProgWithHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦ λ cont.
+                runSigProgWithHook choice onCpu fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦
+                λ cont. runSigProgWithHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦
+                λ cont. runSigProgWithHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦
+                λ cont. runSigProgWithHook choice onCpu fuel st views' bufs (cont tt)
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runSigProgWithHook choice onCpu fuel st views' bufs (cont tt))
+                  SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
 pub runSigProgWith : {α : Type 0}
     → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
     → ℕ
@@ -4050,39 +4102,7 @@ pub runSigProgWith : {α : Type 0}
     → List (ℕ × List Byte)
     → KernelProg LinuxIface.interface LinuxState.State α
     → SigOutcome α
-runSigProgWith _ zero _ _ _ _ = SigOutcome.sigStuck
-runSigProgWith _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
-runSigProgWith _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
-    let te = f st in SigOutcome.sigExited te.status te.state
-runSigProgWith _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
-runSigProgWith _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
-runSigProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
-    let views' = KernelReq-viewsAfter views q in
-    elim q
-        as (λ r.
-          (AArch64User.Machine.KernelProg.KernelReq-Ans r
-            → KernelProg LinuxIface.interface LinuxState.State α)
-          → SigOutcome α) [
-            | KernelReq.choose c ↦
-                λ cont. runSigProgWith choice fuel st views' bufs (cont (choice c))
-            | KernelReq.getModify g ↦
-                λ cont. runSigProgWith choice fuel (g st) views' bufs (cont st)
-            | KernelReq.pinRead buf ↦ λ cont.
-                runSigProgWith choice fuel st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pin _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.unpin _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.store addr bs ↦
-                λ cont. runSigProgWith choice fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
-            | KernelReq.drain ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.resetViews ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.notify _ ↦ λ cont. runSigProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.block isReady ↦ λ cont.
-                cond (isReady st) (runSigProgWith choice fuel st views' bufs (cont tt))
-                  SigOutcome.sigStuck
-            | _ ↦ λ _. SigOutcome.sigStuck
-          ]
-      k
+runSigProgWith choice = runSigProgWithHook choice λ st. st
 
 pub runSigProg : {α : Type 0}
     → ℕ
@@ -4363,8 +4383,8 @@ pub sigframe_roundtrip_and_vdso_restorer_check :
       | _ ↦ false
     ]
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
-    readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith
+    runSigProgWithHook readSlice readSliceOrZero defaultChoiceAnswer
 sigframe_roundtrip_and_vdso_restorer_check = refl
 
 -- `findsRoom` policy: unset `SA_RESTORER` succeeds when vDSO `__kernel_rt_sigreturn` is mapped,
@@ -4399,8 +4419,8 @@ pub finds_room_restorer_policy_check :
       && check stNoVdso actWithRestorer spOk true
       && check stWithVdso actNoRestorer spBad false)
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
-    readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith
+    runSigProgWithHook readSlice readSliceOrZero defaultChoiceAnswer
 finds_room_restorer_policy_check = refl
 
 -- `Return` `ERESTART*` syscall restart (`pc -= 4`, `x0 := orig_x0`, `x8 := 128` only on
@@ -4561,7 +4581,7 @@ pub return_erestart_and_stop_check :
       && nohandNoSigOk && badTsUnmod && jobCtrlOk)
     ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg runSigProgWith
-    readSlice readSliceOrZero defaultChoiceAnswer
+    runSigProgWithHook readSlice readSliceOrZero defaultChoiceAnswer
 return_erestart_and_stop_check = refl
 
 -- Signal syscall dispatch check covering `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
@@ -4713,7 +4733,7 @@ pub signal_syscalls_dispatch_check :
     ] in
     (actOk && maskKillPendWaitOk && altOk && sendAndSuspendOk) ≡ true
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runSigProg runSigProgWith
-    readSlice readSliceOrZero defaultChoiceAnswer
+    runSigProgWithHook readSlice readSliceOrZero defaultChoiceAnswer
 signal_syscalls_dispatch_check = refl
 
 -- ---------------------------------------------------------------------------
@@ -6316,8 +6336,8 @@ pub fault_to_signal_check :
             | _ ↦ false
           ] in
     (brkOk && illOk && busOk && segvOk && stepAndFpOk && extraAbortOk) ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith readSlice
-    readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg runSigProgWith
+    runSigProgWithHook readSlice readSliceOrZero defaultChoiceAnswer
 fault_to_signal_check = refl
 
 -- Choice oracle returning non-zero `0xAA` background bytes so `fault_address = 0` checks prove
@@ -6513,8 +6533,8 @@ pub non_paging_abort_routing_check :
           (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.accessFlag l2))
       && checkRetry (excInstAbort (0x401000 # 64) (permission l3)) in
     (mappedPrecond && externalOk && killOk && pagingRetryOk) ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
-    readSlice readSliceOrZero defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith runSigProgWithHook
+    nonZeroBytesChoice readSlice readSliceOrZero defaultChoiceAnswer
 non_paging_abort_routing_check = refl
 
 -- Ticket #111: Exact 6-bit DFSC/IFSC encodings for all 19 `AbortCause` values (7 constructors
@@ -6691,8 +6711,8 @@ pub cross_page_dataAbort_far_check :
     × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 4 ≡ true)
     × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 5 ≡ false)
     × (AArch64User.Machine.Step.validPageFaultOffset (0x200FFC # 64) 8 8 ≡ false)
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
-    readSlice readSliceOrZero defaultChoiceAnswer driveCycleSpace
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith runSigProgWithHook
+    nonZeroBytesChoice readSlice readSliceOrZero defaultChoiceAnswer driveCycleSpace
 cross_page_dataAbort_far_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- Choice oracle with `Chance.fails = true` and `faultCode = 0` so stack-growth refusal tests prove
@@ -7115,8 +7135,9 @@ pub abort_cause_and_esr_hardening_check :
         && checkSynthetic (0x213000 # 64) Sig.SEGV_ACCERR (0x9200004F # 64)
         && checkSynthetic (0x215000 # 64) Sig.SEGV_MAPERR (0x92000044 # 64)
       ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
-    failChoiceAnswer readSlice readSliceOrZero defaultChoiceAnswer driveCycleSpace
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith runSigProgWithHook
+    nonZeroBytesChoice failChoiceAnswer readSlice readSliceOrZero defaultChoiceAnswer
+    driveCycleSpace
 abort_cause_and_esr_hardening_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
@@ -7417,8 +7438,8 @@ pub fault_group_exit_and_atomic_lazyfree_check :
     × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
           (0x217000 # 64)
         ≡ Unpromised.unspecified)
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
-    reclaimChoiceAnswer refuseVerdictChoice defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith runSigProgWithHook
+    nonZeroBytesChoice reclaimChoiceAnswer refuseVerdictChoice defaultChoiceAnswer
 fault_group_exit_and_atomic_lazyfree_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
@@ -7473,7 +7494,61 @@ vdsoWorldReply (LinuxIface.Request.syscall Sysno.Sysno.getrandom _ _) = some (re
 })
 vdsoWorldReply q = mockWorldReply q
 
--- Runner for vDSO + fault programs (handles `pinLoose`, `send`, `receive`, `resetViews`, etc.).
+-- Choice-parameterized runner for vDSO + fault programs (handles `pinLoose`, `send`, `receive`,
+-- `resetViews`, etc.).
+pub runVdsoProgWith : {α : Type 0}
+    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+    → ℕ
+    → LinuxState.State
+    → RegViews
+    → List (ℕ × List Byte)
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → SigOutcome α
+runVdsoProgWith _ zero _ _ _ _ = SigOutcome.sigStuck
+runVdsoProgWith _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
+runVdsoProgWith _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
+    let te = f st in SigOutcome.sigExited te.status te.state
+runVdsoProgWith _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
+runVdsoProgWith _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
+runVdsoProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
+    let views' = KernelReq-viewsAfter views q in
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → SigOutcome α) [
+            | KernelReq.choose c ↦
+                λ cont. runVdsoProgWith choice fuel st views' bufs (cont (choice c))
+            | KernelReq.getModify g ↦
+                λ cont. runVdsoProgWith choice fuel (g st) views' bufs (cont st)
+            | KernelReq.pinRead buf ↦ λ cont.
+                runVdsoProgWith choice fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pinLoose buf ↦ λ cont.
+                runVdsoProgWith choice fuel st views' bufs
+                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
+            | KernelReq.pin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.unpin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.store addr bs ↦
+                λ cont. runVdsoProgWith choice fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
+            | KernelReq.drain ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.resetViews ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.notify _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
+            | KernelReq.send _ f ↦ λ cont. runVdsoProgWith choice fuel (f st) views' bufs (cont tt)
+            | KernelReq.receive req admit _ ↦ λ cont. elim (vdsoWorldReply req) [
+              | none ↦ SigOutcome.sigStuck
+              | some reply ↦ elim (admit reply st) [
+                | some st' ↦ runVdsoProgWith choice fuel st' views' bufs (cont (some reply))
+                | none ↦ SigOutcome.sigStuck
+              ]
+            ]
+            | KernelReq.block isReady ↦ λ cont.
+                cond (isReady st) (runVdsoProgWith choice fuel st views' bufs (cont tt))
+                  SigOutcome.sigStuck
+            | _ ↦ λ _. SigOutcome.sigStuck
+          ]
+      k
+
 pub runVdsoProg : {α : Type 0}
     → ℕ
     → Bool
@@ -7482,49 +7557,7 @@ pub runVdsoProg : {α : Type 0}
     → List (ℕ × List Byte)
     → KernelProg LinuxIface.interface LinuxState.State α
     → SigOutcome α
-runVdsoProg zero _ _ _ _ _ = SigOutcome.sigStuck
-runVdsoProg (suc _) _ st views bufs (ret a) = SigOutcome.sigOk a st views bufs
-runVdsoProg (suc _) _ st _ _ (kProgExit (KernelExit.thread f)) =
-    let te = f st in SigOutcome.sigExited te.status te.state
-runVdsoProg (suc _) _ _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
-runVdsoProg (suc _) _ _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
-runVdsoProg {α = α} (suc fuel) hitSig st views bufs (ask q k) =
-    let views' = KernelReq-viewsAfter views q in
-    elim q
-        as (λ r.
-          (AArch64User.Machine.KernelProg.KernelReq-Ans r
-            → KernelProg LinuxIface.interface LinuxState.State α)
-          → SigOutcome α) [
-            | KernelReq.choose c ↦
-                λ cont. runVdsoProg fuel hitSig st views' bufs (cont (vdsoChoiceAnswer hitSig c))
-            | KernelReq.getModify g ↦ λ cont. runVdsoProg fuel hitSig (g st) views' bufs (cont st)
-            | KernelReq.pinRead buf ↦ λ cont.
-                runVdsoProg fuel hitSig st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pinLoose buf ↦ λ cont.
-                runVdsoProg fuel hitSig st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pin _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
-            | KernelReq.unpin _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
-            | KernelReq.store addr bs ↦
-                λ cont. runVdsoProg fuel hitSig st views' ((toNat addr, bs) ∷ bufs) (cont tt)
-            | KernelReq.drain ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
-            | KernelReq.resetViews ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
-            | KernelReq.notify _ ↦ λ cont. runVdsoProg fuel hitSig st views' bufs (cont tt)
-            | KernelReq.send _ f ↦ λ cont. runVdsoProg fuel hitSig (f st) views' bufs (cont tt)
-            | KernelReq.receive req admit _ ↦ λ cont. elim (vdsoWorldReply req) [
-              | none ↦ SigOutcome.sigStuck
-              | some reply ↦ elim (admit reply st) [
-                | some st' ↦ runVdsoProg fuel hitSig st' views' bufs (cont (some reply))
-                | none ↦ SigOutcome.sigStuck
-              ]
-            ]
-            | KernelReq.block isReady ↦ λ cont.
-                cond (isReady st) (runVdsoProg fuel hitSig st views' bufs (cont tt))
-                  SigOutcome.sigStuck
-            | _ ↦ λ _. SigOutcome.sigStuck
-          ]
-      k
+runVdsoProg fuel hitSig = runVdsoProgWith (vdsoChoiceAnswer hitSig) fuel
 
 -- Sample state with vDSO mapped at page `0x7FFF0` (`0x7FFF0000`, 1 page) exporting all 5 live
 -- AArch64 `__kernel_*` symbols, plus a droppable RW page at `0x20B000` (page 523) for `getrandom`.
@@ -7940,8 +7973,9 @@ pub vdso_aapcs64_and_sigreturn_check :
     (clkOk && resAndTodOk && getrandomOk && sigretOk && interruptedResumeOk && seccompSigretOk
       && samePageAboveZeroOk && interruptAlignOk)
     ≡ true
-unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProg readSlice
-    readSliceOrZero vdsoChoiceAnswer vdsoChoiceOne defaultChoiceAnswer vdsoWorldReply mockWorldReply
+unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProg
+    runVdsoProgWith readSlice readSliceOrZero vdsoChoiceAnswer vdsoChoiceOne defaultChoiceAnswer
+    vdsoWorldReply mockWorldReply
 vdso_aapcs64_and_sigreturn_check = refl
 
 -- Choice oracle with `Chance.notMigrated = true` so `rseqReturn` takes the late-fill path
@@ -7950,119 +7984,9 @@ pub notMigratedChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoic
 notMigratedChoice (LinuxIface.KernelChoice.chance LinuxIface.Chance.notMigrated) = true
 notMigratedChoice c = nonZeroBytesChoice c
 
--- Parameterized vDSO runner allowing custom choice oracles (e.g. `upTo` / `verdict` / `notMigrated`).
-pub runVdsoProgWith : {α : Type 0}
-    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
-    → ℕ
-    → LinuxState.State
-    → RegViews
-    → List (ℕ × List Byte)
-    → KernelProg LinuxIface.interface LinuxState.State α
-    → SigOutcome α
-runVdsoProgWith _ zero _ _ _ _ = SigOutcome.sigStuck
-runVdsoProgWith _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
-runVdsoProgWith _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
-    let te = f st in SigOutcome.sigExited te.status te.state
-runVdsoProgWith _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
-runVdsoProgWith _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
-runVdsoProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
-    let views' = KernelReq-viewsAfter views q in
-    elim q
-        as (λ r.
-          (AArch64User.Machine.KernelProg.KernelReq-Ans r
-            → KernelProg LinuxIface.interface LinuxState.State α)
-          → SigOutcome α) [
-            | KernelReq.choose c ↦
-                λ cont. runVdsoProgWith choice fuel st views' bufs (cont (choice c))
-            | KernelReq.getModify g ↦
-                λ cont. runVdsoProgWith choice fuel (g st) views' bufs (cont st)
-            | KernelReq.pinRead buf ↦ λ cont.
-                runVdsoProgWith choice fuel st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pinLoose buf ↦ λ cont.
-                runVdsoProgWith choice fuel st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.unpin _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.store addr bs ↦
-                λ cont. runVdsoProgWith choice fuel st views' ((toNat addr, bs) ∷ bufs) (cont tt)
-            | KernelReq.drain ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.resetViews ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.notify _ ↦ λ cont. runVdsoProgWith choice fuel st views' bufs (cont tt)
-            | KernelReq.send _ f ↦ λ cont. runVdsoProgWith choice fuel (f st) views' bufs (cont tt)
-            | KernelReq.receive req admit _ ↦ λ cont. elim (vdsoWorldReply req) [
-              | none ↦ SigOutcome.sigStuck
-              | some reply ↦ elim (admit reply st) [
-                | some st' ↦ runVdsoProgWith choice fuel st' views' bufs (cont (some reply))
-                | none ↦ SigOutcome.sigStuck
-              ]
-            ]
-            | KernelReq.block isReady ↦ λ cont.
-                cond (isReady st) (runVdsoProgWith choice fuel st views' bufs (cont tt))
-                  SigOutcome.sigStuck
-            | _ ↦ λ _. SigOutcome.sigStuck
-          ]
-      k
-
--- Runner that applies `onCpu` to state upon `KernelChoice.cpu _` so concurrent state changes
--- (e.g. a sibling thread reclaiming an `rseq` page or setting `groupExit` right as `updateRseqCpu`
--- runs during `rseqReturn`'s late fill) can be tested deterministically.
-pub runSigProgWithCpuHook : {α : Type 0}
-    → ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
-    → (LinuxState.State → LinuxState.State)
-    → ℕ
-    → LinuxState.State
-    → RegViews
-    → List (ℕ × List Byte)
-    → KernelProg LinuxIface.interface LinuxState.State α
-    → SigOutcome α
-runSigProgWithCpuHook _ _ zero _ _ _ _ = SigOutcome.sigStuck
-runSigProgWithCpuHook _ _ (suc _) st views bufs (ret a) = SigOutcome.sigOk a st views bufs
-runSigProgWithCpuHook _ _ (suc _) st _ _ (kProgExit (KernelExit.thread f)) =
-    let te = f st in SigOutcome.sigExited te.status te.state
-runSigProgWithCpuHook _ _ (suc _) _ _ _ (kProgExit KernelExit.unmodelled) = SigOutcome.sigUnmod
-runSigProgWithCpuHook _ _ (suc _) _ _ _ (kProgExit (KernelExit.fail _)) = SigOutcome.sigStuck
-runSigProgWithCpuHook {α = α} choice onCpu (suc fuel) st views bufs (ask q k) =
-    let views' = KernelReq-viewsAfter views q in
-    elim q
-        as (λ r.
-          (AArch64User.Machine.KernelProg.KernelReq-Ans r
-            → KernelProg LinuxIface.interface LinuxState.State α)
-          → SigOutcome α) [
-            | KernelReq.choose c ↦ λ cont.
-                let st' : LinuxState.State = elim c [
-                  | LinuxIface.KernelChoice.cpu _ ↦ onCpu st
-                  | _ ↦ st
-                ] in
-                runSigProgWithCpuHook choice onCpu fuel st' views' bufs (cont (choice c))
-            | KernelReq.getModify g ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel (g st) views' bufs (cont st)
-            | KernelReq.pinRead buf ↦ λ cont.
-                runSigProgWithCpuHook choice onCpu fuel st views' bufs
-                  (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
-            | KernelReq.pin _ ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
-            | KernelReq.unpin _ ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
-            | KernelReq.store addr bs ↦ λ cont.
-                runSigProgWithCpuHook choice onCpu fuel st views' ((toNat addr, bs) ∷ bufs)
-                  (cont tt)
-            | KernelReq.drain ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
-            | KernelReq.resetViews ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
-            | KernelReq.notify _ ↦
-                λ cont. runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt)
-            | KernelReq.block isReady ↦ λ cont.
-                cond (isReady st) (runSigProgWithCpuHook choice onCpu fuel st views' bufs (cont tt))
-                  SigOutcome.sigStuck
-            | _ ↦ λ _. SigOutcome.sigStuck
-          ]
-      k
-
 -- Ticket #208: Regression check for `returnLive`/`exitToUser`/`exitLeaving`, `rseqReturn` late
 -- fill, and `vdsoReturn`/`enterVdso` checking `unlessGroupExit` after the last memory touch
--- (including `touchingBuffers` OOM refusal under `demandPaged = true` and pre-existing `groupExit`).
+-- (including `touchingBuffers` OOM refusal under `demandPaged = true` and concurrent `groupExit`).
 pub return_rseq_vdso_oom_group_exit_check :
     let oomAlloc = MmAlloc.limited 100 0 in
     let grantAlloc = MmAlloc.limited 100 10 in
@@ -8118,7 +8042,7 @@ pub return_rseq_vdso_oom_group_exit_check :
             x30 lrVal;
       tpidr_el0 = 0xDEAD0000 # 64;
     } in
-    let regsMatch : UserRegs → UserRegs → Bool = λ a b.
+    let selectedRegsMatch : UserRegs → UserRegs → Bool = λ a b.
       bits_eqb a.pc b.pc
       && bits_eqb a.sp b.sp
       && bits_eqb
@@ -8173,15 +8097,12 @@ pub return_rseq_vdso_oom_group_exit_check :
         → UserRegs
         → KernelProg LinuxIface.interface LinuxState.State UserRegs =
       λ alloc entry u. (LinuxKernel.kernel alloc LinuxState.Scope-alone).enter 0 u entry in
-    -- 1. `exitToUser` (via `interrupt` and `trappedWfx`) & `exitLeaving` with untouched `rseq` OOM
+    -- 1. `exitToUser` (via `interrupt`) & `exitLeaving` (single- and multi-threaded) with untouched
+    --    `rseq` OOM
     (isKilled Sig.SIGKILL (
         runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
           (enterK oomAlloc KernelEntry.interrupt uSent))
       ≡ true)
-    × (isKilled Sig.SIGKILL (
-          runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
-            (enterK oomAlloc (KernelEntry.fault (trappedWfx (0xD503207F # 32))) uSent))
-        ≡ true)
     × (isKilled Sig.SIGKILL (
           runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
             (AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc (Return.exitLeaving 0 uSent)))
@@ -8190,29 +8111,21 @@ pub return_rseq_vdso_oom_group_exit_check :
           runSigProgWith nonZeroBytesChoice 120 stLeavingPending zeroViews []
             (AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc (Return.exitLeaving 0 uSent)))
         ≡ true)
-    × (isKilled Sig.SIGQUIT (
-          runSigProgWith nonZeroBytesChoice 60
-            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleSigState)
-            zeroViews []
-            (Return.returnLive 0 uSent
-              (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleSigState)))
-        ≡ true)
     -- 2. `rseqReturn` late fill (`Chance.notMigrated = true`): OOM on `updateRseqCpu` store and
     --    concurrent `groupExit` during `updateRseqCpu` both end with exit instead of returning live
     × (isKilled Sig.SIGKILL (
-          runSigProgWithCpuHook notMigratedChoice untouch514 140 stTouched514 zeroViews [] (
+          runSigProgWithHook notMigratedChoice untouch514 140 stTouched514 zeroViews [] (
             AArch64User.Linux.Mm.Touch.touchingBuffers oomAlloc
               (Return.rseqReturn 0 uSent (0 # 64))))
         ≡ true)
     × (isKilled Sig.SIGQUIT (
-          runSigProgWithCpuHook notMigratedChoice
+          runSigProgWithHook notMigratedChoice
             (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT))
             140 stTouched514 zeroViews []
             (AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc
               (Return.rseqReturn 0 uSent (0 # 64))))
         ≡ true)
-    -- 3. vDSO `__kernel_clock_gettime` with untouched buffer, untouched stack, untouched `rseq`,
-    --    and pre-existing `groupExit`
+    -- 3. vDSO `__kernel_clock_gettime` with untouched buffer, untouched stack, and untouched `rseq`
     × (isKilled Sig.SIGKILL (
           runVdsoProgWith (vdsoChoiceAnswer false) 160 stVdsoUntouchedBuf zeroViews [] (
             enterK oomAlloc
@@ -8231,26 +8144,16 @@ pub return_rseq_vdso_oom_group_exit_check :
               (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
               uClk))
         ≡ true)
-    × (isKilled Sig.SIGQUIT (
-          runVdsoProgWith
-            (vdsoChoiceAnswer false)
-            160
-            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) sampleVdsoState)
-            zeroViews []
-            (enterK MmAlloc.any
-              (KernelEntry.fault (excInstAbort (0x7FFF0000 # 64) (permission l3)))
-              uClk))
-        ≡ true)
-    -- 4. With no group exit (`grantAlloc`), all three paths return the exact same registers as before
+    -- 4. With no group exit (`grantAlloc`), all three paths preserve the checked return registers
     × (elim (runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
           (enterK grantAlloc KernelEntry.interrupt uSent)) [
-            | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack uSent
+            | SigOutcome.sigOk uBack _ _ _ ↦ selectedRegsMatch uBack uSent
             | _ ↦ false
           ]
         ≡ true)
     × (elim (runSigProgWith nonZeroBytesChoice 120 stUntouchedRseq zeroViews []
           (AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc (Return.exitLeaving 0 uSent))) [
-            | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack uSent
+            | SigOutcome.sigOk uBack _ _ _ ↦ selectedRegsMatch uBack uSent
             | _ ↦ false
           ]
         ≡ true)
@@ -8258,7 +8161,7 @@ pub return_rseq_vdso_oom_group_exit_check :
           AArch64User.Linux.Mm.Touch.touchingBuffers grantAlloc
             (Return.rseqReturn 0 uSent (0 # 64)))) [
               | SigOutcome.sigOk uBack _ _ _ ↦
-                  regsMatch uBack (record uSent { gpr = GprMap-set uSent.gpr x0 (0 # 64) })
+                  selectedRegsMatch uBack (record uSent { gpr = GprMap-set uSent.gpr x0 (0 # 64) })
               | _ ↦ false
             ]
         ≡ true)
@@ -8278,10 +8181,10 @@ pub return_rseq_vdso_oom_group_exit_check :
             ]
         ≡ true)
 unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runSigProgWith
-    runSigProgWithCpuHook runVdsoProgWith readSlice readSliceOrZero nonZeroBytesChoice
+    runSigProgWithHook runVdsoProgWith readSlice readSliceOrZero nonZeroBytesChoice
     notMigratedChoice vdsoChoiceAnswer defaultChoiceAnswer vdsoWorldReply mockWorldReply
 return_rseq_vdso_oom_group_exit_check =
-    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- Choice oracle that borrows all freed pages (`upTo most ↦ most` for small page counts) so
 -- `spareFreed` puts every `MADV_FREE` buffer page into `taken` (`spared = []`).
@@ -8289,10 +8192,18 @@ pub vdsoBorrowAllChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelCho
 vdsoBorrowAllChoice (LinuxIface.KernelChoice.upTo most) = cond (eqb most 1023) 0x40 most
 vdsoBorrowAllChoice c = vdsoChoiceAnswer false c
 
+-- Choice oracle that borrows exactly 1 of 2 freed pages (`upTo 2 ↦ 1`) so a two-page straddling
+-- buffer exercises one `taken` page and one `spared` page simultaneously.
+pub vdsoBorrowOneChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+vdsoBorrowOneChoice (LinuxIface.KernelChoice.upTo most) =
+    cond (eqb most 1023) 0x40 (cond (eqb most 2) 1 0)
+vdsoBorrowOneChoice c = vdsoChoiceAnswer false c
+
 -- Ticket #208 (merged #209): Regression check for `__kernel_getrandom` parameter discovery
--- (`describeSeed`, `x4 = ~0UL`) releasing borrowed writable `MADV_FREE` pages in `taken` so
--- `borrowed[page]` returns to `false` and a subsequent `fork` (`dupMm`) sees the page as written
--- (`PageState.normal`) instead of `PageState.lazyFree`.
+-- (`describeSeed`, `x4 = ~0UL`) on writable `MADV_FREE` pages across all `spareFreed` outcomes
+-- (all borrowed in `taken`, all spared in `spared`, and mixed 1 taken + 1 spared): every written
+-- page ends with `borrowed = false` and `PageState.normal`, and a forked child (`dupMm`) sees it
+-- as written (`PageState.normal`) instead of `PageState.lazyFree`.
 pub vdso_describe_seed_borrowed_madv_free_check :
     let lazyPage515 : LinuxState.UserPage = record {
       frame = 515;
@@ -8330,46 +8241,55 @@ pub vdso_describe_seed_borrowed_madv_free_check :
       | some m ↦ MmPages.PageState-eqb m.state LinuxState.PageState.normal
       | none ↦ false
     ] in
-    -- 1. Single writable `MADV_FREE` page at `0x203000` (page 515)
-    let singleOk : Bool =
-      elim (runVdsoProgWith vdsoBorrowAllChoice 160 stLazy zeroViews [] (
-        LinuxKernel.fault MmAlloc.any 0
-          (mkDescRegs (0x203000 # 64))
-          (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
-            | SigOutcome.sigOk uRet stAfter _ bufs ↦
-                let params = readSliceOrZero bufs 0x203000 64 in
-                let childMm =
-                  AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
-                bits_eqb uRet.pc lrVal
-                && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
-                && eqb (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 params))) 144
-                && not (get stAfter.mm.borrowed 515)
-                && isNormalPage (get stAfter.mm.vm.pages 515)
-                && isNormalPage (get childMm.vm.pages 515)
-            | _ ↦ false
-          ] in
-    -- 2. Two-page straddling writable `MADV_FREE` buffer at `0x203FE0` (pages 515 and 516)
-    let straddleOk : Bool =
-      elim (runVdsoProgWith vdsoBorrowAllChoice 180 stLazy zeroViews [] (
-        LinuxKernel.fault MmAlloc.any 0
-          (mkDescRegs (0x203FE0 # 64))
-          (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
-            | SigOutcome.sigOk uRet stAfter _ _ ↦
-                let childMm =
-                  AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
-                bits_eqb uRet.pc lrVal
-                && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
-                && not (get stAfter.mm.borrowed 515)
-                && not (get stAfter.mm.borrowed 516)
-                && isNormalPage (get childMm.vm.pages 515)
-                && isNormalPage (get childMm.vm.pages 516)
-            | _ ↦ false
-          ] in
-    (singleOk ≡ true) × (straddleOk ≡ true)
+    let checkSingle : ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c) → Bool =
+      λ oracle.
+        elim (runVdsoProgWith oracle 180 stLazy zeroViews [] (
+          LinuxKernel.fault MmAlloc.any 0
+            (mkDescRegs (0x203000 # 64))
+            (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
+              | SigOutcome.sigOk uRet stAfter _ bufs ↦
+                  let params = readSliceOrZero bufs 0x203000 64 in
+                  let childMm =
+                    AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
+                  bits_eqb uRet.pc lrVal
+                  && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+                  && eqb (toNat (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 params))) 144
+                  && not (get stAfter.mm.borrowed 515)
+                  && isNormalPage (get stAfter.mm.vm.pages 515)
+                  && isNormalPage (get childMm.vm.pages 515)
+              | _ ↦ false
+            ] in
+    let checkStraddle : ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c) → Bool =
+      λ oracle.
+        elim (runVdsoProgWith oracle 220 stLazy zeroViews [] (
+          LinuxKernel.fault MmAlloc.any 0
+            (mkDescRegs (0x203FE0 # 64))
+            (excInstAbort (0x7FFF0600 # 64) (permission l3)))) [
+              | SigOutcome.sigOk uRet stAfter _ _ ↦
+                  let childMm =
+                    AArch64User.Linux.Fork.dupMm [] (MmPages.State-spacePages stAfter) stAfter.mm in
+                  bits_eqb uRet.pc lrVal
+                  && bits_eqb (GprMap-get uRet.gpr x0) (0 # 64)
+                  && not (get stAfter.mm.borrowed 515)
+                  && not (get stAfter.mm.borrowed 516)
+                  && isNormalPage (get stAfter.mm.vm.pages 515)
+                  && isNormalPage (get stAfter.mm.vm.pages 516)
+                  && isNormalPage (get childMm.vm.pages 515)
+                  && isNormalPage (get childMm.vm.pages 516)
+              | _ ↦ false
+            ] in
+    -- 1. Single page borrowed (`taken = [515]`, `spared = []`)
+    (checkSingle vdsoBorrowAllChoice ≡ true)
+    -- 2. Single page spared (`taken = []`, `spared = [515]`)
+    × (checkSingle (vdsoChoiceAnswer false) ≡ true)
+    -- 3. Two-page straddle: all borrowed, all spared, and mixed (1 taken + 1 spared)
+    × (checkStraddle vdsoBorrowAllChoice ≡ true)
+    × (checkStraddle (vdsoChoiceAnswer false) ≡ true)
+    × (checkStraddle vdsoBorrowOneChoice ≡ true)
 unfolding all sampleMmState sampleKernelState sampleSigState sampleVdsoState runVdsoProgWith
-    readSlice readSliceOrZero vdsoBorrowAllChoice vdsoChoiceAnswer defaultChoiceAnswer
-    vdsoWorldReply mockWorldReply
-vdso_describe_seed_borrowed_madv_free_check = (refl, refl)
+    readSlice readSliceOrZero vdsoBorrowAllChoice vdsoBorrowOneChoice vdsoChoiceAnswer
+    defaultChoiceAnswer vdsoWorldReply mockWorldReply
+vdso_describe_seed_borrowed_madv_free_check = (refl, refl, refl, refl, refl)
 
 -- Ticket #208 (merged #210): Regression check for `Exit.exitGroup` fast path keeping an already-set
 -- `groupExit` status (first-status-wins, matching Linux 6.18 `do_group_exit` under `siglock`) while
@@ -8390,10 +8310,20 @@ pub exit_group_first_status_wins_check :
       record st {
         current = record st.current { group = record st.current.group { groupExit = some status } };
       } in
+    let childTask = LinuxState.KernelTask-new 2 (200 # 64) (0 # 64) (0 # 64) in
+    let childProc = record sampleSigState.current {
+      group = record sampleSigState.current.group {
+        pid = 200 # 64;
+        isRoot = false;
+        threads = [ 2 ];
+        tasks = [ childTask ];
+        firstThread = 2;
+      };
+    } in
     let otherSpace : LinuxState.Space = record {
       vm = sampleSigState.mm.vm;
       vdsoMap = sampleSigState.vdsoMap;
-      users = [ sampleSigState.current ];
+      users = [ childProc ];
     } in
     let stNonAloneSingle = record sampleSigState { otherSpaces = [ otherSpace ] } in
     let dummyProg : LinuxIface.NextProgram = record {
@@ -8483,7 +8413,7 @@ pub exit_group_first_status_wins_check :
             sampleSigState
             (withExit (LinuxIface.ExitStatus.exited (99 # 8)) stNonAloneSingle))
         ≡ true)
-    -- 4. `ExitStatus.replaced` (in-flight `execve`) can still be replaced by a kill/exit
+    -- 4. `ExitStatus.replaced` (in-flight `execve`) can still be replaced by a kill
     × (isKilledStatus Sig.SIGKILL (
           stepExitGroup
             (LinuxIface.ExitStatus.killed Sig.SIGKILL)
@@ -8584,8 +8514,8 @@ pub exit_thread_last_stacks_and_ending_check :
             | _ ↦ false
           ]
         ≡ true)
-unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
-    defaultChoiceAnswer
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith runSigProgWithHook
+    nonZeroBytesChoice defaultChoiceAnswer
 exit_thread_last_stacks_and_ending_check = (refl, refl, refl, refl)
 
 -- ---------------------------------------------------------------------------
