@@ -9,10 +9,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
 REPO_ROOT = TOOL_DIR.parent.parent
-if str(TOOL_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOL_DIR))
+for p in (TOOL_DIR, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
 from gen_tables import (  # noqa: E402
     DEFAULT_TABLE_CLASSES,
@@ -20,12 +22,8 @@ from gen_tables import (  # noqa: E402
     main as gen_tables_main,
     render_fp_simd_tables,
 )
-from manifest import (  # noqa: E402
-    DEFAULT_CACHE_DIR,
-    DEFAULT_MANIFEST,
-    FP_SIMD_TABLE_CLASSES,
-)
-from xml_parser import parse_spec  # noqa: E402
+from live_spec import require_live_spec  # noqa: E402
+from manifest import DEFAULT_CACHE_DIR, FP_SIMD_TABLE_CLASSES  # noqa: E402
 
 
 def _resolve_antt_bin_and_lib() -> tuple[Path, Path] | None:
@@ -44,18 +42,8 @@ def _resolve_antt_bin_and_lib() -> tuple[Path, Path] | None:
 
 
 class GenTablesTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.xml_dir = DEFAULT_CACHE_DIR / "extracted" / DEFAULT_MANIFEST.extracted_subdir
-        cls.spec = parse_spec(cls.xml_dir) if (cls.xml_dir / "encodingindex.xml").is_file() else None
-
-    def _require_spec(self):
-        if self.spec is None:
-            self.skipTest("Cached 2026-06 ISA_A64_xml not present")
-        return self.spec
-
     def test_deterministic_output_and_strict_baseline_filtering(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         out1 = render_fp_simd_tables(spec)
         out2 = render_fp_simd_tables(spec)
         self.assertEqual(out1, out2)
@@ -89,7 +77,7 @@ class GenTablesTests(unittest.TestCase):
             self.assertNotIn(forbidden, out1, f"Excluded symbol leaked into tables: {forbidden}")
 
     def test_check_mode_detects_clean_drift_and_missing(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         with tempfile.TemporaryDirectory() as td:
             out_path = Path(td) / "FpSimdTables.antt"
 
@@ -111,7 +99,7 @@ class GenTablesTests(unittest.TestCase):
             rc_ok = gen_tables_main(
                 [
                     "--xml-dir",
-                    str(self.xml_dir),
+                    str(spec.xml_dir),
                     "--classes",
                     "asimdsame2,floatimm",
                     "--output",
@@ -128,7 +116,7 @@ class GenTablesTests(unittest.TestCase):
             rc_drift = gen_tables_main(
                 [
                     "--xml-dir",
-                    str(self.xml_dir),
+                    str(spec.xml_dir),
                     "--classes",
                     "asimdsame2,floatimm",
                     "--output",
@@ -139,7 +127,7 @@ class GenTablesTests(unittest.TestCase):
             self.assertEqual(rc_drift, 1)
 
     def test_generated_table_passes_antt_fmt_and_typechecks(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         resolved = _resolve_antt_bin_and_lib()
         if resolved is None:
             self.skipTest("@zeroae/antt not available")

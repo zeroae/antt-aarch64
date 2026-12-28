@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-TOOL_DIR = Path(__file__).resolve().parent.parent
-if str(TOOL_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOL_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+TOOL_DIR = TESTS_DIR.parent
+for p in (TOOL_DIR, TESTS_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
 
+from live_spec import require_live_spec  # noqa: E402
 from manifest import (  # noqa: E402
-    DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FP_SIMD_TABLE_CLASSES,
     IMPLEMENTED_45_CLASSES,
@@ -231,6 +235,11 @@ SYNTH_FILES = {
 }
 
 
+def write_synthetic_spec(xml_dir: Path) -> None:
+    for name, content in SYNTH_FILES.items():
+        (xml_dir / name).write_text(content, encoding="utf-8")
+
+
 class XmlParserTests(unittest.TestCase):
     def test_parse_bit_pattern_and_constraints(self) -> None:
         self.assertEqual(parse_bit_pattern("10x0", 4), (0b1101, 0b1000))
@@ -262,8 +271,7 @@ class XmlParserTests(unittest.TestCase):
     def test_parse_synthetic_spec_masks_features_constraints_and_crypto(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            for fname, content in SYNTH_FILES.items():
-                (d / fname).write_text(content, encoding="utf-8")
+            write_synthetic_spec(d)
             spec = parse_spec(d)
 
         # SVE is excluded
@@ -300,12 +308,22 @@ class XmlParserTests(unittest.TestCase):
         self.assertEqual((pmull.fixed_mask >> 22) & 0b11, 0b11)
         self.assertEqual((pmull.fixed_value >> 22) & 0b11, 0b00)
 
-    def test_parse_live_2026_06_xml_baseline_classes(self) -> None:
-        xml_dir = DEFAULT_CACHE_DIR / "extracted" / DEFAULT_MANIFEST.extracted_subdir
-        if not (xml_dir / "encodingindex.xml").is_file():
-            self.skipTest("Cached 2026-06 ISA_A64_xml not present")
+    def test_live_spec_uses_environment_cache_and_skips_missing_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"A64_SPEC_CACHE_DIR": td}):
+            with self.assertRaisesRegex(unittest.SkipTest, "ISA_A64_xml"):
+                require_live_spec()
 
-        spec = parse_spec(xml_dir)
+            xml_dir = Path(td) / "extracted" / DEFAULT_MANIFEST.extracted_subdir
+            xml_dir.mkdir(parents=True)
+            write_synthetic_spec(xml_dir)
+            try:
+                spec = require_live_spec()
+            except unittest.SkipTest as error:
+                self.fail(f"Skipped cached XML: {error}")
+            self.assertEqual(spec.xml_dir, xml_dir.resolve())
+
+    def test_parse_live_2026_06_xml_baseline_classes(self) -> None:
+        spec = require_live_spec()
         # 80 base+LSE+FP+FP16+AdvSIMD+CRC32 classes + 2 FEAT_RDM classes = 82 baseline classes
         self.assertEqual(len(spec.baseline_classes), 82)
         self.assertTrue(IMPLEMENTED_45_CLASSES.issubset(set(spec.baseline_classes)))

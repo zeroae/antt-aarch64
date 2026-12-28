@@ -212,7 +212,7 @@ class AuditReport:
 
     @property
     def passed(self) -> bool:
-        return len(self.unexpected_discrepancies) == 0
+        return self.total_probes > 0 and not self.unexpected_discrepancies
 
 
 ProbeEvaluator = Callable[[list[AuditProbe]], list[DecodeTag]]
@@ -780,15 +780,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    def selection_error(message: str) -> int:
+        print(f"Audit error: {message}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"passed": False, "error": message}))
+        return 2
+
+    target_classes = None
+    if args.classes is not None:
+        target_classes = tuple(c.strip() for c in args.classes.split(",") if c.strip())
+        if not target_classes:
+            return selection_error("--classes selected no classes")
+
     xml_dir = args.xml_dir or ensure_spec_xml(cache_dir=args.cache_dir, offline=args.offline)
     spec = parse_spec(xml_dir)
 
-    if args.classes:
-        target_classes = tuple(c.strip() for c in args.classes.split(",") if c.strip())
-    elif args.all:
-        target_classes = tuple(sorted(spec.baseline_classes.keys()))
-    else:
-        target_classes = tuple(sorted(IMPLEMENTED_CLASSES))
+    if target_classes is None:
+        target_classes = tuple(sorted(spec.baseline_classes if args.all else IMPLEMENTED_CLASSES))
+
+    unknown = [name for name in target_classes if name not in spec.classes]
+    if unknown:
+        return selection_error(f"Unknown encoding class: {', '.join(unknown)}")
 
     report = audit_classes(
         spec,
@@ -796,6 +808,9 @@ def main(argv: list[str] | None = None) -> int:
         implemented_classes=IMPLEMENTED_CLASSES,
         cache_dir=args.cache_dir,
     )
+
+    if report.total_probes == 0:
+        print("Audit failed: selected classes produced zero probes.", file=sys.stderr)
 
     if args.json:
         print(
