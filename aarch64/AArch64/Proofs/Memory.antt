@@ -1063,3 +1063,139 @@ mem_all_rules_lts_check =
         ],
         (init, refl), tr),
       refl, refl)
+
+-- Regression check (#99): unfulfilled promised writes must never be observed by instruction fetch
+-- (`stepFetchFresh`, `stepPrefetch`, `stepFetchPrefetched`, `stepFetchStale`) for both processor
+-- and device promises while remaining visible to data loads (`stepLoad`) and becoming
+-- fetch-visible once fulfilled.
+pub mem_fetch_ignores_unfulfilled_promise_check :
+    let codeLoc : Addr.Loc = [ 4096, 4097, 4098, 4099 ] in
+    let nopInsn = 0xD503201F # 32 in
+    let strW0X1 = 0xB9000020 # 32 in
+    let promBs = Addr.Loc-place codeLoc strW0X1 in
+    let init : Addr.Contents =
+      Addr.Contents-write (Table.const (0 # 8)) (Addr.Loc-place codeLoc nopInsn) in
+    let m0 : Mem.Memory ℕ = Mem.Memory-init init in
+    let p0 : Mem.Agent ℕ = Mem.processor 0 in
+    let p1 : Mem.Agent ℕ = Mem.processor 1 in
+    let d0 : Mem.Agent ℕ = Mem.device 0 in
+    let pStrict = Profile.Profile-strict in
+    let pPerm = Profile.Profile-permissive in
+    let mPf0 : Mem.Memory ℕ = elim (Mem.stepPrefetch ⦃d = ℕ_discrete⦄ pPerm m0 p0 codeLoc 0) [
+      | none ↦ m0
+      | some m' ↦ m'
+    ] in
+    let mProm = Mem.stepPromise ⦃d = ℕ_discrete⦄ mPf0 p0 promBs in
+    let mDevProm = Mem.stepPromise ⦃d = ℕ_discrete⦄ m0 d0 promBs in
+    let mFulfilled : Mem.Memory ℕ =
+      elim (Mem.stepStore ⦃d = ℕ_discrete⦄ mProm p0 promBs Req.plain 0 0 0 (Mem.fulfillAt 1)) [
+        | none ↦ mProm
+        | some m' ↦ m'
+      ] in
+    (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pStrict mProm p0 codeLoc ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mProm p0 codeLoc ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mProm p1 codeLoc ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mDevProm p0 codeLoc ≡ none)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mProm p0 codeLoc ≡ false)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mProm p1 codeLoc ≡ false)
+    × (Mem.stepPrefetch ⦃d = ℕ_discrete⦄ pPerm mProm p0 codeLoc 0 ≡ none)
+    × (Mem.stepPrefetch ⦃d = ℕ_discrete⦄ pPerm mProm p0 codeLoc 1 ≡ none)
+    × (Mem.stepFetchPrefetched ⦃d = ℕ_discrete⦄ pPerm mProm p0 codeLoc 0 ≡ none)
+    × (elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ mProm p0 codeLoc Req.plain false 0 0 1) [
+      | none ↦ false
+      | some res ↦ AArch64.Base.Bits.eqb res.0 strW0X1
+    ]
+        ≡ true)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pStrict mFulfilled p0 codeLoc ≡ some strW0X1)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mFulfilled p0 codeLoc ≡ true)
+unfolding mem
+mem_fetch_ignores_unfulfilled_promise_check =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Regression check (#99 / C1 & R2): instruction fetch and prefetch stay blocked while any byte of
+-- `codeLoc` has a newer unfulfilled promise — covering:
+-- (a) direct load + `DC CVAU; DSB ISH; IC IVAU; DSB ISH; ISB` on `p1`;
+-- (b) cross-core flag handoff (`p0` promises `code` t=1 and `flag` t=2; `p1` loads `flag` + ctrl +
+--     `ISB` with `visb = 2` while `byteSyncFloor = 0`); and
+-- (c) mixed-byte overwrite (`p2` immediately overwrites byte 4096 at t=2 while 4097..4099 remain
+--     promised at t=1: `stepFetchStale` must still be `false`).
+pub mem_fetch_blocked_by_synced_promise_check :
+    let codeLoc : Addr.Loc = [ 4096, 4097, 4098, 4099 ] in
+    let flagLoc : Addr.Loc = [ 8192 ] in
+    let nopInsn = 0xD503201F # 32 in
+    let strW0X1 = 0xB9000020 # 32 in
+    let promBs = Addr.Loc-place codeLoc strW0X1 in
+    let flagBs = Addr.Loc-place flagLoc (1 # 8) in
+    let init : Addr.Contents =
+      Addr.Contents-write (Table.const (0 # 8)) (Addr.Loc-place codeLoc nopInsn) in
+    let m0 : Mem.Memory ℕ = Mem.Memory-init init in
+    let p0 : Mem.Agent ℕ = Mem.processor 0 in
+    let p1 : Mem.Agent ℕ = Mem.processor 1 in
+    let p2 : Mem.Agent ℕ = Mem.processor 2 in
+    let pStrict = Profile.Profile-strict in
+    let pPerm = Profile.Profile-permissive in
+    let mProm = Mem.stepPromise ⦃d = ℕ_discrete⦄ m0 p0 promBs in
+    let mLoad : Mem.Memory ℕ =
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ mProm p1 codeLoc Req.plain false 0 0 1) [
+        | none ↦ mProm
+        | some res ↦ res.2
+      ] in
+    let mDc : Mem.Memory ℕ = elim (Mem.stepCacheOp ⦃d = ℕ_discrete⦄ mLoad p1 (Req.dcCvau 4096) 0) [
+      | none ↦ mLoad
+      | some m' ↦ m'
+    ] in
+    let mDsb1 : Mem.Memory ℕ =
+      elim (Mem.stepBarrier ⦃d = ℕ_discrete⦄ mDc p1 (Req.dsb Req.ish Req.full)) [
+        | none ↦ mDc
+        | some m' ↦ m'
+      ] in
+    let mIc : Mem.Memory ℕ = elim (Mem.stepCacheOp ⦃d = ℕ_discrete⦄ mDsb1 p1 (Req.icIvau 4096) 0) [
+      | none ↦ mDsb1
+      | some m' ↦ m'
+    ] in
+    let mDsb2 : Mem.Memory ℕ =
+      elim (Mem.stepBarrier ⦃d = ℕ_discrete⦄ mIc p1 (Req.dsb Req.ish Req.full)) [
+        | none ↦ mIc
+        | some m' ↦ m'
+      ] in
+    let mSynced : Mem.Memory ℕ = elim (Mem.stepBarrier ⦃d = ℕ_discrete⦄ mDsb2 p1 Req.isb) [
+      | none ↦ mDsb2
+      | some m' ↦ m'
+    ] in
+    let mFulfilled : Mem.Memory ℕ =
+      elim (Mem.stepStore ⦃d = ℕ_discrete⦄ mSynced p0 promBs Req.plain 0 0 0 (Mem.fulfillAt 1)) [
+        | none ↦ mSynced
+        | some m' ↦ m'
+      ] in
+    let mFlagProm = Mem.stepPromise ⦃d = ℕ_discrete⦄ mProm p0 flagBs in
+    let mFlagLoad : Mem.Memory ℕ =
+      elim (Mem.stepLoad ⦃d = ℕ_discrete⦄ mFlagProm p1 flagLoc Req.plain false 0 0 2) [
+        | none ↦ mFlagProm
+        | some res ↦ res.2
+      ] in
+    let mFlagBr : Mem.Memory ℕ = elim (Mem.stepBranch ⦃d = ℕ_discrete⦄ mFlagLoad p1 2) [
+      | none ↦ mFlagLoad
+      | some m' ↦ m'
+    ] in
+    let mFlagIsb : Mem.Memory ℕ = elim (Mem.stepBarrier ⦃d = ℕ_discrete⦄ mFlagBr p1 Req.isb) [
+      | none ↦ mFlagBr
+      | some m' ↦ m'
+    ] in
+    let mMixed : Mem.Memory ℕ =
+      elim (Mem.stepStore ⦃d = ℕ_discrete⦄ mSynced p2
+        [ (4096, 0xAA # 8) ]
+        Req.plain 0 0 0 Mem.immediate) [ none ↦ mSynced | some m' ↦ m' ] in
+    (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pStrict mSynced p1 codeLoc ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mSynced p1 codeLoc ≡ none)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mSynced p1 codeLoc ≡ false)
+    × (Mem.stepPrefetch ⦃d = ℕ_discrete⦄ pPerm mSynced p1 codeLoc 1 ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pStrict mFulfilled p1 codeLoc ≡ some strW0X1)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mFulfilled p1 codeLoc ≡ some strW0X1)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pStrict mFlagIsb p1 codeLoc ≡ none)
+    × (Mem.stepFetchFresh ⦃d = ℕ_discrete⦄ pPerm mFlagIsb p1 codeLoc ≡ none)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mFlagIsb p1 codeLoc ≡ false)
+    × (Mem.stepPrefetch ⦃d = ℕ_discrete⦄ pPerm mFlagIsb p1 codeLoc 0 ≡ none)
+    × (Mem.stepFetchStale ⦃d = ℕ_discrete⦄ pPerm mMixed p1 codeLoc ≡ false)
+unfolding mem
+mem_fetch_blocked_by_synced_promise_check =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

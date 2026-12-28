@@ -39,7 +39,7 @@ A finite, thread-local execution witness (`UserCertify`) demonstrating that a th
 _Avoid_: Fulfillment proof, promise check
 
 **Joint Certification**:
-A multi-thread execution witness (`SeqCertify`) interleaving user-mode steps across all threads of a **User Machine**—each step preserving thread-local **Certification**—until every thread's pending **Promise** set is empty.
+A multi-thread execution witness (`SeqCertify`) interleaving user-mode steps across all threads of a **User Machine**—each step preserving thread-local **Certification**—until every agent's pending **Promise** set is empty.
 _Avoid_: Global certification, machine certification
 
 **Execution Graph**:
