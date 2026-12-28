@@ -7117,6 +7117,307 @@ abort_cause_and_esr_hardening_check = (refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl)
 
+-- Choice oracle with `Chance.lazyFreeReclaimed = true` (and `Chance.fails = false`) so
+-- `dropLazyFree` reclaims the lingering page into a fresh untouched frame before `faultIn`.
+pub reclaimChoiceAnswer : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+reclaimChoiceAnswer (LinuxIface.KernelChoice.chance LinuxIface.Chance.lazyFreeReclaimed) = true
+reclaimChoiceAnswer c = nonZeroBytesChoice c
+
+-- Choice oracle that refuses every `AllocVerdict` (`ENOMEM`) while keeping `Chance.fails = false`.
+pub refuseVerdictChoice : (c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c
+refuseVerdictChoice (LinuxIface.KernelChoice.verdict _ _ _) =
+    LinuxIface.AllocVerdict.refuse Errno.ENOMEM
+refuseVerdictChoice c = nonZeroBytesChoice c
+
+-- Ticket #148 (consolidating #178):
+-- 1. All three `Signal.Fault` return paths (`pageFault` lingering read, `pageFault` `MADV_FREE`
+--    write, and `fault` `trappedWfx`) check `unlessGroupExit` via `exitToUser` so a thread of a
+--    dying process (including OOM refusal from `faultIn` under a `demandPaged` allocator, or a
+--    pre-existing `groupExit`) exits instead of returning live to user mode.
+-- 2. When `groupExit = none`, all three paths preserve registers identically (and `trappedWfx`
+--    advances `pc` by 4).
+-- 3. `Linux.Kernel.isWriteKind` treats `AccessKind.atomic` as a write, so `Linux.Kernel.unpromised`
+--    returns `emulated` for `AccessKind.atomic` on an `MADV_FREE` page while staying unchanged for
+--    reads and for atomics on non-`lazyFree` pages.
+pub fault_group_exit_and_atomic_lazyfree_check :
+    let protNonePage : LinuxState.UserPage = record {
+      frame = 0x210;
+      readable = false;
+      writable = false;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let guardPage : LinuxState.UserPage = record {
+      frame = 0x211;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.guard;
+    } in
+    let pastEndPage : LinuxState.UserPage = record {
+      frame = 0x212;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.pastEnd;
+    } in
+    let roPage : LinuxState.UserPage = record {
+      frame = 0x213;
+      readable = true;
+      writable = false;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let lazyPage : LinuxState.UserPage = record {
+      frame = 0x214;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let discardingPage : LinuxState.UserPage = record {
+      frame = 0x215;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.discarding 0x299;
+    } in
+    let execLazyPage : LinuxState.UserPage = record {
+      frame = 0x217;
+      readable = true;
+      writable = true;
+      executable = true;
+      state = LinuxState.PageState.lazyFree;
+    } in
+    let p0 = sampleSigState.mm.vm.pages in
+    let p1 = set ⦃d = ℕ_discrete⦄ p0 0x210 (some protNonePage) in
+    let p2 = set ⦃d = ℕ_discrete⦄ p1 0x211 (some guardPage) in
+    let p3 = set ⦃d = ℕ_discrete⦄ p2 0x212 (some pastEndPage) in
+    let p4 = set ⦃d = ℕ_discrete⦄ p3 0x213 (some roPage) in
+    let p5 = set ⦃d = ℕ_discrete⦄ p4 0x214 (some lazyPage) in
+    let p6 = set ⦃d = ℕ_discrete⦄ p5 0x215 (some discardingPage) in
+    let pages = set ⦃d = ℕ_discrete⦄ p6 0x217 (some execLazyPage) in
+    let r0 = sampleSigState.mm.vm.rightsExact in
+    let r1 = set ⦃d = ℕ_discrete⦄ r0 0x210 true in
+    let r2 = set ⦃d = ℕ_discrete⦄ r1 0x211 true in
+    let r3 = set ⦃d = ℕ_discrete⦄ r2 0x212 true in
+    let r4 = set ⦃d = ℕ_discrete⦄ r3 0x213 true in
+    let r5 = set ⦃d = ℕ_discrete⦄ r4 0x214 true in
+    let r6 = set ⦃d = ℕ_discrete⦄ r5 0x215 true in
+    let re = set ⦃d = ℕ_discrete⦄ r6 0x217 true in
+    let stUntouched = record sampleSigState {
+      mm = record sampleSigState.mm {
+        touched = const false;
+        vm = record sampleSigState.mm.vm { pages = pages; rightsExact = re };
+      };
+    } in
+    let stTouched214 = record stUntouched {
+      mm = record stUntouched.mm { touched = set ⦃d = ℕ_discrete⦄ (const false) 0x214 true };
+    } in
+    let withExit : LinuxIface.ExitStatus → LinuxState.State → LinuxState.State = λ status st.
+      record st {
+        current = record st.current { group = record st.current.group { groupExit = some status } };
+      } in
+    let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let mkMulti : Option LinuxIface.ExitStatus → LinuxState.State → LinuxState.State = λ ge st.
+      record st {
+        current = record st.current {
+          group = record st.current.group {
+            threads = [ 0, 1 ];
+            tasks = st.current.group.tasks ++ [ t1 ];
+            groupExit = ge;
+          };
+        };
+      } in
+    let demandAny = record MmAlloc.any { demandPaged = true } in
+    let oomAlloc = MmAlloc.limited 100 0 in
+    let grantAlloc = MmAlloc.limited 100 10 in
+    let uSent : UserRegs = record zeroUserRegs {
+      pc = 0x401000 # 64;
+      sp = 0x202F00 # 64;
+      flags = record { n = true; z = false; c = true; v = false };
+      gpr =
+          GprMap-set
+            (GprMap-set
+              (GprMap-set zeroUserRegs.gpr x0 (0x1111222233334444 # 64))
+              x1
+              (0x5555666677778888 # 64))
+            x30
+            (0x401100 # 64);
+      tpidr_el0 = 0xDEAD0000 # 64;
+      fpcr = 0x03000000 # 64;
+      fpsr = 0x00000010 # 64;
+    } in
+    let regsMatch : UserRegs → UserRegs → Bool = λ a b.
+      bits_eqb a.pc b.pc
+      && bits_eqb a.sp b.sp
+      && bits_eqb
+          (AArch64.State.Flags.Flags-toNZCV a.flags)
+          (AArch64.State.Flags.Flags-toNZCV b.flags)
+      && bits_eqb (GprMap-get a.gpr x0) (GprMap-get b.gpr x0)
+      && bits_eqb (GprMap-get a.gpr x1) (GprMap-get b.gpr x1)
+      && bits_eqb (GprMap-get a.gpr x30) (GprMap-get b.gpr x30)
+      && bits_eqb a.tpidr_el0 b.tpidr_el0
+      && bits_eqb a.fpcr b.fpcr
+      && bits_eqb a.fpsr b.fpsr in
+    let isKilled : Sig.Signo → SigOutcome UserRegs → Bool = λ expectSig out. elim out [
+      | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦ eqb signo expectSig
+      | _ ↦ false
+    ] in
+    let isExitedCode : AArch64.Base.Bits.Bits 8 → SigOutcome UserRegs → Bool = λ code out.
+      elim out [
+        | SigOutcome.sigExited (some (LinuxIface.ExitStatus.exited c)) _ ↦ bits_eqb c code
+        | _ ↦ false
+      ] in
+    let isMultiKilled : Sig.Signo → SigOutcome UserRegs → Bool = λ expectSig out. elim out [
+      | SigOutcome.sigExited none stAfter ↦
+          (elim stAfter.current.group.threads [ [ j ] ↦ eqb j 1 | _ ↦ false ])
+          && elim stAfter.current.group.groupExit [
+            | some (LinuxIface.ExitStatus.killed signo) ↦ eqb signo expectSig
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ] in
+    let readLazyExc = excDataAbort (0x214000 # 64) (translation l3) false in
+    let readDiscExc = excDataAbort (0x215000 # 64) (translation l3) false in
+    let writeLazyExc = excDataAbort (0x214000 # 64) (permission l3) true in
+    let wfiExc = trappedWfx (0xD503207F # 32) in
+    let wfeExc = trappedWfx (0xD503205F # 32) in
+    let runF : ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+        → MmAlloc.Allocator
+        → LinuxState.State
+        → AArch64.State.Exception.Exception
+        → SigOutcome UserRegs =
+      λ oracle alloc st exc.
+        runSigProgWith oracle 80 st zeroViews [] (LinuxKernel.fault alloc 0 uSent exc) in
+    -- 1. Lingering-page read refused by `demandPaged` allocator exits with `SIGKILL` (never `sigOk`)
+    (isKilled Sig.SIGKILL (runF nonZeroBytesChoice oomAlloc stUntouched readLazyExc) ≡ true)
+    × (isKilled Sig.SIGKILL (runF reclaimChoiceAnswer oomAlloc stTouched214 readLazyExc) ≡ true)
+    × (isKilled Sig.SIGKILL (runF refuseVerdictChoice demandAny stUntouched readLazyExc) ≡ true)
+    × (isKilled Sig.SIGKILL (runF nonZeroBytesChoice oomAlloc stUntouched readDiscExc) ≡ true)
+    × (isMultiKilled Sig.SIGKILL
+          (runF nonZeroBytesChoice oomAlloc (mkMulti none stUntouched) readLazyExc)
+        ≡ true)
+    × (isKilled Sig.SIGQUIT (
+          runF nonZeroBytesChoice MmAlloc.any
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGQUIT) stUntouched)
+            readLazyExc)
+        ≡ true)
+    -- 2. `MADV_FREE` write path (`Chance.fails = false`) exits when `groupExit` is already set
+    × (isKilled Sig.SIGKILL (
+          runF nonZeroBytesChoice MmAlloc.any
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGKILL) stUntouched)
+            writeLazyExc)
+        ≡ true)
+    × (isExitedCode (42 # 8) (
+          runF nonZeroBytesChoice MmAlloc.any
+            (withExit (LinuxIface.ExitStatus.exited (42 # 8)) stUntouched)
+            writeLazyExc)
+        ≡ true)
+    × (isMultiKilled Sig.SIGQUIT (
+          runF nonZeroBytesChoice MmAlloc.any
+            (mkMulti (some (LinuxIface.ExitStatus.killed Sig.SIGQUIT)) stUntouched)
+            writeLazyExc)
+        ≡ true)
+    × (isKilled Sig.SIGKILL (
+          runSigProgWith nonZeroBytesChoice 80
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGKILL) stUntouched)
+            zeroViews []
+            (AArch64User.Linux.Signal.Fault.pageFault MmAlloc.any 0 uSent
+              (0x214000 # 64)
+              AArch64.State.Translation.AccessKind.atomic
+              (some (permission l3))))
+        ≡ true)
+    -- 3. `trappedWfx` path exits when `groupExit` is already set
+    × (isKilled Sig.SIGKILL (
+          runF nonZeroBytesChoice MmAlloc.any
+            (withExit (LinuxIface.ExitStatus.killed Sig.SIGKILL) stUntouched)
+            wfiExc)
+        ≡ true)
+    × (isExitedCode (7 # 8) (
+          runF nonZeroBytesChoice MmAlloc.any
+            (withExit (LinuxIface.ExitStatus.exited (7 # 8)) stUntouched)
+            wfeExc)
+        ≡ true)
+    × (isMultiKilled Sig.SIGQUIT (
+          runF nonZeroBytesChoice MmAlloc.any
+            (mkMulti (some (LinuxIface.ExitStatus.killed Sig.SIGQUIT)) stUntouched)
+            wfiExc)
+        ≡ true)
+    -- 4. With no `groupExit`, all three paths preserve registers (and `trappedWfx` advances `pc += 4`)
+    × (elim (runF nonZeroBytesChoice MmAlloc.any stUntouched readLazyExc) [
+      | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack uSent
+      | _ ↦ false
+    ]
+        ≡ true)
+    × (elim (runF nonZeroBytesChoice grantAlloc stUntouched readLazyExc) [
+      | SigOutcome.sigOk uBack stAfter _ _ ↦ regsMatch uBack uSent && get stAfter.mm.touched 0x214
+      | _ ↦ false
+    ]
+        ≡ true)
+    × (elim (runF nonZeroBytesChoice MmAlloc.any stUntouched writeLazyExc) [
+      | SigOutcome.sigOk uBack stAfter _ _ ↦
+          regsMatch uBack uSent && elim (get stAfter.mm.vm.pages 0x214) [
+            | some m ↦ MmPages.PageState-eqb m.state LinuxState.PageState.normal
+            | none ↦ false
+          ]
+      | _ ↦ false
+    ]
+        ≡ true)
+    × (elim (runF nonZeroBytesChoice MmAlloc.any stUntouched wfiExc) [
+      | SigOutcome.sigOk uBack _ _ _ ↦ regsMatch uBack (record uSent { pc = 0x401004 # 64 })
+      | _ ↦ false
+    ]
+        ≡ true)
+    -- 5. `Linux.Kernel.isWriteKind` and `Linux.Kernel.unpromised` for `AccessKind.atomic` (#178)
+    × (LinuxKernel.isWriteKind trWrite ≡ true)
+    × (LinuxKernel.isWriteKind AArch64.State.Translation.AccessKind.atomic ≡ true)
+    × (LinuxKernel.isWriteKind read ≡ false)
+    × (LinuxKernel.isWriteKind AArch64.State.Translation.AccessKind.execute ≡ false)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x214000 # 64)
+        ≡ Unpromised.emulated)
+    × (LinuxKernel.unpromised demandAny stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x214000 # 64)
+        ≡ Unpromised.emulated)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched trWrite (0x214000 # 64) ≡ Unpromised.emulated)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched read (0x214000 # 64) ≡ Unpromised.unspecified)
+    × (LinuxKernel.unpromised demandAny stUntouched read (0x214000 # 64) ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised demandAny stTouched214 read (0x214000 # 64) ≡ Unpromised.unspecified)
+    -- `AccessKind.atomic` on pages that are NOT `MADV_FREE` (`lazyFree`) is unchanged
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x200000 # 64)
+        ≡ Unpromised.unspecified)
+    × (LinuxKernel.unpromised demandAny stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x200000 # 64)
+        ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x213000 # 64)
+        ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x210000 # 64)
+        ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x211000 # 64)
+        ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x212000 # 64)
+        ≡ Unpromised.unspecified)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x215000 # 64)
+        ≡ Unpromised.unspecified)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x216000 # 64)
+        ≡ Unpromised.faults)
+    × (LinuxKernel.unpromised MmAlloc.any stUntouched AArch64.State.Translation.AccessKind.atomic
+          (0x217000 # 64)
+        ≡ Unpromised.unspecified)
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProgWith nonZeroBytesChoice
+    reclaimChoiceAnswer refuseVerdictChoice defaultChoiceAnswer
+fault_group_exit_and_atomic_lazyfree_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
 -- vDSO choice oracle with configurable `insideVdso` flag, non-zero clobber bits (`0x5A...` /
 -- `0xF` for NZCV) so AAPCS64 clobber vs preservation checks are strictly non-tautological.
 pub vdsoChoiceAnswer :
