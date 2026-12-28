@@ -1,15 +1,15 @@
 -- ARMv8.2-A EL0 scalar load/store and register-pair execution semantics (ADR-0001-006/007):
 -- syntactic Dependency View propagation, SP/SCTLR_EL1 alignment checks, Prog-level SCA tearing
--- and reordering (`tearUnaligned`, `tearPair`, `loadsReorder`, `storesReorder`), non-temporal
--- `LDNP` dependency drop (`nonTemporalDropsAddr`), `STNP` plain stores, and `CONSTRAINED
--- UNPREDICTABLE` register-overlap hooks (`ChipResult` / `Choice`).
+-- and reordering (`tearUnaligned`, `tearPair`, `loadsReorder`, `storesReorder`), `LDNP` incoming
+-- `addrView` preservation (ADR-0001-007), `STNP` plain stores, and `CONSTRAINED UNPREDICTABLE`
+-- register-overlap hooks (`ChipResult` / `Choice`).
 
 from AArch64.Base.Address use Bytes, Loc, placeAux
 from AArch64.Base.Bits use Bits, mod64, ofNat32, ofNat64
 from AArch64.Base.Size use w32, w64
 from AArch64.Config.Choice use
-    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, nonTemporalDropsAddr,
-    overlapLoadVal, overlapStoreVal, storesReorder, tearPair, tearUnaligned
+    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, overlapLoadVal,
+    overlapStoreVal, storesReorder, tearPair, tearUnaligned
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Alu use extendReg, rev16W, rev32W, rev64W, sext32To64
 from AArch64.Insn.Sem use
@@ -26,8 +26,8 @@ from AArch64.Syntax.Instr use
     LdStOp, LoadLitOp, LoadStore, PairMode, PairOp, RegOffExtend, ldStImm, ldStPair, ldStPos,
     ldStReg, litLdrSW, litLdrW, litLdrX, litPrfm, loadLit, lsLdrB, lsLdrH, lsLdrSB32, lsLdrSB64,
     lsLdrSH32, lsLdrSH64, lsLdrSW, lsLdrW, lsLdrX, lsPostIdx, lsPreIdx, lsPrfm, lsStrB, lsStrH,
-    lsStrW, lsStrX, lsUnpriv, pairLdpSW, pairLdpW, pairLdpX, pairNonTemp, pairPostIdx, pairPreIdx,
-    pairStpW, pairStpX, roLsl, roSxtw, roSxtx, roUxtw
+    lsStrW, lsStrX, lsUnpriv, pairLdpSW, pairLdpW, pairLdpX, pairPostIdx, pairPreIdx, pairStpW,
+    pairStpX, roLsl, roSxtw, roSxtx, roUxtw
 from AArch64.Syntax.Operand use ExtendType, RegOrSp, RegOrZr, extSxtw, extSxtx, extUxtw, extUxtx
 from Prim.Native.Nat use bit_and, bit_or, shift_left, shift_right, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
 from native.Bool use eqb as nat_eqb, leb as nat_leb
@@ -430,7 +430,6 @@ execPair cpu word op mode imm7 rt2 rn rt =
     let scale = pairOpScale op in
     let elemBytes = pairOpElemBytes op in
     let isStore = pairOpIsStore op in
-    let isNonTemp : Bool = elim mode [ pairNonTemp ↦ true | _ ↦ false ] in
     let isPost : Bool = elim mode [ pairPostIdx ↦ true | _ ↦ false ] in
     let isPre : Bool = elim mode [ pairPreIdx ↦ true | _ ↦ false ] in
     let doWb = isPost || isPre in
@@ -465,29 +464,25 @@ execPair cpu word op mode imm7 rt2 rn rt =
           let loc = tr.0 in
           let aligned = tr.1 in
           let bigEnd = tr.2 in
-          cond isNonTemp
-            (reqChoice nonTemporalDropsAddr >>= λ dropAddr. ret (cond dropAddr zeroView base.1))
-            (ret base.1)
-          >>= λ effAddrView. loadPairSca loc elemBytes aligned effAddrView >>= λ res.
-              let v1 = sval (maybeBswap bigEnd elemBytes res.0.0) res.0.1 in
-              let v2 = sval (maybeBswap bigEnd elemBytes res.1.0) res.1.1 in
-              cond loadSameRt
-                (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
-                  let vJoin = joinView v1.1 v2.1 in
-                  cond (wbOverlap1 || wbOverlap2)
-                    (writeXSp rn.code (sval cv (joinView base.1 vJoin)))
-                    (writeOverlapPairLoadReg op rt (sval cv vJoin)
-                      >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))
-                (cond (wbOverlap1 || wbOverlap2)
-                  (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
-                    cond wbOverlap1
-                      (writeLoadedPairElem op rt2 v2
-                        >> writeXSp rn.code (sval cv (joinView base.1 v1.1)))
-                      (writeLoadedPairElem op rt v1
-                        >> writeXSp rn.code (sval cv (joinView base.1 v2.1))))
+          loadPairSca loc elemBytes aligned base.1 >>= λ res.
+          let v1 = sval (maybeBswap bigEnd elemBytes res.0.0) res.0.1 in
+          let v2 = sval (maybeBswap bigEnd elemBytes res.1.0) res.1.1 in
+          cond loadSameRt
+            (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+              let vJoin = joinView v1.1 v2.1 in
+              cond (wbOverlap1 || wbOverlap2) (writeXSp rn.code (sval cv (joinView base.1 vJoin))) (
+                writeOverlapPairLoadReg op rt (sval cv vJoin)
+                >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))
+            (cond (wbOverlap1 || wbOverlap2)
+              (pickChipResult cpu (overlapLoadVal word) >>= λ cv.
+                cond wbOverlap1
+                  (writeLoadedPairElem op rt2 v2
+                    >> writeXSp rn.code (sval cv (joinView base.1 v1.1)))
                   (writeLoadedPairElem op rt v1
-                    >> writeLoadedPairElem op rt2 v2
-                    >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))) in
+                    >> writeXSp rn.code (sval cv (joinView base.1 v2.1))))
+              (writeLoadedPairElem op rt v1
+                >> writeLoadedPairElem op rt2 v2
+                >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt)))) in
     cond hasOverlap
       (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
         cond isUndef (raise (unknown word)) runBody)

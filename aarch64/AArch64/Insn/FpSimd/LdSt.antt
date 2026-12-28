@@ -2,7 +2,7 @@
 -- (ADR-0001-007/010):
 --   * `CPACR_EL1.FPEN` trap enforcement (`checkFpEnabled`), SP 16-byte alignment (`SCTLR_EL1.SA0`),
 --     strict/Device alignment (`SCTLR_EL1.A`), big-endian (`SCTLR_EL1.E0E`) up to 128-bit `Q`,
---     and non-temporal `LDNP` dependency drop (`Choice.nonTemporalDropsAddr`).
+--     and `LDNP` incoming `addrView` preservation (ADR-0001-007).
 --   * Full-write `RegViews.vec` replacement on scalar `B`/`H`/`S`/`D`, full `Q`, multi-element,
 --     and replicate loads vs single-lane `max`-join via `updateVecLane`.
 --   * Prog-level SCA tearing via `Choice.{tearSimd, tearPair, tearUnaligned, loadsReorder,
@@ -15,8 +15,8 @@ from AArch64.Base.Address use Bytes, Loc, placeAux
 from AArch64.Base.Bits use Bits, mask64, ofNat, ofNat64, zeroBits, zext
 from AArch64.Base.Size use w64
 from AArch64.Config.Choice use
-    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, nonTemporalDropsAddr,
-    overlapSimdStruct, storesReorder, tearSimd, tearUnaligned
+    ChipResult, constrainedUnpredictableUndefined, free, loadsReorder, overlapSimdStruct,
+    storesReorder, tearSimd, tearUnaligned
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Alu use extendReg, rev64W
 from AArch64.Insn.FpSimd.FloatEnv use checkFpEnabled
@@ -35,9 +35,9 @@ from AArch64.Syntax.Instr use
     FpLdStOp, FpLoadLitOp, FpPairOp, FpSimdLdSt, PairMode, SimdStructMultOp, fpLdStImm, fpLdStPair,
     fpLdStPos, fpLdStReg, fpLitD, fpLitQ, fpLitS, fpLoadLit, fpLsLdrB, fpLsLdrD, fpLsLdrH, fpLsLdrQ,
     fpLsLdrS, fpLsPostIdx, fpLsPreIdx, fpLsStrB, fpLsStrD, fpLsStrH, fpLsStrQ, fpLsStrS, fpPairLdpD,
-    fpPairLdpQ, fpPairLdpS, fpPairStpD, fpPairStpQ, fpPairStpS, pairNonTemp, pairPostIdx,
-    pairPreIdx, simdStructMult, simdStructMultPost, simdStructSingle, simdStructSinglePost,
-    smLdSt1x1, smLdSt1x2, smLdSt1x3, smLdSt1x4, smLdSt2, smLdSt3, smLdSt4
+    fpPairLdpQ, fpPairLdpS, fpPairStpD, fpPairStpQ, fpPairStpS, pairPostIdx, pairPreIdx,
+    simdStructMult, simdStructMultPost, simdStructSingle, simdStructSinglePost, smLdSt1x1,
+    smLdSt1x2, smLdSt1x3, smLdSt1x4, smLdSt2, smLdSt3, smLdSt4
 from AArch64.Syntax.Operand use RegOrSp, RegOrZr, zr
 from Prim.Native.Nat use
     bit_and, bit_or, shift_left, shift_right, suc, zero as natZero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
@@ -261,7 +261,6 @@ execFpPair cpu word op mode imm7 rt2 rn rt =
     let scale = fpPairOpScale op in
     let elemBytes = fpPairOpElemBytes op in
     let isStore = fpPairOpIsStore op in
-    let isNonTemp : Bool = elim mode [ pairNonTemp ↦ true | _ ↦ false ] in
     let isPost : Bool = elim mode [ pairPostIdx ↦ true | _ ↦ false ] in
     let isPre : Bool = elim mode [ pairPreIdx ↦ true | _ ↦ false ] in
     let doWb = isPost || isPre in
@@ -287,19 +286,16 @@ execFpPair cpu word op mode imm7 rt2 rn rt =
           let loc = tr.0 in
           let aligned = tr.1 in
           let bigEnd = tr.2 in
-          cond isNonTemp
-            (reqChoice nonTemporalDropsAddr >>= λ dropAddr. ret (cond dropAddr zeroView base.1))
-            (ret base.1)
-          >>= λ effAddrView. loadFpPairSca loc elemBytes aligned effAddrView >>= λ res.
-              let v1 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.0.0) in
-              let v2 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.1.0) in
-              cond loadSameRt
-                (pickChipResultVec cpu (overlapSimdStruct word) elemBytes >>= λ ov.
-                  writeVec rt (sval ov (joinView res.0.1 res.1.1))
-                  >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))
-                (writeVec rt (sval (ofNat 128 v1) res.0.1)
-                  >> writeVec rt2 (sval (ofNat 128 v2) res.1.1)
-                  >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))) in
+          loadFpPairSca loc elemBytes aligned base.1 >>= λ res.
+          let v1 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.0.0) in
+          let v2 = maybeBswapFp bigEnd elemBytes (maskVecBytes elemBytes res.1.0) in
+          cond loadSameRt
+            (pickChipResultVec cpu (overlapSimdStruct word) elemBytes >>= λ ov.
+              writeVec rt (sval ov (joinView res.0.1 res.1.1))
+              >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))
+            (writeVec rt (sval (ofNat 128 v1) res.0.1)
+              >> writeVec rt2 (sval (ofNat 128 v2) res.1.1)
+              >> cond doWb (writeXSp rn.code (sval wbAddr base.1)) (ret tt))) in
     cond loadSameRt
       (reqChoice constrainedUnpredictableUndefined >>= λ isUndef.
         cond isUndef (raise (unknown word)) runBody)
