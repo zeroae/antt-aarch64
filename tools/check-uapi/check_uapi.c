@@ -212,7 +212,7 @@ static bool parse_antt_u64(const char *s, char **end_out, uint64_t *val_out) {
   if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
     base = 16;
     p += 2;
-    if (!isxdigit((unsigned char)*p)) return false;
+    if (!isxdigit((unsigned char)*p) || (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))) return false;
   } else if (p[0] == '0' && (p[1] == 'o' || p[1] == 'O')) {
     base = 8;
     p += 2;
@@ -679,6 +679,11 @@ static bool parse_foreign_prctls(const char *abi_dir) {
           p = end;
           continue;
         }
+        fprintf(stderr, "FAIL: invalid or overflowing prctl literal in Commands.antt near `%s`\n",
+                p);
+        g_failures++;
+        while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
+        continue;
       }
       if (*p == ']') {
         in_list = false;
@@ -698,41 +703,51 @@ static bool parse_foreign_prctls(const char *abi_dir) {
   return true;
 }
 
-static size_t parse_byte_list_range(const char *start, const char *end_ptr, char *out, size_t cap,
-                                    size_t cur) {
-  const char *p = start;
-  while (p < end_ptr && *p) {
-    while (p < end_ptr && (isspace((unsigned char)*p) || *p == ',')) p++;
-    if (p >= end_ptr || *p == '\0') break;
-    char *end = NULL;
-    uint64_t v = 0;
-    if (!parse_antt_u64(p, &end, &v) || end > end_ptr || v > 0xFF) {
-      fprintf(stderr, "FAIL: invalid vDSO byte literal near `%.*s`\n", (int)(end_ptr - p), p);
+static bool append_text_chunk(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
+  if (n == 0) return true;
+  size_t need = *len + n + 2; /* space separator + NUL */
+  if (need > *cap) {
+    size_t new_cap = (*cap == 0) ? 256 : *cap;
+    while (new_cap < need) new_cap *= 2;
+    char *grown = (char *)realloc(*buf, new_cap);
+    if (!grown) {
+      fprintf(stderr, "FAIL: out of memory growing vDSO byte buffer\n");
       g_failures++;
-      break;
+      return false;
     }
-    if (cur + 1 < cap) {
-      out[cur++] = (char)(v & 0xFF);
-      out[cur] = '\0';
-    } else {
-      fprintf(stderr, "FAIL: vDSO byte buffer overflow (cap %zu)\n", cap);
-      g_failures++;
-    }
-    p = end;
-    while (p < end_ptr && isspace((unsigned char)*p)) p++;
-    if (p < end_ptr && *p == '#') {
-      p++;
-      while (p < end_ptr && isspace((unsigned char)*p)) p++;
-      char *wend = NULL;
-      uint64_t w = 0;
-      if (!parse_antt_u64(p, &wend, &w) || wend > end_ptr || w != 8) {
-        fprintf(stderr, "FAIL: expected `# 8` byte width in Vdso.antt near `%.*s`\n",
-                (int)(end_ptr - p), p);
+    *buf = grown;
+    *cap = new_cap;
+  }
+  if (*len > 0) {
+    (*buf)[(*len)++] = ' ';
+  }
+  memcpy(*buf + *len, src, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+  return true;
+}
+
+static size_t decode_vdso_byte_list(char *text, char *out, size_t cap) {
+  size_t cur = 0;
+  char *p = text;
+  while (p && *p) {
+    char *comma = find_top_level_char(p, ',', false);
+    if (comma) *comma = '\0';
+    char *item = trim(p);
+    if (*item != '\0') {
+      uint64_t v = 0, w = 0;
+      if (!eval_antt_expr(item, &v, &w) || w != 8) {
+        fprintf(stderr, "FAIL: invalid vDSO byte expression `%s` (expected 8-bit `v # 8`)\n", item);
         g_failures++;
-        break;
+      } else if (cur + 1 < cap) {
+        out[cur++] = (char)(v & 0xFF);
+        out[cur] = '\0';
+      } else {
+        fprintf(stderr, "FAIL: vDSO byte buffer overflow (cap %zu)\n", cap);
+        g_failures++;
       }
-      p = wend;
     }
+    p = comma ? (comma + 1) : NULL;
   }
   return cur;
 }
@@ -749,8 +764,12 @@ static bool parse_vdso_file(const char *abi_dir) {
 
   char *line = NULL;
   size_t line_cap = 0;
+  char *bytes_buf = NULL;
+  size_t bytes_len = 0;
+  size_t bytes_cap = 0;
   int block_depth = 0;
   bool in_prefix = false;
+  bool prefix_opened = false;
   bool in_names = false;
   bool in_tuple = false;
   bool have_ctor = false;
@@ -766,8 +785,11 @@ static bool parse_vdso_file(const char *abi_dir) {
     if (!in_prefix && !in_names) {
       if (strncmp(s, "vdsoPrefix =", 12) == 0) {
         in_prefix = true;
+        prefix_opened = false;
+        bytes_len = 0;
         char *lb = strchr(s + 12, '[');
         if (!lb) continue;
+        prefix_opened = true;
         s = lb + 1;
       } else if (strncmp(s, "vdsoNames =", 11) == 0) {
         in_names = true;
@@ -780,13 +802,23 @@ static bool parse_vdso_file(const char *abi_dir) {
     }
 
     if (in_prefix) {
-      char *lb = strchr(s, '[');
-      if (lb) s = lb + 1;
+      if (!prefix_opened) {
+        char *lb = strchr(s, '[');
+        if (!lb) continue;
+        prefix_opened = true;
+        s = lb + 1;
+      }
       char *rb = strchr(s, ']');
-      const char *end_ptr = rb ? rb : (s + strlen(s));
-      g_vdso_prefix_len = parse_byte_list_range(s, end_ptr, g_vdso_prefix, sizeof(g_vdso_prefix),
-                                                g_vdso_prefix_len);
-      if (rb) in_prefix = false;
+      size_t chunk_len = rb ? (size_t)(rb - s) : strlen(s);
+      append_text_chunk(&bytes_buf, &bytes_len, &bytes_cap, s, chunk_len);
+      if (rb) {
+        if (bytes_buf) {
+          g_vdso_prefix_len = decode_vdso_byte_list(bytes_buf, g_vdso_prefix, sizeof(g_vdso_prefix));
+        }
+        bytes_len = 0;
+        in_prefix = false;
+        prefix_opened = false;
+      }
       continue;
     }
 
@@ -795,13 +827,16 @@ static bool parse_vdso_file(const char *abi_dir) {
       while (*p) {
         if (in_bytes) {
           char *rb = strchr(p, ']');
-          const char *end_ptr = rb ? rb : (p + strlen(p));
+          size_t chunk_len = rb ? (size_t)(rb - p) : strlen(p);
           if (cur_idx >= 0) {
-            g_vdso_names[cur_idx].symbol_len = parse_byte_list_range(
-                p, end_ptr, g_vdso_names[cur_idx].symbol, sizeof(g_vdso_names[0].symbol),
-                g_vdso_names[cur_idx].symbol_len);
+            append_text_chunk(&bytes_buf, &bytes_len, &bytes_cap, p, chunk_len);
           }
           if (rb) {
+            if (cur_idx >= 0 && bytes_buf) {
+              g_vdso_names[cur_idx].symbol_len = decode_vdso_byte_list(
+                  bytes_buf, g_vdso_names[cur_idx].symbol, sizeof(g_vdso_names[0].symbol));
+            }
+            bytes_len = 0;
             in_bytes = false;
             p = rb + 1;
           } else {
@@ -826,6 +861,7 @@ static bool parse_vdso_file(const char *abi_dir) {
             in_tuple = true;
             have_ctor = false;
             have_comma = false;
+            bytes_len = 0;
             if (g_nvdso_names < MAX_VDSO_NAMES) {
               cur_idx = (int)g_nvdso_names++;
               g_vdso_names[cur_idx].ctor[0] = '\0';
@@ -880,6 +916,7 @@ static bool parse_vdso_file(const char *abi_dir) {
           }
           if (*p == '[') {
             in_bytes = true;
+            bytes_len = 0;
             p++;
             continue;
           }
@@ -896,6 +933,7 @@ static bool parse_vdso_file(const char *abi_dir) {
       }
     }
   }
+  free(bytes_buf);
   free(line);
   fclose(fp);
   return true;
@@ -962,23 +1000,33 @@ static bool parse_define_macro_u64(char *line, char *macro_out, size_t macro_cap
   unsigned long long v = strtoull(p, &end, 0);
   if (errno != 0 || end == p) return false;
 
-  /* Accept optional C integer suffixes (U, UL, ULL, L, LL, LU, LLU). */
-  int u_count = 0, l_count = 0;
-  while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') {
-    if (*end == 'u' || *end == 'U') {
-      if (++u_count > 1) return false;
-    } else {
-      if (++l_count > 2) return false;
-    }
+  /* Accept valid C11 integer suffixes: u/U optionally paired with l/L or ll/LL (matching case). */
+  if (*end == 'u' || *end == 'U') {
     end++;
+    if (*end == 'l' || *end == 'L') {
+      char lch = *end++;
+      if (*end == lch) end++;
+    }
+  } else if (*end == 'l' || *end == 'L') {
+    char lch = *end++;
+    if (*end == lch) end++;
+    if (*end == 'u' || *end == 'U') end++;
   }
   if (has_paren) {
     while (*end && isspace((unsigned char)*end)) end++;
     if (*end != ')') return false;
     end++;
   }
-  while (*end && isspace((unsigned char)*end)) end++;
-  if (*end != '\0' && !(*end == '/' && (end[1] == '*' || end[1] == '/'))) {
+  for (;;) {
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end == '\0') break;
+    if (end[0] == '/' && end[1] == '/') break;
+    if (end[0] == '/' && end[1] == '*') {
+      char *close = strstr(end + 2, "*/");
+      if (!close) break; /* unclosed multi-line comment starts at end of directive */
+      end = close + 2;
+      continue;
+    }
     return false;
   }
 
@@ -1530,7 +1578,13 @@ static void verify_nr_syscalls(const char *kernel_unistd64) {
     bool has_file_setattr =
         lookup_kernel_unistd64(kernel_unistd64, "file_setattr", &file_setattr_nr);
     bool has_max = find_kernel_unistd64_max_nr(kernel_unistd64, &max_nr);
-    if (has_max && kh_nr <= max_nr) {
+    if (!has_max) {
+      fprintf(stderr,
+              "FAIL: kernel unistd_64.h defines __NR_syscalls=%" PRIu64
+              " with no __NR_* syscall definitions\n",
+              kh_nr);
+      g_failures++;
+    } else if (kh_nr <= max_nr) {
       fprintf(stderr,
               "FAIL: kernel unistd_64.h __NR_syscalls (%" PRIu64
               ") must exceed highest __NR_* (%" PRIu64 ")\n",
@@ -1543,17 +1597,9 @@ static void verify_nr_syscalls(const char *kernel_unistd64) {
               kh_nr, linux618_nr_syscalls);
       g_failures++;
     } else if (!has_file_setattr && kh_nr < linux618_nr_syscalls) {
-      if (!has_max) {
-        fprintf(stderr,
-                "FAIL: kernel unistd_64.h __NR_syscalls is %" PRIu64
-                " (< %" PRIu64 ") with no __NR_* syscall definitions\n",
-                kh_nr, linux618_nr_syscalls);
-        g_failures++;
-      } else {
-        printf("Note: host kernel unistd_64.h predates Linux 6.18 (__NR_syscalls=%" PRIu64
-               ", highest __NR_*=%" PRIu64 ", __NR_file_setattr absent)\n",
-               kh_nr, max_nr);
-      }
+      printf("Note: host kernel unistd_64.h predates Linux 6.18 (__NR_syscalls=%" PRIu64
+             ", highest __NR_*=%" PRIu64 ", __NR_file_setattr absent)\n",
+             kh_nr, max_nr);
     }
   }
 }

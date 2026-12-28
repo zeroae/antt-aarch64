@@ -77,8 +77,11 @@ static void test_lookup_kernel_unistd64(const char *tmpdir) {
       "#define __NR_prefix_match 999\n"
       "#define __NR_prefix 111\n"
       "#define __NR_badnum 123abc\n"
+      "#define __NR_bad_lul 469LUL\n"
+      "#define __NR_bad_ll 469Ll\n"
       "#define __NR_trailing_tok 123 abc\n"
       "#define __NR_expr 469 + 1\n"
+      "#define __NR_cmt_expr 469 /* base */ + 1\n"
       "#define __NR_overflow 99999999999999999999999\n"
       "#endif\n",
       hdr, sizeof(hdr));
@@ -119,9 +122,13 @@ static void test_lookup_kernel_unistd64(const char *tmpdir) {
 
   v = 0;
   ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "badnum", &v), "reject trailing garbage on number");
+  ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "bad_lul", &v), "reject invalid C suffix 469LUL");
+  ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "bad_ll", &v), "reject mixed-case C suffix 469Ll");
   ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "trailing_tok", &v),
               "reject whitespace-separated trailing token");
   ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "expr", &v), "reject compound expression 469 + 1");
+  ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "cmt_expr", &v),
+              "reject expression after inline block comment");
   ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "overflow", &v), "reject strtoull overflow");
   ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "nonexistent", &v), "missing macro returns false");
 }
@@ -173,6 +180,7 @@ static void test_eval_antt_expr_and_overflows(const char *tmpdir) {
   ASSERT_EQ_U64(v, 10ULL, "0o12 == 10");
   ASSERT_TRUE(eval_antt_expr("0b1010", &v, NULL), "explicit 0b binary literal");
   ASSERT_EQ_U64(v, 10ULL, "0b1010 == 10");
+  ASSERT_TRUE(!eval_antt_expr("0x0x10", &v, NULL), "doubled 0x0x prefix rejected");
 
   /* Exponentiation edge cases and overflow checks */
   ASSERT_TRUE(eval_antt_expr("1 ^ 1000000000000", &v, NULL), "1 ^ huge terminates immediately");
@@ -340,6 +348,17 @@ static void test_foreign_prctls_comments(const char *tmpdir) {
   ASSERT_TRUE(!has_foreign_prctl(54), "54 from -- comment ignored");
   ASSERT_TRUE(!has_foreign_prctl(60), "60 from block comment ignored");
   ASSERT_TRUE(!has_foreign_prctl(99), "99 past byte 600 in -- comment ignored");
+
+  /* Overflowing prctl literal must fail and must NOT salvage trailing digits like `25` */
+  reset_parser_state();
+  write_temp_file(tmpdir, "Commands.antt",
+                  "foreignPrctls = [ 0, 100000000000000000025, 26 ]\n", p, sizeof(p));
+  int saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_foreign_prctls(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "overflowing prctl literal increments g_failures");
+  ASSERT_TRUE(!has_foreign_prctl(25), "overflowing literal must not fabricate trailing 25");
+  ASSERT_TRUE(has_foreign_prctl(0) && has_foreign_prctl(26), "valid siblings still parsed");
 }
 
 static void write_vdso_fixture(const char *tmpdir, const char *ctor0, const char *ctor1,
@@ -388,7 +407,7 @@ static void test_vdso_constructor_association(const char *tmpdir) {
   suppress_fd_end(STDERR_FILENO, stderr, saved_err);
   ASSERT_TRUE(g_failures > 0, "swapped vDSO constructors must fail verify_vdso");
 
-  /* Embedded NUL + trailing bytes (`0x00 # 8, 0x41 # 8`) and decimal bytes (`65 # 8`) must FAIL */
+  /* Embedded NUL + trailing bytes and decimal bytes: parser succeeds (0 errors), verifier catches all 3 */
   char p[PATH_MAX];
   reset_parser_state();
   write_temp_file(
@@ -402,12 +421,49 @@ static void test_vdso_constructor_association(const char *tmpdir) {
       "  (rt_sigreturn, [ 0x72 # 8, 0x74 # 8, 0x5F # 8, 0x73 # 8, 0x69 # 8, 0x67 # 8, 0x72 # 8, 0x65 # 8, 0x74 # 8, 0x75 # 8, 0x72 # 8, 0x6E # 8 ]),\n"
       "]\n",
       p, sizeof(p));
+  ASSERT_TRUE(parse_vdso_file(tmpdir), "parse NUL/decimal Vdso.antt");
+  ASSERT_EQ_U64(g_failures, 0, "parser accepts valid decimal and NUL byte expressions");
   saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
-  parse_vdso_file(tmpdir);
   verify_vdso();
   suppress_fd_end(STDERR_FILENO, stderr, saved_err);
   ASSERT_EQ_U64(g_failures, 3,
                 "embedded NUL in prefix/symbol and trailing decimal byte all fail verify_vdso");
+
+  /* Valid decimal, parenthesized, modulo-2^8, wrapped `# 8`, and vdsoNames-before-vdsoPrefix pass */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 99 # 8, 0x6C #\n  8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8 ]),\n"
+      "  (clock_getres, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x65 # 8, 0x73 # 8 ]),\n"
+      "  (gettimeofday, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8, 0x6F # 8, 0x66 # 8, 0x64 # 8, 0x61 # 8, 0x79 # 8 ]),\n"
+      "  (getrandom, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x61 # 8, 0x6E # 8, 0x64 # 8, 0x6F # 8, 0x6D # 8 ]),\n"
+      "  (rt_sigreturn, [ 0x72 # 8, 0x74 # 8, 0x5F # 8, 0x73 # 8, 0x69 # 8, 0x67 # 8, 0x72 # 8, 0x65 # 8, 0x74 # 8, 0x75 # 8, 0x72 # 8, 0x6E # 8 ]),\n"
+      "]\n"
+      "vdsoPrefix = [ (0x5F # 8), 0x15F # 8, 0x6B\n  # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 95 # 8 ]\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_vdso_file(tmpdir), "parse decimal/wrapped/reordered Vdso.antt");
+  verify_vdso();
+  ASSERT_EQ_U64(g_failures, 0,
+                "decimal, parenthesized, mod-256, wrapped `# 8`, and reordered Vdso.antt pass");
+
+  /* Stray `[` inside vdsoPrefix and wrong `# 16` byte width must fail */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x41 # 8, [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "stray `[` inside vdsoPrefix fails");
+
+  reset_parser_state();
+  write_temp_file(tmpdir, "Vdso.antt", "vdsoPrefix = [ 0x5F # 16 ]\n", p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "non-8-bit width in vdsoPrefix fails");
 }
 
 static void seed_nr_syscalls_const(uint64_t val) {
@@ -466,6 +522,13 @@ static void test_pre618_host_headers(const char *tmpdir) {
   suppress_fd_end(STDERR_FILENO, stderr, saved_err);
   ASSERT_TRUE(g_failures > 0, "header with only __NR_syscalls=462 (no syscalls) fails");
 
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h", "#define __NR_syscalls 470\n", hdr, sizeof(hdr));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  verify_nr_syscalls(hdr);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "header with only __NR_syscalls=470 (no syscalls) fails");
+
   /* Ubuntu 24.04 Linux 6.8 host header (__NR_syscalls=462, no __NR_file_setattr) passes */
   seed_nr_syscalls_const(470);
   write_temp_file(tmpdir, "unistd_64.h",
@@ -515,19 +578,18 @@ static void test_pre618_host_headers(const char *tmpdir) {
   /* verify_syscalls detects mismatches both directly and via tab-formatted unistd_64.h */
   reset_parser_state();
   const size_t nexp = sizeof(g_expected_syscalls) / sizeof(g_expected_syscalls[0]);
-  bool has_unified_fallback = false;
+  const ExpectedSyscall *fallback_entry = NULL;
   for (size_t i = 0; i < nexp; i++) {
     g_syscalls[i].num = g_expected_syscalls[i].nr;
     strcpy(g_syscalls[i].name, g_expected_syscalls[i].name);
-    if (!g_expected_syscalls[i].in_libc_header) has_unified_fallback = true;
+    if (!g_expected_syscalls[i].in_libc_header) fallback_entry = &g_expected_syscalls[i];
   }
   g_nsyscalls = nexp;
-  if (has_unified_fallback) {
-    /* On hosts whose libc lacks Linux 6.10-6.18 __NR_*, a tab-formatted kernel mismatch must fail */
-    write_temp_file(tmpdir, "unistd_64.h",
-                    "\t#define\t__NR_file_setattr\t468U\n"
-                    "\t#define\t__NR_syscalls\t470\n",
-                    hdr, sizeof(hdr));
+  if (fallback_entry != NULL) {
+    char content[256];
+    snprintf(content, sizeof(content), "\t#define\t__NR_%s\t%" PRIu64 "U\n\t#define\t__NR_syscalls\t470\n",
+             fallback_entry->name, fallback_entry->nr - 1);
+    write_temp_file(tmpdir, "unistd_64.h", content, hdr, sizeof(hdr));
     saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
     saved_out = suppress_fd_begin(STDOUT_FILENO, stdout);
     verify_syscalls(hdr);
@@ -536,13 +598,16 @@ static void test_pre618_host_headers(const char *tmpdir) {
     ASSERT_TRUE(g_failures > 0,
                 "verify_syscalls catches tab-formatted + U-suffixed kernel unistd_64.h mismatch");
   } else {
-    g_syscalls[0].num = g_expected_syscalls[0].nr + 1;
+    /* Swap two syscall numbers to preserve uniqueness while testing direct number comparison */
+    uint64_t tmp = g_syscalls[0].num;
+    g_syscalls[0].num = g_syscalls[1].num;
+    g_syscalls[1].num = tmp;
     saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
     saved_out = suppress_fd_begin(STDOUT_FILENO, stdout);
     verify_syscalls("");
     suppress_fd_end(STDOUT_FILENO, stdout, saved_out);
     suppress_fd_end(STDERR_FILENO, stderr, saved_err);
-    ASSERT_TRUE(g_failures > 0, "verify_syscalls catches mismatched syscall number");
+    ASSERT_EQ_U64(g_failures, 2, "verify_syscalls catches swapped syscall numbers");
   }
 }
 
