@@ -1,17 +1,19 @@
 -- Concrete verification checks and headline theorem exports for AArch64User.
 
-from AArch64.Base.Address use Bytes, Contents, Contents-write, Loc, Loc-place, PAddr
-from AArch64.Base.Bits use Byte, eqb as bits_eqb, ofNat64, toBytes, toNat, ◌#◌
+from AArch64.Base.Address use Bytes, Contents, Contents-write, Loc, Loc-place, PAddr, contiguous
+from AArch64.Base.Bits use Bits, Byte, eqb as bits_eqb, ofNat, ofNat64, toBytes, toNat, ◌#◌
 from AArch64.Base.Table use const, get, set
-from AArch64.Config.CpuModel use CpuModel-baseline, IdRegs-baseline
+from AArch64.Config.CpuModel use CpuModel-baseline
 from AArch64.Config.DecodeConfig use DecodeConfig-full
 from AArch64.Config.Profile use Profile-permissive
-from AArch64.Isa use Isa, aarch64Isa
+from AArch64.Insn.Sem use pureVal, writeXZr
+from AArch64.Insn.System use execMrs, execMrsEl1Id
+from AArch64.Isa use Isa, aarch64Isa, instructionCycle
 from AArch64.Machine.Memory use
     Memory-clearExcl, Memory-init, Prefetched, ThreadView, WriteMode, XclItem, byteFetchFresh,
     fulfillAt, initThreadView, serveRmwReadOnly, serveRmwUpdate, stepPromise, stepRmwReadOnly,
     stepRmwUpdate
-from AArch64.Machine.Prog use done as progDone, exit, step
+from AArch64.Machine.Prog use Prog, done as progDone, exit, step
 from AArch64.Machine.Request use
     Exit, Stop, counter as prCounter, fetch as reqFetch, plain, platform, random as prRandom,
     readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl,
@@ -31,7 +33,11 @@ from AArch64.State.Regs use RegViews, Regs, UserRegs, initRegs, zeroUserRegs, ze
 from AArch64.State.Translation use
     AbortCause, Access-atomic, Access-fetch, Access-load, Access-store, el0, fault, l0, l1, l2, l3,
     normal, ok, permission, read, translation, write as trWrite
-from AArch64.Syntax.Alias use sysRegCntpctEl0, sysRegCtrEl0
+from AArch64.Syntax.Alias use
+    sysRegCntfrqEl0, sysRegCntpctEl0, sysRegCntvctEl0, sysRegCtrEl0, sysRegDaif, sysRegDczidEl0,
+    sysRegFpcr, sysRegFpsr, sysRegMidrEl1, sysRegMpidrEl1, sysRegNzcv, sysRegRevidrEl1,
+    sysRegTpidrEl0, sysRegTpidrroEl0
+from AArch64.Syntax.Operand use RegOrZr
 use AArch64User.Abi.Bpf as Bpf
 use AArch64User.Abi.Commands as Cmd
 use AArch64User.Abi.Elf as Elf
@@ -534,14 +540,12 @@ pub address_space_check :
 unfolding all
 address_space_check = refl
 
--- 2-core 48-bit baseline `UserConfig` (distinct per-core `MPIDR_EL1`, identical EL0-visible IDs).
+-- 2-core 48-bit baseline `UserConfig` (identical EL0-visible ID registers on both cores).
 pub sampleConfig48 : UserConfig
 sampleConfig48 = record {
   lastCore = 1;
   cfg = record {
-    cpu = λ j. record CpuModel-baseline {
-      idRegs = record IdRegs-baseline { mpidr_el1 = ofNat64 (2147483648 + j.val) };
-    };
+    cpu = λ _. CpuModel-baseline;
     profile = Profile-permissive;
     translate = flatTranslate;
   };
@@ -574,6 +578,8 @@ user_config_valid_48 = record {
   features = λ _. refl;
   va48 = λ _. omega;
   va52 = λ h. absurd cc;
+  mpidr = λ _. refl;
+  revidr = λ _. refl;
   homogeneous = λ _ _. refl;
   sameDecode = λ _ _. refl;
   approximations = λ _ _ _. refl;
@@ -585,10 +591,66 @@ user_config_valid_52 = record {
   features = λ _. refl;
   va48 = λ _. omega;
   va52 = λ _. (λ _. refl, λ _. omega);
+  mpidr = λ _. refl;
+  revidr = λ _. refl;
   homogeneous = λ _ _. refl;
   sameDecode = λ _ _. refl;
   approximations = λ _ _ _. refl;
 }
+
+-- Run one instruction `w` with flat translation, to its final registers. (`runWord` of
+-- `AArch64.Proofs.Isa` does not unfold here.)
+pub runInsn : Bits 32 → Prog Regs → Option Regs
+runInsn _ (progDone r) = some r
+runInsn w (step (reqTranslate va n _) k) = runInsn w (k (ok (contiguous va.val n) normal))
+runInsn w (step (reqFetch loc) k) = runInsn w (k (some (ofNat (8 * length loc) w.val)))
+runInsn _ _ = none
+
+-- `X0` after core `j` of `h` runs `w` at EL0, from `X0 = 0xDEAD`.
+pub el0ReadsX0 : (h : UserConfig) → Idx (suc h.lastCore) → Bits 32 → Option (Bits 64)
+el0ReadsX0 h j w =
+    let u = record zeroUserRegs { gpr = GprMap-set zeroUserRegs.gpr x0 (0xDEAD # 64) } in
+    let r = initRegs u (UserConfig-systemRegs h) in
+    elim (runInsn w (instructionCycle (h.cfg.cpu j) r)) [
+      | none ↦ none
+      | some r' ↦ some (GprMap-get r'.user.gpr x0)
+    ]
+
+-- Issue #168: every core of a multi-core host reads Linux 6.18's `SYS_MPIDR_SAFE_VAL`
+-- (`0x80000000`) from `MRS X0, MPIDR_EL1` (`0xD53800A0`) and `0` from `MRS X0, REVIDR_EL1`
+-- (`0xD53800C0`), never the core's own affinity.
+pub linux_id_regs_check :
+    let mpidr = 0xD53800A0 # 32 in
+    let revidr = 0xD53800C0 # 32 in
+    ((j : Idx (suc sampleConfig48.lastCore))
+      → (el0ReadsX0 sampleConfig48 j mpidr ≡ some (0x80000000 # 64))
+        × (el0ReadsX0 sampleConfig48 j revidr ≡ some (0 # 64)))
+    × ((c : ℕ) (j : Idx (suc (plainHost c).lastCore))
+        → (el0ReadsX0 (plainHost c).config j mpidr ≡ some (0x80000000 # 64))
+          × (el0ReadsX0 (plainHost c).config j revidr ≡ some (0 # 64)))
+unfolding all sampleConfig48 runInsn el0ReadsX0
+linux_id_regs_check = (λ _. (refl, refl), λ _ _. (refl, refl))
+
+-- `MRS` dispatch down to `MPIDR_EL1`/`REVIDR_EL1`: the dispatchers and the encodings they compare.
+unfolding mrsIdDispatch = (execMrs, execMrsEl1Id, ofNat, ◌#◌, sysRegNzcv, sysRegFpcr, sysRegFpsr,
+    sysRegTpidrEl0, sysRegTpidrroEl0, sysRegCtrEl0, sysRegDczidEl0, sysRegCntfrqEl0,
+    sysRegCntvctEl0, sysRegCntpctEl0, sysRegDaif, sysRegMidrEl1, sysRegMpidrEl1, sysRegRevidrEl1)
+
+-- The same for every valid host and every destination register: `MRS Xt, MPIDR_EL1` writes
+-- `0x80000000` and `MRS Xt, REVIDR_EL1` writes 0, whichever core runs it.
+pub linux_mrs_mpidr : (h : UserConfig)
+    → UserConfig-Valid h
+    → (j : Idx (suc h.lastCore)) (w : Bits 32) (rt : RegOrZr)
+    → execMrs (h.cfg.cpu j) w sysRegMpidrEl1 rt ≡ writeXZr rt.code (pureVal (0x80000000 # 64))
+unfolding mrsIdDispatch
+linux_mrs_mpidr _ hv j _ rt = ap (λ v. writeXZr rt.code (pureVal v)) (hv.mpidr j)
+
+pub linux_mrs_revidr : (h : UserConfig)
+    → UserConfig-Valid h
+    → (j : Idx (suc h.lastCore)) (w : Bits 32) (rt : RegOrZr)
+    → execMrs (h.cfg.cpu j) w sysRegRevidrEl1 rt ≡ writeXZr rt.code (pureVal (0 # 64))
+unfolding mrsIdDispatch
+linux_mrs_revidr _ hv j _ rt = ap (λ v. writeXZr rt.code (pureVal v)) (hv.revidr j)
 
 pub user_mode_48 : UserMode sampleConfig48 (UserConfig-systemRegs sampleConfig48)
 user_mode_48 = UserConfig-systemRegs_userMode sampleConfig48
@@ -1108,8 +1170,6 @@ pub linux_host_plainhost_check :
       && h.dczva
       && eqb h.lastCore 3
       && eqb b.maxCpu 3
-      && bits_eqb (plainCpu 0).idRegs.mpidr_el1 (2147483648 # 64)
-      && bits_eqb (plainCpu 2).idRegs.mpidr_el1 (2147483650 # 64)
       && (elim (Host.vdsoSymbol dynFile Sysno.Sysno.rt_sigreturn) [
         | none ↦ false
         | some off ↦ eqb off 0x800
@@ -9241,20 +9301,20 @@ pub rattle_operational_proofs_check :
     × (AArch64.Base.Bits.add (AArch64.Base.Bits.ofNat 64 10) (AArch64.Base.Bits.ofNat 64 20)
         ≡ AArch64.Base.Bits.ofNat 64 (10 + 20))
     -- 2. `Plain`: `UserMode-cycle`, `instructionCycle_commitsInModel`, `plainHost_start_step`
-    × (aarch64Isa (plainCpu 0) r0 AArch64.Config.CpuModel.instruction
-        ≡ AArch64.Isa.instructionCycle (plainCpu 0) r0)
+    × (aarch64Isa plainCpu r0 AArch64.Config.CpuModel.instruction
+        ≡ AArch64.Isa.instructionCycle plainCpu r0)
     × Prog-AllDone
         (AArch64User.Machine.Modelled.CommitsInModel r0)
-        (AArch64.Isa.instructionCycle (plainCpu 0) r0)
+        (AArch64.Isa.instructionCycle plainCpu r0)
     × Prog-AllDone
         (λ r'. UserMode (plainHost 0).config r'.sys)
-        (AArch64.Isa.instructionCycle (plainCpu 0) r0)
+        (AArch64.Isa.instructionCycle plainCpu r0)
     × UserStep aarch64Isa
         (plainHost 0).config
         testKernel s0 0
         (ready u0 zeroViews)
         (Activity.progress 0, none)
-        (running r0 false (AArch64.Isa.instructionCycle (plainCpu (plainCore0 0).val) r0))
+        (running r0 false (AArch64.Isa.instructionCycle plainCpu r0))
         s0.mem
     -- 3. `Threads`: `Threads-get_set_same` and `Threads-get_nil`
     × (AArch64User.Machine.UserMachine.Threads-get
@@ -9281,9 +9341,9 @@ pub rattle_operational_proofs_check :
           ≡ true)
 rattle_operational_proofs_check =
     (xor_cancel (AArch64.Base.Bits.ofNat 64 0x1234) (AArch64.Base.Bits.ofNat 64 0x5678),
-      ofNat_add 10 20, UserMode-cycle (plainCpu 0) _ (plainSystemRegs_userMode 0) tt,
-      instructionCycle_commitsInModel (plainCpu 0) _ (plainSystemRegs_userMode 0).uma,
-      instructionCycle_preservesUserMode (plainCpu 0) _ (plainSystemRegs_userMode 0),
+      ofNat_add 10 20, UserMode-cycle plainCpu _ (plainSystemRegs_userMode 0) tt,
+      instructionCycle_commitsInModel plainCpu _ (plainSystemRegs_userMode 0).uma,
+      instructionCycle_preservesUserMode plainCpu _ (plainSystemRegs_userMode 0),
       plainHost_start_step 0 testKernel _ 0 (plainCore0 0) _ zeroViews, Threads-get_set_same _ 2 _,
       Threads-get_nil 5, State-space_eq, λ st p _ h. State-promised st p h,
       λ st p _ h. State-held st p h, Kernel-all_intact_reach LinuxKernel.linux)
