@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,16 +23,16 @@ from audit import (  # noqa: E402
     build_audit_probes,
     main as audit_main,
 )
+from live_spec import require_live_spec  # noqa: E402
 from manifest import (  # noqa: E402
     ADVSIMD_SCALAR_CLASSES,
     ADVSIMD_VEC_CORE_CLASSES,
     ADVSIMD_VEC_LANE_CLASSES,
-    DEFAULT_CACHE_DIR,
-    DEFAULT_MANIFEST,
     IMPLEMENTED_45_CLASSES,
     IMPLEMENTED_CLASSES,
     SCALAR_FP_CLASSES,
 )
+from test_xml_parser import write_synthetic_spec  # noqa: E402
 from xml_parser import (  # noqa: E402
     BitConstraint,
     EncodingClass,
@@ -39,19 +42,46 @@ from xml_parser import (  # noqa: E402
 )
 
 
+class AuditSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.xml_dir = Path(tmp.name)
+        write_synthetic_spec(self.xml_dir)
+
+    def test_invalid_selections_fail_in_text_and_json(self) -> None:
+        for classes, reason in (
+            ("", "no classes"),
+            (" , ", "no classes"),
+            ("addsub_imm,typo_class", "typo_class"),
+            ("cryptoaes", "zero probes"),
+        ):
+            for mode in ([], ["--json"]):
+                with self.subTest(classes=classes, mode=mode):
+                    result = subprocess.run(
+                        [
+                            sys.executable, str(TOOL_DIR / "audit.py"),
+                            "--xml-dir", str(self.xml_dir),
+                            "--classes", classes, *mode,
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn(reason, result.stderr.lower())
+                    if mode:
+                        self.assertIs(json.loads(result.stdout)["passed"], False)
+
+    def test_report_cannot_pass_without_probes(self) -> None:
+        report = audit_classes(parse_spec(self.xml_dir), classes=("cryptoaes",))
+        self.assertEqual(report.total_probes, 0)
+        self.assertFalse(report.passed)
+
+
 class AuditTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.xml_dir = DEFAULT_CACHE_DIR / "extracted" / DEFAULT_MANIFEST.extracted_subdir
-        cls.spec = parse_spec(cls.xml_dir) if (cls.xml_dir / "encodingindex.xml").is_file() else None
-
-    def _require_spec(self):
-        if self.spec is None:
-            self.skipTest("Cached 2026-06 ISA_A64_xml not present")
-        return self.spec
-
     def test_audit_detects_valid_feature_constraint_and_unallocated_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         probes = build_audit_probes(
             spec,
             classes=("addsub_imm", "comswap", "barriers"),
@@ -271,7 +301,7 @@ class AuditTests(unittest.TestCase):
                     _parse_nf_nat_list(bad_out)
 
     def test_live_audit_implemented_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         report = audit_classes(
             spec,
             classes=sorted(IMPLEMENTED_CLASSES),
@@ -288,7 +318,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_all_21_ldst_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         ldst_classes = tuple(
             sorted(ic for ic, ec in spec.baseline_classes.items() if ec.top_group == "ldst")
         )
@@ -307,7 +337,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_scalar_fp_9_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         report = audit_classes(
             spec,
             classes=sorted(SCALAR_FP_CLASSES),
@@ -324,7 +354,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_advsimd_vec_core_6_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         report = audit_classes(
             spec,
             classes=sorted(ADVSIMD_VEC_CORE_CLASSES),
@@ -341,7 +371,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_advsimd_vec_lane_8_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         report = audit_classes(
             spec,
             classes=sorted(ADVSIMD_VEC_LANE_CLASSES),
@@ -358,7 +388,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_advsimd_vec_all_14_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         vec_14 = tuple(sorted((*ADVSIMD_VEC_CORE_CLASSES, *ADVSIMD_VEC_LANE_CLASSES)))
         self.assertEqual(len(vec_14), 14)
         report = audit_classes(
@@ -377,7 +407,7 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_advsimd_scalar_10_classes_zero_unexpected_discrepancies(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         self.assertEqual(len(ADVSIMD_SCALAR_CLASSES), 10)
         report = audit_classes(
             spec,
@@ -395,10 +425,10 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(report.passed)
 
     def test_live_audit_all_82_baseline_classes_cli_passes(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         self.assertEqual(len(IMPLEMENTED_CLASSES), 82)
         self.assertEqual(IMPLEMENTED_CLASSES, frozenset(spec.baseline_classes.keys()))
-        rc = audit_main(["--xml-dir", str(self.xml_dir), "--all"])
+        rc = audit_main(["--xml-dir", str(spec.xml_dir), "--all"])
         self.assertEqual(rc, 0)
 
 

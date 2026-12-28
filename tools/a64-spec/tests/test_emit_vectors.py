@@ -22,26 +22,12 @@ from emit_vectors import (  # noqa: E402
     main as emit_vectors_main,
     to_diff_harness_test_cases,
 )
-from manifest import (  # noqa: E402
-    DEFAULT_CACHE_DIR,
-    DEFAULT_MANIFEST,
-)
-from xml_parser import parse_spec  # noqa: E402
+from live_spec import require_live_spec  # noqa: E402
 
 
 class EmitVectorsTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.xml_dir = DEFAULT_CACHE_DIR / "extracted" / DEFAULT_MANIFEST.extracted_subdir
-        cls.spec = parse_spec(cls.xml_dir) if (cls.xml_dir / "encodingindex.xml").is_file() else None
-
-    def _require_spec(self):
-        if self.spec is None:
-            self.skipTest("Cached 2026-06 ISA_A64_xml not present")
-        return self.spec
-
     def test_deterministic_emission_across_categories_and_features(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         classes = ("addsub_imm", "floatdp2", "asimdsame2", "comswap")
         v1 = emit_vectors(spec, classes=classes, seed=12345)
         v2 = emit_vectors(spec, classes=classes, seed=12345)
@@ -82,7 +68,7 @@ class EmitVectorsTests(unittest.TestCase):
                 )
 
     def test_diff_harness_consumability_and_cli_jsonl_output(self) -> None:
-        spec = self._require_spec()
+        spec = require_live_spec()
         vecs = emit_vectors(spec, classes=("addsub_imm", "dp_2src"), seed=42)
         valid_vecs = [v for v in vecs if v.expected_valid]
         cases = to_diff_harness_test_cases(valid_vecs, seed=42)
@@ -98,7 +84,7 @@ class EmitVectorsTests(unittest.TestCase):
             rc = emit_vectors_main(
                 [
                     "--xml-dir",
-                    str(self.xml_dir),
+                    str(spec.xml_dir),
                     "--classes",
                     "addsub_imm,floatdp2,asimdsame2",
                     "--seed",
