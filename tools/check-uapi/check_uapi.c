@@ -751,16 +751,20 @@ static size_t decode_vdso_byte_list(char *text, char *out, size_t cap) {
   return cur;
 }
 
+static void reset_vdso_bytes(char *bytes_buf, size_t *bytes_len) {
+  *bytes_len = 0;
+  if (bytes_buf) bytes_buf[0] = '\0';
+}
+
 static void finish_vdso_byte_list(char *bytes_buf, size_t *bytes_len, char *out, size_t cap,
                                   size_t *out_len) {
+  out[0] = '\0';
   if (bytes_buf && *bytes_len > 0) {
     *out_len = decode_vdso_byte_list(bytes_buf, out, cap);
   } else {
-    out[0] = '\0';
     *out_len = 0;
   }
-  *bytes_len = 0;
-  if (bytes_buf) bytes_buf[0] = '\0';
+  reset_vdso_bytes(bytes_buf, bytes_len);
 }
 
 static bool parse_vdso_file(const char *abi_dir) {
@@ -792,19 +796,29 @@ static bool parse_vdso_file(const char *abi_dir) {
   bool prefix_opened = false;
   bool in_names = false;
   bool names_opened = false;
+  bool expect_end_of_def = false;
   int cur_idx = -1;
 
   while (read_full_line(fp, &line, &line_cap)) {
     strip_antt_comments_inplace(line, &block_depth);
+    bool indented = (line[0] == ' ' || line[0] == '\t');
     char *s = trim(line);
     if (*s == '\0') continue;
+
+    if (expect_end_of_def) {
+      if (indented) {
+        fprintf(stderr, "FAIL: unexpected continuation line after vDSO definition: `%s`\n", s);
+        g_failures++;
+        continue;
+      }
+      expect_end_of_def = false;
+    }
 
     if (!in_prefix && !in_names) {
       if (strncmp(s, "vdsoPrefix =", 12) == 0) {
         in_prefix = true;
         prefix_opened = false;
-        bytes_len = 0;
-        if (bytes_buf) bytes_buf[0] = '\0';
+        reset_vdso_bytes(bytes_buf, &bytes_len);
         s = trim(s + 12);
         if (*s == '\0') continue;
       } else if (strncmp(s, "vdsoNames =", 11) == 0) {
@@ -842,6 +856,7 @@ static bool parse_vdso_file(const char *abi_dir) {
         }
         in_prefix = false;
         prefix_opened = false;
+        expect_end_of_def = true;
       }
       continue;
     }
@@ -861,8 +876,7 @@ static bool parse_vdso_file(const char *abi_dir) {
                                     sizeof(g_vdso_names[0].symbol),
                                     &g_vdso_names[cur_idx].symbol_len);
             } else {
-              bytes_len = 0;
-              if (bytes_buf) bytes_buf[0] = '\0';
+              reset_vdso_bytes(bytes_buf, &bytes_len);
             }
             tuple_state = VDSO_EXPECT_RPAREN;
             p = rb + 1;
@@ -893,14 +907,19 @@ static bool parse_vdso_file(const char *abi_dir) {
             continue;
           }
           if (*p == ']') {
+            char *trail = trim(p + 1);
+            if (*trail != '\0') {
+              fprintf(stderr, "FAIL: unexpected trailing tokens after vdsoNames: `%s`\n", trail);
+              g_failures++;
+            }
             in_names = false;
             names_opened = false;
+            expect_end_of_def = true;
             break;
           }
           if (*p == '(') {
             tuple_state = VDSO_EXPECT_CTOR;
-            bytes_len = 0;
-            if (bytes_buf) bytes_buf[0] = '\0';
+            reset_vdso_bytes(bytes_buf, &bytes_len);
             if (g_nvdso_names < MAX_VDSO_NAMES) {
               cur_idx = (int)g_nvdso_names++;
               g_vdso_names[cur_idx].ctor[0] = '\0';
@@ -958,8 +977,7 @@ static bool parse_vdso_file(const char *abi_dir) {
             cur_idx = -1;
             break;
           }
-          bytes_len = 0;
-          if (bytes_buf) bytes_buf[0] = '\0';
+          reset_vdso_bytes(bytes_buf, &bytes_len);
           tuple_state = VDSO_IN_BYTES;
           p++;
         } else if (tuple_state == VDSO_EXPECT_RPAREN) {
@@ -977,7 +995,7 @@ static bool parse_vdso_file(const char *abi_dir) {
       }
     }
   }
-  if (tuple_state != VDSO_OUTSIDE || in_prefix) {
+  if (tuple_state != VDSO_OUTSIDE || in_prefix || in_names) {
     fprintf(stderr, "FAIL: unterminated vDSO definition in Vdso.antt\n");
     g_failures++;
   }

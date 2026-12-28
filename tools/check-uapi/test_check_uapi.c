@@ -511,6 +511,52 @@ static void test_vdso_constructor_association(const char *tmpdir) {
   ASSERT_TRUE(parse_vdso_file(tmpdir), "parse empty [] byte list after non-empty prefix");
   ASSERT_EQ_U64(g_failures, 0, "empty [] byte list parses cleanly");
   ASSERT_EQ_U64(g_vdso_names[0].symbol_len, 0, "empty [] does not reuse stale bytes_buf");
+
+  /* Continuation-line trailing tokens on vdsoPrefix/vdsoNames and unterminated vdsoNames at EOF */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x5F # 8 ]\n"
+      "  ++ [ 0x58 # 8 ]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_EQ_U64(g_failures, 1, "indented continuation after vdsoPrefix ']' fails");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoNames = [ (clock_gettime, [ 0x63 # 8 ]) ] ++ [ (getpid, [ 0x58 # 8 ]) ]\n", p,
+      sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_EQ_U64(g_failures, 1, "same-line trailing tokens after vdsoNames ']' fail");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 0x63 # 8 ]),\n"
+      "]\n"
+      "  ++ [ (getpid, [ 0x58 # 8 ]) ]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_EQ_U64(g_failures, 1, "indented continuation after vdsoNames ']' fails");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 0x63 # 8 ]),\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_EQ_U64(g_failures, 1, "unterminated vdsoNames missing outer ']' at EOF fails");
 }
 
 static void seed_nr_syscalls_const(uint64_t val) {
