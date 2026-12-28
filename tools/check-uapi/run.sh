@@ -15,6 +15,11 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 CC="${CC:-gcc}"
 "$CC" -Wall -Wextra -Werror -std=c11 -O2 \
+  "$SCRIPT_DIR/test_check_uapi.c" \
+  -o "$TMP_DIR/test_check_uapi"
+"$TMP_DIR/test_check_uapi"
+
+"$CC" -Wall -Wextra -Werror -std=c11 -O2 \
   "$SCRIPT_DIR/check_uapi.c" \
   -o "$TMP_DIR/check_uapi"
 
