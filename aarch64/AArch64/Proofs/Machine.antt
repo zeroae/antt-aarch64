@@ -25,10 +25,10 @@ from AArch64.Machine.Memory use
     bytesAllowPrefetched, cohMax, evBarrier, evBranch, evCacheOp, evFetch, evLoad, evRmw, evStore,
     evStoreExcl, exclusive, fulfill, fulfillAt, immediate, intPrefetch, intPromise, isAcquire,
     isRelease, locAllowsFresh, locAllowsStale, locEq, noPromisesUntil, nthOpt, processor,
-    readByteAt, readByteLatest, read_from, serveBarrier, serveBranch, serveCacheOp, serveClearExcl,
-    serveFetchFresh, serveFetchPrefetched, serveFetchStale, serveLoad, serveRmwReadOnly,
-    serveRmwUpdate, serveStore, serveStoreExclFail, serveStoreExclOk, stepBarrier, stepBranch,
-    stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale, stepLoad,
+    readByteAtFulfilled, readByteLatestFulfilled, read_from, serveBarrier, serveBranch,
+    serveCacheOp, serveClearExcl, serveFetchFresh, serveFetchPrefetched, serveFetchStale, serveLoad,
+    serveRmwReadOnly, serveRmwUpdate, serveStore, serveStoreExclFail, serveStoreExclOk, stepBarrier,
+    stepBranch, stepCacheOp, stepFetchFresh, stepFetchPrefetched, stepFetchStale, stepLoad,
     stepPrefetch as memPrefetch, stepPromise as memPromise, stepRmwReadOnly, stepRmwUpdate,
     stepStore, stepStoreExclFail, stepStoreExclOk
 from AArch64.Machine.Prog use Prog, Prog-map, done, exit, step
@@ -1355,6 +1355,46 @@ pub machine_oota_recertify_check :
 unfolding mem
 machine_oota_recertify_check = (refl, refl, refl, tt)
 
+-- 1c) Regression check (#99): W+X self-fulfilling instruction-fetch promise scenario is rejected.
+--     Initial code at `PC = 4096` is `NOP` (`0xD503201F`), `X1 = 4096`, `W0 = 0xB9000020`
+--     (`STR W0, [X1]`). Promising `STR W0, [X1]` at `PC` and attempting to fetch it via
+--     `actFetchFresh` before fulfillment fails: `actFetchFresh` fetches the initial `NOP` instead
+--     of the unfulfilled promise, so the self-fulfilling certification witness is rejected (`none`)
+--     and executing `NOP` leaves `prom = [ 1 ]` unfulfilled.
+pub machine_wx_self_fulfill_fetch_rejected_check :
+    let cfg : Config 1 = record {
+      cpu = λ _. CpuModel-baseline;
+      profile = Profile-permissive;
+      translate = flatTranslate;
+    } in
+    let c0 : Idx 1 = record { val = 0; isLt = tt } in
+    let pcLoc : Loc = [ 4096, 4097, 4098, 4099 ] in
+    let nopInsn = 0xD503201F # 32 in
+    let strW0X1 = 0xB9000020 # 32 in
+    let initMem = Contents-write (const (0 # 8)) (Loc-place pcLoc nopInsn) in
+    let u0 = record zeroUserRegs {
+      pc = 4096 # 64;
+      gpr = GprMap-set (GprMap-set zeroUserRegs.gpr x0 (0xB9000020 # 64)) x1 (4096 # 64);
+    } in
+    let s₀ = Machine-initState initMem (λ _. u0) λ _. el0SystemRegs in
+    let promStr = Loc-place pcLoc strW0X1 in
+    let selfFulfillCert : List CertAction = [ certStart, certAnswer actTranslate,
+      certAnswer actFetchFresh, certAnswer actTranslate, certAnswer (actStore (fulfillAt 1)) ] in
+    let nopCert : List CertAction =
+      [ certStart, certAnswer actTranslate, certAnswer actFetchFresh, certDone ] in
+    let mProm = memPromise ⦃d = Idx-discrete⦄ s₀.memory (processor c0) promStr in
+    (next aarch64Isa cfg s₀ (actPromise c0 promStr selfFulfillCert) ≡ none)
+    × (next aarch64Isa cfg s₀ (actPromise c0 promStr nopCert) ≡ none)
+    × (elim (runCert aarch64Isa cfg c0 (get s₀.procs c0) mProm nopCert) [
+      | none ↦ false
+      | some pm ↦
+          Bits_eqb pm.0.regs.user.pc (4100 # 64)
+          && elim (get pm.1.local (processor c0)).prom [ [] ↦ false | _ ↦ true ]
+    ]
+        ≡ true)
+unfolding mem
+machine_wx_self_fulfill_fetch_rejected_check = (refl, refl, refl)
+
 -- 2) Exception (`SVC #0` / `Exit.raise`) and interrupt (`actInterrupt`) both clear `xclb`,
 --    and `WFE` (`Exit.stop wfe`) + `actWake` resumes cleanly at `pc + 4`, lifted via `InterpreterExact`.
 pub machine_exception_interrupt_stop_check :
@@ -1536,7 +1576,7 @@ byteAllowsFresh_profileMonotone :
     → byteAllowsFresh p₂ m i a ≡ true
 unfolding byteAllowsFresh
 byteAllowsFresh_profileMonotone {p₁} {p₂} hLe m i a h =
-    let info = readByteLatest m.initial m.log a in
+    let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     let fresh =
       nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)) in
@@ -1599,7 +1639,7 @@ byteAllowsStale_profileMonotone :
     → byteAllowsStale p₂ m i a ≡ true
 unfolding byteAllowsStale
 byteAllowsStale_profileMonotone {p₁} {p₂} hLe m i a h =
-    let info = readByteLatest m.initial m.log a in
+    let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     let fresh =
       nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)) in
@@ -1662,17 +1702,15 @@ unfolding bytesAllowPrefetched
 bytesAllowPrefetched_profileMonotone {p₁} {p₂} hLe m i bs h =
     all_mono bs
       (λ ab.
-        cond (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) true
-          (byteAllowsStale p₁ m i ab.0))
+        cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p₁ m i ab.0))
       (λ ab.
-        cond (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) true
-          (byteAllowsStale p₂ m i ab.0))
+        cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p₂ m i ab.0))
       (λ ab h1.
         by_cases
           {P = λ eq.
             cond eq true (byteAllowsStale p₁ m i ab.0) ≡ true
             → cond eq true (byteAllowsStale p₂ m i ab.0) ≡ true}
-          (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) (λ _ _. refl)
+          (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) (λ _ _. refl)
           (λ _ hS. byteAllowsStale_profileMonotone hLe m i ab.0 hS) h1)
       h
 
@@ -1715,8 +1753,8 @@ bytePrefetchOk_profileMonotone :
     → bytePrefetchOk p₂ m i tread a ≡ true
 unfolding bytePrefetchOk
 bytePrefetchOk_profileMonotone {p₁} {p₂} hLe m i tread a h =
-    let tAt = (readByteAt m.initial m.log tread a).1 in
-    let tLatest = (readByteLatest m.initial m.log a).1 in
+    let tAt = (readByteAtFulfilled m tread a).1 in
+    let tLatest = (readByteLatestFulfilled m a).1 in
     let parts = and_true_elim _ _ h in
     let hst2 : cond (nat_ltb tAt tLatest) (byteAllowsStale p₂ m i a) true ≡ true =
       by_cases

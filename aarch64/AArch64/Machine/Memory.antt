@@ -801,10 +801,65 @@ unfoldable pub fetchLatestVal : {π : Type 0} → Contents → List (Msg π) →
 fetchLatestVal init log loc =
     ofBytes (8 * length loc) (map (λ a. (readByteLatest init log a).0) loc)
 
--- Whether byte `a` is clean at PoU and synchronized in agent `i`'s I-cache up to its latest write.
+-- Whether timestamp `t` is currently unfulfilled in agent `tid`'s pending `prom` list.
+unfoldable pub isPromisedAt : {π : Type 0} → Table (Agent π) ThreadView → Agent π → View → Bool
+isPromisedAt local tid t = any (get local tid).prom (nat_eqb t)
+
+-- Latest fulfilled (non-promised) byte written to `a`, plus timestamp and optional writer agent.
+-- Unfulfilled Promises are invisible to instruction fetch (preventing self-fulfilling instruction
+-- fetches on `W+X` pages while preserving data-load `read_from` visibility).
+unfoldable pub readByteLatestFulfilledAux : {π : Type 0}
+    → Contents
+    → Table (Agent π) ThreadView
+    → ℕ
+    → List (Msg π)
+    → PAddr
+    → Byte × View × Option (Agent π)
+readByteLatestFulfilledAux init _ _ [] a = (get init a, zeroView, none)
+readByteLatestFulfilledAux init _ zero (_ ∷ _) a = (get init a, zeroView, none)
+readByteLatestFulfilledAux init local (suc k) (m ∷ ms) a =
+    cond (isPromisedAt local m.tid (suc k)) (readByteLatestFulfilledAux init local k ms a)
+      (elim (byteAfter m.bytes a) [
+        | some b ↦ (b, suc k, some m.tid)
+        | none ↦ readByteLatestFulfilledAux init local k ms a
+      ])
+
+unfoldable pub readByteLatestFulfilled :
+    {π : Type 0} → Memory π → PAddr → Byte × View × Option (Agent π)
+readByteLatestFulfilled m a = readByteLatestFulfilledAux m.initial m.local (length m.log) m.log a
+
+-- Latest fulfilled little-endian value at `loc` in `Memory π` (used by `stepFetchFresh`).
+unfoldable pub fetchLatestFulfilledVal : {π : Type 0} → Memory π → (loc : Loc) → Loc-Value loc
+fetchLatestFulfilledVal m loc =
+    ofBytes (8 * length loc) (map (λ a. (readByteLatestFulfilled m a).0) loc)
+
+-- Latest fulfilled (non-promised) byte written to `a` at or before timestamp `t` (`stepPrefetch`).
+unfoldable pub readByteAtFulfilledAux : {π : Type 0}
+    → Contents
+    → Table (Agent π) ThreadView
+    → ℕ
+    → List (Msg π)
+    → View
+    → PAddr
+    → Byte × View
+readByteAtFulfilledAux init _ _ [] _ a = (get init a, zeroView)
+readByteAtFulfilledAux init _ zero (_ ∷ _) _ a = (get init a, zeroView)
+readByteAtFulfilledAux init local (suc k) (m ∷ ms) t a =
+    cond (nat_leb (suc k) t && not (isPromisedAt local m.tid (suc k)))
+      (elim (byteAfter m.bytes a) [
+        | some b ↦ (b, suc k)
+        | none ↦ readByteAtFulfilledAux init local k ms t a
+      ])
+      (readByteAtFulfilledAux init local k ms t a)
+
+unfoldable pub readByteAtFulfilled : {π : Type 0} → Memory π → View → PAddr → Byte × View
+readByteAtFulfilled m t a = readByteAtFulfilledAux m.initial m.local (length m.log) m.log t a
+
+-- Whether byte `a` is clean at PoU and synchronized in agent `i`'s I-cache up to its latest
+-- fulfilled write.
 unfoldable pub byteFetchFresh : {π : Type 0} → Memory π → Agent π → PAddr → Bool
 byteFetchFresh m i a =
-    let info = readByteLatest m.initial m.log a in
+    let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a))
 
@@ -815,7 +870,7 @@ locFetchFresh m i loc = all loc λ a. byteFetchFresh m i a
 unfoldable pub byteAllowsFresh :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsFresh p m i a =
-    let info = readByteLatest m.initial m.log a in
+    let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     cond
       (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
@@ -834,7 +889,7 @@ locAllowsFresh p m i loc = all loc λ a. byteAllowsFresh p m i a
 unfoldable pub byteAllowsStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → PAddr → Bool
 byteAllowsStale p m i a =
-    let info = readByteLatest m.initial m.log a in
+    let info = readByteLatestFulfilled m a in
     let tw = info.1 in
     cond
       (nat_eqb tw zeroView || (nat_leb tw (get m.dcCvau a) && nat_leb tw (get (get m.icIvau i) a)))
@@ -856,14 +911,15 @@ byteSyncFloor m i a = natMin (get m.dcCvau a) (get (get m.icIvau i) a)
 unfoldable pub bytePrefetchOk :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → View → PAddr → Bool
 bytePrefetchOk p m i tread a =
-    let tAt = (readByteAt m.initial m.log tread a).1 in
-    let tLatest = (readByteLatest m.initial m.log a).1 in
+    let tAt = (readByteAtFulfilled m tread a).1 in
+    let tLatest = (readByteLatestFulfilled m a).1 in
     nat_leb (byteSyncFloor m i a) tread && cond (nat_ltb tAt tLatest) (byteAllowsStale p m i a) true
 
 unfoldable pub bytesAllowPrefetched :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Bytes → Bool
-bytesAllowPrefetched p m i bs = all bs λ ab.
-    cond (Bits_eqb ab.1 (readByteLatest m.initial m.log ab.0).0) true (byteAllowsStale p m i ab.0)
+bytesAllowPrefetched p m i bs =
+    all bs λ ab.
+      cond (Bits_eqb ab.1 (readByteLatestFulfilled m ab.0).0) true (byteAllowsStale p m i ab.0)
 
 unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
     → Profile
@@ -871,7 +927,7 @@ unfoldable pub stepFetchFresh : {π : Type 0} ⦃d : Discrete π⦄
     → Agent π
     → (loc : Loc) → Option (Loc-Value loc)
 stepFetchFresh p m i loc =
-    cond (locAllowsFresh p m i loc) (some (fetchLatestVal m.initial m.log loc)) none
+    cond (locAllowsFresh p m i loc) (some (fetchLatestFulfilledVal m loc)) none
 
 unfoldable pub stepFetchPrefetched : {π : Type 0} ⦃d : Discrete π⦄
     → Profile
@@ -890,14 +946,14 @@ unfoldable pub stepFetchStale :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → Bool
 stepFetchStale p m i loc = locAllowsStale p m i loc
 
--- Internal prefetch transition recording code bytes at timestamp `tread` under `staleCode`/`staleOwnCode`,
--- respecting the synchronized PoU + I-cache floor (`byteSyncFloor`) and per-byte stale permissions.
+-- Internal prefetch transition recording fulfilled code bytes at timestamp `tread` under
+-- `staleCode`/`staleOwnCode`, respecting `byteSyncFloor` and per-byte stale permissions.
 unfoldable pub stepPrefetch :
     {π : Type 0} ⦃d : Discrete π⦄ → Profile → Memory π → Agent π → Loc → View → Option (Memory π)
 stepPrefetch p m i loc tread =
     let allowed = Profile-allows p staleCode true || Profile-allows p staleOwnCode true in
     cond (allowed && nat_leb tread (length m.log) && all loc (bytePrefetchOk p m i tread))
-      (let bs : Bytes = map (λ a. (a, (readByteAt m.initial m.log tread a).0)) loc in
+      (let bs : Bytes = map (λ a. (a, (readByteAtFulfilled m tread a).0)) loc in
         let pf : Prefetched = record { loc = loc; bytes = bs } in
         some (record m {
           prefetched = set ⦃d = Agent-discrete⦄ m.prefetched i (pf ∷ get m.prefetched i);
