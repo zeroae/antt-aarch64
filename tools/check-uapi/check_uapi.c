@@ -703,8 +703,8 @@ static bool parse_foreign_prctls(const char *abi_dir) {
   return true;
 }
 
-static bool append_text_chunk(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
-  if (n == 0) return true;
+static void append_text_chunk(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
+  if (n == 0) return;
   size_t need = *len + n + 2; /* space separator + NUL */
   if (need > *cap) {
     size_t new_cap = (*cap == 0) ? 256 : *cap;
@@ -713,7 +713,7 @@ static bool append_text_chunk(char **buf, size_t *len, size_t *cap, const char *
     if (!grown) {
       fprintf(stderr, "FAIL: out of memory growing vDSO byte buffer\n");
       g_failures++;
-      return false;
+      return;
     }
     *buf = grown;
     *cap = new_cap;
@@ -724,7 +724,6 @@ static bool append_text_chunk(char **buf, size_t *len, size_t *cap, const char *
   memcpy(*buf + *len, src, n);
   *len += n;
   (*buf)[*len] = '\0';
-  return true;
 }
 
 static size_t decode_vdso_byte_list(char *text, char *out, size_t cap) {
@@ -752,6 +751,18 @@ static size_t decode_vdso_byte_list(char *text, char *out, size_t cap) {
   return cur;
 }
 
+static void finish_vdso_byte_list(char *bytes_buf, size_t *bytes_len, char *out, size_t cap,
+                                  size_t *out_len) {
+  if (bytes_buf && *bytes_len > 0) {
+    *out_len = decode_vdso_byte_list(bytes_buf, out, cap);
+  } else {
+    out[0] = '\0';
+    *out_len = 0;
+  }
+  *bytes_len = 0;
+  if (bytes_buf) bytes_buf[0] = '\0';
+}
+
 static bool parse_vdso_file(const char *abi_dir) {
   char path[PATH_MAX];
   snprintf(path, sizeof(path), "%s/Vdso.antt", abi_dir);
@@ -762,6 +773,15 @@ static bool parse_vdso_file(const char *abi_dir) {
     return false;
   }
 
+  enum {
+    VDSO_OUTSIDE = 0,
+    VDSO_EXPECT_CTOR,
+    VDSO_EXPECT_COMMA,
+    VDSO_EXPECT_LBRACKET,
+    VDSO_IN_BYTES,
+    VDSO_EXPECT_RPAREN
+  } tuple_state = VDSO_OUTSIDE;
+
   char *line = NULL;
   size_t line_cap = 0;
   char *bytes_buf = NULL;
@@ -771,10 +791,7 @@ static bool parse_vdso_file(const char *abi_dir) {
   bool in_prefix = false;
   bool prefix_opened = false;
   bool in_names = false;
-  bool in_tuple = false;
-  bool have_ctor = false;
-  bool have_comma = false;
-  bool in_bytes = false;
+  bool names_opened = false;
   int cur_idx = -1;
 
   while (read_full_line(fp, &line, &line_cap)) {
@@ -787,15 +804,15 @@ static bool parse_vdso_file(const char *abi_dir) {
         in_prefix = true;
         prefix_opened = false;
         bytes_len = 0;
-        char *lb = strchr(s + 12, '[');
-        if (!lb) continue;
-        prefix_opened = true;
-        s = lb + 1;
+        if (bytes_buf) bytes_buf[0] = '\0';
+        s = trim(s + 12);
+        if (*s == '\0') continue;
       } else if (strncmp(s, "vdsoNames =", 11) == 0) {
         in_names = true;
-        char *lb = strchr(s + 11, '[');
-        if (!lb) continue;
-        s = lb + 1;
+        names_opened = false;
+        tuple_state = VDSO_OUTSIDE;
+        s = trim(s + 11);
+        if (*s == '\0') continue;
       } else {
         continue;
       }
@@ -803,19 +820,26 @@ static bool parse_vdso_file(const char *abi_dir) {
 
     if (in_prefix) {
       if (!prefix_opened) {
-        char *lb = strchr(s, '[');
-        if (!lb) continue;
+        if (*s != '[') {
+          fprintf(stderr, "FAIL: expected '[' for vdsoPrefix near `%s`\n", s);
+          g_failures++;
+          in_prefix = false;
+          continue;
+        }
         prefix_opened = true;
-        s = lb + 1;
+        s++;
       }
       char *rb = strchr(s, ']');
       size_t chunk_len = rb ? (size_t)(rb - s) : strlen(s);
       append_text_chunk(&bytes_buf, &bytes_len, &bytes_cap, s, chunk_len);
       if (rb) {
-        if (bytes_buf) {
-          g_vdso_prefix_len = decode_vdso_byte_list(bytes_buf, g_vdso_prefix, sizeof(g_vdso_prefix));
+        finish_vdso_byte_list(bytes_buf, &bytes_len, g_vdso_prefix, sizeof(g_vdso_prefix),
+                              &g_vdso_prefix_len);
+        char *trail = trim(rb + 1);
+        if (*trail != '\0') {
+          fprintf(stderr, "FAIL: unexpected trailing tokens after vdsoPrefix: `%s`\n", trail);
+          g_failures++;
         }
-        bytes_len = 0;
         in_prefix = false;
         prefix_opened = false;
       }
@@ -825,19 +849,22 @@ static bool parse_vdso_file(const char *abi_dir) {
     if (in_names) {
       char *p = s;
       while (*p) {
-        if (in_bytes) {
+        if (tuple_state == VDSO_IN_BYTES) {
           char *rb = strchr(p, ']');
           size_t chunk_len = rb ? (size_t)(rb - p) : strlen(p);
           if (cur_idx >= 0) {
             append_text_chunk(&bytes_buf, &bytes_len, &bytes_cap, p, chunk_len);
           }
           if (rb) {
-            if (cur_idx >= 0 && bytes_buf) {
-              g_vdso_names[cur_idx].symbol_len = decode_vdso_byte_list(
-                  bytes_buf, g_vdso_names[cur_idx].symbol, sizeof(g_vdso_names[0].symbol));
+            if (cur_idx >= 0) {
+              finish_vdso_byte_list(bytes_buf, &bytes_len, g_vdso_names[cur_idx].symbol,
+                                    sizeof(g_vdso_names[0].symbol),
+                                    &g_vdso_names[cur_idx].symbol_len);
+            } else {
+              bytes_len = 0;
+              if (bytes_buf) bytes_buf[0] = '\0';
             }
-            bytes_len = 0;
-            in_bytes = false;
+            tuple_state = VDSO_EXPECT_RPAREN;
             p = rb + 1;
           } else {
             break;
@@ -848,20 +875,32 @@ static bool parse_vdso_file(const char *abi_dir) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (*p == '\0') break;
 
-        if (!in_tuple) {
-          if (*p == ',' || *p == '[') {
+        if (!names_opened) {
+          if (*p != '[') {
+            fprintf(stderr, "FAIL: expected '[' for vdsoNames near `%s`\n", p);
+            g_failures++;
+            in_names = false;
+            break;
+          }
+          names_opened = true;
+          p++;
+          continue;
+        }
+
+        if (tuple_state == VDSO_OUTSIDE) {
+          if (*p == ',') {
             p++;
             continue;
           }
           if (*p == ']') {
             in_names = false;
+            names_opened = false;
             break;
           }
           if (*p == '(') {
-            in_tuple = true;
-            have_ctor = false;
-            have_comma = false;
+            tuple_state = VDSO_EXPECT_CTOR;
             bytes_len = 0;
+            if (bytes_buf) bytes_buf[0] = '\0';
             if (g_nvdso_names < MAX_VDSO_NAMES) {
               cur_idx = (int)g_nvdso_names++;
               g_vdso_names[cur_idx].ctor[0] = '\0';
@@ -876,62 +915,71 @@ static bool parse_vdso_file(const char *abi_dir) {
             p++;
             continue;
           }
-          p++;
-        } else {
-          if (!have_ctor) {
-            char *start = p;
-            while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != '[' && *p != ')') p++;
-            size_t clen = (size_t)(p - start);
-            char ctor_buf[128];
-            if (clen >= sizeof(ctor_buf)) clen = sizeof(ctor_buf) - 1;
-            memcpy(ctor_buf, start, clen);
-            ctor_buf[clen] = '\0';
-            char *ctor = ctor_buf;
-            if (strncmp(ctor, "Sysno.", 6) == 0) {
-              ctor += 6;
-            }
-            if (cur_idx >= 0) {
-              size_t final_len = strlen(ctor);
-              if (final_len == 0 || final_len >= sizeof(g_vdso_names[0].ctor)) {
-                fprintf(stderr, "FAIL: invalid vDSO constructor `%s` in Vdso.antt\n", ctor);
-                g_failures++;
-              } else {
-                strcpy(g_vdso_names[cur_idx].ctor, ctor);
-              }
-            }
-            have_ctor = true;
-            continue;
+          fprintf(stderr, "FAIL: unexpected token in vdsoNames near `%s`\n", p);
+          g_failures++;
+          break;
+        } else if (tuple_state == VDSO_EXPECT_CTOR) {
+          char *start = p;
+          while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != '[' && *p != ')') p++;
+          size_t clen = (size_t)(p - start);
+          char ctor_buf[128];
+          if (clen >= sizeof(ctor_buf)) clen = sizeof(ctor_buf) - 1;
+          memcpy(ctor_buf, start, clen);
+          ctor_buf[clen] = '\0';
+          char *ctor = ctor_buf;
+          if (strncmp(ctor, "Sysno.", 6) == 0) {
+            ctor += 6;
           }
-          if (!have_comma) {
-            if (*p == ',') {
-              have_comma = true;
-              p++;
-              continue;
+          if (cur_idx >= 0) {
+            size_t final_len = strlen(ctor);
+            if (final_len == 0 || final_len >= sizeof(g_vdso_names[0].ctor)) {
+              fprintf(stderr, "FAIL: invalid vDSO constructor `%s` in Vdso.antt\n", ctor);
+              g_failures++;
+            } else {
+              strcpy(g_vdso_names[cur_idx].ctor, ctor);
             }
+          }
+          tuple_state = VDSO_EXPECT_COMMA;
+        } else if (tuple_state == VDSO_EXPECT_COMMA) {
+          if (*p != ',') {
             fprintf(stderr, "FAIL: expected ',' after vDSO constructor near `%s`\n", p);
             g_failures++;
-            in_tuple = false;
+            tuple_state = VDSO_OUTSIDE;
             cur_idx = -1;
             break;
           }
-          if (*p == '[') {
-            in_bytes = true;
-            bytes_len = 0;
-            p++;
-            continue;
-          }
-          if (*p == ')') {
-            in_tuple = false;
-            have_ctor = false;
-            have_comma = false;
+          tuple_state = VDSO_EXPECT_LBRACKET;
+          p++;
+        } else if (tuple_state == VDSO_EXPECT_LBRACKET) {
+          if (*p != '[') {
+            fprintf(stderr, "FAIL: expected '[' for vDSO symbol bytes near `%s`\n", p);
+            g_failures++;
+            tuple_state = VDSO_OUTSIDE;
             cur_idx = -1;
-            p++;
-            continue;
+            break;
           }
+          bytes_len = 0;
+          if (bytes_buf) bytes_buf[0] = '\0';
+          tuple_state = VDSO_IN_BYTES;
+          p++;
+        } else if (tuple_state == VDSO_EXPECT_RPAREN) {
+          if (*p != ')') {
+            fprintf(stderr, "FAIL: expected ')' after vDSO byte list near `%s`\n", p);
+            g_failures++;
+            tuple_state = VDSO_OUTSIDE;
+            cur_idx = -1;
+            break;
+          }
+          tuple_state = VDSO_OUTSIDE;
+          cur_idx = -1;
           p++;
         }
       }
     }
+  }
+  if (tuple_state != VDSO_OUTSIDE || in_prefix) {
+    fprintf(stderr, "FAIL: unterminated vDSO definition in Vdso.antt\n");
+    g_failures++;
   }
   free(bytes_buf);
   free(line);

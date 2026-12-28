@@ -464,6 +464,53 @@ static void test_vdso_constructor_association(const char *tmpdir) {
   parse_vdso_file(tmpdir);
   suppress_fd_end(STDERR_FILENO, stderr, saved_err);
   ASSERT_TRUE(g_failures > 0, "non-8-bit width in vdsoPrefix fails");
+
+  /* Concatenated second byte list in vdsoNames, prefix/trailing tokens on vdsoPrefix, and empty `[]` */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ]\n"
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 0x58 # 8 ] ++ [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8 ]),\n"
+      "]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "concatenated second byte list in vdsoNames fails");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix =\n"
+      "  0x41 # 8 :: [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "unexpected tokens before vdsoPrefix '[' fail");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ] ++ [ 0x58 # 8 ]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_TRUE(g_failures > 0, "trailing tokens after vdsoPrefix ']' fail");
+
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x5F # 8 ]\n"
+      "vdsoNames = [\n"
+      "  (clock_gettime, []),\n"
+      "]\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_vdso_file(tmpdir), "parse empty [] byte list after non-empty prefix");
+  ASSERT_EQ_U64(g_failures, 0, "empty [] byte list parses cleanly");
+  ASSERT_EQ_U64(g_vdso_names[0].symbol_len, 0, "empty [] does not reuse stale bytes_buf");
 }
 
 static void seed_nr_syscalls_const(uint64_t val) {
