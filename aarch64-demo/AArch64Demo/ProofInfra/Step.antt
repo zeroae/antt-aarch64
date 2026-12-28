@@ -73,7 +73,8 @@ from AArch64User.Machine.KernelProg use KernelProg, ret
 from AArch64User.Machine.Modelled use Closed-Modelled, Thread-Modelled
 from AArch64User.Machine.Properties use Closed-blocked
 from AArch64User.Machine.Step use
-    Activity, Step as MachineStep, UserAnswer, UserCertify, UserStep, clearPrefetched, isPagingAbort
+    Activity, Step as MachineStep, UserAnswer, UserCertify, UserStep, clearPrefetched,
+    isPagingAbort, offsetVa
 from AArch64User.Machine.UserConfig use
     UserConfig, UserMode, Valid as UserConfig-Valid, requiredFeatures
 from AArch64User.Machine.UserMachine use
@@ -82,9 +83,9 @@ from AArch64User.Machine.UserMachine use
 from AArch64User.Machine.World use Step as WorldStep, World
 from AArch64User.Proofs.Basics use contains_iff, split_bool
 from Prim use no, yes
-from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bits use bit_laws
-from native.Bool use eqb as nat_eqb
+from native.Bool use eqb as nat_eqb, ltb as nat_ltb
 from native.Decide use ℕ_discrete
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, true
@@ -349,20 +350,14 @@ spaceTranslate_some {sp = sp} {la = la} {sz = sz} {acc = acc} {loc = loc} h =
         → elim o [
           | some l ↦ ok l normal
           | none ↦
-              cond
-                (all
-                  (rangeFrom (toNat la) sz)
-                  λ va. optIsSome (get sp (va / AArch64.Base.Address.pageBytes)))
-                (fault (AArch64.State.Translation.permission 3))
-                (fault (AArch64.State.Translation.translation 3))
+              let fp =
+                AArch64User.Machine.AddressSpace.firstFaultByte sp acc.kind la
+                  (rangeFrom (toNat la) sz) in
+              fault fp.0 fp.1
         ]
           ≡ ok loc normal
         → translateBytes sp acc.kind (rangeFrom (toNat la) sz) ≡ some loc
-    go none _ hf =
-        split_bool
-          (all (rangeFrom (toNat la) sz)
-            λ va. optIsSome (get sp (va / AArch64.Base.Address.pageBytes)))
-          (λ ht. absurd (cc (rw ht at hf))) λ hf'. absurd (cc (rw hf' at hf))
+    go none _ hf = absurd (cc hf)
     go (some l) hEq hOk = hEq ∙ ap some (cc hOk)
 
 pub MayReachLoc_code :
@@ -670,7 +665,7 @@ userStep_not_bg :
 userStep_not_bg (UserStep.start _ _ _) hEq = cc hEq
 userStep_not_bg (UserStep.answer _) hEq = cc hEq
 userStep_not_bg (UserStep.sample _) hEq = cc hEq
-userStep_not_bg (UserStep.pageFault _ _) hEq = cc hEq
+userStep_not_bg (UserStep.pageFault _ _ _ _) hEq = cc hEq
 userStep_not_bg UserStep.commit hEq = cc hEq
 userStep_not_bg UserStep.wfe hEq = cc hEq
 userStep_not_bg (UserStep.svc _) hEq = cc hEq
@@ -878,6 +873,13 @@ userStep_inv_done :
     → (l ≡ (Activity.commit 0, none)) × (new ≡ ready r'.user r'.views) × (m' ≡ m.mem)
 userStep_inv_done UserStep.commit = (refl, refl, refl)
 
+offsetVa_toNat : (va k : ℕ) → va + k < 2 ^ 64 → toNat (offsetVa (ofNat64 va) k) ≡ va + k
+unfolding offsetVa
+offsetVa_toNat va zero hLt = toNat_ofNat64_lt va omega ∙ omega
+offsetVa_toNat va (suc k) hLt =
+    let hVa : (ofNat64 va).val ≡ va = unfold toNat in toNat_ofNat64_lt va omega in
+    rw hVa (toNat_ofNat64_lt (va + suc k) hLt)
+
 userStep_inv_translate :
     {h : UserConfig} {m : UserMachine interface State} {r : Regs} {la : U64} {sz : ℕ} {acc : Access}
     {k : Translation → Prog Regs} {l : AArch64User.Machine.Step.StepLabel interface}
@@ -893,15 +895,16 @@ userStep_inv_translate :
           × (l ≡ (Activity.progress 0, none))
           × (new ≡ running r false (k (ok loc' normal)))
           × (m' ≡ m.mem))
-      ⊎ ((cause : AbortCause) × (isPagingAbort cause ≡ true)
+      ⊎ ((pfOff : ℕ) × (nat_ltb pfOff sz ≡ true)
+          × (cause : AbortCause) × (isPagingAbort cause ≡ true)
           × (l ≡ (Activity.delay 0, none))
-          × (new ≡ running r true (k (fault cause)))
+          × (new ≡ running r true (k (fault (offsetVa la pfOff) cause)))
           × (m' ≡ m.mem))
 userStep_inv_translate (UserStep.answer UserAnswer.translate) = inl (refl, refl, refl)
 userStep_inv_translate (UserStep.answer (UserAnswer.unpromised strays)) =
     inr (inl (_, strays, refl, refl, refl))
-userStep_inv_translate (UserStep.pageFault cause hPaging) =
-    inr (inr (cause, hPaging, refl, refl, refl))
+userStep_inv_translate (UserStep.pageFault pfOff hInRange cause hPaging) =
+    inr (inr (pfOff, hInRange, cause, hPaging, refl, refl, refl))
 
 userStep_inv_fetch :
     {h : UserConfig} {m : UserMachine interface State} {r : Regs} {loc : Loc}
@@ -1216,8 +1219,8 @@ pub cycleWithin_decode_step :
           (h.cfg.cpu j)
           r epInstruction
         ≡ Prog.step (Req.translate pc 4 (Access-fetch el0)) k1)
-      × ((cause : AbortCause)
-          → k1 (fault cause) ≡ Prog.exit (Exit.raise (Exception.instAbort pc cause)))
+      × ((fa : Bits 64) (cause : AbortCause)
+          → k1 (fault fa cause) ≡ Prog.exit (Exit.raise (Exception.instAbort fa cause)))
       × (k1 (ok codeLoc normal) ≡ Prog.step (Req.fetch codeLoc) k2)
       × (k2 (some (Contents-read cInit codeLoc))
           ≡ Prog-map
@@ -1233,7 +1236,7 @@ cycleWithin_decode_step {f = f} {off = off} {instr = instr} {cInit = cInit} hVal
       rw hToNat (mod4_bit_and3 (f.codeStart + off) hInstr.0) in
     let hWord = codeLoc4_ofNat32 f cInit off hInstr.1 hLoaded in
     let hDec = InstrAt_decode {f = f} {off = off} hValid hInstr j in
-    simp (hPc, hAlign) (_, _, refl, λ _. simp hPc refl, refl, simp (hWord, hDec, hPc) refl)
+    simp (hPc, hAlign) (_, _, refl, λ _ _. refl, refl, simp (hWord, hDec, hPc) refl)
 
 -- Helper: `Prog-WriteSafe` inversion on `step` constructors.
 ws_after_translate :
@@ -1396,12 +1399,13 @@ stepFromDecoded {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {instr =
                                 (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
                                     ap (λ m. memSeen m.mem) hM')
                                   hStep1)))
-                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                        | inr (inr (pfOff, hInRange, cause, hPaging, hL, hNew, hM1)) ↦
                             let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
-                            let hEx = hK1Fault cause in
+                            let fa = offsetVa pc pfOff in
+                            let hEx = hK1Fault fa cause in
                             let newT =
                               running r true
-                                (Prog.exit (Exit.raise (Exception.instAbort pc cause))) in
+                                (Prog.exit (Exit.raise (Exception.instAbort fa cause))) in
                             let hNewT : new ≡ newT = hNew ∙ ap (running r true) hEx in
                             let hM' : s'.machine ≡ setThread s.machine 0 newT =
                               hMach
@@ -1409,14 +1413,18 @@ stepFromDecoded {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {instr =
                               ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
                             let hS'' = Closed_ext hM' hW' hTr' in
                             let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
-                            let hMap : optIsSome (lookup f.space execute (toNat pc)) ≡ true =
+                            let hPfLt : pfOff < 4 = grind hInRange in
+                            let hMap : optIsSome (lookup f.space execute (toNat fa)) ≡ true =
                               let hToNat =
-                                toNat_ofNat64_lt (f.codeStart + off)
-                                  (omega (f.codeEnd_lt, hInstr.1)) in
-                              let hLk = Footprint-codePa_lookup f off omega in
-                              rw (hToNat, hLk) refl in
-                            let info : PagingAbortInfo f (Exception.instAbort pc cause) = record {
-                              la = pc;
+                                offsetVa_toNat (f.codeStart + off) pfOff
+                                  (omega (f.codeEnd_lt, hInstr.1, hPfLt)) in
+                              let hAdd : f.codeStart + off + pfOff ≡ f.codeStart + (off + pfOff) =
+                                omega in
+                              let hLk =
+                                Footprint-codePa_lookup f (off + pfOff) (omega (hInstr.1, hPfLt)) in
+                              rw (hToNat, hAdd, hLk) refl in
+                            let info : PagingAbortInfo f (Exception.instAbort fa cause) = record {
+                              la = fa;
                               cause = cause;
                               kind = execute;
                               isAbort = inl (refl, refl);
@@ -1425,7 +1433,7 @@ stepFromDecoded {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {instr =
                             } in
                             inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
                               ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
-                              MidInstr.atDelayedFault r (Exception.instAbort pc cause) hRu info
+                              MidInstr.atDelayedFault r (Exception.instAbort fa cause) hRu info
                                 (ap (λ m. Threads-get m.threads 0) hM'
                                   ∙ unfold setThread in get_set0_same s.threads newT)
                                 (ap (λ m. memSeen m.mem) hM' ∙ hMemEq)))
@@ -1774,9 +1782,8 @@ pub stepLoad :
         × (cv ≤ n)
         × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r
             ≡ Prog.step (Req.translate (ofNat64 va) 8 acc) k3)
-        × ((cause : AbortCause)
-            → k3 (fault cause)
-              ≡ Prog.exit (Exit.raise (Exception.dataAbort (ofNat64 va) cause false)))
+        × ((fa : Bits 64) (cause : AbortCause)
+            → k3 (fault fa cause) ≡ Prog.exit (Exit.raise (Exception.dataAbort fa cause false)))
         × (k3 (ok loc normal)
             ≡ Prog.step (Req.load loc ord false av cv) λ res. Prog.done (false, k4 res))
         × ((raw : Loc-Value loc) (pv : View)
@@ -1886,15 +1893,16 @@ stepLoad {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo h
                                 (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
                                     ap (λ m. memSeen m.mem) hM')
                                   hTraceNew)))
-                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                        | inr (inr (pfOff, hInRange, cause, hPaging, hL, hNew, hM1)) ↦
                             let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
-                            let hExF : k3' (fault cause)
-                                ≡ Prog.exit (Exit.raise (Exception.dataAbort ea cause false)) =
-                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault cause)
+                            let fa = offsetVa ea pfOff in
+                            let hExF : k3' (fault fa cause)
+                                ≡ Prog.exit (Exit.raise (Exception.dataAbort fa cause false)) =
+                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault fa cause)
                               ∙ Prog_map_exit _ _ in
                             let newT =
                               running r true
-                                (Prog.exit (Exit.raise (Exception.dataAbort ea cause false))) in
+                                (Prog.exit (Exit.raise (Exception.dataAbort fa cause false))) in
                             let hNewT : new ≡ newT = hNew ∙ ap (running r true) hExF in
                             let hM' : s'.machine ≡ setThread s.machine 0 newT =
                               hMach
@@ -1902,13 +1910,15 @@ stepLoad {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo h
                               ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
                             let hS'' = Closed_ext hM' hW' hTr' in
                             let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
-                            let hMap : optIsSome (lookup f.space read (toNat ea)) ≡ true =
-                              let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
-                              let hLk = Footprint-stackPa_read f va hLo omega in
+                            let hPfLt : pfOff < 8 = grind hInRange in
+                            let hMap : optIsSome (lookup f.space read (toNat fa)) ≡ true =
+                              let hToNat =
+                                offsetVa_toNat va pfOff (omega (f.stackTop_lt, hHi, hPfLt)) in
+                              let hLk = Footprint-stackPa_read f (va + pfOff) omega omega in
                               rw (hToNat, hLk) refl in
-                            let info : PagingAbortInfo f (Exception.dataAbort ea cause false) =
+                            let info : PagingAbortInfo f (Exception.dataAbort fa cause false) =
                               record {
-                                la = ea;
+                                la = fa;
                                 cause = cause;
                                 kind = read;
                                 isAbort = inr (false, refl, refl);
@@ -1917,7 +1927,7 @@ stepLoad {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo h
                               } in
                             inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
                               ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
-                              MidInstr.atDelayedFault r (Exception.dataAbort ea cause false) hRu
+                              MidInstr.atDelayedFault r (Exception.dataAbort fa cause false) hRu
                                 info
                                 (ap (λ m. Threads-get m.threads 0) hM'
                                   ∙ unfold setThread in get_set0_same s.threads newT)
@@ -2042,9 +2052,8 @@ pub stepStore :
         × (cv ≤ n)
         × (execInstr (h.cfg.cpu j) (InstrAt_word f off) instr r
             ≡ Prog.step (Req.translate (ofNat64 va) 8 acc) k3)
-        × ((cause : AbortCause)
-            → k3 (fault cause)
-              ≡ Prog.exit (Exit.raise (Exception.dataAbort (ofNat64 va) cause true)))
+        × ((fa : Bits 64) (cause : AbortCause)
+            → k3 (fault fa cause) ≡ Prog.exit (Exit.raise (Exception.dataAbort fa cause true)))
         × (k3 (ok loc normal) ≡ Prog.step (Req.store bs ord av dv cv) λ _. Prog.done (false, r'))
         × ((advancePc (ofNat64 (f.codeStart + off)) false r').user ≡ u')
         × ((advancePc (ofNat64 (f.codeStart + off)) false r').sys ≡ r.sys)
@@ -2158,15 +2167,16 @@ stepStore {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo 
                                 (simp (ap (λ m. m.mem.initial) hM', ap (λ m. length m.mem.log) hM',
                                     ap (λ m. memSeen m.mem) hM')
                                   hTraceNew)))
-                        | inr (inr (cause, hPaging, hL, hNew, hM1)) ↦
+                        | inr (inr (pfOff, hInRange, cause, hPaging, hL, hNew, hM1)) ↦
                             let (hW', hTr') = hWt (ap (λ p. p.1) hL) in
-                            let hExF : k3' (fault cause)
-                                ≡ Prog.exit (Exit.raise (Exception.dataAbort ea cause true)) =
-                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault cause)
+                            let fa = offsetVa ea pfOff in
+                            let hExF : k3' (fault fa cause)
+                                ≡ Prog.exit (Exit.raise (Exception.dataAbort fa cause true)) =
+                              ap (Prog-map λ p. advancePc pc p.0 p.1) (hK3Fault fa cause)
                               ∙ Prog_map_exit _ _ in
                             let newT =
                               running r true
-                                (Prog.exit (Exit.raise (Exception.dataAbort ea cause true))) in
+                                (Prog.exit (Exit.raise (Exception.dataAbort fa cause true))) in
                             let hNewT : new ≡ newT = hNew ∙ ap (running r true) hExF in
                             let hM' : s'.machine ≡ setThread s.machine 0 newT =
                               hMach
@@ -2174,13 +2184,15 @@ stepStore {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo 
                               ∙ ap (λ mm. record (setThread s.machine 0 newT) { mem = mm }) hM1 in
                             let hS'' = Closed_ext hM' hW' hTr' in
                             let hs' = Sees_setThread0 hs newT Prog-WriteSafe.exit hRv tt in
-                            let hMap : optIsSome (lookup f.space write (toNat ea)) ≡ true =
-                              let hToNat = toNat_ofNat64_lt va (omega f.stackTop_lt) in
-                              let hLk = Footprint-stackPa_write f va hLo omega in
+                            let hPfLt : pfOff < 8 = grind hInRange in
+                            let hMap : optIsSome (lookup f.space write (toNat fa)) ≡ true =
+                              let hToNat =
+                                offsetVa_toNat va pfOff (omega (f.stackTop_lt, hHi, hPfLt)) in
+                              let hLk = Footprint-stackPa_write f (va + pfOff) omega omega in
                               rw (hToNat, hLk) refl in
-                            let info : PagingAbortInfo f (Exception.dataAbort ea cause true) =
+                            let info : PagingAbortInfo f (Exception.dataAbort fa cause true) =
                               record {
-                                la = ea;
+                                la = fa;
                                 cause = cause;
                                 kind = write;
                                 isAbort = inr (true, refl, refl);
@@ -2189,7 +2201,7 @@ stepStore {h = h} {f = f} {x₀ = x₀} {w₀ = w₀} {off = off} {va = va} hLo 
                               } in
                             inl (λ hC. cc (sym (hAct ∙ ap (λ p. p.0) hL) ∙ hC), (rw hS'' hs',
                               ap (λ m. m.kernel) hM' ∙ unfold setThread in hK, hW' ∙ hW, hTr' ∙ hTr,
-                              MidInstr.atDelayedFault r (Exception.dataAbort ea cause true) hRu info
+                              MidInstr.atDelayedFault r (Exception.dataAbort fa cause true) hRu info
                                 (ap (λ m. Threads-get m.threads 0) hM'
                                   ∙ unfold setThread in get_set0_same s.threads newT)
                                 (ap (λ m. memSeen m.mem) hM' ∙ hMemEq)))

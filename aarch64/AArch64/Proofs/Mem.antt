@@ -309,7 +309,7 @@ driveMemCycle cfg (Prog.step (Req.translate va n acc) k) = elim acc.kind [
   | Trans.execute ↦ driveMemCycle cfg (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
   | _ ↦
       let tr : Trans.Translation = elim cfg.dataFault [
-        | some cause ↦ Trans.fault cause
+        | some cause ↦ Trans.fault va cause
         | none ↦ Trans.ok (Addr.contiguous va.val n) cfg.attr
       ] in
       let res = driveMemCycle cfg (k tr) in (evTrans va n acc.isUnprivileged ∷ res.0, res.1, res.2)
@@ -833,3 +833,54 @@ pub ldst_faults_and_overlaps_check :
 unfolding mem driveMemCycle runMem mkDriverCfg sampleMem readU64 placeU64
 ldst_faults_and_overlaps_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
     refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Drive one instruction with an explicit data-translation callback (for cross-page FAR_EL1 checks).
+pub driveMemWithTr :
+    (Bits 64 → ℕ → Trans.Access → Trans.Translation)
+    → Bits 32
+    → Prog.Prog Regs.Regs
+    → ProofsIsa.CycleOutcome
+driveMemWithTr _ _ (Prog.done r) = ProofsIsa.outDone r
+driveMemWithTr _ _ (Prog.exit ex) = ProofsIsa.outExit ex
+driveMemWithTr trFn w (Prog.step (Req.translate va n acc) k) = elim acc.kind [
+  | Trans.execute ↦ driveMemWithTr trFn w (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
+  | _ ↦ driveMemWithTr trFn w (k (trFn va n acc))
+]
+driveMemWithTr trFn w (Prog.step (Req.fetch loc) k) =
+    driveMemWithTr trFn w (k (some (ofNat (8 * length loc) w.val)))
+driveMemWithTr _ _ (Prog.step _ _) = ProofsIsa.outUnexpected
+
+-- Ticket #87: Cross-page translation faults propagate the reported faulting byte VA (`0x201000`)
+-- into `Exception.dataAbort`, while pre-translation (`SCTLR_EL1.A`) and Device alignment faults
+-- still report the base effective address `ea` (`0x200FFC`).
+pub cross_page_fault_va_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rCross = record r0 {
+      user = record r0.user { gpr = RegFile.GprMap-set r0.user.gpr RegFile.x1 (0x200FFC # 64) };
+    } in
+    let rCrossStrictA = record rCross { sys = record rCross.sys { sctlr_el1 = 67420178 # 64 } } in
+    let rPairCross = record r0 {
+      user = record r0.user { gpr = RegFile.GprMap-set r0.user.gpr RegFile.x1 (0x200FF8 # 64) };
+    } in
+    let wLdr = 0xF9400020 # 32 in
+    let wStr = 0xF9000020 # 32 in
+    let wLdp = 0xA9400820 # 32 in
+    let trCrossTrans = λ (_ : Bits 64) (_ : ℕ) (_ : Trans.Access).
+      Trans.fault (0x201000 # 64) (Trans.translation 3) in
+    let trCrossPerm = λ (_ : Bits 64) (_ : ℕ) (_ : Trans.Access).
+      Trans.fault (0x201000 # 64) (Trans.permission 3) in
+    let trDevice = λ (va : Bits 64) (n : ℕ) (_ : Trans.Access).
+      Trans.ok (Addr.contiguous va.val n) Trans.device in
+    (driveMemWithTr trCrossTrans wLdr (Isa.instructionCycle cpu rCross)
+      ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (0x201000 # 64) (Trans.translation 3) false)))
+    × (driveMemWithTr trCrossPerm wStr (Isa.instructionCycle cpu rCross)
+        ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (0x201000 # 64) (Trans.permission 3) true)))
+    × (driveMemWithTr trCrossTrans wLdp (Isa.instructionCycle cpu rPairCross)
+        ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (0x201000 # 64) (Trans.translation 3) false)))
+    × (driveMemWithTr trCrossTrans wLdr (Isa.instructionCycle cpu rCrossStrictA)
+        ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (0x200FFC # 64) Trans.alignment false)))
+    × (driveMemWithTr trDevice wLdr (Isa.instructionCycle cpu rCross)
+        ≡ ProofsIsa.outExit (Req.raise (Exc.dataAbort (0x200FFC # 64) Trans.alignment false)))
+unfolding mem driveMemWithTr
+cross_page_fault_va_check = (refl, refl, refl, refl, refl)
