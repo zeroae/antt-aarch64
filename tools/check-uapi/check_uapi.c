@@ -104,6 +104,7 @@ typedef struct {
 typedef struct {
   char ctor[64];
   char symbol[64];
+  size_t symbol_len;
 } AnttVdsoEntry;
 
 static AnttConst g_consts[MAX_CONSTS];
@@ -116,6 +117,7 @@ static uint64_t g_foreign_prctls[MAX_FOREIGN_PRCTLS];
 static size_t g_nforeign_prctls = 0;
 
 static char g_vdso_prefix[64];
+static size_t g_vdso_prefix_len = 0;
 static AnttVdsoEntry g_vdso_names[MAX_VDSO_NAMES];
 static size_t g_nvdso_names = 0;
 
@@ -128,6 +130,7 @@ static void reset_parser_state(void) {
   g_nsyscalls = 0;
   g_nforeign_prctls = 0;
   g_vdso_prefix[0] = '\0';
+  g_vdso_prefix_len = 0;
   g_nvdso_names = 0;
   g_checked_consts = 0;
   g_checked_structs = 0;
@@ -695,26 +698,41 @@ static bool parse_foreign_prctls(const char *abi_dir) {
   return true;
 }
 
-static size_t parse_hex_byte_range(const char *start, const char *end_ptr, char *out, size_t cap,
-                                   size_t cur) {
+static size_t parse_byte_list_range(const char *start, const char *end_ptr, char *out, size_t cap,
+                                    size_t cur) {
   const char *p = start;
   while (p < end_ptr && *p) {
-    if (p[0] == '0' && p + 1 < end_ptr && (p[1] == 'x' || p[1] == 'X')) {
-      char *end = NULL;
-      unsigned long v = strtoul(p, &end, 16);
-      if (end != p && end <= end_ptr) {
-        if (cur + 1 < cap) {
-          out[cur++] = (char)(v & 0xFF);
-          out[cur] = '\0';
-        } else {
-          fprintf(stderr, "FAIL: vDSO hex byte buffer overflow (cap %zu)\n", cap);
-          g_failures++;
-        }
-        p = end;
-        continue;
-      }
+    while (p < end_ptr && (isspace((unsigned char)*p) || *p == ',')) p++;
+    if (p >= end_ptr || *p == '\0') break;
+    char *end = NULL;
+    uint64_t v = 0;
+    if (!parse_antt_u64(p, &end, &v) || end > end_ptr || v > 0xFF) {
+      fprintf(stderr, "FAIL: invalid vDSO byte literal near `%.*s`\n", (int)(end_ptr - p), p);
+      g_failures++;
+      break;
     }
-    p++;
+    if (cur + 1 < cap) {
+      out[cur++] = (char)(v & 0xFF);
+      out[cur] = '\0';
+    } else {
+      fprintf(stderr, "FAIL: vDSO byte buffer overflow (cap %zu)\n", cap);
+      g_failures++;
+    }
+    p = end;
+    while (p < end_ptr && isspace((unsigned char)*p)) p++;
+    if (p < end_ptr && *p == '#') {
+      p++;
+      while (p < end_ptr && isspace((unsigned char)*p)) p++;
+      char *wend = NULL;
+      uint64_t w = 0;
+      if (!parse_antt_u64(p, &wend, &w) || wend > end_ptr || w != 8) {
+        fprintf(stderr, "FAIL: expected `# 8` byte width in Vdso.antt near `%.*s`\n",
+                (int)(end_ptr - p), p);
+        g_failures++;
+        break;
+      }
+      p = wend;
+    }
   }
   return cur;
 }
@@ -738,9 +756,7 @@ static bool parse_vdso_file(const char *abi_dir) {
   bool have_ctor = false;
   bool have_comma = false;
   bool in_bytes = false;
-  size_t prefix_len = 0;
   int cur_idx = -1;
-  size_t cur_len = 0;
 
   while (read_full_line(fp, &line, &line_cap)) {
     strip_antt_comments_inplace(line, &block_depth);
@@ -764,10 +780,12 @@ static bool parse_vdso_file(const char *abi_dir) {
     }
 
     if (in_prefix) {
+      char *lb = strchr(s, '[');
+      if (lb) s = lb + 1;
       char *rb = strchr(s, ']');
       const char *end_ptr = rb ? rb : (s + strlen(s));
-      prefix_len = parse_hex_byte_range(s, end_ptr, g_vdso_prefix, sizeof(g_vdso_prefix),
-                                        prefix_len);
+      g_vdso_prefix_len = parse_byte_list_range(s, end_ptr, g_vdso_prefix, sizeof(g_vdso_prefix),
+                                                g_vdso_prefix_len);
       if (rb) in_prefix = false;
       continue;
     }
@@ -779,8 +797,9 @@ static bool parse_vdso_file(const char *abi_dir) {
           char *rb = strchr(p, ']');
           const char *end_ptr = rb ? rb : (p + strlen(p));
           if (cur_idx >= 0) {
-            cur_len = parse_hex_byte_range(p, end_ptr, g_vdso_names[cur_idx].symbol,
-                                           sizeof(g_vdso_names[0].symbol), cur_len);
+            g_vdso_names[cur_idx].symbol_len = parse_byte_list_range(
+                p, end_ptr, g_vdso_names[cur_idx].symbol, sizeof(g_vdso_names[0].symbol),
+                g_vdso_names[cur_idx].symbol_len);
           }
           if (rb) {
             in_bytes = false;
@@ -807,11 +826,11 @@ static bool parse_vdso_file(const char *abi_dir) {
             in_tuple = true;
             have_ctor = false;
             have_comma = false;
-            cur_len = 0;
             if (g_nvdso_names < MAX_VDSO_NAMES) {
               cur_idx = (int)g_nvdso_names++;
               g_vdso_names[cur_idx].ctor[0] = '\0';
               g_vdso_names[cur_idx].symbol[0] = '\0';
+              g_vdso_names[cur_idx].symbol_len = 0;
             } else {
               fprintf(stderr, "FAIL: MAX_VDSO_NAMES (%d) exceeded while parsing Vdso.antt\n",
                       MAX_VDSO_NAMES);
@@ -1467,9 +1486,15 @@ static void verify_vdso(void) {
   static const char *const expected_vdso[5] = {
     "clock_gettime", "clock_getres", "gettimeofday", "getrandom", "rt_sigreturn"
   };
+  const char *expected_prefix = "__kernel_";
+  const size_t expected_prefix_len = strlen(expected_prefix);
   g_checked_consts++;
-  if (strcmp(g_vdso_prefix, "__kernel_") != 0) {
-    fprintf(stderr, "FAIL: Vdso.antt vdsoPrefix got `%s`, expected `__kernel_`\n", g_vdso_prefix);
+  if (g_vdso_prefix_len != expected_prefix_len ||
+      memcmp(g_vdso_prefix, expected_prefix, expected_prefix_len) != 0) {
+    fprintf(stderr,
+            "FAIL: Vdso.antt vdsoPrefix got `%.*s` (len %zu), expected `%s` (len %zu)\n",
+            (int)g_vdso_prefix_len, g_vdso_prefix, g_vdso_prefix_len, expected_prefix,
+            expected_prefix_len);
     g_failures++;
   }
   g_checked_consts++;
@@ -1478,12 +1503,16 @@ static void verify_vdso(void) {
     g_failures++;
   } else {
     for (size_t i = 0; i < 5; i++) {
+      const size_t exp_len = strlen(expected_vdso[i]);
       g_checked_consts++;
       if (strcmp(g_vdso_names[i].ctor, expected_vdso[i]) != 0 ||
-          strcmp(g_vdso_names[i].symbol, expected_vdso[i]) != 0) {
-        fprintf(stderr, "FAIL: Vdso.antt vdsoNames[%zu] got (%s, `%s`), expected (%s, `%s`)\n", i,
-                g_vdso_names[i].ctor, g_vdso_names[i].symbol, expected_vdso[i],
-                expected_vdso[i]);
+          g_vdso_names[i].symbol_len != exp_len ||
+          memcmp(g_vdso_names[i].symbol, expected_vdso[i], exp_len) != 0) {
+        fprintf(stderr,
+                "FAIL: Vdso.antt vdsoNames[%zu] got (%s, `%.*s`, len %zu), expected (%s, `%s`, "
+                "len %zu)\n",
+                i, g_vdso_names[i].ctor, (int)g_vdso_names[i].symbol_len, g_vdso_names[i].symbol,
+                g_vdso_names[i].symbol_len, expected_vdso[i], expected_vdso[i], exp_len);
         g_failures++;
       }
     }

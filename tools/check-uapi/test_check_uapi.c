@@ -387,6 +387,27 @@ static void test_vdso_constructor_association(const char *tmpdir) {
   verify_vdso();
   suppress_fd_end(STDERR_FILENO, stderr, saved_err);
   ASSERT_TRUE(g_failures > 0, "swapped vDSO constructors must fail verify_vdso");
+
+  /* Embedded NUL + trailing bytes (`0x00 # 8, 0x41 # 8`) and decimal bytes (`65 # 8`) must FAIL */
+  char p[PATH_MAX];
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "vdsoPrefix = [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8, 0x00 # 8, 0x41 # 8 ]\n"
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8, 0x00 # 8, 0x41 # 8 ]),\n"
+      "  (clock_getres, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x65 # 8, 0x73 # 8, 65 # 8 ]),\n"
+      "  (gettimeofday, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8, 0x6F # 8, 0x66 # 8, 0x64 # 8, 0x61 # 8, 0x79 # 8 ]),\n"
+      "  (getrandom, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x61 # 8, 0x6E # 8, 0x64 # 8, 0x6F # 8, 0x6D # 8 ]),\n"
+      "  (rt_sigreturn, [ 0x72 # 8, 0x74 # 8, 0x5F # 8, 0x73 # 8, 0x69 # 8, 0x67 # 8, 0x72 # 8, 0x65 # 8, 0x74 # 8, 0x75 # 8, 0x72 # 8, 0x6E # 8 ]),\n"
+      "]\n",
+      p, sizeof(p));
+  saved_err = suppress_fd_begin(STDERR_FILENO, stderr);
+  parse_vdso_file(tmpdir);
+  verify_vdso();
+  suppress_fd_end(STDERR_FILENO, stderr, saved_err);
+  ASSERT_EQ_U64(g_failures, 3,
+                "embedded NUL in prefix/symbol and trailing decimal byte all fail verify_vdso");
 }
 
 static void seed_nr_syscalls_const(uint64_t val) {
