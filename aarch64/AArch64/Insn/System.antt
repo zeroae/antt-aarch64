@@ -2,24 +2,25 @@
 -- registers (`MRS`/`MSR`), generic `SYS`/`SYSL` (`DC`/`IC`), and `Privileged` EL0 traps.
 
 from AArch64.Base.Address use Bytes, Loc-place, PAddr
-from AArch64.Base.Bits use Bits, ofNat64, zeroBits
+from AArch64.Base.Bits use Bits, ofNat64, slice, zeroBits, ~~~◌, ◌&&&◌, ◌|||◌
 from AArch64.Config.Choice use storesReorder, tearDcZva
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Mem use splitToBytes, storeSlicesOrdered
 from AArch64.Insn.Sem use
-    Sem, getHidden, getSys, lift1, pureVal, raise, readFlags, readFpcr, readFpsr, readTpidrEl0,
-    readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqPlatform, reqStore, reqTranslate,
-    ret, setHidden, stop, stuck, writeFlags, writeFpcr, writeFpsr, writeTpidrEl0, writeXZr, ◌>>=◌
+    Sem, getHidden, getSys, lift1, pureVal, raise, readDaif, readFlags, readFpcr, readFpsr,
+    readTpidrEl0, readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqPlatform, reqStore,
+    reqTranslate, ret, setHidden, stop, stuck, writeDaif, writeFlags, writeFpcr, writeFpsr,
+    writeTpidrEl0, writeXZr, ◌>>=◌
 from AArch64.Machine.Request use
     BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh,
-    osh, other, plain, readSysReg, st, sy, wfe, wfi
+    osh, other, plain, readSysReg, st, sy, sysReg, wfe, wfi
 from AArch64.State.Exception use brk, dataAbort, fpAccessTrap, svc, trappedSys, trappedWfx, unknown
 from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
 from AArch64.State.FpControl use Fpcr-maskBits64, Fpsr-maskBits64
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.SystemRegs use
-    cntkctl_el0pcten, cntkctl_el0vcten, cpacr_fpen, sctlr_dze, sctlr_ntwe, sctlr_ntwi, sctlr_uci,
-    sctlr_uct
+    Daif-ofBits64, Daif-toBits64, SystemRegs, cntkctl_el0pcten, cntkctl_el0pten, cntkctl_el0vcten,
+    cntkctl_el0vten, cpacr_fpen, sctlr_dze, sctlr_ntwe, sctlr_ntwi, sctlr_uci, sctlr_uct, sctlr_uma
 from AArch64.State.Translation use
     Access-load, Access-store, alignment, device, el0, fault, normal, ok as trOk
 from AArch64.Syntax.Alias use
@@ -32,10 +33,10 @@ from AArch64.Syntax.Instr use
     BarrierOp, Privileged, System, barrier, brk as instrBrk, clrex, dcps, drps, eret, hint, hlt,
     hvc, mrs, msrImm, msrReg, opDmb, opDsb, opIsb, smc, svc as instrSvc, sys, sysl, udf
 from AArch64.Syntax.Operand use RegOrZr
-from Prim.Native.Nat use bit_and, bit_or, min, shift_left, shift_right, ◌%◌, ◌*◌, ◌-◌
+from Prim.Native.Nat use bit_and, bit_or, min, shift_left, shift_right, ℕ, ◌%◌, ◌*◌, ◌-◌
 from native.Bool use eqb as nat_eqb, leb as nat_leb, ltb as nat_ltb
 from native.List use length
-from std.Bool use cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 
 -- Decode 4-bit barrier option `CRm` into `(ShareDomain, BarrierKind)`.
@@ -77,8 +78,126 @@ execBarrier opIsb _ = reqBarrier isb
 execBarrier opDmb crm = let p = decodeBarrierOption crm in reqBarrier (dmb p.0 p.1)
 execBarrier opDsb crm = let p = decodeBarrierOption crm in reqBarrier (dsb p.0 p.1)
 
+-- Gate an EL0 `DAIF` access on `SCTLR_EL1.UMA` (`EC 0x18` `trappedSys` when `UMA = 0`).
+unfoldable pub withUma : Bits 32 → Sem (Unit {0}) → Sem (Unit {0})
+withUma word body = getSys >>= λ s. cond (sctlr_uma s) body (raise (trappedSys word))
+
+-- Extract a 4-bit architectural feature nibble `[lo+3:lo]` from a 64-bit ID register.
+unfoldable pub idField : ℕ → Bits 64 → ℕ
+idField lo reg = (slice lo 4 reg).val
+
+-- Gate an unmodelled EL0 system register on its `SystemRegs` enable bit (`EC 0x18` when disabled,
+-- `Unmodelled.sysReg` when enabled).
+unfoldable pub gateEl0Unmod : Bits 32 → Bits 16 → (SystemRegs → Bool) → Sem (Unit {0})
+gateEl0Unmod word sr enabled =
+    getSys >>= λ s. cond (enabled s) (stuck (sysReg sr)) (raise (trappedSys word))
+
+-- Whether `FEAT_PMUv3` is advertised in `ID_AA64DFR0_EL1.PMUVer[11:8]` (`1..14`, not `0`/`0xF`).
+unfoldable pub hasPmuV3 : CpuModel → Bool
+hasPmuV3 cpu =
+    let v = idField 8 cpu.idRegs.id_aa64dfr0_el1 in not (nat_eqb v 0) && not (nat_eqb v 15)
+
+-- EL0 PMUv3 encodings (`op0=3, op1=3`) that trap with `EC 0x18` when `FEAT_PMUv3` is present and
+-- disabled at EL0 (`PMUSERENR_EL0 = 0`), respecting RO (`PMCEID0/1_EL0`) and WO (`PMSWINC_EL0`).
+unfoldable pub isEl0PmuTrapped : Bool → ℕ → Bool
+isEl0PmuTrapped isRead id =
+    let isCrm12 =
+      cond isRead
+        ((nat_leb 0xDCE0 id && nat_leb id 0xDCE3) || (nat_leb 0xDCE5 id && nat_leb id 0xDCE7))
+        (nat_leb 0xDCE0 id && nat_leb id 0xDCE5) in
+    let isCrm13 = nat_leb 0xDCE8 id && nat_leb id 0xDCEA in
+    let isOvsSet = nat_eqb id 0xDCF3 in
+    let isEvCntr = nat_leb 0xDF40 id && nat_leb id 0xDF5E in
+    let isEvTyper = nat_leb 0xDF60 id && nat_leb id 0xDF7F in
+    isCrm12 || isCrm13 || isOvsSet || isEvCntr || isEvTyper
+
+-- EL0 AMUv1/AMUv1p1 read encodings (`op0=3, op1=3, CRn=13`) whose availability is fixed by
+-- `amuVer` (`ID_AA64PFR0_EL1.AMU[47:44]`) and that trap with `EC 0x18` when `AMUSERENR_EL0.EN = 0`:
+-- - `AMCR_EL0`, `AMCFGR_EL0`, `AMCGCR_EL0` (`0xDE90..0xDE92`)
+-- - `AMCNTENCLR0_EL0`, `AMCNTENSET0_EL0` (`0xDE94..0xDE95`), `AMCG1IDR_EL0` (`0xDE96`, `AMUv1p1`)
+-- - `AMCNTENCLR1_EL0`, `AMCNTENSET1_EL0` (`0xDE98..0xDE99`)
+-- - Architected Group 0 counters/event types `n = 0..3` (`0xDEA0..0xDEA3`, `0xDEB0..0xDEB3`);
+--   indices `n >= 4` (`0xDEA4..0xDEAF`, `0xDEB4..0xDEBF`) are `UNDEFINED` (`EC 0x00`).
+unfoldable pub isEl0AmuTrapped : ℕ → ℕ → Bool
+isEl0AmuTrapped amuVer id =
+    (nat_leb 0xDE90 id && nat_leb id 0xDE92)
+    || (nat_leb 0xDE94 id && nat_leb id 0xDE95)
+    || (nat_leb 2 amuVer && nat_eqb id 0xDE96)
+    || (nat_leb 0xDE98 id && nat_leb id 0xDE99)
+    || (nat_leb 0xDEA0 id && nat_leb id 0xDEA3)
+    || (nat_leb 0xDEB0 id && nat_leb id 0xDEB3)
+
+-- EL0 AMUv1 read encodings routed to `Unmodelled.sysReg` when `AMU != 0`:
+-- - `AMUSERENR_EL0` (`0xDE93`), which is always readable at EL0 without trapping.
+-- - Group 1 auxiliary counters/event types (`0xDEE0..0xDEFF`), whose implemented count
+--   (`AMCGCR_EL0.CG1NC`) is implementation-defined and not in `IdRegs`.
+unfoldable pub isEl0AmuUnmod : ℕ → Bool
+isEl0AmuUnmod id = nat_eqb id 0xDE93 || (nat_leb 0xDEE0 id && nat_leb id 0xDEFF)
+
+-- Feature ID register space (`op0=3, op1 ∈ {0,1,3}, CRn=0, CRm ∈ 0..7`) whose failing EL0 `MRS`
+-- reads report `EC 0x18` under `FEAT_IDST` (`ID_AA64MMFR2_EL1.IDS[39:36] != 0`).
+unfoldable pub isFeatureIdSpace : ℕ → Bool
+isFeatureIdSpace id =
+    (nat_leb 0xC000 id && nat_leb id 0xC03F)
+    || (nat_leb 0xC800 id && nat_leb id 0xC83F)
+    || (nat_leb 0xD800 id && nat_leb id 0xD83F)
+
+-- Known post-ARMv8.2-A EL0 system registers whose presence is advertised in `cpu.idRegs`:
+-- when advertised, stop at `Unmodelled.sysReg` rather than falsely predicting `SIGILL` on newer
+-- CPUs (preserving ARMv9.2-A monotonicity per ADR-0001-008); when absent, raise `Exception.unknown`.
+unfoldable pub isLaterExtEl0SysReg : CpuModel → Bool → ℕ → Bool
+isLaterExtEl0SysReg cpu isRead id =
+    let hasDit = not (nat_eqb (idField 48 cpu.idRegs.id_aa64pfr0_el1) 0) in
+    let hasSsbs2 = nat_leb 2 (idField 4 cpu.idRegs.id_aa64pfr1_el1) in
+    let hasMte = not (nat_eqb (idField 8 cpu.idRegs.id_aa64pfr1_el1) 0) in
+    let hasRng = not (nat_eqb (idField 60 cpu.idRegs.id_aa64isar0_el1) 0) in
+    let hasSme = not (nat_eqb (idField 24 cpu.idRegs.id_aa64pfr1_el1) 0) in
+    let csv2 = idField 56 cpu.idRegs.id_aa64pfr0_el1 in
+    let csv2Frac = idField 32 cpu.idRegs.id_aa64pfr1_el1 in
+    let hasScxtnum = nat_leb 2 csv2 || (nat_eqb csv2 1 && nat_leb 2 csv2Frac) in
+    (nat_eqb id 0xDA15 && hasDit)
+    || (nat_eqb id 0xDA16 && hasSsbs2)
+    || (nat_eqb id 0xDA17 && hasMte)
+    || (isRead && (nat_eqb id 0xD920 || nat_eqb id 0xD921) && hasRng)
+    || ((nat_eqb id 0xDA12 || nat_eqb id 0xDE85) && hasSme)
+    || (nat_eqb id 0xDE87 && hasScxtnum)
+
+-- Architectural EL0 fallback for unallocated, disabled-timer/PMU/AMU, later-extension, `FEAT_IDST`,
+-- and EL1-only `MRS`/`MSR` encodings (Arm ARM DDI0487 C5.1.2.1 & `ESR_EL1`):
+-- - Disabled EL0 timers (`CNTP_*_EL0` `0xDF10..0xDF12`, `CNTV_*_EL0` `0xDF18..0xDF1A`), advertised
+--   ECV self-synchronized counters (`CNTPCTSS_EL0` `0xDF05`, `CNTVCTSS_EL0` `0xDF06`), disabled
+--   PMUv3 (`PMUVer ∈ 1..14`, `PMUSERENR_EL0 = 0`), disabled AMUv1 (`AMU != 0`, `AMUSERENR_EL0 = 0`),
+--   and `FEAT_IDST` feature-ID reads (`IDS != 0`) raise `Exception.trappedSys` (`EC 0x18`).
+-- - Unmodelled enabled EL0 timers/ECV counters, `MRS PMUSERENR_EL0` (`0xDCF0`) / `MRS AMUSERENR_EL0`
+--   (`0xDE93`) and AMU Group 1 auxiliary counters (`0xDEE0..0xDEFF`) when present, and advertised
+--   post-v8.2 EL0 regs (`DIT` `0xDA15`, `SSBS` `0xDA16`, `TCO` `0xDA17`, `RNDR`/`RNDRRS`
+--   `0xD920`/`0xD921`, `SVCR` `0xDA12`, `TPIDR2_EL0` `0xDE85`, `SCXTNUM_EL0` `0xDE87`) stop at
+--   `Unmodelled.sysReg`.
+-- - All other unallocated, read-only write, absent-feature, and EL1-only encodings are `UNDEFINED`
+--   (`Exception.unknown`, `EC 0x00`).
+unfoldable pub execSysRegFallback : CpuModel → Bool → Bits 32 → Bits 16 → Sem (Unit {0})
+execSysRegFallback cpu isRead word sr =
+    let id = sr.val in
+    let hasEcv = not (nat_eqb (idField 60 cpu.idRegs.id_aa64mmfr0_el1) 0) in
+    let amuVer = idField 44 cpu.idRegs.id_aa64pfr0_el1 in
+    let hasAmu = not (nat_eqb amuVer 0) in
+    let hasIdst = not (nat_eqb (idField 36 cpu.idRegs.id_aa64mmfr2_el1) 0) in
+    let isPhysTimer = nat_leb 0xDF10 id && nat_leb id 0xDF12 in
+    let isVirtTimer = nat_leb 0xDF18 id && nat_leb id 0xDF1A in
+    cond isPhysTimer (gateEl0Unmod word sr cntkctl_el0pten) (
+      cond isVirtTimer (gateEl0Unmod word sr cntkctl_el0vten) (
+        cond (hasEcv && isRead && nat_eqb id 0xDF05) (gateEl0Unmod word sr cntkctl_el0pcten) (
+          cond (hasEcv && isRead && nat_eqb id 0xDF06) (gateEl0Unmod word sr cntkctl_el0vcten) (
+            cond (hasPmuV3 cpu && isRead && nat_eqb id 0xDCF0) (stuck (sysReg sr)) (
+              cond (hasPmuV3 cpu && isEl0PmuTrapped isRead id) (raise (trappedSys word)) (
+                cond (hasAmu && isRead && isEl0AmuUnmod id) (stuck (sysReg sr)) (
+                  cond (hasAmu && isRead && isEl0AmuTrapped amuVer id) (raise (trappedSys word)) (
+                    cond (isLaterExtEl0SysReg cpu isRead id) (stuck (sysReg sr)) (
+                      cond (hasIdst && isRead && isFeatureIdSpace id) (raise (trappedSys word))
+                        (raise (unknown word)))))))))))
+
 -- Pure `CpuModel.idRegs` Linux-exposed EL1 feature/ID register reads (never routed through
--- `PlatformReq`).
+-- `PlatformReq`); all other encodings dispatch to `execSysRegFallback`.
 unfoldable pub execMrsEl1Id : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
 execMrsEl1Id cpu word sr rt =
     let id = sr.val in
@@ -107,7 +226,7 @@ execMrsEl1Id cpu word sr rt =
                               (writeXZr rt.code (pureVal cpu.idRegs.id_aa64mmfr1_el1))
                               (cond (nat_eqb id sysRegIdAa64Mmfr2El1.val)
                                 (writeXZr rt.code (pureVal cpu.idRegs.id_aa64mmfr2_el1))
-                                (raise (trappedSys word)))))))))))))))
+                                (execSysRegFallback cpu true word sr))))))))))))))
 
 -- EL0 `MRS Xt, sysreg` execution.
 unfoldable pub execMrs : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
@@ -149,12 +268,11 @@ execMrs cpu word sr rt =
                           cond (cntkctl_el0pcten s)
                             (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
                             (raise (trappedSys word)))
-                        (cond (nat_eqb id sysRegDaif.val) (raise (trappedSys word))
-                          -- Other EL0-space (op0=3, op1=3 -> 0xd800..0xdfff): PlatformReq.readSysReg
-                          (cond (nat_leb 55296 id && nat_ltb id 57344)
-                            (reqPlatform (readSysReg sr) >>= λ v. writeXZr rt.code (pureVal v))
-                            -- Pure Linux-exposed EL1 ID registers, or EL0 trap
-                            (execMrsEl1Id cpu word sr rt))))))))))))
+                        (cond (nat_eqb id sysRegDaif.val)
+                          (withUma word
+                            (readDaif >>= λ d. writeXZr rt.code (lift1 Daif-toBits64 d)))
+                          -- Pure Linux-exposed EL1 ID registers, or architectural EL0 fallback
+                          (execMrsEl1Id cpu word sr rt)))))))))))
 
 -- EL0 `MSR sysreg, Xt` execution (masks RES0/unimplemented bits on `FPCR` and `FPSR`).
 unfoldable pub execMsrReg : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
@@ -171,9 +289,12 @@ execMsrReg cpu word sr rt =
             cond (nat_eqb (cpacr_fpen s).val 3)
               (readXZr rt.code >>= λ v. writeFpsr (lift1 Fpsr-maskBits64 v))
               (raise (fpAccessTrap word)))
-          (cond (nat_eqb id sysRegTpidrEl0.val) (readXZr rt.code >>= writeTpidrEl0)
-            -- All other system registers trap on EL0 write (including TPIDRRO_EL0 and ID regs)
-            (raise (trappedSys word)))))
+          (cond (nat_eqb id sysRegTpidrEl0.val) (readXZr rt.code >>= writeTpidrEl0) (
+            cond (nat_eqb id sysRegDaif.val)
+              (withUma word (readXZr rt.code >>= λ v. writeDaif (lift1 Daif-ofBits64 v)))
+              -- Disabled EL0 timer/PMU trap (`EC 0x18`), advertised post-v8.2 regs -> `sysReg`,
+              -- and read-only / unallocated / EL1-only writes -> `UNDEFINED` (`EC 0x00`).
+              (execSysRegFallback cpu false word sr)))))
 
 -- Shared EL0 VA cache-maintenance helper (`DC CVAU`/`CVAC`/`CVAP`/`CIVAC`, `IC IVAU`):
 -- gated by `SCTLR_EL1.UCI`, translates with read permission (`Access-load`), reports `WnR = 1`
@@ -248,12 +369,15 @@ execSystem cpu word (msrReg sr rt) = execMsrReg cpu word sr rt
 execSystem cpu word (sys op1 crn crm op2 rt) = execSys cpu word op1 crn crm op2 rt
 execSystem _ word (sysl _ _ _ _ _) = raise (trappedSys word)
 
--- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) are
--- system-access traps (`EC 0x18`, matching `MRS DAIF` when `SCTLR_EL1.UMA = 0`); all other
--- privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
+-- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) honor
+-- `SCTLR_EL1.UMA` (updating `PSTATE.DAIF` when `UMA = 1`, else raising `trappedSys` `EC 0x18`);
+-- all other privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
 unfoldable pub execPrivileged : Bits 32 → Privileged → Sem (Unit {0})
-execPrivileged word (msrImm op1 _ op2) =
-    cond (nat_eqb op1.val 3 && (nat_eqb op2.val 6 || nat_eqb op2.val 7)) (raise (trappedSys word))
+execPrivileged word (msrImm op1 crm op2) =
+    cond (nat_eqb op1.val 3 && (nat_eqb op2.val 6 || nat_eqb op2.val 7))
+      (withUma word (
+        readDaif >>= λ d.
+        writeDaif (lift1 (λ cur. cond (nat_eqb op2.val 6) (cur ||| crm) (cur &&& ~~~ crm)) d)))
       (raise (unknown word))
 execPrivileged word eret = raise (unknown word)
 execPrivileged word (hvc _) = raise (unknown word)
