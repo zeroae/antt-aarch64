@@ -54,10 +54,36 @@ decodeBarrierOption crm =
       (cond (nat_eqb k 1) (decodeBarrierDomain crm, ld)
         (cond (nat_eqb k 2) (decodeBarrierDomain crm, st) (decodeBarrierDomain crm, full)))
 
+-- Extract a 4-bit architectural feature nibble `[lo+3:lo]` from a 64-bit ID register.
+unfoldable pub idField : ℕ → Bits 64 → ℕ
+idField lo reg = (slice lo 4 reg).val
+
+-- Whether `FEAT_PAuth` is advertised: `ID_AA64ISAR1_EL1.APA[7:4]` or `API[11:8]`, or
+-- `ID_AA64ISAR2_EL1.APA3[15:12]`, one for each address authentication algorithm.
+unfoldable pub hasPauth : CpuModel → Bool
+hasPauth cpu =
+    not (nat_eqb (idField 4 cpu.idRegs.id_aa64isar1_el1) 0)
+    || not (nat_eqb (idField 8 cpu.idRegs.id_aa64isar1_el1) 0)
+    || not (nat_eqb (idField 12 cpu.idRegs.id_aa64isar2_el1) 0)
+
+-- The `FEAT_PAuth` hints (Arm `ISA_A64_xml` 2026-06): `XPACLRI` (7), `PACIA1716` (8), `PACIB1716`
+-- (10), `AUTIA1716` (12), `AUTIB1716` (14), `PACIAZ`/`PACIASP`/`PACIBZ`/`PACIBSP` (24..27) and
+-- `AUTIAZ`/`AUTIASP`/`AUTIBZ`/`AUTIBSP` (28..31).
+unfoldable pub isPauthHint : ℕ → Bool
+isPauthHint k =
+    nat_eqb k 7
+    || nat_eqb k 8
+    || nat_eqb k 10
+    || nat_eqb k 12
+    || nat_eqb k 14
+    || (nat_leb 24 k && nat_leb k 31)
+
 -- Hints: `NOP` (0), `YIELD` (1), `WFE` (2), `WFI` (3), `SEV` (4), `SEVL` (5), and all other
--- `HINT #0..#127` (including ARMv8.3+/v8.5+ `PACIASP`/`BTI`) executing cleanly as `NOP`.
-unfoldable pub execHint : Bits 32 → Bits 7 → Sem (Unit {0})
-execHint word imm7 =
+-- `HINT #0..#127` (including ARMv8.5+ `BTI`) executing cleanly as `NOP`. The `FEAT_PAuth` hints
+-- write `X17` or `X30` on a CPU that advertises the feature, so there they stop at
+-- `Unmodelled.instruction` (ADR-0001-008); without the feature they are `NOP` too.
+unfoldable pub execHint : CpuModel → Bits 32 → Bits 7 → Sem (Unit {0})
+execHint cpu word imm7 =
     let k = imm7.val in
     cond (nat_eqb k 2)
       -- WFE: if eventReg is set, clear and continue (no trap even if nTWE=0); else check nTWE.
@@ -70,8 +96,9 @@ execHint word imm7 =
         (cond (nat_eqb k 4 || nat_eqb k 5)
           -- SEV / SEVL: set local PE event register.
           (getHidden >>= λ h. setHidden (record h { eventReg = true }))
-          -- NOP, YIELD, and all other HINT #0..#127 execute as NOP.
-          (ret tt)))
+          (cond (isPauthHint k && hasPauth cpu) (stuck (instruction word))
+            -- NOP, YIELD, and all other HINT #0..#127 execute as NOP.
+            (ret tt))))
 
 -- `DSB` options that Arm decodes as separate speculation barriers: `SSBB` (`CRm = 0b0000`) and
 -- `PSSBB` (`CRm = 0b0100`). The remaining `CRm[1:0] == 0b00` options stay reserved (`SY`).
@@ -91,10 +118,6 @@ execBarrier opDsb crm =
 -- Gate an EL0 `DAIF` access on `SCTLR_EL1.UMA` (`EC 0x18` `trappedSys` when `UMA = 0`).
 unfoldable pub withUma : Bits 32 → Sem (Unit {0}) → Sem (Unit {0})
 withUma word body = getSys >>= λ s. cond (sctlr_uma s) body (raise (trappedSys word))
-
--- Extract a 4-bit architectural feature nibble `[lo+3:lo]` from a 64-bit ID register.
-unfoldable pub idField : ℕ → Bits 64 → ℕ
-idField lo reg = (slice lo 4 reg).val
 
 -- Gate an unmodelled EL0 system register on its `SystemRegs` enable bit (`EC 0x18` when disabled,
 -- `Unmodelled.sysReg` when enabled).
@@ -383,7 +406,7 @@ execSys cpu word op1 crn crm op2 rt =
 
 -- Top-level EL0 System dispatcher.
 unfoldable pub execSystem : CpuModel → Bits 32 → System → Sem (Unit {0})
-execSystem _ word (hint imm7) = execHint word imm7
+execSystem cpu word (hint imm7) = execHint cpu word imm7
 execSystem _ _ (barrier op crm) = execBarrier op crm
 execSystem _ _ (clrex _) = reqClearExcl
 execSystem _ _ (instrSvc imm16) = raise (svc imm16)
