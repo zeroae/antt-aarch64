@@ -12,8 +12,10 @@ if str(TOOL_DIR) not in sys.path:
 
 from audit import (  # noqa: E402
     ASL_ALLOWLIST,
+    AllowlistEntry,
     AuditProbe,
     DecodeTag,
+    _parse_nf_nat_list,
     audit_classes,
     build_audit_probes,
     main as audit_main,
@@ -28,7 +30,13 @@ from manifest import (  # noqa: E402
     IMPLEMENTED_CLASSES,
     SCALAR_FP_CLASSES,
 )
-from xml_parser import parse_spec  # noqa: E402
+from xml_parser import (  # noqa: E402
+    BitConstraint,
+    EncodingClass,
+    EncodingEntry,
+    SpecIndex,
+    parse_spec,
+)
 
 
 class AuditTests(unittest.TestCase):
@@ -122,12 +130,145 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(bad_unalloc.unexpected_discrepancies[0].probe.kind, "unallocated")
 
     def test_asl_allowlist_is_small_and_documented(self) -> None:
-        # Every allowlist entry must carry a non-empty documented reason
+        # Every allowlist entry must specify an expected actual DecodeTag and a non-empty reason
         self.assertLessEqual(len(ASL_ALLOWLIST), 25)
-        for key, reason in ASL_ALLOWLIST.items():
+        for key, entry in ASL_ALLOWLIST.items():
             self.assertIsInstance(key, tuple)
             self.assertEqual(len(key), 3)
-            self.assertTrue(reason.strip(), f"Empty reason for allowlist key {key}")
+            self.assertIsInstance(entry, AllowlistEntry)
+            self.assertIsInstance(entry.expected_actual, DecodeTag)
+            self.assertTrue(entry.reason.strip(), f"Empty reason for allowlist key {key}")
+
+    def test_allowlist_requires_matching_actual_decode_tag(self) -> None:
+        # Build a self-contained synthetic SpecIndex with both an exact allowlist entry
+        # (ldst_regoff/PRFM_P_ldst_regoff neg_constraint) and a wildcard allowlist entry
+        # (pstate/*/non_baseline) so this test always runs even without cached Arm XML.
+        prfm_entry = EncodingEntry(
+            encname="PRFM_P_ldst_regoff",
+            iclass="ldst_regoff",
+            top_group="ldst",
+            iformid="prfm_reg",
+            iformfile="prfm_reg.xml",
+            label="PRFM",
+            fixed_mask=0xFFE0_0C00,
+            fixed_value=0xF8A0_0800,
+            constraints=(
+                BitConstraint(
+                    field_name="Rt",
+                    lo=0,
+                    width=5,
+                    mask=0b11000,
+                    value=0b11000,
+                    raw="!= 11xxx",
+                ),
+            ),
+            features=frozenset(),
+            all_feature_variants=("",),
+            in_baseline=True,
+            is_crypto=False,
+            is_unallocated=False,
+            is_undef=False,
+            is_reserved_nop_hint=False,
+            asl_extra_features=frozenset(),
+            has_asl_decode_checks=False,
+            row_index=0,
+        )
+        cfinv_entry = EncodingEntry(
+            encname="CFINV_M_pstate",
+            iclass="pstate",
+            top_group="control",
+            iformid="cfinv",
+            iformfile="cfinv.xml",
+            label="CFINV",
+            fixed_mask=0xFFFF_FFFF,
+            fixed_value=0xD500_401F,
+            constraints=(),
+            features=frozenset(),
+            all_feature_variants=("FEAT_FlagM",),
+            in_baseline=False,
+            is_crypto=False,
+            is_unallocated=False,
+            is_undef=False,
+            is_reserved_nop_hint=False,
+            asl_extra_features=frozenset(),
+            has_asl_decode_checks=False,
+            row_index=0,
+        )
+        synthetic_spec = SpecIndex(
+            xml_dir=Path("/nonexistent"),
+            classes={
+                "ldst_regoff": EncodingClass(
+                    iclass="ldst_regoff",
+                    top_group="ldst",
+                    title="Load/store register (register offset)",
+                    class_mask=0,
+                    class_value=0,
+                    class_constraints=(),
+                    fields=(),
+                    entries=(prfm_entry,),
+                ),
+                "pstate": EncodingClass(
+                    iclass="pstate",
+                    top_group="control",
+                    title="PSTATE",
+                    class_mask=0,
+                    class_value=0,
+                    class_constraints=(),
+                    fields=(),
+                    entries=(cfinv_entry,),
+                ),
+            },
+        )
+        impl = frozenset({"ldst_regoff", "pstate"})
+        expected_keys = {
+            ("ldst_regoff", "PRFM_P_ldst_regoff", "neg_constraint"),
+            ("pstate", "CFINV_M_pstate", "non_baseline"),
+        }
+
+        for actual_tag, should_pass in (
+            (DecodeTag.OK, True),
+            (DecodeTag.UNMODELLED, False),
+        ):
+            with self.subTest(actual_tag=actual_tag):
+                report = audit_classes(
+                    synthetic_spec,
+                    classes=("ldst_regoff", "pstate"),
+                    implemented_classes=impl,
+                    evaluator=lambda ps, tag=actual_tag: [
+                        tag if p.kind in ("neg_constraint", "non_baseline") else p.expected
+                        for p in ps
+                    ],
+                )
+                self.assertEqual(report.passed, should_pass)
+                matching = (
+                    report.allowlisted_discrepancies
+                    if should_pass
+                    else report.unexpected_discrepancies
+                )
+                other = (
+                    report.unexpected_discrepancies
+                    if should_pass
+                    else report.allowlisted_discrepancies
+                )
+                self.assertEqual(other, ())
+                self.assertEqual(
+                    {(d.probe.iclass, d.probe.encname, d.probe.kind) for d in matching},
+                    expected_keys,
+                )
+                self.assertTrue(all(d.actual == actual_tag for d in matching))
+
+    def test_parse_nf_nat_list_rejects_unreduced_or_out_of_range_output(self) -> None:
+        self.assertEqual(_parse_nf_nat_list("[]\n"), [])
+        self.assertEqual(_parse_nf_nat_list("1 ∷ 0 ∷ 2 ∷ []\n"), [1, 0, 2])
+        for bad_out in (
+            "tagOf (decode (cfgById 0) (ofNat32 3573751839)) ∷ []\n",
+            "3 ∷ []\n",
+            "1 ∷ 2\n",
+            "",
+        ):
+            with self.subTest(bad_out=bad_out):
+                with self.assertRaises(ValueError):
+                    _parse_nf_nat_list(bad_out)
 
     def test_live_audit_implemented_classes_zero_unexpected_discrepancies(self) -> None:
         spec = self._require_spec()

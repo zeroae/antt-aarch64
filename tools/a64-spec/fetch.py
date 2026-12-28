@@ -118,7 +118,9 @@ def extract_archive(
     with tarfile.open(archive_path, mode="r:gz") as tf:
         selected: list[tarfile.TarInfo] = []
         for member in tf.getmembers():
-            name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
             parts = Path(name).parts
             if Path(name).is_absolute() or ".." in parts:
                 raise UnsafeArchiveMemberError(
@@ -152,6 +154,16 @@ def extract_archive(
     return resolved_dest / prefix if prefix else resolved_dest
 
 
+def resolve_cache_dir(cache_dir: Path | None = None) -> Path:
+    """Resolve the active cache directory (explicit arg > A64_SPEC_CACHE_DIR > DEFAULT_CACHE_DIR)."""
+    if cache_dir is not None:
+        return cache_dir.resolve()
+    env_dir = os.environ.get("A64_SPEC_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    return DEFAULT_CACHE_DIR.resolve()
+
+
 def ensure_spec_xml(
     cache_dir: Path | None = None,
     manifest: SpecManifest = DEFAULT_MANIFEST,
@@ -164,12 +176,8 @@ def ensure_spec_xml(
     Downloads on demand when missing (unless `offline=True`), verifies the pinned
     SHA-256 digest before extraction, and caches strictly in a gitignored directory.
     """
-    if cache_dir is None:
-        env_dir = os.environ.get("A64_SPEC_CACHE_DIR")
-        cache_dir = Path(env_dir) if env_dir else DEFAULT_CACHE_DIR
-
+    cache_dir = resolve_cache_dir(cache_dir)
     validate_cache_dir(cache_dir, repo_root=repo_root)
-    cache_dir = cache_dir.resolve()
     archive_path = cache_dir / manifest.filename
     extracted_root = cache_dir / "extracted"
     xml_dir = extracted_root / manifest.extracted_subdir
@@ -222,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         "--cache-dir",
         type=Path,
         default=None,
-        help="Gitignored cache directory (default: .antt-cache/a64-spec).",
+        help="Gitignored cache directory (overrides A64_SPEC_CACHE_DIR; default: .antt-cache/a64-spec).",
     )
     parser.add_argument(
         "--offline",
@@ -236,11 +244,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    xml_dir = ensure_spec_xml(cache_dir=args.cache_dir, offline=args.offline)
+    cache_dir = resolve_cache_dir(args.cache_dir)
+    xml_dir = ensure_spec_xml(
+        cache_dir=cache_dir,
+        manifest=DEFAULT_MANIFEST,
+        offline=args.offline,
+    )
     if args.verify_only:
-        archive = (args.cache_dir or DEFAULT_CACHE_DIR).resolve() / DEFAULT_MANIFEST.filename
-        if archive.is_file():
-            verify_sha256(archive, DEFAULT_MANIFEST.sha256)
+        archive = cache_dir / DEFAULT_MANIFEST.filename
+        if not archive.is_file():
+            raise FetchError(
+                f"Cannot verify archive SHA-256: cached archive is missing at {archive} "
+                f"(remove {xml_dir} and re-run without --offline to re-download)"
+            )
+        verify_sha256(archive, DEFAULT_MANIFEST.sha256)
     print(xml_dir)
     return 0
 

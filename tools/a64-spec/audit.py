@@ -72,30 +72,60 @@ CONFIG_EXPRS: dict[str, str] = {
     ),
 }
 
+@dataclass(frozen=True)
+class AllowlistEntry:
+    expected_actual: DecodeTag
+    reason: str
+
+
 # Small code-reviewed allowlist for complex ASL-computed decode predicates and intentional
 # ADR-0001-005 generic EL0/EL1 decode decisions (no Python ASL interpreter required).
-# Key: (iclass, encname_or_wildcard, probe_kind) -> reviewed justification.
-ASL_ALLOWLIST: dict[tuple[str, str, str], str] = {
+# Key: (iclass, encname_or_wildcard, probe_kind) -> AllowlistEntry(expected_actual, reason).
+ASL_ALLOWLIST: dict[tuple[str, str, str], AllowlistEntry] = {
     (
         "ldst_regoff",
         "PRFM_P_ldst_regoff",
         "neg_constraint",
-    ): "ARMv8.2-A PRFM accepts all 5-bit prfop (Rt[4:0]); 2026-06 XML added Rt != 11xxx for ARMv8.9 FEAT_RPRFM.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ARMv8.2-A PRFM accepts all 5-bit prfop (Rt[4:0]); "
+            "2026-06 XML added Rt != 11xxx for ARMv8.9 FEAT_RPRFM."
+        ),
+    ),
     (
         "ldst_regoff",
         "RPRFM_R_ldst_regoff",
         "non_baseline",
-    ): "ARMv8.9 FEAT_RPRFM overlaps ARMv8.2-A PRFM prfop=11xxx space; ARMv8.2-A decodes PRFM across all Rt[4:0].",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ARMv8.9 FEAT_RPRFM overlaps ARMv8.2-A PRFM prfop=11xxx space; "
+            "ARMv8.2-A decodes PRFM across all Rt[4:0]."
+        ),
+    ),
     (
         "pstate",
         "MSR_SI_pstate",
         "neg_constraint",
-    ): "ADR-0001-005 decodes MSR (imm) generically across all (op1, CRm, op2) with Rt=31 for EL1 extensibility.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ADR-0001-005 decodes MSR (imm) generically across all (op1, CRm, op2) "
+            "with Rt=31 for EL1 extensibility."
+        ),
+    ),
     (
         "pstate",
         "*",
         "non_baseline",
-    ): "ADR-0001-005 generic MSR (imm) intentionally covers op1=000 ARMv8.4 FEAT_FlagM/FlagM2 PSTATE slots.",
+    ): AllowlistEntry(
+        expected_actual=DecodeTag.OK,
+        reason=(
+            "ADR-0001-005 generic MSR (imm) intentionally covers op1=000 "
+            "ARMv8.4 FEAT_FlagM/FlagM2 PSTATE slots."
+        ),
+    ),
 }
 
 # Candidate bit patterns mixed into unconstrained variable fields when synthesizing probe words.
@@ -480,10 +510,17 @@ def _resolve_antt_binary_and_lib(repo_root: Path = REPO_ROOT) -> tuple[Path, Pat
     raise RuntimeError(f"Could not locate native @zeroae/antt binary under {antt_home.parent}")
 
 
+_NF_NAT_LIST_RE = re.compile(r"^\[\]$|^[0-2](?:\s*∷\s*[0-2])*\s*∷\s*\[\]$")
+
+
 def _parse_nf_nat_list(stdout: str) -> list[int]:
     """Parse `1 ∷ 0 ∷ 2 ∷ []` output from `antt nf --whole` into integer DecodeTags."""
-    # Extract all standalone decimal integers from the normalized list expression.
-    return [int(tok) for tok in re.findall(r"\b[0-2]\b", stdout)]
+    text = stdout.strip()
+    if not _NF_NAT_LIST_RE.fullmatch(text):
+        raise ValueError(f"Unexpected non-normalized antt nf output: {stdout!r}")
+    if text == "[]":
+        return []
+    return [int(tok) for tok in re.findall(r"[0-2]", text)]
 
 
 def evaluate_probes_antt(
@@ -645,13 +682,14 @@ def evaluate_probes_antt(
     return flat
 
 
-def _lookup_allowlist(probe: AuditProbe) -> str | None:
+def _lookup_allowlist(probe: AuditProbe, actual: DecodeTag) -> str | None:
     for key in (
         (probe.iclass, probe.encname, probe.kind),
         (probe.iclass, "*", probe.kind),
     ):
-        if key in ASL_ALLOWLIST:
-            return ASL_ALLOWLIST[key]
+        entry = ASL_ALLOWLIST.get(key)
+        if entry is not None:
+            return entry.reason if actual == entry.expected_actual else None
     return None
 
 
@@ -686,7 +724,7 @@ def audit_classes(
         counts[probe.kind] = counts.get(probe.kind, 0) + 1
         if actual == probe.expected:
             continue
-        reason = _lookup_allowlist(probe)
+        reason = _lookup_allowlist(probe, actual)
         if reason is not None:
             allowlisted.append(
                 AuditDiscrepancy(probe, actual, allowlisted=True, allowlist_reason=reason)
