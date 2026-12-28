@@ -7,14 +7,15 @@
 -- A change of the frames under a pinned buffer is outside the model too.
 
 from AArch64.Base.Address use
-    Bytes, Contents, Contents-holds, Contents-read, Contents-write, Loc, Loc-Value, PAddr, overlap,
-    pageBytes
+    Bytes, Bytes-loc, Contents, Contents-holds, Contents-read, Contents-write, Loc, Loc-Value,
+    PAddr, overlap, pageBytes
 from AArch64.Base.Bits use Byte, eqb as bits_eqb, ◌#◌
 from AArch64.Base.List use contains, filterBool, range, rangeFrom
 from AArch64.Base.Table use get
 from AArch64.Machine.Memory use Memory, cohMax, isAcquire, locEq, read_from
 from AArch64.Machine.Prog use step
-from AArch64.Machine.Request use MemOrder, fetch, rmw as reqRmw
+from AArch64.Machine.Request use
+    MemOrder, fetch, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.Regs use RegViews, UserRegs, zeroViews
 from AArch64.State.Translation use AccessKind, atomic, execute, read, write
@@ -227,26 +228,38 @@ Thread-updates space _ _ _ (inKernel _ _ (ask (rmw a _) _)) =
     Buffer-loc (Buffer-word32 a write) space
 Thread-updates _ _ _ _ _ = []
 
--- Thread `j` has a pending Promise to a pin that does not yield, writes one that is not loose, or
--- reads one that the kernel may be filling. An atomic update reads and writes, and may find `junk`
--- in such bytes (or any view-admissible timestamp in `s.mem` on read pins).
+-- The bytes a user thread is about to write directly via `Req.store` or `Req.storeExcl` (which
+-- may execute with `WriteMode.immediate`, bypassing `prom`). Conservatively treats `Req.storeExcl`
+-- as potentially writing `Bytes-loc bs` regardless of whether the exclusive reservation succeeds.
+unfoldable pub Thread-stores : {I : Interface} {κ : Type 0} → Thread I κ → Loc
+Thread-stores (running _ _ (step (reqStore bs _ _ _ _) _)) = Bytes-loc bs
+Thread-stores (running _ _ (step (reqStoreExcl bs _ _ _ _) _)) = Bytes-loc bs
+Thread-stores _ = []
+
+-- Thread `j` has a pending Promise or imminent user store to a pin that does not yield, writes one
+-- that is not loose, or reads one that the kernel may be filling. An atomic update reads and
+-- writes, and may find `junk` in such bytes (or any view-admissible timestamp in `s.mem` on read
+-- pins).
 unfoldable pub UserMachine-racesWith :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (junk : Contents)
     (x : Pin)
     → Bool
 UserMachine-racesWith K s j junk x =
+    let t = Threads-get s.threads j in
     let maybeJunk = cond (AccessKind-eqb x.buffer.kind write) (some junk) none in
     let sp = machineReach K (seenBy K s j) in
-    let uses : AccessKind → Bool = λ kind. overlap x.loc (
-      Thread-updates sp s.mem j maybeJunk (Threads-get s.threads j)
-      ++ Thread-accesses sp (Threads-get s.threads j) kind) in
-    (not (UserMachine-yields s x) && not (memAvoids s.mem (Agent-thread j) x.loc))
+    let uses : AccessKind → Bool =
+      λ kind. overlap x.loc (Thread-updates sp s.mem j maybeJunk t ++ Thread-accesses sp t kind) in
+    let mayStore : Bool =
+      not (memAvoids s.mem (Agent-thread j) x.loc) || overlap x.loc (Thread-stores t) in
+    (not (UserMachine-yields s x) && mayStore)
     || (not x.loose && uses write)
     || (AccessKind-eqb x.buffer.kind write && uses read)
 
 -- ## Loose pins
 
--- Thread `j` has a pending Promise to this byte of a loose pin or, if it is input, may write it.
+-- Thread `j` has a pending Promise or imminent user store to this byte of a loose pin or, if it is
+-- input, may write it.
 unfoldable pub UserMachine-contests :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (j : ℕ) (a : PAddr)
     (x : Pin)
@@ -258,6 +271,7 @@ UserMachine-contests K s j a x =
     x.loose
     && contains ⦃d = ℕ_discrete⦄ x.loc a
     && (not (memAvoids s.mem (Agent-thread j) [ a ])
+        || contains ⦃d = ℕ_discrete⦄ (Thread-stores t) a
         || (Pin-isLooseInput x && contains ⦃d = ℕ_discrete⦄ writes a))
 
 unfoldable pub underLoose : (pins : Pins) (loc : Loc) → Loc
