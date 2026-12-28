@@ -4,18 +4,26 @@
 
 use AArch64.Base.Address as Addr
 from AArch64.Base.Bits use Bits, ofNat, ◌#◌
+use AArch64.Base.Lts as Lts
 use AArch64.Base.Size as Size
 use AArch64.Base.Table as Table
+use AArch64.Config.Choice as Choice
 use AArch64.Config.CpuModel as CpuModel
 use AArch64.Config.DecodeConfig as DecodeConfig
+use AArch64.Config.Profile as Profile
 use AArch64.Decode as Decode
 use AArch64.Encode as Encode
 use AArch64.Insn.ExecUnit as ExecUnit
 use AArch64.Isa as Isa
+use AArch64.Machine.Interp as Interp
+use AArch64.Machine.Memory as Mem
 use AArch64.Machine.Prog as Prog
 use AArch64.Machine.Request as Req
+use AArch64.Machine.Step as Step
 use AArch64.Proofs.Isa as ProofsIsa
+use AArch64.Proofs.Machine as ProofsMachine
 from AArch64.Proofs.Unfold.Int use int
+from AArch64.Proofs.Unfold.Mem use mem
 use AArch64.State.Exception as Exc
 use AArch64.State.RegFile as RegFile
 use AArch64.State.Regs as Regs
@@ -26,8 +34,8 @@ use AArch64.Syntax.Instr as Instr
 use AArch64.Syntax.Operand as Operand
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from native.List use length
-from std.Bool use false, true
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, false, true
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
@@ -275,6 +283,8 @@ driveControl w platVal (Prog.step (Req.cacheOp op v) k) =
     let res = driveControl w platVal (k tt) in (evCacheOp op v ∷ res.0, res.1)
 driveControl w platVal (Prog.step (Req.platform preq) k) =
     let res = driveControl w platVal (k platVal) in (evPlatform preq ∷ res.0, res.1)
+driveControl w platVal (Prog.step (Req.choice Choice.tearDcZva) k) =
+    driveControl w platVal (k false)
 driveControl w platVal (Prog.step (Req.store bs _ av _ _) k) =
     let res = driveControl w platVal (k tt) in
     (evStore (Addr.Bytes-loc bs) (length bs) av ∷ res.0, res.1)
@@ -1022,3 +1032,247 @@ pub idregs_and_cache_maint_check :
 unfolding int driveControl runCtrlWord driveDataTrans
 idregs_and_cache_maint_check =
     (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Recorded choice & store events for `DC ZVA` tearing and exception-gate tests.
+pub data DcZvaEvent : Type 0 where
+  dzChoice : Choice.Choice → Bool → DcZvaEvent
+  dzStore : Addr.Bytes → RegFile.View → DcZvaEvent
+
+-- Helper: drive a single instruction with configurable data translation and choice answers,
+-- recording all `Req.choice` and `Req.store` events.
+pub driveDcZva :
+    (Bits 64 → ℕ → Trans.Access → Trans.Translation)
+    → (Choice.Choice → Bool)
+    → Bits 32
+    → Prog.Prog Regs.Regs
+    → List DcZvaEvent × ProofsIsa.CycleOutcome
+driveDcZva _ _ _ (Prog.done r) = ([], ProofsIsa.outDone r)
+driveDcZva _ _ _ (Prog.exit ex) = ([], ProofsIsa.outExit ex)
+driveDcZva trFn chFn w (Prog.step (Req.translate va n acc) k) = elim acc.kind [
+  | Trans.execute ↦ driveDcZva trFn chFn w (k (Trans.ok (Addr.contiguous va.val n) Trans.normal))
+  | _ ↦ driveDcZva trFn chFn w (k (trFn va n acc))
+]
+driveDcZva trFn chFn w (Prog.step (Req.fetch loc) k) =
+    driveDcZva trFn chFn w (k (some (ofNat (8 * length loc) w.val)))
+driveDcZva trFn chFn w (Prog.step (Req.choice c) k) =
+    let ans = chFn c in let res = driveDcZva trFn chFn w (k ans) in (dzChoice c ans ∷ res.0, res.1)
+driveDcZva trFn chFn w (Prog.step (Req.store bs _ av _ _) k) =
+    let res = driveDcZva trFn chFn w (k tt) in (dzStore bs av ∷ res.0, res.1)
+driveDcZva _ _ _ (Prog.step _ _) = ([], ProofsIsa.outUnexpected)
+
+-- Issue #43 single-instruction verification: `DC ZVA` strict whole-block zeroing vs torn
+-- single-byte SCA stores (forward & reversed via `Choice.tearDcZva` / `Choice.storesReorder`),
+-- `va.1` address Dependency View propagation on every store, and all exception gates (`DZE = 0`,
+-- `DZP = 1`, Device alignment fault, permission/translation faults with `WnR = 1`).
+pub dc_zva_tearing_check :
+    let cpu0 = CpuModel.CpuModel-baseline in
+    let cpuBs0 : CpuModel.CpuModel = record cpu0 {
+      idRegs = record cpu0.idRegs { dczid_el0 = 0 # 64 };
+    } in
+    let cpuDzp : CpuModel.CpuModel = record cpu0 {
+      idRegs = record cpu0.idRegs { dczid_el0 = 20 # 64 };
+    } in
+    let r0 = Regs.initRegs (record Regs.zeroUserRegs { pc = 4096 # 64 }) SysRegs.el0SystemRegs in
+    let rSeed : Regs.Regs = record r0 {
+      user = record r0.user { gpr = RegFile.GprMap-set r0.user.gpr RegFile.x3 (8208 # 64) };
+      views = record Regs.zeroViews { gpr = RegFile.GprMap-set Regs.zeroViews.gpr RegFile.x3 6 };
+    } in
+    let rDone = record rSeed { user = record rSeed.user { pc = 4100 # 64 } } in
+    let rBs0 : Regs.Regs = record rSeed {
+      user = record rSeed.user { gpr = RegFile.GprMap-set rSeed.user.gpr RegFile.x3 (8194 # 64) };
+    } in
+    let rBs0Done = record rBs0 { user = record rBs0.user { pc = 4100 # 64 } } in
+    let rNoDze = record rSeed { sys = record rSeed.sys { sctlr_el1 = 67403792 # 64 } } in
+    let wDcZvaX3 = 3574297635 # 32 in
+    let trNormal = λ (va : Bits 64) (n : ℕ) (_ : Trans.Access).
+      Trans.ok (Addr.contiguous va.val n) Trans.normal in
+    let trDevice = λ (va : Bits 64) (n : ℕ) (_ : Trans.Access).
+      Trans.ok (Addr.contiguous va.val n) Trans.device in
+    let trFaultPerm =
+      λ (_ : Bits 64) (_ : ℕ) (_ : Trans.Access). Trans.fault (Trans.permission 3) in
+    let trFaultTrans =
+      λ (_ : Bits 64) (_ : ℕ) (_ : Trans.Access). Trans.fault (Trans.translation 3) in
+    let chStrict : Choice.Choice → Bool = λ _. false in
+    let chTearFwd : Choice.Choice → Bool = λ c. elim c [ Choice.tearDcZva ↦ true | _ ↦ false ] in
+    let chTearRev : Choice.Choice → Bool =
+      λ c. elim c [ Choice.tearDcZva ↦ true | Choice.storesReorder ↦ true | _ ↦ false ] in
+    let chAllTrue : Choice.Choice → Bool = λ _. true in
+    let line64 = Addr.contiguous 8192 64 in
+    let stores64Fwd = map (λ a. dzStore [ (a, 0 # 8) ] 6) line64 in
+    let stores64Rev = map (λ a. dzStore [ (a, 0 # 8) ] 6) (reverse line64) in
+    -- 1) BS = 0 (4-byte block, unaligned VA 8194 -> aligned 8192): strict, forward torn, reverse torn
+    (driveDcZva trNormal chStrict wDcZvaX3 (Isa.instructionCycle cpuBs0 rBs0)
+      ≡ ([ dzChoice Choice.tearDcZva false,
+            dzStore [ (8192, 0 # 8), (8193, 0 # 8), (8194, 0 # 8), (8195, 0 # 8) ] 6 ],
+          ProofsIsa.outDone rBs0Done))
+    × (driveDcZva trNormal chTearFwd wDcZvaX3 (Isa.instructionCycle cpuBs0 rBs0)
+        ≡ ([ dzChoice Choice.tearDcZva true, dzChoice Choice.storesReorder false,
+              dzStore [ (8192, 0 # 8) ] 6, dzStore [ (8193, 0 # 8) ] 6, dzStore [ (8194, 0 # 8) ] 6,
+              dzStore [ (8195, 0 # 8) ] 6 ],
+            ProofsIsa.outDone rBs0Done))
+    × (driveDcZva trNormal chTearRev wDcZvaX3 (Isa.instructionCycle cpuBs0 rBs0)
+        ≡ ([ dzChoice Choice.tearDcZva true, dzChoice Choice.storesReorder true,
+              dzStore [ (8195, 0 # 8) ] 6, dzStore [ (8194, 0 # 8) ] 6, dzStore [ (8193, 0 # 8) ] 6,
+              dzStore [ (8192, 0 # 8) ] 6 ],
+            ProofsIsa.outDone rBs0Done))
+    -- 2) BS = 4 (baseline 64-byte cache line, VA 8208 -> aligned 8192): strict, forward torn, reverse torn
+    × (driveDcZva trNormal chStrict wDcZvaX3 (Isa.instructionCycle cpu0 rSeed)
+        ≡ ([ dzChoice Choice.tearDcZva false, dzStore (Addr.placeAux line64 0) 6 ],
+            ProofsIsa.outDone rDone))
+    × (driveDcZva trNormal chTearFwd wDcZvaX3 (Isa.instructionCycle cpu0 rSeed)
+        ≡ (dzChoice Choice.tearDcZva true ∷ dzChoice Choice.storesReorder false ∷ stores64Fwd,
+            ProofsIsa.outDone rDone))
+    × (driveDcZva trNormal chTearRev wDcZvaX3 (Isa.instructionCycle cpu0 rSeed)
+        ≡ (dzChoice Choice.tearDcZva true ∷ dzChoice Choice.storesReorder true ∷ stores64Rev,
+            ProofsIsa.outDone rDone))
+    -- 3) Exception gates preserved even when all Choices answer `true` (zero choices/stores emitted)
+    × (driveDcZva trNormal chAllTrue wDcZvaX3 (Isa.instructionCycle cpu0 rNoDze)
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.trappedSys wDcZvaX3))))
+    × (driveDcZva trNormal chAllTrue wDcZvaX3 (Isa.instructionCycle cpuDzp rSeed)
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.trappedSys wDcZvaX3))))
+    × (driveDcZva trDevice chAllTrue wDcZvaX3 (Isa.instructionCycle cpu0 rSeed)
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.dataAbort (8208 # 64) Trans.alignment true))))
+    × (driveDcZva trFaultPerm chAllTrue wDcZvaX3 (Isa.instructionCycle cpu0 rSeed)
+        ≡ ([], ProofsIsa.outExit (Req.raise (Exc.dataAbort (8208 # 64) (Trans.permission 3) true))))
+    × (driveDcZva trFaultTrans chAllTrue wDcZvaX3 (Isa.instructionCycle cpu0 rSeed) ≡ ([],
+        ProofsIsa.outExit (Req.raise (Exc.dataAbort (8208 # 64) (Trans.translation 3) true))))
+unfolding mem driveDcZva
+dc_zva_tearing_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Multi-core machine fixtures for `DC ZVA` strict vs permissive concurrent observability.
+pub dcZvaCore0 : Step.Idx 2
+dcZvaCore0 = record { val = 0; isLt = tt }
+
+pub dcZvaCore1 : Step.Idx 2
+dcZvaCore1 = record { val = 1; isLt = tt }
+
+pub dcZvaMachineCfg : Profile.Profile → Step.Config 2
+dcZvaMachineCfg prof = record {
+  cpu = λ _. CpuModel.CpuModel-baseline;
+  profile = prof;
+  translate = Step.flatTranslate;
+}
+
+-- 2-core initial memory:
+--   Core 0 at PC=4096: `DC ZVA X0` (`0xd50b7420 = 3574297632`), `X0 = 8192` (64B line 8192..8255)
+--   Core 1 at PC=4112: `LDR X1, [X0]` (`0xf9400001 = 4181721089`);
+--                      `LDR X4, [X2]` (`0xf9400044 = 4181721156`, `X2 = 8200`)
+--   Line 8192..8255 pre-seeded:
+--     [8192..8199] = 0x1111111111111111 (1229782938247303441)
+--     [8200..8207] = 0x2222222222222222 (2459565876494606882)
+--     [8248..8255] = 0x3333333333333333 (3689348814741910323)
+pub dcZvaInitMem : Addr.Contents
+dcZvaInitMem =
+    let mCode =
+      loadWordsCtrl 4112 [ 4181721089 # 32, 4181721156 # 32 ]
+        (loadWordsCtrl 4096 [ 3574297632 # 32 ] (Table.const (0 # 8))) in
+    let m1 =
+      Addr.Contents-write mCode (Addr.placeAux (Addr.contiguous 8192 8) 1229782938247303441) in
+    let m2 = Addr.Contents-write m1 (Addr.placeAux (Addr.contiguous 8200 8) 2459565876494606882) in
+    Addr.Contents-write m2 (Addr.placeAux (Addr.contiguous 8248 8) 3689348814741910323)
+
+pub dcZvaUsers : Step.Idx 2 → Regs.UserRegs
+dcZvaUsers i =
+    let base : Regs.UserRegs = record Regs.zeroUserRegs {
+      gpr =
+          RegFile.GprMap-set (RegFile.GprMap-set Regs.zeroUserRegs.gpr RegFile.x0 (8192 # 64))
+            RegFile.x2 (8200 # 64);
+    } in
+    elim (Step.Idx-eqb i dcZvaCore0) [
+      | true ↦ record base { pc = 4096 # 64 }
+      | false ↦ record base { pc = 4112 # 64 }
+    ]
+
+pub dcZvaInitMachine : Step.AArch64Machine 2
+dcZvaInitMachine = Step.Machine-initState dcZvaInitMem dcZvaUsers λ _. SysRegs.el0SystemRegs
+
+-- Shared Core 0 `DC ZVA` prefix up to `Req.choice tearDcZva` and Core 1 observer reads at `t = 1`.
+pub dcZvaCore0Prefix : List (Interp.Action 2)
+dcZvaCore0Prefix = [ Interp.actStart dcZvaCore0, Interp.actAnswer dcZvaCore0 Step.actTranslate,
+    Interp.actAnswer dcZvaCore0 Step.actFetchFresh, Interp.actAnswer dcZvaCore0 Step.actTranslate ]
+
+pub dcZvaCore1Reads : List (Interp.Action 2)
+dcZvaCore1Reads = [ Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1,
+    Interp.actStart dcZvaCore1, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 Step.actFetchFresh, Interp.actAnswer dcZvaCore1 Step.actTranslate,
+    Interp.actAnswer dcZvaCore1 (Step.actLoad 1), Interp.actFinish dcZvaCore1 ]
+
+-- Issue #43 concurrent reachability proof under `Profile-permissive`:
+-- Core 0 begins `DC ZVA X0` (`tearDcZva = true`, `storesReorder = false`) and commits only the
+-- first torn 1-byte SCA store (`8192 ↦ 0x00`, `t = 1`). Core 1 concurrently loads `[8192..8199]`
+-- and `[8200..8207]`, observing a partially zeroed cache line (`X1 = 0x1111111111111100`,
+-- `X4 = 0x2222222222222222`, both cores `prom = []`).
+pub dc_zva_partial_zero_reachable :
+    let cfg = dcZvaMachineCfg Profile.Profile-permissive in
+    (ls : List (Step.Label 2)) × (t : Step.AArch64Machine 2) × Lts.Steps
+      (Step.machine Isa.aarch64Isa cfg)
+      dcZvaInitMachine ls t
+    × Lts.Reachable (Step.machine Isa.aarch64Isa cfg) t
+    × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x1
+        ≡ 1229782938247303424 # 64)
+    × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x4
+        ≡ 2459565876494606882 # 64)
+    × ((Table.get t.memory.local (Mem.processor dcZvaCore0)).prom ≡ [])
+    × ((Table.get t.memory.local (Mem.processor dcZvaCore1)).prom ≡ [])
+unfolding mem loadWordsCtrl dcZvaCore0 dcZvaCore1 dcZvaMachineCfg dcZvaInitMem dcZvaUsers
+    dcZvaInitMachine dcZvaCore0Prefix dcZvaCore1Reads
+dc_zva_partial_zero_reachable =
+    let cfg = dcZvaMachineCfg Profile.Profile-permissive in
+    let trace : List (Interp.Action 2) =
+      dcZvaCore0Prefix
+      ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice true),
+          Interp.actAnswer dcZvaCore0 (Step.actChoice false),
+          Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate) ]
+      ++ dcZvaCore1Reads in
+    let r =
+      ProofsMachine.runActions_some_steps Isa.aarch64Isa cfg dcZvaInitMachine trace
+        (λ t.
+          (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x1
+            ≡ 1229782938247303424 # 64)
+          × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x4
+              ≡ 2459565876494606882 # 64)
+          × ((Table.get t.memory.local (Mem.processor dcZvaCore0)).prom ≡ [])
+          × ((Table.get t.memory.local (Mem.processor dcZvaCore1)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit = Step.Machine-initState_isInit dcZvaInitMem dcZvaUsers λ _. SysRegs.el0SystemRegs in
+    (r.0, r.1, r.2, (dcZvaInitMachine, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- Issue #43 strict-profile machine check: under `Profile-strict`, `Choice.tearDcZva = true` is
+-- rejected (`none`), while `Choice.tearDcZva = false` executes a single whole-block 64-byte
+-- `Req.store` (`length log ≡ 1`) that zeroes `[8192..8255]` atomically.
+pub dc_zva_strict_machine_check :
+    let cfg = dcZvaMachineCfg Profile.Profile-strict in
+    let traceRejected : List (Interp.Action 2) =
+      dcZvaCore0Prefix ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice true) ] in
+    (Interp.runActions Isa.aarch64Isa cfg dcZvaInitMachine traceRejected ≡ none)
+    × ((ls : List (Step.Label 2)) × (t : Step.AArch64Machine 2) × Lts.Steps
+          (Step.machine Isa.aarch64Isa cfg)
+          dcZvaInitMachine ls t
+        × (length t.memory.log ≡ 1)
+        × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x1 ≡ 0 # 64)
+        × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x4 ≡ 0 # 64)
+        × (Mem.fetchLatestVal t.memory.initial t.memory.log
+              [ 8248, 8249, 8250, 8251, 8252, 8253, 8254, 8255 ]
+            ≡ 0 # 64))
+unfolding mem loadWordsCtrl dcZvaCore0 dcZvaCore1 dcZvaMachineCfg dcZvaInitMem dcZvaUsers
+    dcZvaInitMachine dcZvaCore0Prefix dcZvaCore1Reads
+dc_zva_strict_machine_check =
+    let cfg = dcZvaMachineCfg Profile.Profile-strict in
+    let traceStrict : List (Interp.Action 2) =
+      dcZvaCore0Prefix
+      ++ [ Interp.actAnswer dcZvaCore0 (Step.actChoice false),
+          Interp.actAnswer dcZvaCore0 (Step.actStore Mem.immediate), Interp.actFinish dcZvaCore0 ]
+      ++ dcZvaCore1Reads in
+    let r =
+      ProofsMachine.runActions_some_steps Isa.aarch64Isa cfg dcZvaInitMachine traceStrict
+        (λ t.
+          (length t.memory.log ≡ 1)
+          × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x1 ≡ 0 # 64)
+          × (RegFile.GprMap-get (Table.get t.procs dcZvaCore1).regs.user.gpr RegFile.x4 ≡ 0 # 64)
+          × (Mem.fetchLatestVal t.memory.initial t.memory.log
+                [ 8248, 8249, 8250, 8251, 8252, 8253, 8254, 8255 ]
+              ≡ 0 # 64))
+        (refl, refl, refl, refl) in
+    (refl, (r.0, r.1, r.2, r.3.0, r.3.1, r.3.2, r.3.3))
