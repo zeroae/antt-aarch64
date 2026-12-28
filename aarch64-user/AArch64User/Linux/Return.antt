@@ -323,13 +323,18 @@ unfoldable pub asksToRepeat : (code : Errno) → Bool
 asksToRepeat code = contains ⦃d = ℕ_discrete⦄ [ ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND ] code
 
 -- The waits that `restart_syscall` repeats on AArch64 (no legacy `poll`).
+unfoldable pub timedWaitNumber : (callNo : ℕ) → Bool
+timedWaitNumber callNo = sysno_among [ nanosleep, futex, clock_nanosleep ] callNo
+
 unfoldable pub timedWait : (u : UserRegs) → Bool
-timedWait u = sysno_among [ nanosleep, futex, clock_nanosleep ] (callNumber u)
+timedWait u = timedWaitNumber (callNumber u)
 
 -- A call that was cut short starts again, or fails with EINTR if `code` and the first handler say
--- so. Preserves `orig_x0` in `KernelTask.origX0` and rewinds `pc -= 4`.
-unfoldable pub handleRestart : (i : ℕ) (u : UserRegs) (code : Errno) → M UserRegs
-handleRestart i u code =
+-- so. Preserves `orig_x0` in `KernelTask.origX0`, rewinds `pc -= 4`, and records `callNo` in
+-- `restartBlock` without mutating `u.gpr[x8]` on non-rewinding paths.
+unfoldable pub handleRestartNumber :
+    (i : ℕ) (callNo : U64) (u : UserRegs) (code : Errno) → M UserRegs
+handleRestartNumber i callNo u code =
     let origX0 = GprMap-get u.gpr x0 in
     let again = rewindSyscall u origX0 code in
     let fails : Sigaction → Bool = λ a.
@@ -337,10 +342,13 @@ handleRestart i u code =
       && not (nat_eqb code ERESTARTSYS && has a.flags SA_RESTART) in
     let saveOrig : State → State = updateTask i λ t. record t { origX0 = origX0 } in
     let keep : State → State =
-      λ y. setRestart i (Restart.again (GprMap-get u.gpr x8) (syscallArgs u)) (saveOrig y) in
+      λ y. setRestart i (Restart.again callNo (syscallArgs u)) (saveOrig y) in
     getModifyState (λ y. cond (nat_eqb code ERESTART_RESTARTBLOCK) (keep y) (saveOrig y)) >>= λ x.
     deliverOrLeave i x λ handler.
       cond (optAny fails handler) (record u { gpr = GprMap-set u.gpr x0 (negErrno EINTR) }) again
+
+unfoldable pub handleRestart : (i : ℕ) (u : UserRegs) (code : Errno) → M UserRegs
+handleRestart i u code = handleRestartNumber i (GprMap-get u.gpr x8) u code
 
 -- Take a due signal, or return. A thread that was woken may leave it to others if it `waited`.
 -- A thread that returns is no longer `spuriouslyWoken`.
@@ -358,15 +366,22 @@ looksForSignals i = get >>= λ x.
         && (State-signalPending x i || contains ⦃d = ℕ_discrete⦄ x.spuriouslyWoken i))
       (chance signalUnnoticed >>= λ unnoticed. pure (not unnoticed)) (pure false)
 
--- The call starts again or gets its result in `x0`. A signal may come after Linux has looked for
--- signals, during work left for the way back. Linux then updates the `rseq` area first.
-unfoldable pub syscallReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs
-syscallReturn i u result = get >>= λ x.
+-- The call `callNo` starts again or gets its result in `x0`, leaving `u.gpr[x8]` intact. A signal
+-- may come after Linux has looked for signals, during work left for the way back. Linux then
+-- updates the `rseq` area first.
+unfoldable pub syscallReturnNumber :
+    (i : ℕ) (callNo : U64) (u : UserRegs) (result : U64) → M UserRegs
+syscallReturnNumber i callNo u result = get >>= λ x.
+    let num = toNat (slice 0 32 callNo) in
     let code = errnoOf result in
-    let restarts = asksToRepeat code || (nat_eqb code ERESTART_RESTARTBLOCK && timedWait u) in
-    let waited = not (sysno_among [ kill, rt_sigqueueinfo, rt_sigprocmask ] (callNumber u)) in
-    cond ((task x i).sigpending && restarts) (handleRestart i u code)
+    let restarts =
+      asksToRepeat code || (nat_eqb code ERESTART_RESTARTBLOCK && timedWaitNumber num) in
+    let waited = not (sysno_among [ kill, rt_sigqueueinfo, rt_sigprocmask ] num) in
+    cond ((task x i).sigpending && restarts) (handleRestartNumber i callNo u code)
       (refreshRseq i x >> exitOrDeliver i (record u { gpr = GprMap-set u.gpr x0 result }) waited x)
+
+unfoldable pub syscallReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs
+syscallReturn i u result = syscallReturnNumber i (GprMap-get u.gpr x8) u result
 
 -- After `rseq`, Linux fills a new area before or after it takes the signals that it finds.
 unfoldable pub rseqReturn : (i : ℕ) (u : UserRegs) (result : U64) → M UserRegs

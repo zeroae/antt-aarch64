@@ -8,7 +8,7 @@
 from AArch64.Base.Bits use eqb as bits_eqb, slice, toNat, ◌#◌
 from AArch64.Base.Table use const, get as tableGet
 from AArch64.State.Exception use Exception
-from AArch64.State.RegFile use GprMap-get, GprMap-set, x3, x8
+from AArch64.State.RegFile use GprMap-get, x3, x8
 from AArch64.State.Regs use UserRegs
 from AArch64.State.Translation use AccessKind
 from AArch64User.Abi.Errno use EINTR, ENOSYS
@@ -30,7 +30,8 @@ from AArch64User.Linux.Mm.Stack use MmState-stackAhead
 from AArch64User.Linux.Mm.Touch use residentSpace, touchingBuffers
 from AArch64User.Linux.Monad use
     M, callNumber, demand, negErrno, pinRead, syscallArgs, toWord, unmodelled, when
-from AArch64User.Linux.Return use deliverSignal, exitToUser, rseqReturn, setRestart, syscallReturn
+from AArch64User.Linux.Return use
+    deliverSignal, exitToUser, rseqReturn, setRestart, syscallReturn, syscallReturnNumber
 from AArch64User.Linux.Seccomp use refuseSyscall
 from AArch64User.Linux.Signal.Calls use sigreturn
 use AArch64User.Linux.Signal.Fault as SignalFault
@@ -67,18 +68,25 @@ u64ListEqb _ _ = false
 unfoldable pub unassigned : (calls number : ℕ) → Bool
 unassigned = SysnoMod.unassigned
 
-unfoldable pub dispatch : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
-dispatch A scope i u = elim (SysnoMod.decode (callNumber u)) [
-  | some rt_sigreturn ↦ sigreturn i u
-  | some sysExecve ↦ execve scope i u
-  | some sysExecveat ↦ execveat scope i u
-  | some rseq ↦ toWord (doSyscall A scope i u rseq) >>= rseqReturn i u
-  | some call ↦ toWord (doSyscall A scope i u call) >>= syscallReturn i u
-  | none ↦ get >>= λ st.
-      demand (unassigned st.boot.calls (callNumber u)) >> syscallReturn i u (negErrno ENOSYS)
-]
+unfoldable pub dispatchNumber :
+    (A : Allocator) (scope : Scope) (i : ℕ) (callNo : U64) (u : UserRegs) → M UserRegs
+dispatchNumber A scope i callNo u =
+    let num = toNat (slice 0 32 callNo) in
+    elim (SysnoMod.decode num) [
+      | some rt_sigreturn ↦ sigreturn i u
+      | some sysExecve ↦ execve scope i u
+      | some sysExecveat ↦ execveat scope i u
+      | some rseq ↦ toWord (doSyscall A scope i u rseq) >>= rseqReturn i u
+      | some call ↦ toWord (doSyscall A scope i u call) >>= syscallReturnNumber i callNo u
+      | none ↦ get >>= λ st.
+          demand (unassigned st.boot.calls num) >> syscallReturnNumber i callNo u (negErrno ENOSYS)
+    ]
 
--- Runs the interrupted call again. The time of a futex wait (`x3`) must still be valid.
+unfoldable pub dispatch : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
+dispatch A scope i u = dispatchNumber A scope i (GprMap-get u.gpr x8) u
+
+-- Runs the interrupted call again without mutating `u.gpr[x8]`. The time of a futex wait (`x3`)
+-- must still be valid.
 unfoldable pub restartSyscall : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
 restartSyscall A scope i u = getModifyState (setRestart i unknown) >>= λ st.
     elim (task st i).restartBlock [
@@ -88,7 +96,7 @@ restartSyscall A scope i u = getModifyState (setRestart i unknown) >>= λ st.
           demand (u64ListEqb args (syscallArgs u))
           >> when (nat_eqb (toNat (slice 0 32 number)) (SysnoMod.number futex))
               (pinRead (GprMap-get u.gpr x3) 16 >>= λ ts. demand (validTimespec ts))
-          >> dispatch A scope i (record u { gpr = GprMap-set u.gpr x8 number })
+          >> dispatchNumber A scope i number u
     ]
 
 unfoldable pub syscall : (A : Allocator) (scope : Scope) (i : ℕ) (u : UserRegs) → M UserRegs
