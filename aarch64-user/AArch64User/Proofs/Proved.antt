@@ -7603,6 +7603,159 @@ host_valid_cntvct_false_sigreturn_vdso = record {
       elim m' [ Memᴰ.head p ↦ inr (std.Path.ap (λ x. x.1) p) | Memᴰ.tail rest ↦ elim rest [ ] ];
 }
 
+-- ---------------------------------------------------------------------------
+-- Ticket #89: Preserve `x8 = __NR_restart_syscall` across `restartSyscall` completion
+-- ---------------------------------------------------------------------------
+
+-- Concrete `refl` check verifying that `restartSyscall` (and top-level `syscall`) with
+-- `x8 = 128` (`__NR_restart_syscall`) and `restartBlock = again 101 args` (`nanosleep`):
+-- 1. Dispatches syscall `101` (`nanosleep`) and preserves `x8 = 128` on normal completion.
+-- 2. On re-interruption (`ERESTART_RESTARTBLOCK` with `sigpending = true`):
+--    (a) without a handler, rewinds `pc -= 4`, restores `x0 = orig_x0`, keeps `x8 = 128`, and
+--        re-records `again 101 args` (never leaking `-ERESTART_RESTARTBLOCK` or saving `128`);
+--    (b) with a handler, delivers the handler with saved `pc = 0x400104`, `x0 = -EINTR`, and
+--        `x8 = 128`.
+-- 3. Leaves normal non-restarted syscall dispatch (`x8 = 101`) unchanged.
+pub restart_syscall_preserves_x8_check :
+    let nanoNo : ℕ = Sysno.number Sysno.Sysno.nanosleep in
+    let restartNo : ℕ = Sysno.number Sysno.Sysno.restart_syscall in
+    let tsBuf = [ (0x200200, toBytes (1 # 64) ++ toBytes (0 # 64)) ] in
+    let remBytes = toBytes (0 # 64) ++ toBytes (500000 # 64) in
+    let uRestart = record (mkSvcRegs restartNo [ 0x200200 # 64, 0x200210 # 64 ]) {
+      pc = 0x400104 # 64;
+      sp = 0x202F00 # 64;
+    } in
+    let uNormal = record (mkSvcRegs nanoNo [ 0x200200 # 64, 0x200210 # 64 ]) {
+      pc = 0x400104 # 64;
+      sp = 0x202F00 # 64;
+    } in
+    let stRb =
+      Return.setRestart 0
+        (LinuxState.Restart.again (ofNat64 nanoNo) (Monad.syscallArgs uRestart))
+        sampleSigState in
+    let sentNanosleep : List LinuxIface.Request → Bool = elim [
+      | [ LinuxIface.Request.syscall Sysno.Sysno.nanosleep _ _ ] ↦ true
+      | _ ↦ false
+    ] in
+    let replyNanoOk : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall Sysno.Sysno.nanosleep _ _ ↦
+            some (record { result = 0 # 64; outputs = [ [] ]; signal = none })
+        | _ ↦ none
+      ] in
+    let replyNanoRestart : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.syscall Sysno.Sysno.nanosleep _ _ ↦ some (record {
+          result = Monad.negErrno Errno.ERESTART_RESTARTBLOCK;
+          outputs = [ remBytes ];
+          signal = none;
+        })
+        | _ ↦ none
+      ] in
+    -- 1. Direct `restartSyscall` with `x8 = 128` and `again 101 args` dispatches `nanosleep` (101),
+    --    returns `x0 = 0`, preserves `x8 = 128`, keeps `pc`/`x1` intact, and clears `restartBlock`.
+    let restartDirectOk : Bool =
+      elim (runLifecycleProg 80 stRb tsBuf 0 none none [] [] 1 replyNanoOk
+        (LinuxKernel.restartSyscall MmAlloc.any LinuxState.Scope-alone 0 uRestart)) [
+          | LifecycleOutcome.lcOk u' st' _ _ _ reqs _ ↦
+              sentNanosleep reqs
+              && bits_eqb (GprMap-get u'.gpr x0) (0 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) 128
+              && bits_eqb u'.pc (0x400104 # 64)
+              && bits_eqb (GprMap-get u'.gpr x1) (0x200210 # 64)
+              && elim (LinuxState.task st' 0).restartBlock [
+                | LinuxState.Restart.unknown ↦ true
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ] in
+    -- 2. Top-level `LinuxKernel.syscall` with `x8 = 128` routes through `restartSyscall` and
+    --    preserves `x8 = 128`.
+    let restartViaSyscallOk : Bool =
+      elim (runLifecycleProg 80 stRb tsBuf 0 none none [] [] 1 replyNanoOk
+        (LinuxKernel.syscall MmAlloc.any LinuxState.Scope-alone 0 uRestart)) [
+          | LifecycleOutcome.lcOk u' _ _ _ _ reqs _ ↦
+              sentNanosleep reqs
+              && bits_eqb (GprMap-get u'.gpr x0) (0 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) 128
+          | _ ↦ false
+        ] in
+    -- 3. Re-interrupted `restartSyscall` (`ERESTART_RESTARTBLOCK` with `sigpending = true`):
+    --    (a) No signal handler: rewinds `pc -= 4`, restores `x0 = orig_x0`, keeps `x8 = 128`, and
+    --        re-saves `Restart.again 101 args` (never leaks `-516` or saves `128`).
+    let stRbPend = LinuxState.updateTask 0 (λ t. record t { sigpending = true }) stRb in
+    let reinterruptedRewindOk : Bool =
+      elim (runLifecycleProg 80 stRbPend tsBuf 0 none none [] [] 1 replyNanoRestart
+        (LinuxKernel.restartSyscall MmAlloc.any LinuxState.Scope-alone 0 uRestart)) [
+          | LifecycleOutcome.lcOk u' st' _ _ _ reqs _ ↦
+              sentNanosleep reqs
+              && bits_eqb u'.pc (0x400100 # 64)
+              && bits_eqb (GprMap-get u'.gpr x0) (0x200200 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) 128
+              && elim (LinuxState.task st' 0).restartBlock [
+                | LinuxState.Restart.again nr savedArgs ↦
+                    eqb (toNat nr) 101
+                    && LinuxKernel.u64ListEqb savedArgs (Monad.syscallArgs uRestart)
+                | _ ↦ false
+              ]
+          | _ ↦ false
+        ] in
+    --    (b) With a `SIGUSR1` handler: delivers handler with saved `pc = 0x400104`, `x0 = -EINTR`,
+    --        and saved `x8 = 128`.
+    let sigUsr1 : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let actUsr1 : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = 0 # 64;
+      restorer = 0 # 64;
+      mask = 0 # 64;
+    } in
+    let stRbHandler = record stRbPend {
+      current = record stRbPend.current {
+        signals = record stRbPend.current.signals {
+          actions = set ⦃d = ℕ_discrete⦄ stRbPend.current.signals.actions 10 actUsr1;
+          pending = [ sigUsr1 ];
+        };
+      };
+    } in
+    let reinterruptedHandlerOk : Bool =
+      elim (runLifecycleProg 100 stRbHandler tsBuf 0 none none [] [] 1 replyNanoRestart
+        (LinuxKernel.restartSyscall MmAlloc.any LinuxState.Scope-alone 0 uRestart)) [
+          | LifecycleOutcome.lcOk uH _ bufs _ _ reqs _ ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              sentNanosleep reqs
+              && bits_eqb uH.pc (0x402000 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.pc) (0x400104 # 64)
+              && bits_eqb (Monad.u64At fb Sigframe.regs) (Monad.negErrno Errno.EINTR)
+              && eqb (toNat (Monad.u64At fb (Sigframe.regs + 64))) 128
+          | _ ↦ false
+        ] in
+    -- 4. Normal (non-restarted) `nanosleep` via `syscall` (routing through `dispatch`) with
+    --    `x8 = 101` continues to dispatch on `callNumber u` identically and preserves `x8 = 101`.
+    let normalSyscallOk : Bool =
+      elim (runLifecycleProg 80 sampleSigState tsBuf 0 none none [] [] 1 replyNanoOk
+        (LinuxKernel.syscall MmAlloc.any LinuxState.Scope-alone 0 uNormal)) [
+          | LifecycleOutcome.lcOk u' _ _ _ _ reqs _ ↦
+              sentNanosleep reqs
+              && bits_eqb (GprMap-get u'.gpr x0) (0 # 64)
+              && eqb (toNat (GprMap-get u'.gpr x8)) 101
+          | _ ↦ false
+        ] in
+    (restartDirectOk ≡ true)
+    × (restartViaSyscallOk ≡ true)
+    × (reinterruptedRewindOk ≡ true)
+    × (reinterruptedHandlerOk ≡ true)
+    × (normalSyscallOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer
+restart_syscall_preserves_x8_check = (refl, refl, refl, refl, refl)
+
 -- Ticket #91 consumer-facing operational proof surface check (Basics, Plain, Tidy, Threads, Reach).
 pub rattle_operational_proofs_check :
     let u0 = record zeroUserRegs { pc = 4096 # 64 } in
