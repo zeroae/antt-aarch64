@@ -15,7 +15,6 @@ from audit import (  # noqa: E402
     AllowlistEntry,
     AuditProbe,
     DecodeTag,
-    _lookup_allowlist,
     audit_classes,
     build_audit_probes,
     main as audit_main,
@@ -220,68 +219,42 @@ class AuditTests(unittest.TestCase):
             },
         )
         impl = frozenset({"ldst_regoff", "pstate"})
+        expected_keys = {
+            ("ldst_regoff", "PRFM_P_ldst_regoff", "neg_constraint"),
+            ("pstate", "CFINV_M_pstate", "non_baseline"),
+        }
 
-        # Returning the expected actual tag (OK) for both allowlisted discrepancies passes
-        # and records both as allowlisted.
-        def eval_matching_allowlist(ps: list[AuditProbe]) -> list[DecodeTag]:
-            return [
-                DecodeTag.OK if p.kind in ("neg_constraint", "non_baseline") else p.expected
-                for p in ps
-            ]
-
-        ok_report = audit_classes(
-            synthetic_spec,
-            classes=("ldst_regoff", "pstate"),
-            implemented_classes=impl,
-            evaluator=eval_matching_allowlist,
-        )
-        self.assertTrue(ok_report.passed)
-        self.assertEqual(ok_report.unexpected_discrepancies, ())
-        self.assertEqual(len(ok_report.allowlisted_discrepancies), 2)
-        self.assertEqual(
-            {(d.probe.iclass, d.probe.encname, d.probe.kind, d.actual) for d in ok_report.allowlisted_discrepancies},
-            {
-                ("ldst_regoff", "PRFM_P_ldst_regoff", "neg_constraint", DecodeTag.OK),
-                ("pstate", "CFINV_M_pstate", "non_baseline", DecodeTag.OK),
-            },
-        )
-
-        # Returning a different actual tag (UNMODELLED) must NOT be allowlisted and must fail.
-        def eval_regressed_to_unmodelled(ps: list[AuditProbe]) -> list[DecodeTag]:
-            return [
-                DecodeTag.UNMODELLED if p.kind in ("neg_constraint", "non_baseline") else p.expected
-                for p in ps
-            ]
-
-        bad_report = audit_classes(
-            synthetic_spec,
-            classes=("ldst_regoff", "pstate"),
-            implemented_classes=impl,
-            evaluator=eval_regressed_to_unmodelled,
-        )
-        self.assertFalse(bad_report.passed)
-        self.assertEqual(bad_report.allowlisted_discrepancies, ())
-        self.assertEqual(len(bad_report.unexpected_discrepancies), 2)
-        self.assertEqual(
-            {(d.probe.iclass, d.probe.encname, d.probe.kind, d.actual) for d in bad_report.unexpected_discrepancies},
-            {
-                ("ldst_regoff", "PRFM_P_ldst_regoff", "neg_constraint", DecodeTag.UNMODELLED),
-                ("pstate", "CFINV_M_pstate", "non_baseline", DecodeTag.UNMODELLED),
-            },
-        )
-
-        # Direct check on _lookup_allowlist(probe, actual) for both matching and mismatching tags.
-        probe_exact = AuditProbe(
-            iclass="ldst_regoff",
-            encname="PRFM_P_ldst_regoff",
-            kind="neg_constraint",
-            config_name="full",
-            word=0xF8A0_485A,
-            expected=DecodeTag.UNDEFINED,
-        )
-        self.assertIsNotNone(_lookup_allowlist(probe_exact, DecodeTag.OK))
-        self.assertIsNone(_lookup_allowlist(probe_exact, DecodeTag.UNMODELLED))
-        self.assertIsNone(_lookup_allowlist(probe_exact, DecodeTag.UNDEFINED))
+        for actual_tag, should_pass in (
+            (DecodeTag.OK, True),
+            (DecodeTag.UNMODELLED, False),
+        ):
+            with self.subTest(actual_tag=actual_tag):
+                report = audit_classes(
+                    synthetic_spec,
+                    classes=("ldst_regoff", "pstate"),
+                    implemented_classes=impl,
+                    evaluator=lambda ps, tag=actual_tag: [
+                        tag if p.kind in ("neg_constraint", "non_baseline") else p.expected
+                        for p in ps
+                    ],
+                )
+                self.assertEqual(report.passed, should_pass)
+                matching = (
+                    report.allowlisted_discrepancies
+                    if should_pass
+                    else report.unexpected_discrepancies
+                )
+                other = (
+                    report.unexpected_discrepancies
+                    if should_pass
+                    else report.allowlisted_discrepancies
+                )
+                self.assertEqual(other, ())
+                self.assertEqual(
+                    {(d.probe.iclass, d.probe.encname, d.probe.kind) for d in matching},
+                    expected_keys,
+                )
+                self.assertTrue(all(d.actual == actual_tag for d in matching))
 
     def test_live_audit_implemented_classes_zero_unexpected_discrepancies(self) -> None:
         spec = self._require_spec()

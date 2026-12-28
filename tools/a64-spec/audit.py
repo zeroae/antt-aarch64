@@ -31,8 +31,9 @@ TOOL_DIR = Path(__file__).resolve().parent
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 
-from fetch import ensure_spec_xml, resolve_cache_dir  # noqa: E402
+from fetch import ensure_spec_xml  # noqa: E402
 from manifest import (  # noqa: E402
+    DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     FEATURE_TO_ANTT,
     IMPLEMENTED_CLASSES,
@@ -526,7 +527,7 @@ def evaluate_probes_antt(
         return []
 
     antt_bin, lib_dir = _resolve_antt_binary_and_lib(repo_root)
-    base_cache = resolve_cache_dir(cache_dir)
+    base_cache = (cache_dir or DEFAULT_CACHE_DIR).resolve()
     proj_dir = base_cache / "audit-proj"
     src_dir = proj_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
