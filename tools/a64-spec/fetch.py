@@ -118,7 +118,9 @@ def extract_archive(
     with tarfile.open(archive_path, mode="r:gz") as tf:
         selected: list[tarfile.TarInfo] = []
         for member in tf.getmembers():
-            name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
             parts = Path(name).parts
             if Path(name).is_absolute() or ".." in parts:
                 raise UnsafeArchiveMemberError(

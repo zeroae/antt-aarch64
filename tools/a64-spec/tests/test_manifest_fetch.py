@@ -87,12 +87,29 @@ class ManifestFetchTests(unittest.TestCase):
             validate_cache_dir(Path(td) / "cache", REPO_ROOT)
 
     def test_extract_archive_rejects_path_traversal(self) -> None:
-        raw, _ = _make_tar_gz({"../escape.xml": b"<bad/>"})
+        for bad_member in ("../escape.xml", "./../escape.xml"):
+            with self.subTest(bad_member=bad_member):
+                raw, _ = _make_tar_gz({bad_member: b"<bad/>"})
+                with tempfile.TemporaryDirectory() as td:
+                    tar_path = Path(td) / "bad.tar.gz"
+                    tar_path.write_bytes(raw)
+                    with self.assertRaises(UnsafeArchiveMemberError):
+                        extract_archive(tar_path, Path(td) / "out", prefix="")
+
+    def test_extract_archive_prefix_does_not_match_dot_prefixed_sibling(self) -> None:
+        raw, _ = _make_tar_gz(
+            {
+                "./sub/ok.xml": b"<ok/>",
+                "./.sub/evil.xml": b"<evil/>",
+            }
+        )
         with tempfile.TemporaryDirectory() as td:
-            tar_path = Path(td) / "bad.tar.gz"
+            tar_path = Path(td) / "mixed.tar.gz"
             tar_path.write_bytes(raw)
-            with self.assertRaises(UnsafeArchiveMemberError):
-                extract_archive(tar_path, Path(td) / "out", prefix="")
+            out_dir = Path(td) / "out"
+            extracted = extract_archive(tar_path, out_dir, prefix="sub")
+            self.assertTrue((extracted / "ok.xml").is_file())
+            self.assertFalse((out_dir / ".sub").exists())
 
     def test_ensure_spec_xml_downloads_verifies_extracts_and_reuses_cache(self) -> None:
         subdir = "ISA_A64_xml_A_profile-2026-06"
