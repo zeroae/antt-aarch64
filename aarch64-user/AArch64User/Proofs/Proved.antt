@@ -14,7 +14,8 @@ from AArch64.Machine.Memory use
 from AArch64.Machine.Prog use done as progDone, exit, step
 from AArch64.Machine.Request use
     Exit, Stop, counter as prCounter, fetch as reqFetch, plain, platform, random as prRandom,
-    readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, translate as reqTranslate
+    readSysReg as prReadSysReg, rmw as reqRmw, store as reqStore, storeExcl as reqStoreExcl,
+    translate as reqTranslate
 from AArch64.Machine.Step use
     CertAction, Idx, actBranch, actFetchFresh, actLoad, actPlatform, actStore, actTranslate,
     certAnswer, certDone, certStart, flatTranslate
@@ -93,7 +94,8 @@ from AArch64User.Machine.KernelProg use
     KernelExit, KernelProg, KernelReq, ask, drain, drainOther, exit as kProgExit, flushCode,
     getModify as reqGetModify, resetViews as reqResetViews, ret, store
 from AArch64User.Machine.Modelled use Memory-ViewsBounded, Req-ViewsBounded, UserMachine-Ready
-from AArch64User.Machine.Pins use KernelReq-viewsAfter, Thread-updates, UserMachine-contests
+from AArch64User.Machine.Pins use
+    KernelReq-viewsAfter, Thread-updates, UserMachine-contests, UserMachine-racesWith
 from AArch64User.Machine.Step use
     Activity, KernelAnswer, KernelStep, NoDanglingPromises, SeqCertify, Step, UserAnswer,
     UserCertify, UserMachine-afterAct, UserStep, act as stepAct, appendImmediateWrite, applyCopyOut,
@@ -183,7 +185,7 @@ pub from AArch64User.Proofs.Subset use
     Prog-Below_refl, Prog-SameSubset_same_eq, SeqCertify_from_large, Step_under,
     Thread-SameSubset_same_eq, Under, Under_ThreadModelled, Under_accesses, Under_contest,
     Under_contested, Under_isAbsent, Under_isRunning, Under_pinned, Under_pinnedForWrite,
-    Under_to_EqUpToRest, Under_updates, UserAnswer_under, UserCertify_from_large,
+    Under_stores, Under_to_EqUpToRest, Under_updates, UserAnswer_under, UserCertify_from_large,
     UserMachine-SameSubset_kernel, UserMachine-SameSubset_mem, UserMachine-SameSubset_mk,
     UserMachine-SameSubset_refl, UserMachine-SameSubset_same_eq, UserMachine-SameSubset_seenBy,
     UserMachine-SameSubset_setThread, UserMachine-SameSubset_status,
@@ -2052,6 +2054,96 @@ rmw_answer_and_thread_updates_check =
       rmwUpdate {old = 0 # 64} [] (λ _ m. elim m [ ]) refl (serveRmwUpdate 0 (fulfillAt 1) refl)
         refl,
       refl, refl, refl)
+
+-- Regression check (#98): running user threads with `prom ≡ []` poised at `Req.store` or
+-- `Req.storeExcl` (which may execute with `WriteMode.immediate`) must be caught by
+-- `UserMachine-racesWith` (for non-loose read/write pins and non-yielding loose output pins) and
+-- `UserMachine-contests` (for loose input and loose output pins), without false positives on
+-- yielding loose pins in `racesWith` or disjoint addresses.
+pub immediate_store_pin_race_and_contests_check :
+    let addr : PAddr = 8192 in
+    let otherAddr : PAddr = 8200 in
+    let loc : Loc = [ addr ] in
+    let junk : Contents = const (0 # 8) in
+    let m0 = Memory-init junk in
+    let pf : Prefetched = record { loc = loc; bytes = [ (addr, 0 # 8) ] } in
+    let mPrefetched = record m0 { prefetched = const [ pf ] } in
+    let r0 = initRegs zeroUserRegs (UserConfig-systemRegs sampleConfig48) in
+    let mkMachine : Thread testInterface Bool
+        → AArch64.Machine.Memory.Memory ℕ
+        → UserMachine testInterface Bool =
+      λ t m. record {
+        threads = [ ready zeroUserRegs zeroViews, t ];
+        kernel = false;
+        mem = m;
+        status = none;
+      } in
+    let storeThread = running r0 false (
+      step
+        (reqStore [ (addr, 255 # 8) ] plain zeroView zeroView zeroView)
+        λ _. exit (Exit.raise (excSvc (0 # 16)))) in
+    let storeExclThread = running r0 false (
+      step
+        (reqStoreExcl [ (addr, 255 # 8) ] plain zeroView zeroView zeroView)
+        λ _. exit (Exit.raise (excSvc (0 # 16)))) in
+    let disjointStoreThread = running r0 false (
+      step
+        (reqStore [ (otherAddr, 255 # 8) ] plain zeroView zeroView zeroView)
+        λ _. exit (Exit.raise (excSvc (0 # 16)))) in
+    let nonLooseReadPin : Pin = record {
+      buffer = record { start = 8192 # 64; size = 1; kind = read };
+      loc = loc;
+      loose = false;
+    } in
+    let nonLooseWritePin : Pin = record {
+      buffer = record { start = 8192 # 64; size = 1; kind = trWrite };
+      loc = loc;
+      loose = false;
+    } in
+    let looseReadPin : Pin = record {
+      buffer = record { start = 8192 # 64; size = 1; kind = read };
+      loc = loc;
+      loose = true;
+    } in
+    let looseWritePin : Pin = record {
+      buffer = record { start = 8192 # 64; size = 1; kind = trWrite };
+      loc = loc;
+      loose = true;
+    } in
+    let sStore = mkMachine storeThread m0 in
+    let sStoreExcl = mkMachine storeExclThread m0 in
+    let sStorePrefetched = mkMachine storeThread mPrefetched in
+    let sStoreExclPrefetched = mkMachine storeExclThread mPrefetched in
+    let sDisjoint = mkMachine disjointStoreThread m0 in
+    -- Precondition: Thread 1 has empty pending Promises (`prom ≡ []`).
+    (promEmpty sStore.mem 1 ≡ true)
+    -- Non-loose read/write pins race with both `Req.store` and `Req.storeExcl`, and are not contested.
+    × (UserMachine-racesWith testKernel sStore 1 junk nonLooseReadPin ≡ true)
+    × (UserMachine-racesWith testKernel sStore 1 junk nonLooseWritePin ≡ true)
+    × (UserMachine-racesWith testKernel sStoreExcl 1 junk nonLooseReadPin ≡ true)
+    × (UserMachine-racesWith testKernel sStoreExcl 1 junk nonLooseWritePin ≡ true)
+    × (UserMachine-contests testKernel sStore 1 addr nonLooseReadPin ≡ false)
+    × (UserMachine-contests testKernel sStoreExcl 1 addr nonLooseWritePin ≡ false)
+    -- Loose input pins yield (not a race) and are contested by both `Req.store` and `Req.storeExcl`.
+    × (UserMachine-racesWith testKernel sStore 1 junk looseReadPin ≡ false)
+    × (UserMachine-racesWith testKernel sStoreExcl 1 junk looseReadPin ≡ false)
+    × (UserMachine-contests testKernel sStore 1 addr looseReadPin ≡ true)
+    × (UserMachine-contests testKernel sStoreExcl 1 addr looseReadPin ≡ true)
+    -- Yielding loose output pins (no prefetched code) allow stores without racing, and contest.
+    × (UserMachine-racesWith testKernel sStore 1 junk looseWritePin ≡ false)
+    × (UserMachine-racesWith testKernel sStoreExcl 1 junk looseWritePin ≡ false)
+    × (UserMachine-contests testKernel sStore 1 addr looseWritePin ≡ true)
+    × (UserMachine-contests testKernel sStoreExcl 1 addr looseWritePin ≡ true)
+    -- Non-yielding loose output pins (overlapped by prefetched code) race with immediate stores.
+    × (UserMachine-racesWith testKernel sStorePrefetched 1 junk looseWritePin ≡ true)
+    × (UserMachine-racesWith testKernel sStoreExclPrefetched 1 junk looseWritePin ≡ true)
+    -- Disjoint store addresses and pin-membership guard do not race or contest.
+    × (UserMachine-racesWith testKernel sDisjoint 1 junk nonLooseReadPin ≡ false)
+    × (UserMachine-contests testKernel sDisjoint 1 addr looseReadPin ≡ false)
+    × (UserMachine-contests testKernel sDisjoint 1 otherAddr looseReadPin ≡ false)
+unfolding all sampleConfig48 testSpace testInterface testKernel
+immediate_store_pin_race_and_contests_check = (refl, refl, refl, refl, refl, refl, refl, refl, refl,
+    refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
 
 -- Helpers for constructive impossibility proofs over `UserCertify`, `KernelStep`, and `KernelAnswer`.
 getModify_noDangling :
