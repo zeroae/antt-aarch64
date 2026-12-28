@@ -502,6 +502,7 @@ Result-allows _ _ result (Result.passing check) =
     isErrno result || Check-passes (toBytes result) check
 Result-allows _ _ result Result.unsigned = isErrno result || ltb (toNat result) (2 ^ 32)
 Result-allows _ _ _ Result.wide = true
+Result-allows _ _ _ Result.anyNumber = true
 Result-allows words _ result (Result.same arg) =
     isErrno result || nat_eqb (toNat result) (argNat words arg)
 Result-allows words _ result (Result.sameOrPages arg) =
@@ -521,6 +522,15 @@ Result-allows words cut result (Result.cutWith errors r) =
     || (not (forSignal result) && Result-allows words cut result r)
 Result-allows words cut result (Result.noWait r) =
     not (forSignal result) && Result-allows words cut result r
+
+unfoldable pub Result-isAnyNumber : Result → Bool
+Result-isAnyNumber Result.anyNumber = true
+Result-isAnyNumber _ = false
+
+-- Linux asks to repeat a call only with a signal due, so only a request that was `cut` can say so.
+unfoldable pub Result-admits : (words : List U64) (cut : Bool) (result : U64) → Result → Bool
+Result-admits words cut result r =
+    (cut || Result-isAnyNumber r || not (isRestart result)) && Result-allows words cut result r
 
 unfoldable pub Result-refusable : Result → Bool
 Result-refusable (Result.infallible _) = false
@@ -585,13 +595,11 @@ Signature-admits c words args allowed =
       (any refused λ x. bits_eqb (negErrno x.0) result)
       || ((isErrno result || not (any refused λ x. x.1)) && allowed result)
 
--- Linux asks to repeat a call only with a signal due, so only a request that was `cut` can say so.
 unfoldable pub wellFormedReply :
-    (cut : Bool) (allowed : U64 → Bool) (args : List Marshalled) (a : SyscallReply) → Bool
-wellFormedReply cut allowed args a =
+    (allowed : U64 → Bool) (args : List Marshalled) (a : SyscallReply) → Bool
+wellFormedReply allowed args a =
     let targets = filter_map (λ x. x.out) args in
-    (cut || not (isRestart a.result))
-    && allowed a.result
+    allowed a.result
     && nat_eqb (length targets) (length a.outputs)
     && all (zipList targets a.outputs) (λ x. OutBuffer-fits x.0 a.result x.1)
     && (isErrno a.result || all (filter_map (λ x. x.maxResult) args) λ x. leb (toNat a.result) x)
@@ -622,7 +630,7 @@ unfoldable pub askOr :
     → M SyscallReply
 askOr call allowed args cut ready otherwise =
     let q = Request.syscall call (map (λ x. x.arg) args) cut in
-    askWorld q (wellFormedReply cut allowed args) ready >>= unmarshal args otherwise
+    askWorld q (wellFormedReply allowed args) ready >>= unmarshal args otherwise
 
 -- In a dying process the reply may never come.
 unfoldable pub askUninterruptibly :
@@ -640,7 +648,7 @@ lastReply i call allowed args =
       let restore = changeMask i λ t. record t { blocked = optGetOr t.savedMask t.blocked } in
       let killed =
         chance failsLate >>= λ fl. when fl (modifyState restore) >> replyWhenKilled args in
-      awaitReply q (wellFormedReply true allowed args) (λ _. true) >>= unmarshal args killed
+      awaitReply q (wellFormedReply allowed args) (λ _. true) >>= unmarshal args killed
 
 unfoldable pub askInterrupted :
     (i : ℕ) (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
@@ -675,7 +683,7 @@ askWhile i call result kept args =
     let row = lockless call result [] in
     let c =
       drainFirst (
-        sendAndReceive i row (λ cut y. Result-allows [] cut y result)
+        sendAndReceive i row (λ cut y. Result-admits [] cut y result)
           (map Marshalled-plain args)) in
     interpret check c >>= λ a. ofWord a.result
 
@@ -690,7 +698,7 @@ drainThenSend i c allowed args = get >>= λ x.
       (nat_eqb (length x.tasks) 1 && not (Locking-eqb c.locks Locking.evenAlone))
       || Locking-eqb c.locks Locking.ifSent in
     let early : SyscallReply → Bool =
-      λ a. wellFormedReply false (allowed false) args a && (free || isErrno a.result) in
+      λ a. wellFormedReply (allowed false) args a && (free || isErrno a.result) in
     cond (singleThreaded x && not (MmState-writesFiles x.mm)) (sendAndReceive i c allowed args) (
       awaitReply (Request.syscall c.call (map (λ y. y.arg) args) false) early (λ _. true)
       >>= unmarshal args (drainFirst (sendAndReceive i c allowed args)))
@@ -1082,7 +1090,7 @@ Signature-perform c i registers = get >>= λ x.
     let words = Signature-words c registers in
     -- A FUSE server may answer the flush of `close` with EINTR when no signal is due.
     let allowed : Bool → U64 → Bool =
-      λ cut result. Result-allows words (cut || sysno_eqb c.call close) result c.result in
+      λ cut result. Result-admits words (cut || sysno_eqb c.call close) result c.result in
     cond (any (zipList c.params words) (State-argMustFault x words))
       (let orFault : Bool → U64 → Bool =
           λ cut result. bits_eqb result (negErrno EFAULT) || allowed cut result in

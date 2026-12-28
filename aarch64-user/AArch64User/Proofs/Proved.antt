@@ -9752,23 +9752,48 @@ pub uncut_calls_refuse_restart_errnos_check :
       returnedWith (Monad.negErrno error) (read (Monad.negErrno error))
       && returnedWith (Monad.negErrno error) (write (Monad.negErrno error)) in
     let eintr = Monad.negErrno Errno.EINTR in
-    let polls : List (ℕ × List (AArch64.Base.Bits.Bits 64) × List (List Byte)) = [
-      (Sysno.number Sysno.Sysno.ppoll, [ 0x200400 # 64, 1 # 64, 0x200200 # 64, 0 # 64 ],
-          [ [], [] ]),
-      (Sysno.number Sysno.Sysno.pselect6, [ 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200200 # 64, 0 # 64 ],
-          [ [] ]),
+    let close =
+      λ (error : ℕ). run (Sysno.number Sysno.Sysno.close) [ 3 # 64 ] [] (Monad.negErrno error) in
+    -- With a limit that is read-only, `ppoll` and `pselect6` fail with EINTR and do not restart.
+    let readOnlyLimit : LinuxState.State = record sampleSigState {
+      mm = record sampleSigState.mm {
+        vm = record sampleSigState.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.pages 512 (
+              some (record {
+                frame = 512;
+                readable = true;
+                writable = false;
+                executable = false;
+                state = LinuxState.PageState.normal;
+              }));
+          rightsExact = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.rightsExact 512 true;
+        };
+      };
+    } in
+    let polls : List (ℕ × List (AArch64.Base.Bits.Bits 64)) = [
+      (Sysno.number Sysno.Sysno.ppoll, [ 0x201400 # 64, 1 # 64, 0x200200 # 64, 0 # 64 ]),
+      (Sysno.number Sysno.Sysno.pselect6,
+          [ 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200200 # 64, 0 # 64 ]),
       (Sysno.number Sysno.Sysno.epoll_pwait,
-          [ 3 # 64, 0x200400 # 64, 1 # 64, 0 # 64, 0 # 64, 8 # 64 ], [ [] ]),
+          [ 3 # 64, 0x201400 # 64, 1 # 64, 0 # 64, 0 # 64, 8 # 64 ]),
     ] in
-    let einval = Monad.negErrno Errno.EINVAL in
+    let polled : LinuxState.State
+        → ℕ × List (AArch64.Base.Bits.Bits 64)
+        → List (List Byte)
+        → LifecycleOutcome UserRegs =
+      λ st c outputs. runAnswered st oneSecond c.0 c.1 outputs eintr in
+    let outputs : ℕ × List (AArch64.Base.Bits.Bits 64) → List (List Byte) =
+      λ c. cond (eqb c.0 (Sysno.number Sysno.Sysno.pselect6)) [] [ [] ] in
     let eintrOk : Bool =
-      returnedWith eintr (run (Sysno.number Sysno.Sysno.close) [ 3 # 64 ] [] eintr)
+      returnedWith eintr (close Errno.EINTR)
+      && list_all restartErrnos (λ error. refusesReply (close error))
       && list_all polls λ c.
-        refusesReply (run c.0 c.1 c.2 eintr) && returnedWith einval (run c.0 c.1 c.2 einval) in
+        refusesReply (polled readOnlyLimit c (outputs c))
+        && returnedWith eintr (polled (withSigpending readOnlyLimit) c (outputs c)) in
     (restartsRefused ≡ true) × (successOk ≡ true) × (ordinaryOk ≡ true) × (eintrOk ≡ true)
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
     readSliceOrZero defaultChoiceAnswer replySyscall runAnswered refusesReply returnedWith
-    restartErrnos oneSecond waitingCalls list_all
+    restartErrnos oneSecond waitingCalls withSigpending list_all
 uncut_calls_refuse_restart_errnos_check = (refl, refl, refl, refl)
 
 -- `drainThenSend` may take a reply before it sends the request. That one cannot carry a restart
@@ -9798,6 +9823,24 @@ unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState m
     runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
     refusesReply returnedWith restartErrnos list_all
 early_reply_refuses_restart_errnos_check = (refl, refl)
+
+-- Some calls return a number of the caller's choice, which may equal a restart errno. With no signal
+-- due it arrives: a timer slack, a file offset of `/proc/self/mem`, or a process group that owns a
+-- file, negated.
+pub numbers_like_restart_errnos_arrive_check :
+    let numberCalls : List (ℕ × List (AArch64.Base.Bits.Bits 64)) = [
+      (Sysno.number Sysno.Sysno.prctl, [ ofNat64 Cmd.PR_GET_TIMERSLACK ]),
+      (Sysno.number Sysno.Sysno.lseek, [ 3 # 64, Monad.negErrno Errno.ERESTARTSYS, 0 # 64 ]),
+      (Sysno.number Sysno.Sysno.fcntl, [ 3 # 64, ofNat64 Cmd.F_GETOWN ]),
+    ] in
+    let arrives : LinuxState.State → Bool = λ st. list_all numberCalls λ c.
+      list_all restartErrnos λ error.
+        returnedWith (Monad.negErrno error) (runAnswered st [] c.0 c.1 [] (Monad.negErrno error)) in
+    arrives sampleSigState && arrives sampleSharedState ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    returnedWith restartErrnos list_all
+numbers_like_restart_errnos_arrive_check = refl
 
 -- A call that a signal cut short still starts again, or fails with EINTR if a handler runs. If a
 -- driver gives `ERESTART_RESTARTBLOCK` to a call that is no timed wait, Linux goes on to
@@ -9951,14 +9994,15 @@ unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState m
     refusesReply rewoundTo withSigpending oneSecond list_all
 restarted_external_futex_wait_check = (refl, refl)
 
--- No reply to a request that was not cut asks to repeat the call, whatever else is allowed.
-pub uncut_reply_never_restarts :
-    (allowed : AArch64.Base.Bits.Bits 64 → Bool) (args : List ExtMarshal.Marshalled)
-    (a : LinuxIface.SyscallReply)
-    → Monad.isRestart a.result ≡ true
-    → ExtMarshal.wellFormedReply false allowed args a ≡ false
-unfolding ExtMarshal.wellFormedReply
-uncut_reply_never_restarts _ _ _ h = rw h refl
+-- A request that was not cut never gets a restart errno, unless its row gives any number.
+pub uncut_result_never_restarts :
+    (words : List (AArch64.Base.Bits.Bits 64)) (result : AArch64.Base.Bits.Bits 64)
+    (r : ExtSig.Result)
+    → ExtMarshal.Result-isAnyNumber r ≡ false
+    → Monad.isRestart result ≡ true
+    → ExtMarshal.Result-admits words false result r ≡ false
+unfolding ExtMarshal.Result-admits
+uncut_result_never_restarts _ _ _ hRow hRestart = rw (hRow, hRestart) refl
 
 -- These calls ask the world by requests of their own. Without a signal no reply to them asks to
 -- run the call again, and other errors arrive.
