@@ -69,6 +69,7 @@ use AArch64User.Linux.External.Replies as ExtReplies
 use AArch64User.Linux.External.Rows as ExtRows
 use AArch64User.Linux.External.SignalRecords as ExtSignalRecords
 use AArch64User.Linux.External.Signature as ExtSig
+use AArch64User.Linux.Futex as LinuxFutex
 use AArch64User.Linux.Host as Host
 use AArch64User.Linux.Interface as LinuxIface
 use AArch64User.Linux.Kernel as LinuxKernel
@@ -84,6 +85,7 @@ use AArch64User.Linux.Mm.Remapping as MmRemap
 use AArch64User.Linux.Monad as Monad
 use AArch64User.Linux.Prctl as Prctl
 use AArch64User.Linux.Return as Return
+use AArch64User.Linux.Robust as LinuxRobust
 use AArch64User.Linux.Seccomp as Seccomp
 use AArch64User.Linux.Settings as Settings
 use AArch64User.Linux.Signal.Frame as SigFrame
@@ -5731,9 +5733,12 @@ pub futex_wait_wake_pi_requeue_check :
         | _ ↦ false
       ]
       -- External `futex_waitv` result bound (`count = 1`): reply `0` allowed, reply `7` rejected.
-      && ExtMarshal.Result-allows [] (0 # 64) (ExtSig.Result.passing (ExtSig.Check.range 0 0))
-      && not (ExtMarshal.Result-allows [] (7 # 64) (ExtSig.Result.passing (ExtSig.Check.range 0 0)))
-      && ExtMarshal.Result-allows []
+      && ExtMarshal.Result-allows [] false (0 # 64) (ExtSig.Result.passing (ExtSig.Check.range 0 0))
+      && not (
+          ExtMarshal.Result-allows [] false
+            (7 # 64)
+            (ExtSig.Result.passing (ExtSig.Check.range 0 0)))
+      && ExtMarshal.Result-allows [] false
           (Monad.negErrno Errno.EAGAIN)
           (ExtSig.Result.passing (ExtSig.Check.range 0 0)) in
     (waitWakeOk && bitsetOk && requeueOk && wakeOpOk && piOk && miscOk) ≡ true
@@ -8004,11 +8009,16 @@ runLifecycleProg {α = α} (suc fuel) st bufs drains cr fim reqs ns nextTid repl
                   cond (MmPages.MmState-bufferMustFault st.mm buf) none
                     (some (readSliceOrZero bufs (toNat buf.start) buf.size)) in
                 runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont (res, st))
+            | KernelReq.load addr f ↦ λ cont.
+                let w = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs (toNat addr) 4) in
+                runLifecycleProg fuel (f w st) bufs drains cr fim reqs ns nextTid replyFn (cont w)
             | KernelReq.store addr bs ↦ λ cont.
                 runLifecycleProg fuel st ((toNat addr, bs) ∷ bufs) drains cr fim reqs ns nextTid
                   replyFn (cont tt)
             | KernelReq.drain ↦ λ cont.
                 runLifecycleProg fuel st bufs (suc drains) cr fim reqs ns nextTid replyFn (cont tt)
+            | KernelReq.drainOther _ ↦ λ cont.
+                runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt)
             | KernelReq.resetViews ↦ λ cont.
                 runLifecycleProg fuel st bufs drains cr fim reqs ns nextTid replyFn (cont tt)
             | KernelReq.notify n ↦ λ cont.
@@ -8156,7 +8166,7 @@ pub abi_wait_and_children_wait_check :
     --    - rejects mismatched exit status (8 << 8 = 2048),
     --    - rejects exit report while child 200 is still `inModel`,
     --    - accepts matching status (7 << 8 = 1792), writes status word, reaps child 200,
-    --    - accepts ERESTARTSYS signal interruption without reaping,
+    --    - accepts ERESTARTSYS without reaping if a signal is due, and refuses it if none is,
     --    - reaps external child 300 on exit status.
     let statusAddr = 0x200100 # 64 in
     let uWait4 =
@@ -8221,12 +8231,18 @@ pub abi_wait_and_children_wait_check :
         | _ ↦ false
       ])
       && (elim (runWait4 stExitedChild repRestart) [
-        | LifecycleOutcome.lcOk r stAfter _ _ _ _ _ ↦
-            bits_eqb r (Monad.negErrno Errno.ERESTARTSYS)
-            && eqb (length stAfter.family.children) 1
-            && eqb (length stAfter.family.waiters) 0
+        | LifecycleOutcome.lcRejectedReply _ ↦ true
         | _ ↦ false
       ])
+      && (elim (runWait4
+          (LinuxState.updateTask 0 (λ t. record t { sigpending = true }) stExitedChild)
+          repRestart) [
+            | LifecycleOutcome.lcOk r stAfter _ _ _ _ _ ↦
+                bits_eqb r (Monad.negErrno Errno.ERESTARTSYS)
+                && eqb (length stAfter.family.children) 1
+                && eqb (length stAfter.family.waiters) 0
+            | _ ↦ false
+          ])
       && elim (runLifecycleProg 80 stExtChild [] 0 none none [] [] 1
           (λ q. elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
             | LinuxIface.Request.syscall _ _ _ ↦ some repExtExit
@@ -9578,6 +9594,503 @@ pub restart_syscall_preserves_x8_check :
 unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
     readSliceOrZero defaultChoiceAnswer
 restart_syscall_preserves_x8_check = (refl, refl, refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- Ticket #138: Kernel-internal restart errnos in the replies of the world
+-- ---------------------------------------------------------------------------
+
+-- The world answers every syscall request with this result and these outputs.
+pub replySyscall :
+    (result : AArch64.Base.Bits.Bits 64) (outputs : List (List Byte)) (q : LinuxIface.Request)
+    → Option (LinuxIface.Request-Reply q)
+replySyscall result outputs q = elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+  | LinuxIface.Request.syscall _ _ _ ↦
+      some (record { result = result; outputs = outputs; signal = none })
+  | _ ↦ none
+]
+
+-- One `SVC` at `0x400100` whose external request gets this reply.
+pub runAnswered :
+    (st : LinuxState.State) (bufs : List (ℕ × List Byte)) (number : ℕ)
+    (args : List (AArch64.Base.Bits.Bits 64)) (outputs : List (List Byte))
+    (result : AArch64.Base.Bits.Bits 64)
+    → LifecycleOutcome UserRegs
+runAnswered st bufs number args outputs result =
+    let u = record (mkSvcRegs number args) { pc = 0x400104 # 64; sp = 0x202F00 # 64 } in
+    runLifecycleProg 160 st bufs 0 none none [] [] 1 (replySyscall result outputs)
+      (LinuxKernel.syscall MmAlloc.any LinuxState.Scope-alone 0 u)
+
+pub refusesReply : {α : Type 0} → LifecycleOutcome α → Bool
+refusesReply (LifecycleOutcome.lcRejectedReply _) = true
+refusesReply _ = false
+
+-- The call returned to the instruction after `SVC` with this `x0`.
+pub returnedWith : (result : AArch64.Base.Bits.Bits 64) → LifecycleOutcome UserRegs → Bool
+returnedWith result (LifecycleOutcome.lcOk u _ _ _ _ _ _) =
+    bits_eqb u.pc (0x400104 # 64) && bits_eqb (GprMap-get u.gpr x0) result
+returnedWith _ _ = false
+
+-- The call is to run again: back at `SVC`, with its first argument in `x0` and this number in `x8`.
+pub rewoundTo : (orig : AArch64.Base.Bits.Bits 64) (number : ℕ) → LifecycleOutcome UserRegs → Bool
+rewoundTo orig number (LifecycleOutcome.lcOk u _ _ _ _ _ _) =
+    bits_eqb u.pc (0x400100 # 64)
+    && bits_eqb (GprMap-get u.gpr x0) orig
+    && eqb (toNat (GprMap-get u.gpr x8)) number
+rewoundTo _ _ _ = false
+
+-- A handler runs, and its frame holds EINTR for the call.
+pub handledWithEintr : LifecycleOutcome UserRegs → Bool
+handledWithEintr (LifecycleOutcome.lcOk u _ bufs _ _ _ _) =
+    let frame = readSliceOrZero bufs (toNat u.sp) Sigframe.rtSigframeSize in
+    bits_eqb u.pc (0x402000 # 64)
+    && bits_eqb (Monad.u64At frame Sigframe.pc) (0x400104 # 64)
+    && bits_eqb (Monad.u64At frame Sigframe.regs) (Monad.negErrno Errno.EINTR)
+handledWithEintr _ = false
+
+pub restartErrnos : List ℕ
+restartErrnos =
+    [ Errno.ERESTARTSYS, Errno.ERESTARTNOINTR, Errno.ERESTARTNOHAND, Errno.ERESTART_RESTARTBLOCK ]
+
+-- Thread 0 has seen that a signal is due, and finds none, or SIGUSR1 with a handler.
+pub withSigpending : LinuxState.State → LinuxState.State
+withSigpending = LinuxState.updateTask 0 λ t. record t { sigpending = true }
+
+pub withHandledSignal : LinuxState.State → LinuxState.State
+withHandledSignal st =
+    let info : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = 10;
+      code = some Sig.SI_USER;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let action : LinuxState.Sigaction = record {
+      handler = 0x402000 # 64;
+      flags = 0 # 64;
+      restorer = 0 # 64;
+      mask = 0 # 64;
+    } in
+    let x = withSigpending st in
+    record x {
+      current = record x.current {
+        signals = record x.current.signals {
+          actions = set ⦃d = ℕ_discrete⦄ x.current.signals.actions 10 action;
+          pending = [ info ];
+        };
+      };
+    }
+
+-- As `sampleSigState`, with page 530 (`0x212000`) in a writable shared mapping of a file. Its
+-- futexes are external, and `drainThenSend` allows an early reply.
+pub sampleSharedState : LinuxState.State
+sampleSharedState =
+    let frame : ℕ = 700 in
+    let page : LinuxState.UserPage = record {
+      frame = frame;
+      readable = true;
+      writable = true;
+      executable = false;
+      state = LinuxState.PageState.normal;
+    } in
+    let mapping : LinuxState.FileMap = record {
+      number = 1;
+      file = 10 # 64;
+      pages = record { first = 530; count = 1 };
+      offset = 0;
+      frame = frame;
+      shared = true;
+      segment = false;
+      neverWritable = false;
+    } in
+    let base = sampleSigState in
+    record base {
+      mm = record base.mm {
+        vm = record base.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ base.mm.vm.pages 530 (some page);
+          files = [ mapping ];
+          lastMapping = set ⦃d = ℕ_discrete⦄ base.mm.vm.lastMapping 530 1;
+          immovable = [ record { first = frame; count = 1 } ];
+        };
+        frames = record base.mm.frames { pageCache = [ mapping ] };
+      };
+    }
+
+-- One second at `0x200200`.
+pub oneSecond : List (ℕ × List Byte)
+oneSecond = [ (0x200200, toBytes (1 # 64) ++ toBytes (0 # 64)) ]
+
+-- Calls that may wait, with the outputs of a reply that fails. `ppoll` and `pselect6` have a limit,
+-- without which they cannot return zero.
+pub waitingCalls : List (ℕ × List (AArch64.Base.Bits.Bits 64) × List (List Byte))
+waitingCalls =
+    let number = Sysno.number in
+    [
+      (number Sysno.Sysno.nanosleep, [ 0x200200 # 64, 0 # 64 ], []),
+      (number Sysno.Sysno.clock_nanosleep, [ 1 # 64, 0 # 64, 0x200200 # 64, 0 # 64 ], []),
+      (number Sysno.Sysno.clock_nanosleep, [ 1 # 64, 1 # 64, 0x200200 # 64, 0 # 64 ], []),
+      (number Sysno.Sysno.read, [ 0 # 64, 0x200400 # 64, 4 # 64 ], [ [] ]),
+      (number Sysno.Sysno.write, [ 1 # 64, 0x200400 # 64, 4 # 64 ], []),
+      (number Sysno.Sysno.ppoll, [ 0x200400 # 64, 1 # 64, 0x200200 # 64, 0 # 64 ], [ [], [] ]),
+      (number Sysno.Sysno.pselect6, [ 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200200 # 64, 0 # 64 ],
+          [ [] ]),
+    ]
+
+-- With no signal due, the world can give none of them a restart errno. A result of zero, and an
+-- ordinary error of `read` and `write`, still arrive. EINTR arrives only where a file system or
+-- driver may choose it, as for `read` and `close`, but not for `ppoll`, `pselect6` or `epoll_pwait`.
+pub uncut_calls_refuse_restart_errnos_check :
+    let run = runAnswered sampleSigState oneSecond in
+    let restartsRefused : Bool =
+      list_all waitingCalls λ c.
+        list_all restartErrnos λ error. refusesReply (run c.0 c.1 c.2 (Monad.negErrno error)) in
+    let successOk : Bool = list_all waitingCalls λ c.
+      returnedWith (0 # 64) (run c.0 c.1 (std.List.map (λ _. [ 0 # 8, 0 # 8 ]) c.2) (0 # 64)) in
+    let read = run (Sysno.number Sysno.Sysno.read) [ 0 # 64, 0x200400 # 64, 4 # 64 ] [ [] ] in
+    let write = run (Sysno.number Sysno.Sysno.write) [ 1 # 64, 0x200400 # 64, 4 # 64 ] [] in
+    let ordinaryOk : Bool = list_all [ Errno.EAGAIN, Errno.EFAULT, Errno.EINTR ] λ error.
+      returnedWith (Monad.negErrno error) (read (Monad.negErrno error))
+      && returnedWith (Monad.negErrno error) (write (Monad.negErrno error)) in
+    let eintr = Monad.negErrno Errno.EINTR in
+    let close =
+      λ (error : ℕ). run (Sysno.number Sysno.Sysno.close) [ 3 # 64 ] [] (Monad.negErrno error) in
+    -- With a limit that is read-only, `ppoll` and `pselect6` fail with EINTR and do not restart.
+    let readOnlyLimit : LinuxState.State = record sampleSigState {
+      mm = record sampleSigState.mm {
+        vm = record sampleSigState.mm.vm {
+          pages = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.pages 512 (
+              some (record {
+                frame = 512;
+                readable = true;
+                writable = false;
+                executable = false;
+                state = LinuxState.PageState.normal;
+              }));
+          rightsExact = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.rightsExact 512 true;
+        };
+      };
+    } in
+    let polls : List (ℕ × List (AArch64.Base.Bits.Bits 64)) = [
+      (Sysno.number Sysno.Sysno.ppoll, [ 0x201400 # 64, 1 # 64, 0x200200 # 64, 0 # 64 ]),
+      (Sysno.number Sysno.Sysno.pselect6,
+          [ 0 # 64, 0 # 64, 0 # 64, 0 # 64, 0x200200 # 64, 0 # 64 ]),
+      (Sysno.number Sysno.Sysno.epoll_pwait,
+          [ 3 # 64, 0x201400 # 64, 1 # 64, 1000 # 64, 0 # 64, 8 # 64 ]),
+    ] in
+    let polled : LinuxState.State
+        → ℕ × List (AArch64.Base.Bits.Bits 64)
+        → List (List Byte)
+        → LifecycleOutcome UserRegs =
+      λ st c outputs. runAnswered st oneSecond c.0 c.1 outputs eintr in
+    let outputs : ℕ × List (AArch64.Base.Bits.Bits 64) → List (List Byte) =
+      λ c. cond (eqb c.0 (Sysno.number Sysno.Sysno.pselect6)) [] [ [] ] in
+    let eintrOk : Bool =
+      returnedWith eintr (close Errno.EINTR)
+      && list_all restartErrnos (λ error. refusesReply (close error))
+      && list_all polls λ c.
+        refusesReply (polled readOnlyLimit c (outputs c))
+        && returnedWith eintr (polled (withSigpending readOnlyLimit) c (outputs c)) in
+    (restartsRefused ≡ true) × (successOk ≡ true) × (ordinaryOk ≡ true) × (eintrOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer replySyscall runAnswered refusesReply returnedWith
+    restartErrnos oneSecond waitingCalls withSigpending list_all
+uncut_calls_refuse_restart_errnos_check = (refl, refl, refl, refl)
+
+-- `drainThenSend` may take a reply before it sends the request. That one cannot carry a restart
+-- errno either, but an ordinary error still ends the call with nothing sent.
+pub early_reply_refuses_restart_errnos_check :
+    let read : AArch64.Base.Bits.Bits 64 → LifecycleOutcome UserRegs =
+      runAnswered sampleSharedState []
+        (Sysno.number Sysno.Sysno.read)
+        [ 0 # 64, 0x200400 # 64, 4 # 64 ]
+        [ [] ] in
+    let write : AArch64.Base.Bits.Bits 64 → LifecycleOutcome UserRegs =
+      runAnswered sampleSharedState []
+        (Sysno.number Sysno.Sysno.write)
+        [ 1 # 64, 0x200400 # 64, 4 # 64 ]
+        [] in
+    let nothingSent : LifecycleOutcome UserRegs → Bool =
+      λ o. elim o [ LifecycleOutcome.lcOk _ _ _ _ _ [] _ ↦ true | _ ↦ false ] in
+    let restartsRefused : Bool = list_all restartErrnos λ error.
+      refusesReply (read (Monad.negErrno error)) && refusesReply (write (Monad.negErrno error)) in
+    let ordinaryOk : Bool =
+      nothingSent (read (Monad.negErrno Errno.EAGAIN))
+      && returnedWith (Monad.negErrno Errno.EAGAIN) (read (Monad.negErrno Errno.EAGAIN))
+      && nothingSent (write (Monad.negErrno Errno.EAGAIN))
+      && returnedWith (Monad.negErrno Errno.EAGAIN) (write (Monad.negErrno Errno.EAGAIN)) in
+    (restartsRefused ≡ true) × (ordinaryOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    refusesReply returnedWith restartErrnos list_all
+early_reply_refuses_restart_errnos_check = (refl, refl)
+
+-- Some calls return a number of the caller's choice, which may equal a restart errno. With no signal
+-- due it arrives: a timer slack, a file offset of `/proc/self/mem`, or a process group that owns a
+-- file, negated.
+pub numbers_like_restart_errnos_arrive_check :
+    let numberCalls : AArch64.Base.Bits.Bits 64 → List (ℕ × List (AArch64.Base.Bits.Bits 64)) = λ y.
+      [
+        (Sysno.number Sysno.Sysno.prctl, [ ofNat64 Cmd.PR_GET_TIMERSLACK ]),
+        (Sysno.number Sysno.Sysno.lseek, [ 3 # 64, y, 0 # 64 ]),
+        (Sysno.number Sysno.Sysno.fcntl, [ 3 # 64, ofNat64 Cmd.F_GETOWN ]),
+      ] in
+    let arrives : LinuxState.State → Bool = λ st. list_all restartErrnos λ error.
+      let y = Monad.negErrno error in
+      list_all (numberCalls y) λ c. returnedWith y (runAnswered st [] c.0 c.1 [] y) in
+    arrives sampleSigState && arrives sampleSharedState ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    returnedWith restartErrnos list_all
+numbers_like_restart_errnos_arrive_check = refl
+
+-- A call that a signal cut short still starts again, or fails with EINTR if a handler runs. If a
+-- driver gives `ERESTART_RESTARTBLOCK` to a call that is no timed wait, Linux goes on to
+-- `restart_syscall` all the same, so -516 never reaches `x0`.
+pub cut_calls_restart_check :
+    let pending = withSigpending sampleSigState in
+    let handled = withHandledSignal sampleSigState in
+    let nano = Sysno.number Sysno.Sysno.nanosleep in
+    let readNo = Sysno.number Sysno.Sysno.read in
+    let sleep : LinuxState.State → LifecycleOutcome UserRegs = λ st.
+      runAnswered st oneSecond nano
+        [ 0x200200 # 64, 0 # 64 ]
+        []
+        (Monad.negErrno Errno.ERESTART_RESTARTBLOCK) in
+    let read : LinuxState.State → ℕ → LifecycleOutcome UserRegs = λ st error.
+      runAnswered st [] readNo [ 0 # 64, 0x200400 # 64, 4 # 64 ] [ [] ] (Monad.negErrno error) in
+    let sleepOk : Bool =
+      rewoundTo (0x200200 # 64) 128 (sleep pending) && handledWithEintr (sleep handled) in
+    let readOk : Bool =
+      list_all
+        [ Errno.ERESTARTSYS, Errno.ERESTARTNOINTR, Errno.ERESTARTNOHAND ]
+        (λ error. rewoundTo (0 # 64) readNo (read pending error))
+      && handledWithEintr (read handled Errno.ERESTARTSYS)
+      && handledWithEintr (read handled Errno.ERESTARTNOHAND)
+      && returnedWith (Monad.negErrno Errno.EINTR) (read pending Errno.EINTR) in
+    let noLeakOk : Bool =
+      rewoundTo (0 # 64) 128 (read pending Errno.ERESTART_RESTARTBLOCK)
+      && handledWithEintr (read handled Errno.ERESTART_RESTARTBLOCK)
+      -- What an earlier call left for `restart_syscall` stays: here EINTR.
+      && elim (read
+          (Return.setRestart 0 LinuxState.Restart.interrupted pending)
+          Errno.ERESTART_RESTARTBLOCK) [
+            | LifecycleOutcome.lcOk _ st _ _ _ _ _ ↦ elim (LinuxState.task st 0).restartBlock [
+              | LinuxState.Restart.interrupted ↦ true
+              | _ ↦ false
+            ]
+            | _ ↦ false
+          ] in
+    (sleepOk ≡ true) × (readOk ≡ true) × (noLeakOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState mkSvcRegs runLifecycleProg readSlice
+    readSliceOrZero defaultChoiceAnswer replySyscall runAnswered returnedWith rewoundTo
+    handledWithEintr withSigpending withHandledSignal oneSecond list_all
+cut_calls_restart_check = (refl, refl, refl)
+
+-- Operations on a futex at `0x212000` that the world keeps, with the one errno, if any, by which
+-- Linux 6.18 says that a signal ended them. The limit is at `0x200200`.
+pub externalFutexCalls : List (List (AArch64.Base.Bits.Bits 64) × Option ℕ)
+externalFutexCalls =
+    let limit = 0x200200 # 64 in
+    let call : ℕ
+        → AArch64.Base.Bits.Bits 64
+        → AArch64.Base.Bits.Bits 64
+        → AArch64.Base.Bits.Bits 64
+        → List (AArch64.Base.Bits.Bits 64) =
+      λ op time other last. [ 0x212000 # 64, ofNat64 op, 1 # 64, time, other, last ] in
+    let none64 = 0 # 64 in
+    let all32 = 0xFFFFFFFF # 64 in
+    let second = 0x212040 # 64 in
+    [
+      (call Flags.FUTEX_WAIT none64 none64 none64, some Errno.ERESTARTSYS),
+      (call Flags.FUTEX_WAIT_BITSET none64 none64 all32, some Errno.ERESTARTSYS),
+      (call Flags.FUTEX_WAIT limit none64 none64, some Errno.ERESTART_RESTARTBLOCK),
+      (call Flags.FUTEX_WAIT_BITSET limit none64 all32, some Errno.ERESTART_RESTARTBLOCK),
+      (call Flags.FUTEX_LOCK_PI none64 none64 none64, some Errno.ERESTARTNOINTR),
+      (call Flags.FUTEX_LOCK_PI limit none64 none64, some Errno.ERESTARTNOINTR),
+      (call Flags.FUTEX_LOCK_PI2 limit none64 none64, some Errno.ERESTARTNOINTR),
+      (call Flags.FUTEX_TRYLOCK_PI none64 none64 none64, none),
+      (call Flags.FUTEX_UNLOCK_PI none64 none64 none64, none),
+      (call Flags.FUTEX_WAKE none64 none64 none64, none),
+      (call Flags.FUTEX_WAKE_BITSET none64 none64 all32, none),
+      (call Flags.FUTEX_WAKE_OP none64 second none64, none),
+      (call Flags.FUTEX_REQUEUE none64 second none64, none),
+      (call Flags.FUTEX_CMP_REQUEUE none64 second none64, none),
+    ]
+
+-- The limit, one `futex_waitv` entry at `0x200300`, and the lock word, which thread 0 owns.
+pub externalFutexBufs : List (ℕ × List Byte)
+externalFutexBufs =
+    (0x200300, toBytes (0 # 64) ++ toBytes (0x212000 # 64) ++ toBytes (2 # 64))
+    ∷ (0x212000, toBytes (100 # 32))
+    ∷ oneSecond
+
+-- A signal ends an external futex call with the errno of its operation alone, and nothing else
+-- brings one. Ordinary errors and a result of zero still arrive.
+pub external_futex_restart_errnos_check :
+    let futexNo = Sysno.number Sysno.Sysno.futex in
+    let waitvNo = Sysno.number Sysno.Sysno.futex_waitv in
+    let quiet = sampleSharedState in
+    let pending = withSigpending quiet in
+    let calls : List (ℕ × List (AArch64.Base.Bits.Bits 64) × Option ℕ) =
+      (waitvNo, [ 0x200300 # 64, 1 # 64, 0 # 64, 0 # 64, 1 # 64 ], some Errno.ERESTARTSYS)
+      ∷ (waitvNo, [ 0x200300 # 64, 1 # 64, 0 # 64, 0x200200 # 64, 1 # 64 ], some Errno.ERESTARTSYS)
+      ∷ std.List.map (λ c. (futexNo, c.0, c.1)) externalFutexCalls in
+    let run : LinuxState.State
+        → ℕ × List (AArch64.Base.Bits.Bits 64) × Option ℕ
+        → AArch64.Base.Bits.Bits 64
+        → LifecycleOutcome UserRegs =
+      λ st c result. runAnswered st externalFutexBufs c.0 c.1 [] result in
+    let isFor : ℕ → Option ℕ → Bool = λ error o. elim o [ some e ↦ eqb e error | none ↦ false ] in
+    let quietOk : Bool = list_all calls λ c.
+      list_all
+        (Errno.EINTR ∷ restartErrnos)
+        λ error. refusesReply (run quiet c (Monad.negErrno error)) in
+    let pendingOk : Bool = list_all calls λ c. list_all (Errno.EINTR ∷ restartErrnos) λ error.
+      let o = run pending c (Monad.negErrno error) in
+      let timed = eqb error Errno.ERESTART_RESTARTBLOCK in
+      cond
+        (isFor error c.2)
+        (rewoundTo (native.List.get_or c.1 0 (0 # 64)) (cond timed 128 c.0) o)
+        (refusesReply o) in
+    let ordinaryOk : Bool = list_all calls λ c. list_all [ quiet, pending ] λ st.
+      returnedWith (0 # 64) (run st c (0 # 64))
+      && returnedWith (Monad.negErrno Errno.EAGAIN) (run st c (Monad.negErrno Errno.EAGAIN))
+      && returnedWith (Monad.negErrno Errno.ENOMEM) (run st c (Monad.negErrno Errno.ENOMEM)) in
+    (quietOk ≡ true) × (pendingOk ≡ true) × (ordinaryOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    refusesReply returnedWith rewoundTo restartErrnos withSigpending oneSecond externalFutexCalls
+    externalFutexBufs list_all
+external_futex_restart_errnos_check = (refl, refl, refl)
+
+-- `restart_syscall` waits again on an external futex. Only `ERESTART_RESTARTBLOCK` may cut that
+-- short, which records the same wait once more.
+pub restarted_external_futex_wait_check :
+    let futexNo = Sysno.number Sysno.Sysno.futex in
+    let args = [ 0x212000 # 64, 0 # 64, 1 # 64, 0x200200 # 64, 0 # 64, 0 # 64 ] in
+    let st =
+      Return.setRestart 0
+        (LinuxState.Restart.again (ofNat64 futexNo) args)
+        (withSigpending sampleSharedState) in
+    let run : ℕ → LifecycleOutcome UserRegs =
+      λ error. runAnswered st oneSecond 128 args [] (Monad.negErrno error) in
+    let again : LifecycleOutcome UserRegs → Bool = λ o. elim o [
+      | LifecycleOutcome.lcOk _ st' _ _ _ _ _ ↦ elim (LinuxState.task st' 0).restartBlock [
+        | LinuxState.Restart.again number saved ↦
+            eqb (toNat number) futexNo && LinuxKernel.u64ListEqb saved args
+        | _ ↦ false
+      ]
+      | _ ↦ false
+    ] in
+    let timedOk : Bool =
+      rewoundTo (0x212000 # 64) 128 (run Errno.ERESTART_RESTARTBLOCK)
+      && again (run Errno.ERESTART_RESTARTBLOCK) in
+    let othersRefused : Bool =
+      list_all
+        [ Errno.EINTR, Errno.ERESTARTSYS, Errno.ERESTARTNOINTR, Errno.ERESTARTNOHAND ]
+        λ error. refusesReply (run error) in
+    (timedOk ≡ true) × (othersRefused ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    refusesReply rewoundTo withSigpending oneSecond list_all
+restarted_external_futex_wait_check = (refl, refl)
+
+-- A request that was not cut never gets a restart errno, unless its row gives any number.
+pub uncut_result_never_restarts :
+    (words : List (AArch64.Base.Bits.Bits 64)) (result : AArch64.Base.Bits.Bits 64)
+    (r : ExtSig.Result)
+    → ExtMarshal.Result-isAnyNumber r ≡ false
+    → Monad.isRestart result ≡ true
+    → ExtMarshal.Result-admits words false result r ≡ false
+unfolding ExtMarshal.Result-admits
+uncut_result_never_restarts _ _ _ hRow hRestart = rw (hRow, hRestart) refl
+
+-- These calls ask the world by requests of their own. Without a signal no reply to them asks to
+-- run the call again, and other errors arrive.
+pub other_uncut_requests_refuse_restart_errnos_check :
+    let removed : AArch64.Base.Bits.Bits 64 → LifecycleOutcome UserRegs =
+      runAnswered sampleSharedState []
+        (Sysno.number Sysno.Sysno.madvise)
+        [ 0x212000 # 64, 4096 # 64, ofNat64 Flags.MADV_REMOVE ]
+        [] in
+    let forked : AArch64.Base.Bits.Bits 64 → LifecycleOutcome UserRegs =
+      runAnswered sampleSigState [] (Sysno.number Sysno.Sysno.clone) [ ofNat64 Sig.SIGCHLD ] [] in
+    let replyError : ℕ → (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q) = λ error q.
+      elim q as (λ r. Option (LinuxIface.Request-Reply r)) [
+        | LinuxIface.Request.execve _ _ _ _ _ ↦
+            some (AArch64User.Machine.Interface.OrError.error error)
+        | LinuxIface.Request.openMapping _ _ _ _ _ ↦
+            some (AArch64User.Machine.Interface.OrError.error error, false)
+        | LinuxIface.Request.openSegment _ _ ↦
+            some (AArch64User.Machine.Interface.OrError.error error)
+        | _ ↦ none
+      ] in
+    let execNo = Sysno.number Sysno.Sysno.execve in
+    let uExec = record (mkSvcRegs execNo [ 0x200400 # 64, 0x200500 # 64, 0x200508 # 64 ]) {
+      pc = 0x400104 # 64;
+    } in
+    let bufs = [
+      (0x200400, [ 0x2F # 8, 0x61 # 8, 0 # 8 ]),
+      (0x200500, toBytes (0x200400 # 64) ++ toBytes (0 # 64)),
+    ] in
+    let executed : LinuxState.State → ℕ → LifecycleOutcome UserRegs = λ st error.
+      runLifecycleProg 160 st bufs 0 none none [] [] 1
+        (replyError error)
+        (LinuxKernel.syscall MmAlloc.any LinuxState.Scope-alone 0 uExec) in
+    let called : LinuxState.State
+        → ℕ
+        → List (AArch64.Base.Bits.Bits 64)
+        → ℕ
+        → LifecycleOutcome UserRegs =
+      λ st number args error. runLifecycleProg 160 st [] 0 none none [] [] 1 (replyError error) (
+        LinuxKernel.syscall MmAlloc.any LinuxState.Scope-alone 0
+          (record (mkSvcRegs number args) { pc = 0x400104 # 64 })) in
+    let mapped : LinuxState.State → ℕ → LifecycleOutcome UserRegs = λ st.
+      called st
+        (Sysno.number Sysno.Sysno.mmap)
+        [ 0 # 64, 4096 # 64, 1 # 64, 1 # 64, 3 # 64, 0 # 64 ] in
+    let attached : LinuxState.State → ℕ → LifecycleOutcome UserRegs =
+      λ st. called st (Sysno.number Sysno.Sysno.shmat) [ 7 # 64, 0 # 64, 0 # 64 ] in
+    let ownRequests : List (LinuxState.State → ℕ → LifecycleOutcome UserRegs) =
+      [ executed, mapped, attached ] in
+    let restartsRefused : Bool = list_all restartErrnos λ error.
+      refusesReply (removed (Monad.negErrno error))
+      && refusesReply (forked (Monad.negErrno error))
+      && list_all ownRequests λ call.
+        refusesReply (call sampleSigState error) && refusesReply (call sampleSharedState error) in
+    let ordinaryOk : Bool = list_all [ Errno.EPERM, Errno.EIO, Errno.EINTR ] λ error.
+      returnedWith (Monad.negErrno error) (removed (Monad.negErrno error))
+      && returnedWith (Monad.negErrno error) (forked (Monad.negErrno error))
+      && list_all ownRequests λ call.
+        returnedWith (Monad.negErrno error) (call sampleSigState error)
+        && returnedWith (Monad.negErrno error) (call sampleSharedState error) in
+    (restartsRefused ≡ true) × (ordinaryOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState mkSvcRegs
+    runLifecycleProg readSlice readSliceOrZero defaultChoiceAnswer replySyscall runAnswered
+    refusesReply returnedWith restartErrnos list_all
+other_uncut_requests_refuse_restart_errnos_check = (refl, refl)
+
+-- The wake of an external futex as a thread ends does not wait either. An errno that Linux may
+-- choose freely, as when a mapping fails late, does not ask to run the call again.
+pub wake_at_exit_and_free_errno_never_restart_check :
+    let woken : AArch64.Base.Bits.Bits 64 → LifecycleOutcome (Unit {0}) = λ result.
+      runLifecycleProg 160 sampleSharedState [] 0 none none [] [] 1
+        (replySyscall result [])
+        (LinuxRobust.wakeOne (LinuxFutex.FutexKey-shared (0x212000 # 64))) in
+    let accepts : LifecycleOutcome (Unit {0}) → Bool =
+      λ o. elim o [ LifecycleOutcome.lcOk _ _ _ _ _ _ _ ↦ true | _ ↦ false ] in
+    let allows = LinuxIface.KernelChoice-allows LinuxIface.KernelChoice.anyErrno in
+    let restartsRefused : Bool =
+      list_all restartErrnos
+        λ error. refusesReply (woken (Monad.negErrno error)) && not (allows error) in
+    let othersOk : Bool =
+      accepts (woken (1 # 64))
+      && accepts (woken (Monad.negErrno Errno.EFAULT))
+      && list_all [ Errno.EINTR, Errno.ENOMEM, Errno.MAX_ERRNO ] allows in
+    (restartsRefused ≡ true) × (othersOk ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSharedState runLifecycleProg
+    readSlice readSliceOrZero defaultChoiceAnswer replySyscall refusesReply restartErrnos list_all
+wake_at_exit_and_free_errno_never_restart_check = (refl, refl)
 
 -- Ticket #91 consumer-facing operational proof surface check (Basics, Plain, Tidy, Threads, Reach).
 pub rattle_operational_proofs_check :

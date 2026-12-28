@@ -10,13 +10,12 @@ from AArch64User.Abi.Commands use
     MAX_RW_COUNT, MSG_CMSG_CLOEXEC, MSG_NOSIGNAL, SCM_MAX_FD, UIO_MAXIOV
 from AArch64User.Abi.Elf use bytesEqb, optAll, optAny, optFilter, optIsNone
 from AArch64User.Abi.ElfNumbers use PATH_MAX
-from AArch64User.Abi.Errno use
-    EFAULT, EINTR, EINVAL, ERESTARTNOHAND, ERESTARTNOINTR, ERESTARTSYS, ERESTART_RESTARTBLOCK, Errno
+from AArch64User.Abi.Errno use EFAULT, EINTR, EINVAL, Errno
 from AArch64User.Abi.Flags use has
 from AArch64User.Abi.Limits use taskSize
 from AArch64User.Abi.Signal use SIGPIPE, SIGXFSZ, Signo
 from AArch64User.Abi.Sysno use Sysno, eqb as sysno_eqb
-from AArch64User.Abi.Sysno.Sysno use getdents64, ioctl, kill
+from AArch64User.Abi.Sysno.Sysno use close, getdents64, ioctl, kill
 from AArch64User.Linux.Descriptors use
     State-since, closingFds, fdsIn, fdsInControl, gettingFdLimit, givingFds, isRefusal, markingFds,
     onReply, replacingFd, settingFdLimit
@@ -43,8 +42,8 @@ from AArch64User.Linux.Mm.Stack use MmState-unreached, growToRefused, ofOption
 from AArch64User.Linux.Mm.UserCopy use failIfFaults, isWriteKind, splitByPage
 from AArch64User.Linux.Monad use
     M, anyBits, askEvenIfDying, askWorld, awaitReply, chance, demand, drain, errnoOf, failIf, forM,
-    getMm, havocAll, isErrno, mapM, modifyState, negErrno, notify, ofWord, orUnmodelled, peek,
-    pinRead, pinReadU32, u64At, unpinReads, void, when
+    getMm, havocAll, isErrno, isRestart, mapM, modifyState, negErrno, notify, ofWord, orUnmodelled,
+    peek, pinRead, pinReadU32, u64At, unpinReads, void, when
 from AArch64User.Linux.Signal.Pending use
     State-signalPending, changeMask, raiseOnSelf, setSigpending
 from AArch64User.Linux.State use
@@ -491,38 +490,49 @@ OutBuffer-fits t result bytes =
     && t.valid bytes
 
 unfoldable pub forSignal : (result : U64) → Bool
-forSignal result =
-    contains ⦃d = ℕ_discrete⦄
-      [ EINTR, ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND, ERESTART_RESTARTBLOCK ] (errnoOf result)
+forSignal result = nat_eqb (errnoOf result) EINTR || isRestart result
 
-unfoldable pub Result-allows : (words : List U64) (result : U64) → Result → Bool
-Result-allows _ result Result.zero = isErrno result || bits_eqb result (0 # 64)
-Result-allows _ result Result.small = isErrno result || ltb (toNat result) (2 ^ 31)
-Result-allows words result (Result.atLeast arg) =
+-- A result of a request that was `cut` for a signal, or of one that was not.
+unfoldable pub Result-allows : (words : List U64) (cut : Bool) (result : U64) → Result → Bool
+Result-allows _ _ result Result.zero = isErrno result || bits_eqb result (0 # 64)
+Result-allows _ _ result Result.small = isErrno result || ltb (toNat result) (2 ^ 31)
+Result-allows words _ result (Result.atLeast arg) =
     isErrno result || (leb (argNat words arg) (toNat result) && ltb (toNat result) (2 ^ 31))
-Result-allows _ result (Result.passing check) =
+Result-allows _ _ result (Result.passing check) =
     isErrno result || Check-passes (toBytes result) check
-Result-allows _ result Result.unsigned = isErrno result || ltb (toNat result) (2 ^ 32)
-Result-allows _ _ Result.wide = true
-Result-allows words result (Result.same arg) =
+Result-allows _ _ result Result.unsigned = isErrno result || ltb (toNat result) (2 ^ 32)
+Result-allows _ _ _ Result.wide = true
+Result-allows _ _ _ Result.anyNumber = true
+Result-allows words _ result (Result.same arg) =
     isErrno result || nat_eqb (toNat result) (argNat words arg)
-Result-allows words result (Result.sameOrPages arg) =
+Result-allows words _ result (Result.sameOrPages arg) =
     let most = min (argNat words arg) MAX_RW_COUNT in
     isErrno result
     || nat_eqb (toNat result) most
     || (not (bits_eqb result (0 # 64))
         && ltb (toNat result) most
         && nat_eqb (toNat result % pageBytes) 0)
-Result-allows words result (Result.infallible r) =
-    not (isErrno result) && Result-allows words result r
-Result-allows words result (Result.failsWith errors r) =
+Result-allows words cut result (Result.infallible r) =
+    not (isErrno result) && Result-allows words cut result r
+Result-allows words cut result (Result.failsWith errors r) =
     (not (isErrno result) || contains ⦃d = ℕ_discrete⦄ errors (errnoOf result))
-    && Result-allows words result r
-Result-allows words result (Result.cutWith errors r) =
-    (forSignal result && contains ⦃d = ℕ_discrete⦄ errors (errnoOf result))
-    || (not (forSignal result) && Result-allows words result r)
-Result-allows words result (Result.noWait r) =
-    not (forSignal result) && Result-allows words result r
+    && Result-allows words cut result r
+Result-allows words cut result (Result.cutWith errors r) =
+    (cut && forSignal result && contains ⦃d = ℕ_discrete⦄ errors (errnoOf result))
+    || (not (forSignal result) && Result-allows words cut result r)
+Result-allows words cut result (Result.noWait r) =
+    not (forSignal result) && Result-allows words cut result r
+
+unfoldable pub Result-isAnyNumber : Result → Bool
+Result-isAnyNumber Result.anyNumber = true
+Result-isAnyNumber _ = false
+
+-- Linux asks to repeat a call only with a signal due, so only a request that was `cut` can say so.
+-- This assumes that no FUSE server answers a lock with EINTR, or an `ioctl` with such a number, of
+-- its own accord: Linux would pass that on.
+unfoldable pub Result-admits : (words : List U64) (cut : Bool) (result : U64) → Result → Bool
+Result-admits words cut result r =
+    (cut || Result-isAnyNumber r || not (isRestart result)) && Result-allows words cut result r
 
 unfoldable pub Result-refusable : Result → Bool
 Result-refusable (Result.infallible _) = false
@@ -651,15 +661,17 @@ askInterrupted i call allowed args =
 unfoldable pub expose : (i : ℕ) (x : State) → State
 expose i x = cond (nat_eqb (length x.tasks) 1) x (updateTask i (λ t. record t { exposed = true }) x)
 
--- A thread with a signal due may ask the world to cut an interruptible call short.
+-- A thread with a signal due may ask the world to cut an interruptible call short. `allowed` gets
+-- whether it did.
 unfoldable pub sendAndReceive :
-    (i : ℕ) (c : Signature) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+    (i : ℕ) (c : Signature) (allowed : (cut : Bool) → U64 → Bool) (args : List Marshalled)
+    → M SyscallReply
 sendAndReceive i c allowed args =
-    let interrupted = askInterrupted i c.call allowed args in
-    cond (not (Result-interruptible c.result)) (askUninterruptibly c.call allowed args) (
+    let interrupted = askInterrupted i c.call (allowed true) args in
+    cond (not (Result-interruptible c.result)) (askUninterruptibly c.call (allowed false) args) (
       getModifyState (expose i) >>= λ st.
       cond (task st i).sigpending interrupted
-        (askOr c.call allowed args false (λ y. State-signalPending y i) interrupted))
+        (askOr c.call (allowed false) args false (λ y. State-signalPending y i) interrupted))
 
 unfoldable pub drainFirst : (c : M SyscallReply) → M SyscallReply
 drainFirst c = drain >> c
@@ -672,21 +684,23 @@ askWhile i call result kept args =
       λ q. get >>= λ st. demand (kept st) >> request q in
     let row = lockless call result [] in
     let c =
-      drainFirst
-        (sendAndReceive i row (λ y. Result-allows [] y result) (map Marshalled-plain args)) in
+      drainFirst (
+        sendAndReceive i row (λ cut y. Result-admits [] cut y result)
+          (map Marshalled-plain args)) in
     interpret check c >>= λ a. ofWord a.result
 
 -- Earlier stores reach memory before the request. The call may end before that, which shows as a
 -- reply alone: a failure or, where `Locking` allows it, any result. A lone thread with no shared
 -- mapping that was ever writable needs no such order.
 unfoldable pub drainThenSend :
-    (i : ℕ) (c : Signature) (allowed : U64 → Bool) (args : List Marshalled) → M SyscallReply
+    (i : ℕ) (c : Signature) (allowed : (cut : Bool) → U64 → Bool) (args : List Marshalled)
+    → M SyscallReply
 drainThenSend i c allowed args = get >>= λ x.
     let free =
       (nat_eqb (length x.tasks) 1 && not (Locking-eqb c.locks Locking.evenAlone))
       || Locking-eqb c.locks Locking.ifSent in
     let early : SyscallReply → Bool =
-      λ a. wellFormedReply allowed args a && (free || isErrno a.result) in
+      λ a. wellFormedReply (allowed false) args a && (free || isErrno a.result) in
     cond (singleThreaded x && not (MmState-writesFiles x.mm)) (sendAndReceive i c allowed args) (
       awaitReply (Request.syscall c.call (map (λ y. y.arg) args) false) early (λ _. true)
       >>= unmarshal args (drainFirst (sendAndReceive i c allowed args)))
@@ -716,8 +730,10 @@ Raise-allows words signal Raise.sent = nat_eqb signal (argNat words 1)
 unfoldable pub Signature-mayRaise : (c : Signature) (words : List U64) (signal : Signo) → Bool
 Signature-mayRaise c words signal = any c.raises (Raise-allows words signal)
 
-unfoldable pub Signature-ask :
-    (c : Signature) (i : ℕ) (words : List U64) → (U64 → Bool) → List Marshalled → M SyscallReply
+unfoldable pub Signature-ask : (c : Signature) (i : ℕ) (words : List U64)
+    → ((cut : Bool) → U64 → Bool)
+    → List Marshalled
+    → M SyscallReply
 Signature-ask c i words =
     cond (Locking-drains words c.locks) (drainThenSend i c) (sendAndReceive i c)
 
@@ -976,15 +992,15 @@ Signature-filled c args a =
 
 -- Marshal, pin, ask under descriptor rules, and raise the signal of the reply.
 unfoldable pub Signature-invoke :
-    (c : Signature) (i : ℕ) (x : State) (words : List U64) (allowed : U64 → Bool)
+    (c : Signature) (i : ℕ) (x : State) (words : List U64) (allowed : (cut : Bool) → U64 → Bool)
     (marshal : Param × U64 → M Marshalled)
     → M U64
 Signature-invoke c i x words allowed marshal = mapM marshal (zipList c.params words) >>= λ args.
     let grows =
       any (zipList c.params words) λ y. MmState-unreached x.mm (Param-buffer words y.1 y.0) in
     let refusals = cond grows (EFAULT ∷ x.refusals) x.refusals in
-    let fits : U64 → Bool = λ result.
-      Signature-admits c words args allowed result
+    let fits : Bool → U64 → Bool = λ cut result.
+      Signature-admits c words args (allowed cut) result
       || (Result-refusable c.result && isRefusal refusals result) in
     fillingFreed x.mm (outputs args) (Signature-filled c args) (
       pinOutputs args
@@ -1074,9 +1090,12 @@ expectAsIn i x y =
 unfoldable pub Signature-perform : (c : Signature) (i : ℕ) (registers : List U64) → M U64
 Signature-perform c i registers = get >>= λ x.
     let words = Signature-words c registers in
-    let allowed : U64 → Bool = λ result. Result-allows words result c.result in
+    -- A FUSE server may answer the flush of `close` with EINTR when no signal is due.
+    let allowed : Bool → U64 → Bool =
+      λ cut result. Result-admits words (cut || sysno_eqb c.call close) result c.result in
     cond (any (zipList c.params words) (State-argMustFault x words))
-      (let orFault : U64 → Bool = λ result. bits_eqb result (negErrno EFAULT) || allowed result in
+      (let orFault : Bool → U64 → Bool =
+          λ cut result. bits_eqb result (negErrno EFAULT) || allowed cut result in
         Signature-invoke c i x words orFault (marshalArgOrFault i x words) >>= λ result.
         forM (leaveJunk x words) (filterBool (State-argMustFault x words) (zipList c.params words))
         >> modifyState (expectAsIn i x)
