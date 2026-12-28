@@ -5597,6 +5597,131 @@ unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlic
     defaultChoiceAnswer
 fault_to_signal_check = refl
 
+-- Ticket #109: Non-paging data/inst aborts (`external`, `addressSize`, `tlbConflict`) on already-
+-- mapped pages deliver their Linux 6.18 `fault_info[]` / `arm64_notify_die` signals instead of
+-- demand-paging retry via `pageFault`.
+pub non_paging_abort_routing_check :
+    let mkAct : AArch64.Base.Bits.Bits 64 → LinuxState.Sigaction =
+      λ h. record { handler = h; flags = Sig.SA_SIGINFO; restorer = 0 # 64; mask = 0 # 64 } in
+    let acts1 =
+      set ⦃d = ℕ_discrete⦄ sampleSigState.current.signals.actions Sig.SIGBUS
+        (mkAct (0x402300 # 64)) in
+    let acts2 = set ⦃d = ℕ_discrete⦄ acts1 Sig.SIGSEGV (mkAct (0x402400 # 64)) in
+    let rxPage : LinuxState.UserPage = record {
+      frame = 0x401;
+      readable = true;
+      writable = false;
+      executable = true;
+      state = LinuxState.PageState.normal;
+    } in
+    let pagesExt = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.pages 0x401 (some rxPage) in
+    let reExt = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.rightsExact 0x401 true in
+    let stMapped = record sampleSigState {
+      current = record sampleSigState.current {
+        signals = record sampleSigState.current.signals { actions = acts2 };
+      };
+      mm = record sampleSigState.mm {
+        vm = record sampleSigState.mm.vm { pages = pagesExt; rightsExact = reExt };
+      };
+    } in
+    let u0 : UserRegs = record zeroUserRegs { pc = 0x401000 # 64; sp = 0x202F00 # 64 } in
+    -- Precondition: `0x200010` is mapped RW and `0x401000` is mapped RX in `space stMapped`, so
+    -- demand-paging `pageFault` would silently retry via `faultIn >> exitToUser`.
+    let mappedPrecond : Bool =
+      AArch64User.Machine.AddressSpace.optIsSome
+        (AArch64User.Machine.AddressSpace.lookup (LinuxState.space stMapped) read 0x200010)
+      && AArch64User.Machine.AddressSpace.optIsSome
+          (AArch64User.Machine.AddressSpace.lookup (LinuxState.space stMapped) trWrite 0x200010)
+      && AArch64User.Machine.AddressSpace.optIsSome (
+          AArch64User.Machine.AddressSpace.lookup
+            (LinuxState.space stMapped)
+            AArch64.State.Translation.AccessKind.execute 0x401000) in
+    let checkSea : AArch64.State.Exception.Exception
+        → AArch64.Base.Bits.Bits 64
+        → AArch64.Base.Bits.Bits 64
+        → Bool =
+      λ exc expectAddr expectEsr.
+        elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+          | SigOutcome.sigOk uH _ _ bufs ↦
+              let fb = readSliceOrZero bufs (toNat uH.sp) Sigframe.rtSigframeSize in
+              bits_eqb uH.pc (0x402300 # 64)
+              && bits_eqb (GprMap-get uH.gpr x0) (ofNat64 Sig.SIGBUS)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32 (native.List.take 4 (native.List.drop 8 fb)))
+                  Sig.BUS_OBJERR
+              && bits_eqb (Monad.u64At fb 16) expectAddr
+              && bits_eqb (Monad.u64At fb Sigframe.faultAddress) (0 # 64)
+              && bits_eqb
+                  (AArch64.Base.Bits.ofBytes 32
+                    (native.List.take 4 (native.List.drop (Sigframe.reserved + 528) fb)))
+                  Sig.ESR_MAGIC
+              && bits_eqb (Monad.u64At fb (Sigframe.reserved + 536)) expectEsr
+          | _ ↦ false
+        ] in
+    let checkKill : AArch64.State.Exception.Exception → Bool = λ exc.
+      elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+        | SigOutcome.sigExited (some (LinuxIface.ExitStatus.killed signo)) _ ↦ eqb signo Sig.SIGKILL
+        | _ ↦ false
+      ] in
+    let checkRetry : AArch64.State.Exception.Exception → Bool = λ exc.
+      elim (runSigProg 50 stMapped zeroViews [] (LinuxKernel.fault MmAlloc.any 0 u0 exc)) [
+        | SigOutcome.sigOk uRetry _ _ _ ↦ bits_eqb uRetry.pc u0.pc
+        | _ ↦ false
+      ] in
+    -- 1. `AbortCause.external` (FSC 0x10) on mapped RW/RX pages and vDSO -> `SIGBUS` / `BUS_OBJERR`
+    --    (`si_addr = la`, `fault_address = 0`, `esr_context = abortEsr`), never retrying.
+    let externalOk : Bool =
+      bits_eqb Sig.BUS_OBJERR (3 # 32)
+      && checkSea
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.external false)
+          (0x200010 # 64)
+          (0x92000010 # 64)
+      && checkSea
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.external true)
+          (0x200010 # 64)
+          (0x92000050 # 64)
+      && checkSea
+          (excInstAbort (0x401000 # 64) AArch64.State.Translation.AbortCause.external)
+          (0x401000 # 64)
+          (0x82000010 # 64)
+      && checkSea
+          (excInstAbort (0x7FFF0000 # 64) AArch64.State.Translation.AbortCause.external)
+          (0x7FFF0000 # 64)
+          (0x82000010 # 64) in
+    -- 2. `AbortCause.addressSize _` (FSC 0..3) and `AbortCause.tlbConflict` (FSC 0x30) on mapped
+    --    RW/RX pages and vDSO -> `SIGKILL` (`do_bad` -> `arm64_notify_die`), never retrying.
+    let killOk : Bool =
+      checkKill
+        (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 0) false)
+      && checkKill
+          (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.addressSize 2) true)
+      && checkKill
+          (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.addressSize 1))
+      && checkKill
+          (excInstAbort (0x7FFF0000 # 64) (AArch64.State.Translation.AbortCause.addressSize 0))
+      && checkKill
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)
+      && checkKill
+          (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict true)
+      && checkKill (excInstAbort (0x401000 # 64) AArch64.State.Translation.AbortCause.tlbConflict)
+      && checkKill
+          (excInstAbort (0x7FFF0000 # 64) AArch64.State.Translation.AbortCause.tlbConflict) in
+    -- 3. Genuine paging aborts (`translation`, `accessFlag`, `permission`) on the same mapped pages
+    --    still route through `pageFault` and retry cleanly.
+    let pagingRetryOk : Bool =
+      checkRetry (excDataAbort (0x200010 # 64) (translation 3) false)
+      && checkRetry
+          (excDataAbort (0x200010 # 64) (AArch64.State.Translation.AbortCause.accessFlag 3) true)
+      && checkRetry (excDataAbort (0x200010 # 64) (permission 3) true)
+      && checkRetry (excInstAbort (0x401000 # 64) (translation 3))
+      && checkRetry
+          (excInstAbort (0x401000 # 64) (AArch64.State.Translation.AbortCause.accessFlag 2))
+      && checkRetry (excInstAbort (0x401000 # 64) (permission 3)) in
+    (mappedPrecond && externalOk && killOk && pagingRetryOk) ≡ true
+unfolding all sampleMmState sampleKernelState sampleSigState runSigProg readSlice readSliceOrZero
+    defaultChoiceAnswer
+non_paging_abort_routing_check = refl
+
 -- vDSO choice oracle with configurable `insideVdso` flag, non-zero clobber bits (`0x5A...` /
 -- `0xF` for NZCV) so AAPCS64 clobber vs preservation checks are strictly non-tautological.
 pub vdsoChoiceAnswer :
