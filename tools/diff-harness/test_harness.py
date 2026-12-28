@@ -225,6 +225,19 @@ class TestNativeExec(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("out of JIT region bounds", res.stderr)
 
+    def test_malformed_single_token_input_line_rejected(self) -> None:
+        # Blank/whitespace-only lines are ignored cleanly.
+        blank = subprocess.run([str(NATIVE_BIN)], input="   \n\t\r\n", text=True, capture_output=True)
+        self.assertEqual(blank.returncode, 0, f"stderr={blank.stderr!r}")
+        self.assertEqual(blank.stdout, "")
+
+        # Single-token malformed lines must exit 2 instead of being skipped as blank lines.
+        for bad_line in ("abc\n", "1x\n", "99999999999999999999999\n"):
+            with self.subTest(bad_line=bad_line):
+                res = subprocess.run([str(NATIVE_BIN)], input=bad_line, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 2, f"stderr={res.stderr!r}")
+                self.assertIn("invalid instruction count token", res.stderr)
+
     def test_fatal_signal_handler_unmapped_sp_and_garbage_tpidr(self) -> None:
         # UDF #0 (0x00000000) triggers SIGILL (4) while JIT holds unmapped SP and garbage TPIDR_EL0.
         # Must run on sigaltstack with TLS-free raw syscalls, exit 128+4=132, and print case 0.
@@ -277,6 +290,70 @@ class TestNativeExec(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertIn("132", msg)
         self.assertIn("native_exec: fatal signal 4 on case 0", msg)
+
+    def test_filter_valid_xml_drops_only_sigill_and_reraises_other_errors(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from corpus import RegState, TestCase
+        from run import (
+            NativeExecError,
+            NativeUnsupportedInstructionError,
+            _filter_valid_xml,
+            ensure_native_exec,
+            run_native_batch,
+        )
+
+        ensure_native_exec()
+
+        def make_case(name: str, word: int, x0: int = 0) -> TestCase:
+            xs = [0] * 31
+            xs[0] = x0
+            return TestCase(
+                name=name,
+                enc_class="test",
+                desc=name,
+                words=[word],
+                pre=RegState(flags=0, pc=0, sp=0xDEAD_BEEF_1234_5679, tpidr_el0=0x1234, x=xs),
+            )
+
+        nop_a = make_case("nop_a", 0xD503201F)
+        udf_bad = make_case("udf_bad", 0x00000000)  # UDF #0 -> SIGILL (signal 4)
+        nop_b = make_case("nop_b", 0xD503201F)
+        null_load = make_case("null_load", 0xF9400001, x0=0)  # LDR X1, [X0] -> SIGSEGV (signal 11)
+
+        self.assertEqual(_filter_valid_xml([]), [])
+
+        with self.assertRaises(NativeUnsupportedInstructionError):
+            run_native_batch([udf_bad])
+
+        # SIGILL vectors are isolated and dropped while valid neighbors survive.
+        kept = _filter_valid_xml([nop_a, udf_bad, nop_b])
+        self.assertEqual([c.name for c in kept], ["nop_a", "nop_b"])
+
+        # Real SIGSEGV from native_exec must propagate (not be swallowed as unsupported silicon).
+        with self.assertRaises(NativeExecError) as segv_ctx:
+            _filter_valid_xml([nop_a, null_load, nop_b])
+        self.assertNotIsInstance(segv_ctx.exception, NativeUnsupportedInstructionError)
+        self.assertIn("fatal signal 11", str(segv_ctx.exception))
+
+        # Protocol/framing errors from _exec_native raise NativeExecError (not SIGILL) and propagate loudly.
+        from unittest import mock
+
+        bad_stdout = subprocess.CompletedProcess(
+            args=[str(NATIVE_BIN)], returncode=0, stdout="deadbeef\n", stderr=""
+        )
+        with mock.patch("run.subprocess.run", return_value=bad_stdout):
+            with self.assertRaises(NativeExecError) as proto_ctx:
+                _filter_valid_xml([nop_a, nop_b])
+        self.assertNotIsInstance(proto_ctx.exception, NativeUnsupportedInstructionError)
+        self.assertIn("Expected 2 native outputs, got 1", str(proto_ctx.exception))
+
+        # Generic runner RuntimeError must also propagate loudly.
+        def failing_protocol(_batch: list[TestCase]):
+            raise RuntimeError("runner transport failure")
+
+        with self.assertRaisesRegex(RuntimeError, "runner transport failure"):
+            _filter_valid_xml([nop_a, nop_b], run_batch=failing_protocol)
 
     def test_scratch_arena_load_store_sp_and_diff(self) -> None:
         # STR X1, [X0, #3] (unaligned via STUR X1, [X0, #3] -> 0xf8003001)
@@ -419,14 +496,101 @@ class TestNativeExec(unittest.TestCase):
         self.assertEqual(out_lit["mem_diff"], [])
 
     def test_scratch_arena_guard_page_traps_oob(self) -> None:
-        # LDUR X1, [X0, #-8] (0xf85f8001) with X0 = arena_base + 0 hits lower PROT_NONE guard page -> SIGSEGV (139)
-        parts = ["1", "f85f8001", "0", "-1", "0", "0", "0", "0", "0", "0"]
-        parts.extend(["0"] * 31)
-        parts.extend(["M", "0", "0", "1", "0", "0", "0"])
-        payload = " ".join(parts) + "\n"
-        res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
-        self.assertEqual(res.returncode, 128 + 11, f"stderr={res.stderr!r}")
-        self.assertIn("native_exec: fatal signal 11 on case 0", res.stderr)
+        # Upper OOB access at arena_base + 4096 (LDUR X1, [X0, #0] = 0xf8400001) hits upper PROT_NONE guard page -> SIGSEGV (139).
+        parts_hi = ["1", "f8400001", "0", "-1", "0", "0", "0", "0", "0", "0"]
+        parts_hi.extend(["0"] * 31)
+        parts_hi.extend(["M", "0", "0", "1", "0", "4096", "0"])
+        res_hi = subprocess.run(
+            [str(NATIVE_BIN)], input=" ".join(parts_hi) + "\n", text=True, capture_output=True
+        )
+        self.assertEqual(res_hi.returncode, 128 + 11, f"stderr={res_hi.stderr!r}")
+        self.assertIn("native_exec: fatal signal 11 on case 0", res_hi.stderr)
+
+        # On 4 KiB page hosts, LDUR X1, [X0, #-8] (0xf85f8001) with X0 = arena_base + 0 hits lower PROT_NONE guard page -> SIGSEGV (139).
+        if os.sysconf("SC_PAGESIZE") == 4096:
+            parts = ["1", "f85f8001", "0", "-1", "0", "0", "0", "0", "0", "0"]
+            parts.extend(["0"] * 31)
+            parts.extend(["M", "0", "0", "1", "0", "0", "0"])
+            payload = " ".join(parts) + "\n"
+            res = subprocess.run([str(NATIVE_BIN)], input=payload, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 128 + 11, f"stderr={res.stderr!r}")
+            self.assertIn("native_exec: fatal signal 11 on case 0", res.stderr)
+
+    def test_scratch_arena_bounds_enforced_across_4k_16k_and_64k_pages(self) -> None:
+        host_page_sz = os.sysconf("SC_PAGESIZE")
+
+        def build_mem_payload(word_hex: str, reg0_off: int, x1_hex: str = "1122334455667788") -> str:
+            xs = ["0"] * 31
+            xs[1] = x1_hex
+            parts = ["1", word_hex, "0", "-1", "0", "0", "0", "0", "0", "0"]
+            parts.extend(xs)
+            parts.extend(["M", "0", "0", "1", "0", str(reg0_off), "0"])
+            return " ".join(parts) + "\n"
+
+        for sim_page_sz in (4096, 16384, 65536):
+            if sim_page_sz < host_page_sz:
+                continue
+            env = os.environ.copy()
+            env["NATIVE_EXEC_SCRATCH_PAGE_SIZE"] = str(sim_page_sz)
+
+            with self.subTest(page_sz=sim_page_sz, kind="valid_top_edge"):
+                # STR X1, [X0] (0xf9000001) at offset 4088 writes bytes [4088..4095] cleanly.
+                payload = build_mem_payload("f9000001", 4088, "0123456789abcdef")
+                res = subprocess.run([str(NATIVE_BIN)], input=payload, env=env, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, f"stderr={res.stderr!r}")
+                toks = res.stdout.strip().split()
+                self.assertEqual(toks[38], "M")
+                arena_base = int(toks[39], 16)
+                self.assertEqual(arena_base & 0xFFF, 0)
+                n_diff = int(toks[41], 10)
+                diff = {
+                    int(toks[42 + 2 * i], 10): int(toks[43 + 2 * i], 16)
+                    for i in range(n_diff)
+                }
+                for i in range(8):
+                    exp_b = (0x0123456789ABCDEF >> (8 * i)) & 0xFF
+                    init_b = ((4088 + i) * 37 + 165) & 0xFF
+                    if exp_b != init_b:
+                        self.assertEqual(diff.get(4088 + i), exp_b)
+
+            with self.subTest(page_sz=sim_page_sz, kind="upper_oob_at_4096"):
+                # STR X1, [X0] at offset 4096 must immediately hit upper PROT_NONE guard page.
+                payload = build_mem_payload("f9000001", 4096)
+                res = subprocess.run([str(NATIVE_BIN)], input=payload, env=env, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 128 + 11, f"stderr={res.stderr!r}")
+                self.assertIn("native_exec: fatal signal 11 on case 0", res.stderr)
+
+            with self.subTest(page_sz=sim_page_sz, kind="upper_straddle_at_4092"):
+                # STUR X1, [X0, #0] (0xf8000001) at offset 4092 straddles 4096 -> SIGSEGV.
+                payload = build_mem_payload("f8000001", 4092)
+                res = subprocess.run([str(NATIVE_BIN)], input=payload, env=env, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 128 + 11, f"stderr={res.stderr!r}")
+                self.assertIn("native_exec: fatal signal 11 on case 0", res.stderr)
+
+            for store_kind, word_hex in (("lower_oob_nonzero", "f81f8001"), ("lower_oob_zero", "f81f801f")):
+                with self.subTest(page_sz=sim_page_sz, kind=store_kind):
+                    # STUR X1/XZR, [X0, #-8] at offset 0:
+                    # - 4 KiB page: faults immediately on lower PROT_NONE guard page (SIGSEGV).
+                    # - 16 KiB / 64 KiB page: caught by leading-padding canary check.
+                    payload = build_mem_payload(word_hex, 0)
+                    res = subprocess.run([str(NATIVE_BIN)], input=payload, env=env, text=True, capture_output=True)
+                    if sim_page_sz == 4096:
+                        self.assertEqual(res.returncode, 128 + 11, f"stderr={res.stderr!r}")
+                        self.assertIn("native_exec: fatal signal 11 on case 0", res.stderr)
+                    else:
+                        self.assertNotEqual(res.returncode, 0, "expected padding write to fail")
+                        self.assertEqual(res.stdout, "")
+                        self.assertIn("scratch arena lower padding modified on case 0", res.stderr)
+                        self.assertIn("-8", res.stderr)
+
+        # Invalid NATIVE_EXEC_SCRATCH_PAGE_SIZE overrides must be rejected cleanly.
+        for bad_val in ("12345", "-4096", "abc", "2048"):
+            with self.subTest(bad_page_sz=bad_val):
+                env = os.environ.copy()
+                env["NATIVE_EXEC_SCRATCH_PAGE_SIZE"] = bad_val
+                res = subprocess.run([str(NATIVE_BIN)], input="", env=env, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 2, f"stderr={res.stderr!r}")
+                self.assertIn("NATIVE_EXEC_SCRATCH_PAGE_SIZE", res.stderr)
 
 
 class TestDiffHarnessOrchestrator(unittest.TestCase):
@@ -547,6 +711,58 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("ANTT_BIN", res.stderr)
+
+    def test_resolve_antt_binary_supports_bare_command_on_path(self) -> None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        from unittest import mock
+        from run import resolve_antt_binary
+
+        real_bin, real_lib = resolve_antt_binary()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            cmd_name = "antt-path-test"
+            link_path = bin_dir / cmd_name
+            link_path.symlink_to(real_bin)
+
+            nonexec_name = "antt-nonexec-test"
+            nonexec_path = bin_dir / nonexec_name
+            nonexec_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec_path.chmod(0o644)
+
+            path_with_tmp = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            # Bare command name on PATH resolves cleanly.
+            with mock.patch.dict(os.environ, {"ANTT_BIN": cmd_name, "PATH": path_with_tmp}):
+                got_bin, got_lib = resolve_antt_binary()
+            self.assertEqual(got_bin, real_bin)
+            self.assertEqual(got_lib, real_lib)
+
+            # Nonexistent bare command raises RuntimeError.
+            with mock.patch.dict(
+                os.environ, {"ANTT_BIN": "definitely_missing_antt_cmd_117", "PATH": path_with_tmp}
+            ):
+                with self.assertRaisesRegex(RuntimeError, "ANTT_BIN"):
+                    resolve_antt_binary()
+
+            # Empty ANTT_BIN raises RuntimeError.
+            with mock.patch.dict(os.environ, {"ANTT_BIN": "", "PATH": path_with_tmp}):
+                with self.assertRaisesRegex(RuntimeError, "ANTT_BIN"):
+                    resolve_antt_binary()
+
+            # Non-executable file on PATH raises RuntimeError.
+            with mock.patch.dict(os.environ, {"ANTT_BIN": nonexec_name, "PATH": path_with_tmp}):
+                with self.assertRaisesRegex(RuntimeError, "ANTT_BIN"):
+                    resolve_antt_binary()
+
+            # Path containing a directory separator does not fall back to PATH lookup.
+            with mock.patch.dict(
+                os.environ, {"ANTT_BIN": f"missing_dir/{cmd_name}", "PATH": path_with_tmp}
+            ):
+                with self.assertRaisesRegex(RuntimeError, "ANTT_BIN"):
+                    resolve_antt_binary()
 
     def test_relative_antt_cache_dir_is_resolved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
