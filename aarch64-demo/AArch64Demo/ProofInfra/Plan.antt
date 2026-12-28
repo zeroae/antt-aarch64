@@ -14,9 +14,9 @@ from AArch64.State.Regs use RegViews, UserRegs
 from AArch64.State.Translation use AbortCause, AccessKind, execute, read, write
 from AArch64Demo.ProofInfra.Footprint use Footprint
 from AArch64Demo.ProofInfra.Sees use
-    KernelOk, KernelOk_seenKernel, KernelOk_task0, MemSees_clearExcl, MemSees_drainMem, QuietWorld,
-    RegViews-Bounded, Sees, Sees_background_step, Sees_closedModelled, Sees_disturbed_none,
-    Sees_no_contest, Thread-Uncontested, Thread-ViewsBounded, memSeen
+    KernelOk, KernelOk_seenKernel, KernelOk_task0, MemSees_clearExcl, MemSees_clearExclThreads,
+    MemSees_drainMem, QuietWorld, RegViews-Bounded, Sees, Sees_background_step, Sees_closedModelled,
+    Sees_disturbed_none, Sees_no_contest, Thread-Uncontested, Thread-ViewsBounded, memSeen
 from AArch64Demo.ProofInfra.WriteSafe use Thread-WriteSafe, UserCertify_absent_empty
 from AArch64User.Linux.Interface use ExitStatus, interface
 from AArch64User.Linux.Kernel use linux
@@ -40,12 +40,14 @@ from AArch64User.Machine.Pins use
 from AArch64User.Machine.Properties use
     Closed-blocked, Defined, Partial, Run, Run-Fair, Total, closedLts
 from AArch64User.Machine.Step use
-    Activity, KernelAnswer, KernelStep, Step as MachineStep, UserStep, drainMem, isPagingAbort
+    Activity, KernelAnswer, KernelStep, Step as MachineStep, UserStep, clearExclThreads, drainMem,
+    isPagingAbort
 from AArch64User.Machine.UserConfig use UserConfig
 from AArch64User.Machine.UserMachine use
     Agent-thread, Pins, Pins-empty, Thread, Threads-get, Threads-set, UserMachine, absent, inKernel,
     ready, seenBy, setThread
 from AArch64User.Machine.World use Step as WorldStep, World
+from AArch64User.Proofs.Lent use clearExclThreads_log
 from AArch64User.Proofs.Plain use abortFault_paging
 from Prim use no, yes
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
@@ -646,7 +648,7 @@ Terminated_step _ ht (ClosedStep.sync (MachineStep.user {i = i} {old = old} hNow
 Terminated_step _ ht (ClosedStep.sync (MachineStep.kernel {i = i} hNow _ _) _) =
     let hNil : Threads-get _ i ≡ absent = rw ht.threadsNil (Threads-get_nil i) in
     absurd (cc (sym hNow ∙ hNil))
-Terminated_step qw _ (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov)) =
+Terminated_step qw _ (ClosedStep.sync (MachineStep.act _ _ _ _ _ _ _) (WorldStep.act hMov)) =
     absurd (qw.noMoves _ _ (some _) _ hMov)
 Terminated_step _ ht (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) =
     absurd (cc (rw (ht.threadsNil, Threads-get_nil i) at hDist))
@@ -924,7 +926,7 @@ Sees_inKernel_step_cases {h = h} {s = s} _ hs hTh0
       | no hNe ↦ absurd (cc (sym hNow ∙ hs.otherAbsent i hNe))
     ]
 Sees_inKernel_step_cases qw _ _
-      (ClosedStep.sync (MachineStep.act _ _ _ _ _ _) (WorldStep.act hMov)) =
+      (ClosedStep.sync (MachineStep.act _ _ _ _ _ _ _) (WorldStep.act hMov)) =
     absurd (qw.noMoves _ _ (some _) _ hMov)
 Sees_inKernel_step_cases _ hs _ (ClosedStep.sync (MachineStep.reread i _ _ _ hDist) _) =
     absurd (cc (sym (Sees_disturbed_none hs i) ∙ hDist))
@@ -938,16 +940,21 @@ pub KernelStep_ret_resumes :
 KernelStep_ret_resumes KernelStep.resume = (refl, refl)
 
 -- Stepping through `inKernel Pins-empty v (ask (getModify (λ x. x)) k)` yields `k s.kernel` with
--- unchanged `s.kernel`, `s.mem`, and `Pins-empty`!
+-- unchanged `s.kernel`, `Pins-empty`, and `clearExclThreads s.mem cleared`.
 pub KernelStep_get_advances :
     {h : UserConfig} {s : UserMachine interface State} {v : RegViews}
     {k : State → KernelProg interface State UserRegs} {e : Option (Event interface)}
     {p : UserMachine interface State}
     → KernelStep h linux s 0 Pins-empty v (ask (KernelReq.getModify λ x. x) k) e p
-    → (e ≡ none) × (p ≡ setThread s 0 (inKernel Pins-empty v (k s.kernel)))
+    → (cleared : List ℕ) × (e ≡ none)
+      × (p ≡ setThread
+            (record s { mem = clearExclThreads s.mem cleared })
+            0
+            (inKernel Pins-empty v (k s.kernel)))
 unfolding KernelReq-pinsAfter KernelReq-viewsAfter Pins-empty
     AArch64User.Machine.Pins.KernelReq-pinnedAfter AArch64User.Machine.Pins.KernelReq-contestedAfter
-KernelStep_get_advances (KernelStep.answer (KernelAnswer.getModify _)) = (refl, refl)
+KernelStep_get_advances (KernelStep.answer (KernelAnswer.getModify cleared _)) =
+    (cleared, refl, refl)
 
 -- ## 6. `Sees` Preservation Across Kernel Entry and Kernel Transitions
 
@@ -986,6 +993,29 @@ Sees_enterKernel {s = s} hs hProm v' hV' prog =
     },
       hSeen, Threads-get_set_same s.threads 0 t', hProm')
 
+-- Clearing exclusive reservations (`clearExclThreads`) preserves `Sees f`, `memSeen`,
+-- thread 0's `prom`, and the memory log.
+pub Sees_clearExclThreads :
+    {ω : Type 0} {f : Footprint} {s : Closed interface State ω} (cleared : List ℕ) (hs : Sees f s)
+    → let m' = clearExclThreads s.mem cleared in
+      Sees f (record s { machine = record s.machine { mem = m' } })
+      × (memSeen m' ≡ memSeen s.mem)
+      × ((get m'.local (Agent-thread 0)).prom ≡ (get s.mem.local (Agent-thread 0)).prom)
+      × (m'.log ≡ s.mem.log)
+Sees_clearExclThreads {s = s} cleared hs =
+    let (hm', hSeen, hProm) = MemSees_clearExclThreads cleared hs.memSees in
+    let hLog = clearExclThreads_log s.mem cleared in
+    (record {
+      runningStatus = hs.runningStatus;
+      otherAbsent = hs.otherAbsent;
+      kernelOk = hs.kernelOk;
+      memSees = hm';
+      thread0WriteSafe = hs.thread0WriteSafe;
+      thread0Views = rw hLog hs.thread0Views;
+      thread0Uncontested = hs.thread0Uncontested;
+    },
+      hSeen, hProm, hLog)
+
 -- Stepping a read-only `getModify (λ x. x)` kernel request preserves `Sees f` and `memSeen`.
 pub Sees_kernel_get :
     {ω : Type 0} {h : UserConfig} {f : Footprint} {s : Closed interface State ω} {v : RegViews}
@@ -998,13 +1028,16 @@ pub Sees_kernel_get :
       × (Threads-get p.threads 0 ≡ inKernel Pins-empty v (k s.kernel))
       × (p.kernel ≡ s.kernel)
       × (memSeen p.mem ≡ memSeen s.mem)
-Sees_kernel_get {s = s} {v = v} {k = k} hs hTh0 ks =
-    let (hE, hP) = KernelStep_get_advances ks in
-    let hV : RegViews-Bounded v (length s.mem.log) = rw hTh0 at hs.thread0Views in
+Sees_kernel_get {f = f} {s = s} {v = v} {k = k} hs hTh0 ks =
+    let (cleared, hE, hP) = KernelStep_get_advances ks in
+    let (hsClear, hSeen, _, hLog) = Sees_clearExclThreads cleared hs in
+    let hV : RegViews-Bounded v (length (clearExclThreads s.mem cleared).log) =
+      rw hLog (rw hTh0 at hs.thread0Views) in
     let hs' =
-      Sees_setThread0 hs (inKernel Pins-empty v (k s.kernel)) tt hV unfold Pins-empty in refl in
+      Sees_setThread0 hsClear (inKernel Pins-empty v (k s.kernel)) tt hV
+        unfold Pins-empty in refl in
     (hE, rw hP hs', rw hP unfold setThread in Threads-get_set_same s.threads 0 _,
-      rw hP unfold setThread in refl, rw hP unfold setThread in refl)
+      rw hP unfold setThread in refl, rw hP unfold setThread in hSeen)
 
 -- Stepping `KernelStep.resume` from `inKernel Pins-empty v (ret u)` preserves `Sees f` and `memSeen`.
 pub Sees_kernel_ret :

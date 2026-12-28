@@ -158,6 +158,18 @@ clearPrefetched m ag = record m {
   prefetched = set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.prefetched ag [];
 }
 
+-- Clear `xclb := none` on every thread in `cleared`.
+-- Note: `cleared` may soundly over-approximate the set of shrunk threads (ARMv8-A permits global
+-- and local exclusive monitor loss independently of `spuriousExclFail` and pending promises, while
+-- `SeqCertify` preserves promise soundness), which is required for constructive zero-axiom
+-- `FairRunExists` over abstract `Kernel I κ` where `SpacePreserved` is undecidable. Non-shrinking
+-- transitions may pass `cleared = []` (as `KernelOracle-default` does), leaving every thread's
+-- `xclb` unchanged (`clearExclThreads m [] = m`).
+unfoldable pub clearExclThreads : Memory ℕ → List ℕ → Memory ℕ
+clearExclThreads m [] = m
+clearExclThreads m (j ∷ rest) =
+    clearExclThreads (Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread j)) rest
+
 -- Append one immediate kernel byte-write piece to `m.log` (updating `coh`/`vwr`/`fwdb` for `ag`,
 -- leaving `dcCvau`/`icIvau` untouched so code writes remain I-cache stale until cleaned).
 unfoldable pub appendImmediateWrite : Memory ℕ → Agent ℕ → Bytes → Memory ℕ
@@ -610,53 +622,67 @@ pub data SeqCertify {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (
 
 -- ## In the kernel
 
--- The child runs as thread `j` with `zeroViews`, with a copy of `source`.
+-- The child runs as thread `j` with `zeroViews`, with a copy of `source`, and atomically clears
+-- `xclb` on `cleared` threads.
 unfoldable pub UserMachine-afterFork :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (child : ForkChild I κ)
-    (j : ℕ) (x : κ) (source : Contents)
+    (j : ℕ) (x : κ) (source : Contents) (cleared : List ℕ)
     → UserMachine I κ
-UserMachine-afterFork K s child j x source =
+UserMachine-afterFork K s child j x source cleared =
     let count = child.copied s.kernel in
     record (setThread s j
       (inKernel Pins-empty zeroViews (K.enter j child.regs KernelEntry.forked))) {
         kernel = x;
-        mem = clearPrefetched (drainMem (fillFrames s.mem count count source) j) (Agent-thread j);
+        mem =
+            clearExclThreads
+              (clearPrefetched (drainMem (fillFrames s.mem count count source) j) (Agent-thread j))
+              cleared;
       }
 
--- `exec` drains thread `i`, populates the new image's frames, and clears prefetched code.
+-- `exec` drains thread `i`, populates the new image's frames, clears prefetched code, and
+-- atomically clears `xclb` on `cleared` threads.
 unfoldable pub UserMachine-afterExec :
-    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (y : NewImage κ) → UserMachine I κ
-UserMachine-afterExec s i y = record s {
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : ℕ) (y : NewImage κ) (cleared : List ℕ)
+    → UserMachine I κ
+UserMachine-afterExec s i y cleared = record s {
   kernel = y.state;
   mem =
-      clearPrefetched (fillFrames (drainMem s.mem i) y.firstFrame y.frames y.contents)
-        (Agent-thread i);
+      clearExclThreads
+        (clearPrefetched (fillFrames (drainMem s.mem i) y.firstFrame y.frames y.contents)
+          (Agent-thread i))
+        cleared;
 }
 
--- `act` contests loose pins hit by world writes, updates `kernel`, and appends world writes.
+-- `act` contests loose pins hit by world writes, updates `kernel`, appends world writes, and
+-- atomically clears `xclb` on `cleared` threads.
 unfoldable pub UserMachine-afterAct :
     {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act) (x : κ)
-    (hit : Loc)
+    (hit : Loc) (cleared : List ℕ)
     → UserMachine I κ
-UserMachine-afterAct K s a x hit = record s {
+UserMachine-afterAct K s a x hit cleared = record s {
   threads =
       map
         (Thread-contest
           (filterBool (contains ⦃d = ℕ_discrete⦄ (Bytes-loc (K.effectOf s.kernel a).writes)) hit))
         s.threads;
   kernel = x;
-  mem = appendWorldWrites s.mem (K.effectOf s.kernel a).writes;
+  mem = clearExclThreads (appendWorldWrites s.mem (K.effectOf s.kernel a).writes) cleared;
 }
 
--- Atomic empty-promise guard: any live thread whose `AddressSpace` loses a valid byte translation
--- across `s.kernel -> next` must have no pending Promises at the moment `s.kernel` transitions.
+-- Atomic empty-promise and cleared-`xclb` guard: any live thread whose `AddressSpace` loses a
+-- valid byte translation across `s.kernel -> next` must have no pending Promises in `s.mem` and
+-- have its exclusive reservation cleared (`xclb ≡ none`) in the post-state memory `m'`.
+-- The `inl` (`SpacePreserved`) branch imposes no constraint on `cleared`, permitting sound
+-- over-clearing (see `clearExclThreads`) while allowing `cleared = []` for unaffected threads.
 abbrev pub NoDanglingPromises :
-    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (next : κ) → Type 0
-NoDanglingPromises K s next =
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (next : κ) (m' : Memory ℕ)
+    → Type 0
+NoDanglingPromises K s next m' =
     (j : ℕ)
     → nat_ltb j (length s.threads) ≡ true
     → SpacePreserved (K.space (K.viewOf j s.kernel)) (K.space (K.viewOf j next))
-      ⊎ ((get s.mem.local (Agent-thread j)).prom ≡ [])
+      ⊎ (((get s.mem.local (Agent-thread j)).prom ≡ [])
+          × ((get m'.local (Agent-thread j)).xclb ≡ none))
 
 -- The answer to a request of kernel code, with the event shown and the new state.
 pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ)
@@ -664,18 +690,23 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
     : (q : KernelReq I κ) → KernelReq-Ans q → Option (Event I) → UserMachine I κ → Type 0 where
   choose : {x : I.Choice} {a : I.Answer x} (allowed : I.allows x a ≡ true)
       → KernelAnswer h K s i (KernelReq.choose x) a none s
-  getModify : {f : κ → κ} (noDangling : NoDanglingPromises K s (f s.kernel))
+  getModify :
+      {f : κ → κ} (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s (f s.kernel) (clearExclThreads s.mem cleared))
       → KernelAnswer h K s i
           (KernelReq.getModify f)
           s.kernel none
-          (record s { kernel = f s.kernel })
+          (record s { kernel = f s.kernel; mem = clearExclThreads s.mem cleared })
   scanNonzero :
       {f : (ℕ → Bool) → κ → κ} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
-      (noDangling : NoDanglingPromises K s (f (UserMachine-nonzero s ts) s.kernel))
-      → KernelAnswer h K s i
-          (KernelReq.scanNonzero f)
-          tt none
-          (record s { kernel = f (UserMachine-nonzero s ts) s.kernel })
+      (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s
+        (f (UserMachine-nonzero s ts) s.kernel)
+        (clearExclThreads s.mem cleared))
+      → KernelAnswer h K s i (KernelReq.scanNonzero f) tt none (record s {
+        kernel = f (UserMachine-nonzero s ts) s.kernel;
+        mem = clearExclThreads s.mem cleared;
+      })
   pinRead : {buffer : Buffer} (ts : PAddr → View) (consistent : ViewConsistent s.mem i ts)
       → KernelAnswer h K s i
           (KernelReq.pinRead buffer)
@@ -701,12 +732,15 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
       (served : Serves h s i
         (evLoad (machineLoc K s (Buffer-word32 a read)) plain false zeroView zeroView val pv)
         m)
-      (noDangling : NoDanglingPromises K s (f (ofNat32 val.val) s.kernel))
+      (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s
+        (f (ofNat32 val.val) s.kernel)
+        (clearExclThreads m cleared))
       → KernelAnswer h K s i
           (KernelReq.load a f)
           (ofNat32 val.val)
           none
-          (record s { kernel = f (ofNat32 val.val) s.kernel; mem = m })
+          (record s { kernel = f (ofNat32 val.val) s.kernel; mem = clearExclThreads m cleared })
   store :
       {a : U64} {bytes : List Byte} {m : Memory ℕ}
       (served : Serves h s i
@@ -728,12 +762,18 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
               (f (ofNat32 old.val, s.kernel)).0.val))
           pv)
         m)
-      (noDangling : NoDanglingPromises K s (f (ofNat32 old.val, s.kernel)).1)
+      (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s
+        (f (ofNat32 old.val, s.kernel)).1
+        (clearExclThreads m cleared))
       → KernelAnswer h K s i
           (KernelReq.rmw a f)
           (ofNat32 old.val, s.kernel)
           none
-          (record s { kernel = (f (ofNat32 old.val, s.kernel)).1; mem = m })
+          (record s {
+            kernel = (f (ofNat32 old.val, s.kernel)).1;
+            mem = clearExclThreads m cleared;
+          })
   -- Synchronize `ThreadView` and PoU with empty Promises, clearing `xclb`.
   drain : (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
       → KernelAnswer h K s i KernelReq.drain tt none (record s { mem = drainMem s.mem i })
@@ -759,14 +799,16 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
   -- and a `ThreadView` synchronized to `s.mem.log`.
   spawn :
       {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
-      {j : ℕ} {x : κ} (can : CanStart s admit j x) (noDangling : NoDanglingPromises K s x)
+      {j : ℕ} {x : κ} (can : CanStart s admit j x) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x
+        (clearExclThreads (clearPrefetched (drainMem s.mem j) (Agent-thread j)) cleared))
       → KernelAnswer h K s i
           (KernelReq.spawn n admit child hold)
           true
           (some (notice i (n j)))
           (record (setThread s j (Thread-born child hold)) {
             kernel = x;
-            mem = clearPrefetched (drainMem s.mem j) (Agent-thread j);
+            mem = clearExclThreads (clearPrefetched (drainMem s.mem j) (Agent-thread j)) cleared;
           })
   noSpawn :
       {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
@@ -778,12 +820,14 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
       (can : CanStart s (ForkChild-join child) j x)
       (pinned : all (Bytes-loc junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s))
         ≡ true)
-      (noDangling : NoDanglingPromises K s x)
+      (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x
+        (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk) cleared).mem)
       → KernelAnswer h K s i
           (KernelReq.fork child)
           true
           (some (notice i (child.notice (some j) s.kernel)))
-          (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk))
+          (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk) cleared)
   noFork :
       {child : ForkChild I κ} (inModel : child.inModel ≡ true)
       (cannot : ForkChild-join child (length s.threads) s.kernel ≡ none)
@@ -797,29 +841,32 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
   -- Requires empty Promises; fills new image frames, resets views via `KernelReq-viewsAfter`.
   exec :
       {g : I.Program} {n : I.Notice} (y : NewImage κ) (loads : K.Loads s.kernel i g y)
-      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
-      (noDangling : NoDanglingPromises K s y.state)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ []) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s y.state (UserMachine-afterExec s i y cleared).mem)
       → KernelAnswer h K s i
           (KernelReq.exec g n)
           y.regs
           (some (notice i n))
-          (UserMachine-afterExec s i y)
+          (UserMachine-afterExec s i y cleared)
   notify :
       {what : I.Notice} → KernelAnswer h K s i (KernelReq.notify what) tt (some (notice i what)) s
-  send : {q : I.Request} {f : κ → κ} (noDangling : NoDanglingPromises K s (f s.kernel))
+  send :
+      {q : I.Request} {f : κ → κ} (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s (f s.kernel) (clearExclThreads s.mem cleared))
       → KernelAnswer h K s i
           (KernelReq.send q f)
           tt
           (some (request i q))
-          (record s { kernel = f s.kernel })
+          (record s { kernel = f s.kernel; mem = clearExclThreads s.mem cleared })
   receive :
       {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool} {a : I.Reply q}
-      {x : κ} (admitted : admit a s.kernel ≡ some x) (noDangling : NoDanglingPromises K s x)
+      {x : κ} (admitted : admit a s.kernel ≡ some x) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x (clearExclThreads s.mem cleared))
       → KernelAnswer h K s i
           (KernelReq.receive q admit isReady)
           (some a)
           (some (reply i q a))
-          (record s { kernel = x })
+          (record s { kernel = x; mem = clearExclThreads s.mem cleared })
   noReply :
       {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool}
       (released : isReady s.kernel ≡ true)
@@ -846,18 +893,21 @@ pub data KernelStep {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I
     : KernelProg I κ UserRegs → Option (Event I) → UserMachine I κ → Type 0 where
   resume :
       {u : UserRegs} → KernelStep h K s i pins views (ret u) none (setThread s i (ready u views))
-  -- Thread exit requires empty Promises, no dangling sibling Promises if `last` shrinks any
-  -- live thread's `AddressSpace`, and clears `xclb := none`.
+  -- Thread exit requires empty Promises, no dangling sibling Promises or `xclb` if `last` shrinks
+  -- any live thread's `AddressSpace`, and clears `xclb := none` on thread `i` and `cleared`.
   endThread :
       {last : κ → ThreadEnd I κ} (goesOn : (last s.kernel).status ≡ none)
-      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
-      (noDangling : NoDanglingPromises K s (last s.kernel).state)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ []) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s
+        (last s.kernel).state
+        (clearExclThreads (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)) cleared))
       → KernelStep h K s i pins views
           (kExit (KernelExit.thread last))
           (optMap (notice i) (last s.kernel).notice)
           (record (setThread s i Thread.absent) {
             kernel = (last s.kernel).state;
-            mem = Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i);
+            mem =
+                clearExclThreads (Memory-clearExcl ⦃d = ℕ_discrete⦄ s.mem (Agent-thread i)) cleared;
           })
   -- Terminating the process group requires every live thread to have empty pending Promises.
   endAll :
@@ -914,13 +964,14 @@ pub data Step {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Ke
       (seqCertified : SeqCertify isa h K t)
       → Step isa h K s (progress i, e) t
   -- The world acts: appends writes to `s.mem.log` (marking I-cache stale), contests loose pins,
-  -- and forbids shrinking any live thread's `AddressSpace` while it holds pending Promises.
+  -- atomically clears `xclb` on `cleared` threads, and forbids shrinking any live thread's
+  -- `AddressSpace` while it holds pending Promises or retains a non-`none` `xclb`.
   act :
       {a : I.Act} {x : κ} (next : Memᴰ x (K.effectOf s.kernel a).next) (isRunning : s.status ≡ none)
-      (admits : UserMachine-accepts K s a ≡ true) (hit : Loc)
-      (noDangling : NoDanglingPromises K s x)
-      (seqCertified : SeqCertify isa h K (UserMachine-afterAct K s a x hit))
-      → Step isa h K s (background, some (Event.act a)) (UserMachine-afterAct K s a x hit)
+      (admits : UserMachine-accepts K s a ≡ true) (hit : Loc) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x (UserMachine-afterAct K s a x hit cleared).mem)
+      (seqCertified : SeqCertify isa h K (UserMachine-afterAct K s a x hit cleared))
+      → Step isa h K s (background, some (Event.act a)) (UserMachine-afterAct K s a x hit cleared)
   -- Thread `j` may write a byte under a loose pin of thread `i`.
   contest :
       {i j : ℕ} (a : PAddr) (other : i ≢ j)
