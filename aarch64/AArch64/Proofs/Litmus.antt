@@ -1,9 +1,9 @@
 -- Constructive Armv8-MCA concurrency litmus suite (ADR-0001-007):
--- 1. 6 positive reachability litmus proofs (`SB`, `MP`, `LB`, `2+2W`, `R`, `WRC`) executing real
+-- 1. 7 positive reachability litmus proofs (`SB`, `SB+ssbb+pssbb`, `MP`, `LB`, `2+2W`, `R`, `WRC`) executing real
 --    multi-core A64 instructions via `AArch64.Machine.Interp.runActions`, verified by `refl` over
 --    `Unfold.Mem`, and lifted to `Lts.Steps` / `Lts.Reachable` via `InterpreterExact`.
 -- 2. 11 constructive impossibility litmus proofs (`... → ⊥`, zero axioms) over `armMemory`:
---    `CoRR`, `IRIW`, `MP+dmb.sy`, `MP+dmb+addr`, `MP+rel+acq`, `SB+dmb.sy`, `LB+data`,
+--    `CoRR`, `IRIW`, `MP+dmb.sy`, `MP+dmb+addr`, `MP+rel+acq`, `SB+dmb.sy`/`SB+dsb.sy`, `LB+data`,
 --    `LB+ctrl`, `LB+addr`, `ISA2+dmb+ctrl+addr`, and LSE atomicity.
 
 from AArch64.Base.Address use
@@ -22,7 +22,7 @@ from AArch64.Machine.Memory use
     isAcqRel, isAcquire, isGlobalDomain, isRelease, msgAt, msgAtAux, noPromisesUntil, processor,
     readByteAt, readByteAtAux, read_from, serveBarrier, serveBranch, serveLoad, serveRmwUpdate,
     serveStore, stepBarrier, stepBranch, stepLoad, stepRmwUpdate, stepStore, updateCoh, updateFwdb
-from AArch64.Machine.Request use MemOrder, dmb, full
+from AArch64.Machine.Request use Barrier, MemOrder, ShareDomain, dmb, dsb, full, isb, ld, st
 from AArch64.Machine.Step use
     AArch64Machine, CertAction, Config, Idx, Idx-eqb, Label, Machine-initState,
     Machine-initState_isInit, actBarrier, actFetchFresh, actLoad, actStore, actStoreExclFail,
@@ -119,6 +119,14 @@ insn_stxr_w5_x3_x1 = 3355802659 # 32
 insn_dmb_sy : Bits 32
 insn_dmb_sy = 3573759935 # 32
 
+--   `SSBB`  (`DSB #0`)  = 0xD503309F
+--   `PSSBB` (`DSB #4`)  = 0xD503349F
+insn_ssbb : Bits 32
+insn_ssbb = 0xD503309F # 32
+
+insn_pssbb : Bits 32
+insn_pssbb = 0xD503349F # 32
+
 -- Base user register state for litmus cores: X0 = &x (8192), X2 = &y (8200), X3 = 1, X4 = 2.
 pub litmusBaseRegs : UserRegs
 litmusBaseRegs = record zeroUserRegs {
@@ -148,6 +156,11 @@ litmus2Code c0i0 c0i1 c1i0 c1i1 =
     writeInsn4 (writeInsn4 (writeInsn4 (writeInsn4 (const (0 # 8)) 4096 c0i0) 4100 c0i1) 4112 c1i0)
       4116 c1i1
 
+-- Two cores with three instructions each.
+pub litmus2Code3 : Bits 32 → Bits 32 → Bits 32 → Bits 32 → Bits 32 → Bits 32 → Contents
+litmus2Code3 c0i0 c0i1 c0i2 c1i0 c1i1 c1i2 =
+    writeInsn4 (writeInsn4 (litmus2Code c0i0 c0i1 c1i0 c1i1) 4104 c0i2) 4120 c1i2
+
 pub litmus3Code : Bits 32 → Bits 32 → Bits 32 → Bits 32 → Bits 32 → Contents
 litmus3Code c0i0 c1i0 c1i1 c2i0 c2i1 =
     writeInsn4
@@ -157,7 +170,7 @@ litmus3Code c0i0 c1i0 c1i1 c2i0 c2i1 =
       4132 c2i1
 
 -- ---------------------------------------------------------------------------
--- 2. Six Positive Reachability Litmus Proofs (refl + InterpreterExact)
+-- 2. Seven Positive Reachability Litmus Proofs (refl + InterpreterExact)
 -- ---------------------------------------------------------------------------
 
 -- 2.1 `SB` (Store Buffering, 2 cores):
@@ -224,6 +237,86 @@ litmus_SB_reachable =
         (litmus2Code insn_str_x3_x0 insn_ldr_x1_x2 insn_str_x3_x2 insn_ldr_x1_x0) litmus2Users
         λ _. el0SystemRegs in
     (r.0, r.1, r.2, (litmus_SB_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
+
+-- 2.1b `SB+ssbb+pssbb` (Store Buffering across speculation barriers, 2 cores):
+--   Core 0: `STR X3, [X0]` (x=1); `SSBB`; `LDR X1, [X2]` (r0=y)
+--   Core 1: `STR X3, [X2]` (y=1); `PSSBB`; `LDR X1, [X0]` (r1=x)
+--   Allowed weak outcome: `c0.X1 = 0 ∧ c1.X1 = 0 ∧ prom = []`, which
+--   `litmus_SB_full_barrier_impossible` forbids for `DSB SY` in the same places.
+pub litmus_SB_ssbb_init : AArch64Machine 2
+litmus_SB_ssbb_init =
+    Machine-initState
+      (litmus2Code3 insn_str_x3_x0 insn_ssbb insn_ldr_x1_x2 insn_str_x3_x2 insn_pssbb
+        insn_ldr_x1_x0)
+      litmus2Users λ _. el0SystemRegs
+
+pub litmus_SB_ssbb_reachable :
+    (ls : List (Label 2)) × (t : AArch64Machine 2) × Steps
+      (machine aarch64Isa (litmusCfg 2))
+      litmus_SB_ssbb_init ls t
+    × Reachable (machine aarch64Isa (litmusCfg 2)) t
+    × (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 0 # 64)
+    × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+    × ((get t.memory.local (processor core0_2)).prom ≡ [])
+    × ((get t.memory.local (processor core1_2)).prom ≡ [])
+unfolding mem litmusCfg core0_2 core1_2 litmusBaseRegs litmus2Users writeInsn4 litmus2Code
+    litmus2Code3 insn_ssbb insn_pssbb insn_str_x3_x0 insn_ldr_x1_x2 insn_str_x3_x2 insn_ldr_x1_x0
+    litmus_SB_ssbb_init
+litmus_SB_ssbb_reachable =
+    let trace : List (Action 2) = [
+      -- Core 0: STR X3, [X0] (x = 1 at t = 1)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actStore immediate),
+      actFinish core0_2,
+      -- Core 1: STR X3, [X2] (y = 1 at t = 2)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actStore immediate),
+      actFinish core1_2,
+      -- Core 0: SSBB (no memory request)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actFinish core0_2,
+      -- Core 0: LDR X1, [X2] at t = 0 (reads stale y = 0)
+      actStart core0_2,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 actFetchFresh,
+      actAnswer core0_2 actTranslate,
+      actAnswer core0_2 (actLoad 0),
+      actFinish core0_2,
+      -- Core 1: PSSBB (no memory request)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actFinish core1_2,
+      -- Core 1: LDR X1, [X0] at t = 0 (reads stale x = 0)
+      actStart core1_2,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 actFetchFresh,
+      actAnswer core1_2 actTranslate,
+      actAnswer core1_2 (actLoad 0),
+      actFinish core1_2,
+    ] in
+    let r =
+      runActions_some_steps aarch64Isa (litmusCfg 2) litmus_SB_ssbb_init trace
+        (λ t.
+          (GprMap-get (get t.procs core0_2).regs.user.gpr x1 ≡ 0 # 64)
+          × (GprMap-get (get t.procs core1_2).regs.user.gpr x1 ≡ 0 # 64)
+          × ((get t.memory.local (processor core0_2)).prom ≡ [])
+          × ((get t.memory.local (processor core1_2)).prom ≡ []))
+        (refl, refl, refl, refl) in
+    let hInit =
+      Machine-initState_isInit
+        (litmus2Code3 insn_str_x3_x0 insn_ssbb insn_ldr_x1_x2 insn_str_x3_x2 insn_pssbb
+          insn_ldr_x1_x0)
+        litmus2Users λ _. el0SystemRegs in
+    (r.0, r.1, r.2, (litmus_SB_ssbb_init, r.0, hInit, r.2), r.3.0, r.3.1, r.3.2, r.3.3)
 
 -- 2.2 `MP` (Message Passing, 2 cores):
 --   Core 0: `STR X3, [X0]` (x=1); `STR X3, [X2]` (y=1)
@@ -1407,6 +1500,53 @@ stepBarrier_dmb_full_post {π} ⦃d⦄ p m m' i dom hglob hstep =
         (rw htv' omega, rw htv' omega, hle))
       (λ _ hf. absurd (none-ne-some m' hf)) h1
 
+-- A barrier that orders all earlier accesses before all later ones, for every agent:
+-- `DMB`/`DSB` with full access types and a global domain.
+abbrev pub IsFullGlobalBarrier : Barrier → Type 0
+IsFullGlobalBarrier (dmb dom full) = isGlobalDomain dom ≡ true
+IsFullGlobalBarrier (dsb dom full) = isGlobalDomain dom ≡ true
+IsFullGlobalBarrier _ = ⊥
+
+-- A gated result that came out was the gate's payload.
+cond_some_inv : {A : Type 0} (b : Bool) (x y : A) → cond b (some x) none ≡ some y → x ≡ y
+cond_some_inv true x y h = some-injective x y h
+cond_some_inv false _ y h = absurd (none-ne-some y h)
+
+-- Postconditions of a global full `DSB` barrier (`DSB SY` / `DSB ISH` / `DSB OSH`).
+stepBarrier_dsb_full_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (dom : ShareDomain)
+    → isGlobalDomain dom ≡ true
+    → stepBarrier m i (dsb dom full) ≡ some m'
+    → ((get m.local i).vrd ≤ (get m'.local i).vdmb)
+      × ((get m.local i).vwr ≤ (get m'.local i).vdmb)
+      × MemoryLe m m'
+unfolding stepBarrier
+stepBarrier_dsb_full_post {π} ⦃d⦄ p m m' i dom hglob hstep =
+    let tv = get m.local i in
+    let v = max tv.vrd tv.vwr in
+    let tv' : ThreadView = record tv { vdmb = max tv.vdmb v; vdmbRd = max tv.vdmbRd tv.vrd } in
+    let hle : MemoryLe m m' =
+      (Serve_le_owned p m i _ m' (serveBarrier {b = dsb dom full} hstep)).0 in
+    let hm' = cond_some_inv (noPromisesUntil v tv.prom) _ m' (rw hglob at hstep) in
+    let htv' : get m'.local i ≡ tv' =
+      ap (λ s. get s.local i) (sym hm') ∙ get_set_same ⦃d = Agent-discrete⦄ m.local i tv' in
+    (rw htv' omega, rw htv' omega, hle)
+
+stepBarrier_full_post :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (b : Barrier)
+    → IsFullGlobalBarrier b
+    → stepBarrier m i b ≡ some m'
+    → ((get m.local i).vrd ≤ (get m'.local i).vdmb)
+      × ((get m.local i).vwr ≤ (get m'.local i).vdmb)
+      × MemoryLe m m'
+stepBarrier_full_post p m m' i (dmb dom full) h = stepBarrier_dmb_full_post p m m' i dom h
+stepBarrier_full_post p m m' i (dsb dom full) h = stepBarrier_dsb_full_post p m m' i dom h
+stepBarrier_full_post _ _ _ _ (dmb _ ld) h = absurd h
+stepBarrier_full_post _ _ _ _ (dmb _ st) h = absurd h
+stepBarrier_full_post _ _ _ _ (dsb _ ld) h = absurd h
+stepBarrier_full_post _ _ _ _ (dsb _ st) h = absurd h
+stepBarrier_full_post _ _ _ _ isb h = absurd h
+
 -- Postconditions of a control-dependency branch (`Req.branch`).
 stepBranch_post :
     {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (m m' : Memory π) (i : Agent π) (cv : View)
@@ -1823,8 +1963,95 @@ litmus_MP_rel_acq_sync_impossible p m1 m2 m3 m4 m5 m6 i j bsY twriteY tx msgX lo
     let hmissX' : latestTimeAt m5 trX aX < tx = rw (latestTimeAt_def m5 trX aX) hmissX in
     absurd (omega (hobs, hmissX'))
 
--- 4.6 `SB+dmb.sy` (Store Buffering with global full `DMB` on both threads):
+-- 4.6 `SB+dmb.sy` / `SB+dsb.sy` (Store Buffering with a global full `DMB` or `DSB` on each thread):
 -- Works for arbitrary `WriteMode`s (`immediate` OR `fulfillAt` promises) and arbitrary interleavings.
+pub litmus_SB_full_barrier_impossible :
+    {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
+    (locY locX : Loc) (aX aY : PAddr) (bX bY : Byte)
+    -- Thread 0 (`i`): `STR x`; barrier `b0`; `LDR y` (misses `ty`)
+    (m1 m2 m3 m4 m5 m6 : Memory π) (ordSx ordLy : MemOrder) (avx dvx cvx avLy cvLy trLy pvLy : View)
+    (exLy : Bool) (modeX : WriteMode) (vLy : Loc-Value locY) (b0 : Barrier)
+    (ls23 ls45 ls6End : List (Agent π × Option MemEvent))
+    -- Thread 1 (`j`): `STR y`; barrier `b1`; `LDR x` (misses `tx`)
+    (m7 m8 m9 m10 m11 m12 : Memory π) (ordSy ordLx : MemOrder)
+    (avy dvy cvy avLx cvLx trLx pvLx : View) (exLx : Bool) (modeY : WriteMode)
+    (vLx : Loc-Value locX) (b1 : Barrier) (ls89 ls1011 ls12End : List (Agent π × Option MemEvent))
+    → byteAfter bsX aX ≡ some bX
+    → byteAfter bsY aY ≡ some bY
+    -- Thread 0 execution
+    → stepStore m1 i bsX ordSx avx dvx cvx modeX ≡ some m2
+    → Steps (armMemory p) m2 ls23 m3
+    → IsFullGlobalBarrier b0
+    → stepBarrier m3 i b0 ≡ some m4
+    → Steps (armMemory p) m4 ls45 m5
+    → stepLoad m5 i locY ordLy exLy avLy cvLy trLy ≡ some (vLy, pvLy, m6)
+    → Steps (armMemory p) m6 ls6End mEnd
+    → (readByteAt m5.initial m5.log trLy aY).1 < storeTime m7.log modeY
+    -- Thread 1 execution
+    → stepStore m7 j bsY ordSy avy dvy cvy modeY ≡ some m8
+    → Steps (armMemory p) m8 ls89 m9
+    → IsFullGlobalBarrier b1
+    → stepBarrier m9 j b1 ≡ some m10
+    → Steps (armMemory p) m10 ls1011 m11
+    → stepLoad m11 j locX ordLx exLx avLx cvLx trLx ≡ some (vLx, pvLx, m12)
+    → Steps (armMemory p) m12 ls12End mEnd
+    → (readByteAt m11.initial m11.log trLx aX).1 < storeTime m1.log modeX
+    → ⊥
+litmus_SB_full_barrier_impossible p mEnd i j bsX bsY locY locX aX aY bX bY m1 m2 m3 m4 m5 m6 ordSx
+      ordLy avx dvx cvx avLy cvLy trLy pvLy exLy modeX vLy b0 ls23 ls45 ls6End m7 m8 m9 m10 m11 m12
+      ordSy ordLx avy dvy cvy avLx cvLx trLx pvLx exLx modeY vLx b1 ls89 ls1011 ls12End hbaX hbaY
+      hstX hs23 hb0 hbar0 hs45 hldY hs6End hmissY hstY hs89 hb1 hbar1 hs1011 hldX hs12End hmissX =
+    let tx = storeTime m1.log modeX in
+    let ty = storeTime m7.log modeY in
+    -- Thread 0: `tx ≤ trLy ≤ length m5.log`
+    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
+    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
+    let bar0 = stepBarrier_full_post p m3 m4 i b0 hb0 hbar0 in
+    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
+    let ldY = stepLoad_post p m5 m6 i locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
+    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
+    let le5End = MemoryLe_trans m5 m6 mEnd ldY.10 le6End in
+    let le2End =
+      MemoryLe_trans m2 m5 mEnd (MemoryLe_trans m2 m4 m5 (MemoryLe_trans m2 m3 m4 le23 bar0.2) le45)
+        le5End in
+    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
+      le2End.2 tx _ stX.9 in
+    let htxLeTrY : tx ≤ trLy = omega (stX.8, (le23.3 i).2, bar0.1, (le45.3 i).3, ldY.2) in
+    -- Thread 1: `ty ≤ trLx ≤ length m11.log`
+    let stY = stepStore_post p m7 m8 j bsY ordSy avy dvy cvy modeY hstY in
+    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
+    let bar1 = stepBarrier_full_post p m9 m10 j b1 hb1 hbar1 in
+    let le1011 = Steps-memory_le p m10 m11 ls1011 hs1011 in
+    let ldX = stepLoad_post p m11 m12 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
+    let le12End = Steps-memory_le p m12 mEnd ls12End hs12End in
+    let le11End = MemoryLe_trans m11 m12 mEnd ldX.10 le12End in
+    let le8End =
+      MemoryLe_trans m8 m11 mEnd
+        (MemoryLe_trans m8 m10 m11 (MemoryLe_trans m8 m9 m10 le89 bar1.2) le1011) le11End in
+    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = j; bytes = bsY }) =
+      le8End.2 ty _ stY.9 in
+    let htyLeTrX : ty ≤ trLx = omega (stY.8, (le89.3 j).2, bar1.1, (le1011.3 j).3, ldX.2) in
+    -- Total order on `tx` vs `ty`:
+    by_cases {P = λ _. ⊥} (nat_leb ty tx)
+      (λ hle.
+        let htyTx : ty ≤ tx = (leb-eq-true_iff ty tx).0 hle in
+        let hmsgY5 : msgAt m5.log ty ≡ some (record { tid = j; bytes = bsY }) =
+          msgAt_of_MemoryLe_rev m5 mEnd ty _ le5End hmsgYEnd (omega (htyTx, htxLeTrY, ldY.0)) in
+        let hobs : ty ≤ (readByteAt m5.initial m5.log trLy aY).1 =
+          readByteAt_ge_of_msgAt m5.initial m5.log ty trLy _ aY bY hmsgY5 (omega (htyTx, htxLeTrY))
+            hbaY in
+        absurd (omega (hobs, hmissY)))
+      λ hgt.
+        let htxLt : tx < ty = (leb-eq-false_iff ty tx).0 hgt in
+        let htxTy : tx ≤ ty = omega htxLt in
+        let hmsgX11 : msgAt m11.log tx ≡ some (record { tid = i; bytes = bsX }) =
+          msgAt_of_MemoryLe_rev m11 mEnd tx _ le11End hmsgXEnd (omega (htxTy, htyLeTrX, ldX.0)) in
+        let hobs : tx ≤ (readByteAt m11.initial m11.log trLx aX).1 =
+          readByteAt_ge_of_msgAt m11.initial m11.log tx trLx _ aX bX hmsgX11
+            (omega (htxTy, htyLeTrX)) hbaX in
+        absurd (omega (hobs, hmissX))
+
+-- 4.6a `SB+dmb.sy`: the `DMB SY`/`ISH`/`OSH` instance of `litmus_SB_full_barrier_impossible`.
 pub litmus_SB_dmb_sy_impossible :
     {π : Type 0} ⦃d : Discrete π⦄ (p : Profile) (mEnd : Memory π) (i j : Agent π) (bsX bsY : Bytes)
     (locY locX : Loc) (aX aY : PAddr) (bX bY : Byte)
@@ -1864,55 +2091,11 @@ litmus_SB_dmb_sy_impossible p mEnd i j bsX bsY locY locX aX aY bX bY m1 m2 m3 m4
       ordSy ordLx avy dvy cvy avLx cvLx trLx pvLx exLx modeY vLx dom1 ls89 ls1011 ls12End hbaX hbaY
       hstX hs23 hdom0 hbar0 hs45 hldY hs6End hmissY hstY hs89 hdom1 hbar1 hs1011 hldX hs12End
       hmissX =
-    let tx = storeTime m1.log modeX in
-    let ty = storeTime m7.log modeY in
-    -- Thread 0: `tx ≤ trLy ≤ length m5.log`
-    let stX = stepStore_post p m1 m2 i bsX ordSx avx dvx cvx modeX hstX in
-    let le23 = Steps-memory_le p m2 m3 ls23 hs23 in
-    let bar0 = stepBarrier_dmb_full_post p m3 m4 i dom0 hdom0 hbar0 in
-    let le45 = Steps-memory_le p m4 m5 ls45 hs45 in
-    let ldY = stepLoad_post p m5 m6 i locY ordLy exLy avLy cvLy trLy pvLy vLy hldY in
-    let le6End = Steps-memory_le p m6 mEnd ls6End hs6End in
-    let le5End = MemoryLe_trans m5 m6 mEnd ldY.10 le6End in
-    let le2End =
-      MemoryLe_trans m2 m5 mEnd (MemoryLe_trans m2 m4 m5 (MemoryLe_trans m2 m3 m4 le23 bar0.2) le45)
-        le5End in
-    let hmsgXEnd : msgAt mEnd.log tx ≡ some (record { tid = i; bytes = bsX }) =
-      le2End.2 tx _ stX.9 in
-    let htxLeTrY : tx ≤ trLy = omega (stX.8, (le23.3 i).2, bar0.1, (le45.3 i).3, ldY.2) in
-    -- Thread 1: `ty ≤ trLx ≤ length m11.log`
-    let stY = stepStore_post p m7 m8 j bsY ordSy avy dvy cvy modeY hstY in
-    let le89 = Steps-memory_le p m8 m9 ls89 hs89 in
-    let bar1 = stepBarrier_dmb_full_post p m9 m10 j dom1 hdom1 hbar1 in
-    let le1011 = Steps-memory_le p m10 m11 ls1011 hs1011 in
-    let ldX = stepLoad_post p m11 m12 j locX ordLx exLx avLx cvLx trLx pvLx vLx hldX in
-    let le12End = Steps-memory_le p m12 mEnd ls12End hs12End in
-    let le11End = MemoryLe_trans m11 m12 mEnd ldX.10 le12End in
-    let le8End =
-      MemoryLe_trans m8 m11 mEnd
-        (MemoryLe_trans m8 m10 m11 (MemoryLe_trans m8 m9 m10 le89 bar1.2) le1011) le11End in
-    let hmsgYEnd : msgAt mEnd.log ty ≡ some (record { tid = j; bytes = bsY }) =
-      le8End.2 ty _ stY.9 in
-    let htyLeTrX : ty ≤ trLx = omega (stY.8, (le89.3 j).2, bar1.1, (le1011.3 j).3, ldX.2) in
-    -- Total order on `tx` vs `ty`:
-    by_cases {P = λ _. ⊥} (nat_leb ty tx)
-      (λ hle.
-        let htyTx : ty ≤ tx = (leb-eq-true_iff ty tx).0 hle in
-        let hmsgY5 : msgAt m5.log ty ≡ some (record { tid = j; bytes = bsY }) =
-          msgAt_of_MemoryLe_rev m5 mEnd ty _ le5End hmsgYEnd (omega (htyTx, htxLeTrY, ldY.0)) in
-        let hobs : ty ≤ (readByteAt m5.initial m5.log trLy aY).1 =
-          readByteAt_ge_of_msgAt m5.initial m5.log ty trLy _ aY bY hmsgY5 (omega (htyTx, htxLeTrY))
-            hbaY in
-        absurd (omega (hobs, hmissY)))
-      λ hgt.
-        let htxLt : tx < ty = (leb-eq-false_iff ty tx).0 hgt in
-        let htxTy : tx ≤ ty = omega htxLt in
-        let hmsgX11 : msgAt m11.log tx ≡ some (record { tid = i; bytes = bsX }) =
-          msgAt_of_MemoryLe_rev m11 mEnd tx _ le11End hmsgXEnd (omega (htxTy, htyLeTrX, ldX.0)) in
-        let hobs : tx ≤ (readByteAt m11.initial m11.log trLx aX).1 =
-          readByteAt_ge_of_msgAt m11.initial m11.log tx trLx _ aX bX hmsgX11
-            (omega (htxTy, htyLeTrX)) hbaX in
-        absurd (omega (hobs, hmissX))
+    litmus_SB_full_barrier_impossible p mEnd i j bsX bsY locY locX aX aY bX bY m1 m2 m3 m4 m5 m6
+      ordSx ordLy avx dvx cvx avLy cvLy trLy pvLy exLy modeX vLy (dmb dom0 full) ls23 ls45 ls6End m7
+      m8 m9 m10 m11 m12 ordSy ordLx avy dvy cvy avLx cvLx trLx pvLx exLx modeY vLx (dmb dom1 full)
+      ls89 ls1011 ls12End hbaX hbaY hstX hs23 hdom0 hbar0 hs45 hldY hs6End hmissY hstY hs89 hdom1
+      hbar1 hs1011 hldX hs12End hmissX
 
 -- 4.7 `LB+data` (Load Buffering with data dependencies on both threads):
 -- Even if both stores are promised early and fulfilled later, `stepStore` enforces `dv < tw`,

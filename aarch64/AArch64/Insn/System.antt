@@ -12,8 +12,8 @@ from AArch64.Insn.Sem use
     reqTranslate, ret, setHidden, stop, stuck, writeDaif, writeFlags, writeFpcr, writeFpsr,
     writeTpidrEl0, writeXZr, ◌>>=◌
 from AArch64.Machine.Request use
-    BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, isb, ish, ld, nsh,
-    osh, other, plain, readSysReg, st, sy, sysReg, wfe, wfi
+    BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, instruction, isb,
+    ish, ld, nsh, osh, other, plain, readSysReg, st, sy, sysReg, wfe, wfi
 from AArch64.State.Exception use brk, dataAbort, fpAccessTrap, svc, trappedSys, trappedWfx, unknown
 from AArch64.State.Flags use Flags-ofNZCV, Flags-toNZCV
 from AArch64.State.FpControl use Fpcr-maskBits64, Fpsr-maskBits64
@@ -40,7 +40,8 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 
 -- Decode 4-bit barrier option `CRm` into `(ShareDomain, BarrierKind)`.
--- Per Arm ARM, reserved `CRm[1:0] == 0b00` executes as full-system `SY` barrier.
+-- Per Arm ARM, reserved `CRm[1:0] == 0b00` executes as full-system `SY` barrier (`execBarrier` takes
+-- `DSB` with `CRm` `0b0000`/`0b0100` out first, as `SSBB`/`PSSBB`).
 unfoldable pub decodeBarrierDomain : Bits 4 → ShareDomain
 decodeBarrierDomain crm =
     let d = shift_right crm.val 2 in
@@ -72,11 +73,20 @@ execHint word imm7 =
           -- NOP, YIELD, and all other HINT #0..#127 execute as NOP.
           (ret tt)))
 
--- Barriers (`DMB`, `DSB`, `ISB`) emit `Req.barrier` directly.
+-- `DSB` options that Arm decodes as separate speculation barriers: `SSBB` (`CRm = 0b0000`) and
+-- `PSSBB` (`CRm = 0b0100`). The remaining `CRm[1:0] == 0b00` options stay reserved (`SY`).
+unfoldable pub isSpeculationBarrier : Bits 4 → Bool
+isSpeculationBarrier crm = nat_eqb crm.val 0 || nat_eqb crm.val 4
+
+-- Barriers (`DMB`, `DSB`, `ISB`) emit `Req.barrier` directly. `SSBB`/`PSSBB` only stop a load from
+-- speculatively bypassing an earlier store to the same address, which coherence already gives every
+-- load here, so they make no request: they order no other accesses and complete no cache maintenance.
 unfoldable pub execBarrier : BarrierOp → Bits 4 → Sem (Unit {0})
 execBarrier opIsb _ = reqBarrier isb
 execBarrier opDmb crm = let p = decodeBarrierOption crm in reqBarrier (dmb p.0 p.1)
-execBarrier opDsb crm = let p = decodeBarrierOption crm in reqBarrier (dsb p.0 p.1)
+execBarrier opDsb crm =
+    let p = decodeBarrierOption crm in
+    cond (isSpeculationBarrier crm) (ret tt) (reqBarrier (dsb p.0 p.1))
 
 -- Gate an EL0 `DAIF` access on `SCTLR_EL1.UMA` (`EC 0x18` `trappedSys` when `UMA = 0`).
 unfoldable pub withUma : Bits 32 → Sem (Unit {0}) → Sem (Unit {0})
@@ -142,24 +152,36 @@ isFeatureIdSpace id =
     || (nat_leb 0xC800 id && nat_leb id 0xC83F)
     || (nat_leb 0xD800 id && nat_leb id 0xD83F)
 
+-- Post-ARMv8.2-A PSTATE features, shared by the register (`MRS`/`MSR DIT`) and immediate
+-- (`MSR DIT, #imm`) forms so both agree on every `CpuModel`.
+unfoldable pub hasDit : CpuModel → Bool
+hasDit cpu = not (nat_eqb (idField 48 cpu.idRegs.id_aa64pfr0_el1) 0)
+
+-- `ID_AA64PFR1_EL1.SSBS = 1` is `FEAT_SSBS` (the PSTATE bit alone); `MSR`/`MRS SSBS` need `>= 2`
+-- (`FEAT_SSBS2`).
+unfoldable pub hasSsbs2 : CpuModel → Bool
+hasSsbs2 cpu = nat_leb 2 (idField 4 cpu.idRegs.id_aa64pfr1_el1)
+
+unfoldable pub hasMte : CpuModel → Bool
+hasMte cpu = not (nat_eqb (idField 8 cpu.idRegs.id_aa64pfr1_el1) 0)
+
+unfoldable pub hasSme : CpuModel → Bool
+hasSme cpu = not (nat_eqb (idField 24 cpu.idRegs.id_aa64pfr1_el1) 0)
+
 -- Known post-ARMv8.2-A EL0 system registers whose presence is advertised in `cpu.idRegs`:
 -- when advertised, stop at `Unmodelled.sysReg` rather than falsely predicting `SIGILL` on newer
 -- CPUs (preserving ARMv9.2-A monotonicity per ADR-0001-008); when absent, raise `Exception.unknown`.
 unfoldable pub isLaterExtEl0SysReg : CpuModel → Bool → ℕ → Bool
 isLaterExtEl0SysReg cpu isRead id =
-    let hasDit = not (nat_eqb (idField 48 cpu.idRegs.id_aa64pfr0_el1) 0) in
-    let hasSsbs2 = nat_leb 2 (idField 4 cpu.idRegs.id_aa64pfr1_el1) in
-    let hasMte = not (nat_eqb (idField 8 cpu.idRegs.id_aa64pfr1_el1) 0) in
     let hasRng = not (nat_eqb (idField 60 cpu.idRegs.id_aa64isar0_el1) 0) in
-    let hasSme = not (nat_eqb (idField 24 cpu.idRegs.id_aa64pfr1_el1) 0) in
     let csv2 = idField 56 cpu.idRegs.id_aa64pfr0_el1 in
     let csv2Frac = idField 32 cpu.idRegs.id_aa64pfr1_el1 in
     let hasScxtnum = nat_leb 2 csv2 || (nat_eqb csv2 1 && nat_leb 2 csv2Frac) in
-    (nat_eqb id 0xDA15 && hasDit)
-    || (nat_eqb id 0xDA16 && hasSsbs2)
-    || (nat_eqb id 0xDA17 && hasMte)
+    (nat_eqb id 0xDA15 && hasDit cpu)
+    || (nat_eqb id 0xDA16 && hasSsbs2 cpu)
+    || (nat_eqb id 0xDA17 && hasMte cpu)
     || (isRead && (nat_eqb id 0xD920 || nat_eqb id 0xD921) && hasRng)
-    || ((nat_eqb id 0xDA12 || nat_eqb id 0xDE85) && hasSme)
+    || ((nat_eqb id 0xDA12 || nat_eqb id 0xDE85) && hasSme cpu)
     || (nat_eqb id 0xDE87 && hasScxtnum)
 
 -- Architectural EL0 fallback for unallocated, disabled-timer/PMU/AMU, later-extension, `FEAT_IDST`,
@@ -371,19 +393,40 @@ execSystem cpu word (msrReg sr rt) = execMsrReg cpu word sr rt
 execSystem cpu word (sys op1 crn crm op2 rt) = execSys cpu word op1 crn crm op2 rt
 execSystem _ word (sysl _ _ _ _ _) = raise (trappedSys word)
 
+-- Post-ARMv8.2-A instructions of the `MSR (immediate)` class that EL0 may execute when `cpu.idRegs`
+-- advertises them (Arm `ISA_A64_xml` 2026-06, `MSR (immediate)`, `CFINV`, `XAFLAG`, `AXFLAG`):
+-- - `op1 = 0`: `CFINV` (`op2 = 0`, `FEAT_FlagM`), `XAFLAG`/`AXFLAG` (`op2 = 1`/`2`, `FEAT_FlagM2`).
+--   Their `CRm` is `(0)(0)(0)(0)`, so any value is accepted here.
+-- - `op1 = 3`: `SSBS` (`op2 = 1`), `DIT` (`op2 = 2`), `TCO` (`op2 = 4`), and `SMSTART`/`SMSTOP`
+--   (`op2 = 3`, `CRm = 0b001x`, `0b010x` or `0b011x`, `FEAT_SME`).
+unfoldable pub isLaterExtEl0MsrImm : CpuModel → Bits 3 → Bits 4 → Bits 3 → Bool
+isLaterExtEl0MsrImm cpu op1 crm op2 =
+    let flagM = idField 52 cpu.idRegs.id_aa64isar0_el1 in
+    let isSvcr = nat_leb 2 crm.val && nat_leb crm.val 7 in
+    (nat_eqb op1.val 0
+      && ((nat_eqb op2.val 0 && nat_leb 1 flagM)
+          || ((nat_eqb op2.val 1 || nat_eqb op2.val 2) && nat_leb 2 flagM)))
+    || (nat_eqb op1.val 3
+        && ((nat_eqb op2.val 1 && hasSsbs2 cpu)
+            || (nat_eqb op2.val 2 && hasDit cpu)
+            || (nat_eqb op2.val 3 && isSvcr && hasSme cpu)
+            || (nat_eqb op2.val 4 && hasMte cpu)))
+
 -- Top-level EL0 Privileged dispatcher: `MSR DAIFSet`/`DAIFClr` (`op1 = 3`, `op2 ∈ {6, 7}`) honor
 -- `SCTLR_EL1.UMA` (updating `PSTATE.DAIF` when `UMA = 1`, else raising `trappedSys` `EC 0x18`);
--- all other privileged instructions (including `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
-unfoldable pub execPrivileged : Bits 32 → Privileged → Sem (Unit {0})
-execPrivileged word (msrImm op1 crm op2) =
+-- advertised post-v8.2 EL0 PSTATE instructions stop at `Unmodelled.instruction` rather than falsely
+-- predicting `SIGILL` on newer CPUs (ADR-0001-008); all other privileged instructions (including
+-- `MSR SPSel`/`PAN`) are UNDEFINED at EL0 (`EC 0x00`).
+unfoldable pub execPrivileged : CpuModel → Bits 32 → Privileged → Sem (Unit {0})
+execPrivileged cpu word (msrImm op1 crm op2) =
     cond (nat_eqb op1.val 3 && (nat_eqb op2.val 6 || nat_eqb op2.val 7))
       (withUma word (
         readDaif >>= λ d.
         writeDaif (lift1 (λ cur. cond (nat_eqb op2.val 6) (cur ||| crm) (cur &&& ~~~ crm)) d)))
-      (raise (unknown word))
-execPrivileged word eret = raise (unknown word)
-execPrivileged word (hvc _) = raise (unknown word)
-execPrivileged word (smc _) = raise (unknown word)
-execPrivileged word (hlt _) = raise (unknown word)
-execPrivileged word (dcps _ _) = raise (unknown word)
-execPrivileged word drps = raise (unknown word)
+      (cond (isLaterExtEl0MsrImm cpu op1 crm op2) (stuck (instruction word)) (raise (unknown word)))
+execPrivileged _ word eret = raise (unknown word)
+execPrivileged _ word (hvc _) = raise (unknown word)
+execPrivileged _ word (smc _) = raise (unknown word)
+execPrivileged _ word (hlt _) = raise (unknown word)
+execPrivileged _ word (dcps _ _) = raise (unknown word)
+execPrivileged _ word drps = raise (unknown word)
