@@ -596,13 +596,43 @@ class TestNativeExec(unittest.TestCase):
 class TestDiffHarnessOrchestrator(unittest.TestCase):
     RUN_PY = HERE / "run.py"
 
+    def test_xml_vectors_requires_at_least_one_silicon_valid_vector(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import run
+
+        # UDF #0 raises SIGILL, so the real silicon filter removes it.
+        udf = run.TestCase("udf", "test", "UDF #0", [0], run.RegState(0, 0, 0, 0, [0] * 31))
+        for vectors in ([], [udf]):
+            with self.subTest(built=len(vectors)):
+                stdout, stderr = StringIO(), StringIO()
+                with (
+                    patch.object(sys, "argv", ["run.py", "--quick", "--no-benchmark", "--xml-vectors"]),
+                    patch.object(run, "build_xml_simd_cases", return_value=vectors),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    status = run.main()
+                self.assertNotEqual(status, 0, stdout.getvalue())
+                self.assertIn("--xml-vectors", stderr.getvalue())
+                self.assertIn("no silicon-valid", stderr.getvalue())
+                self.assertIn(f"({len(vectors)} built)", stderr.getvalue())
+                self.assertNotIn("XML simd_dp", stdout.getvalue())
+                self.assertNotIn("PASS:", stdout.getvalue())
+
     def test_quick_mode_passes_end_to_end(self) -> None:
         res = subprocess.run(
-            [sys.executable, str(self.RUN_PY), "--quick"],
+            [sys.executable, str(self.RUN_PY), "--quick", "--shards", "0", "--jobs", "0"],
             text=True,
             capture_output=True,
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        nproc = os.cpu_count() or 4
+        self.assertIn(f"Shards/Jobs : {min(nproc, 16)} / {nproc}", res.stdout)
         self.assertIn("Unfold.Int", res.stdout)
         self.assertIn("Unfold.Mem", res.stdout)
         self.assertIn("Unfold.FpSimd", res.stdout)
@@ -619,6 +649,8 @@ class TestDiffHarnessOrchestrator(unittest.TestCase):
             capture_output=True,
         )
         self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+        nproc = os.cpu_count() or 4
+        self.assertIn(f"Shards/Jobs : {min(nproc, 16)} / {nproc}", res.stdout)
         self.assertIn("25 Encoding Classes (Unfold.Int)", res.stdout)
         self.assertIn("18 Encoding Classes (Unfold.Mem)", res.stdout)
         self.assertIn("(Unfold.FpSimd)", res.stdout)
@@ -1261,8 +1293,18 @@ allFp16GatedWhenDisabled = refl
         )
         self.assertEqual(rc, 0, f"Differential silicon check failed across {len(cases)} templates:\n{out}")
 
-    def test_invalid_and_conflicting_fuzz_cli_flags_rejected(self) -> None:
+    def test_invalid_and_conflicting_cli_flags_rejected(self) -> None:
         bad_invocations = [
+            ["--ci", "--quick"],
+            ["--inject-failure", "--nightly"],
+            ["--inject-failure", "--fuzz-vectors", "4"],
+            ["--inject-failure", "--ci"],
+            ["--inject-failure", "--quick"],
+            ["--inject-failure", "--xml-vectors"],
+            ["--shards", "-1"],
+            ["--jobs", "-1"],
+            ["--shards", "-1", "--shards", "3"],
+            ["--jobs", "-1", "--jobs", "3"],
             ["--fuzz-vectors", "-5"],
             ["--fuzz-vectors", "0"],
             ["--ci", "--fuzz-vectors", "4"],
@@ -1278,6 +1320,7 @@ allFp16GatedWhenDisabled = refl
             with self.subTest(flags=flags):
                 res = subprocess.run(
                     [sys.executable, str(HERE / "run.py"), *flags],
+                    env={**os.environ, "ANTT_BIN": ""},
                     text=True,
                     capture_output=True,
                 )
@@ -1286,6 +1329,8 @@ allFp16GatedWhenDisabled = refl
                     2,
                     f"expected exit 2 for {flags}, got {res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
                 )
+                self.assertEqual(res.stdout, "")
+                self.assertRegex(res.stderr, r"error: .*--")
 
     def test_run_chunked_batch_wraps_native_crash_with_case_triage_context(self) -> None:
         if str(HERE) not in sys.path:

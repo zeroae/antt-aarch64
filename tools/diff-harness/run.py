@@ -1799,14 +1799,27 @@ def run_fuzz_mode(
 # Main CLI
 # ---------------------------------------------------------------------------
 
+def non_negative_int(value: str) -> int:
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Tier 1 native AArch64 Differential Harness")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--ci",
         action="store_true",
         help="CI gate mode: full int+mem+fpsimd class corpus + 1000-insn snippet + inject-failure self-checks",
     )
-    parser.add_argument("--quick", action="store_true", help="Fast smoke mode (reduced vectors, snippets up to 100)")
+    modes.add_argument("--quick", action="store_true", help="Fast smoke mode (reduced vectors, snippets up to 100)")
+    modes.add_argument(
+        "--inject-failure",
+        action="store_true",
+        help="Inject a deliberate mismatch to verify `antt nf --whole` dump and non-zero exit",
+    )
     parser.add_argument(
         "--nightly",
         action="store_true",
@@ -1844,15 +1857,15 @@ def main() -> int:
         default=0xA64_2026,
         help="Deterministic PRNG seed (decimal or 0x hex)",
     )
-    parser.add_argument("--shards", type=int, default=0, help="Shard count (default: min(nproc, 16))")
-    parser.add_argument("--jobs", type=int, default=0, help="Parallel antt jobs (default: nproc)")
-    parser.add_argument("--no-benchmark", action="store_true", help="Skip `antt report` snippet scaling table")
     parser.add_argument(
-        "--inject-failure",
-        action="store_true",
-        help="Inject a deliberate mismatch to verify `antt nf --whole` dump and non-zero exit",
+        "--shards", type=non_negative_int, default=0, help="Shard count (0 or omitted uses min(nproc, 16))"
     )
+    parser.add_argument("--jobs", type=non_negative_int, default=0, help="Parallel antt jobs (0 or omitted uses nproc)")
+    parser.add_argument("--no-benchmark", action="store_true", help="Skip `antt report` snippet scaling table")
     args = parser.parse_args()
+
+    if args.inject_failure and args.xml_vectors:
+        parser.error("--inject-failure cannot be combined with --xml-vectors")
 
     fuzz_mode = args.nightly or (args.fuzz_vectors is not None)
     if args.fuzz_vectors is not None and args.fuzz_vectors <= 0:
@@ -1871,6 +1884,7 @@ def main() -> int:
             for flag, active in (
                 ("--ci", args.ci),
                 ("--quick", args.quick),
+                ("--inject-failure", args.inject_failure),
                 ("--xml-vectors", args.xml_vectors),
             )
             if active
@@ -1993,6 +2007,12 @@ def main() -> int:
     if args.xml_vectors:
         raw_xml_cases = build_xml_simd_cases(seed=args.seed, has_fp16=has_fp16)
         xml_cases = _filter_valid_xml(raw_xml_cases)
+        if not xml_cases:
+            print(
+                f"FAIL: --xml-vectors found no silicon-valid simd_dp vectors ({len(raw_xml_cases)} built)",
+                file=sys.stderr,
+            )
+            return 1
         xml_expected, dt_xnat = run_native_batch(xml_cases)
         rc_x, dt_xantt, out_x = run_sharded_fp_check(
             antt_bin, lib_dir, cache_dir, xml_cases, xml_expected, has_fp16, shards, jobs

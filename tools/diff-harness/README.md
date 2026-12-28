@@ -32,4 +32,12 @@ python3 tools/diff-harness/run.py --inject-failure # Confirm failing t<id> trigg
 python3 -m unittest discover -s tools/diff-harness -v  # Run harness unit & integration tests
 ```
 
+Choose at most one of `--ci`, `--quick`, and `--inject-failure`. Fuzz mode
+(`--nightly` or `--fuzz-vectors`) excludes all three and `--xml-vectors`.
+`--xml-vectors` requires at least one silicon-valid vector and cannot be
+combined with `--inject-failure`.
+
+Omit `--shards` and `--jobs` or pass `0` to use their defaults of
+`min(nproc, 16)` and `nproc`, respectively. Negative values are rejected.
+
 Compiled binaries (`tools/diff-harness/.antt/`) and warm caches (`.antt-cache/diff-harness/`) are gitignored.
