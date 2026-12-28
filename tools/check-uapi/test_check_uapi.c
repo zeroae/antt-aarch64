@@ -1,0 +1,476 @@
+/*
+ * Regression tests for tools/check-uapi/check_uapi.c parsers and checks.
+ */
+#define _POSIX_C_SOURCE 200809L
+#define CHECK_UAPI_NO_MAIN
+#include "check_uapi.c"
+
+#include <unistd.h>
+
+static int g_test_failures = 0;
+static int g_tests_run = 0;
+
+static int suppress_stderr_begin(void) {
+  fflush(stderr);
+  int saved = dup(STDERR_FILENO);
+  FILE *devnull = fopen("/dev/null", "w");
+  if (devnull) {
+    dup2(fileno(devnull), STDERR_FILENO);
+    fclose(devnull);
+  }
+  return saved;
+}
+
+static void suppress_stderr_end(int saved) {
+  fflush(stderr);
+  if (saved >= 0) {
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+  }
+}
+
+#define ASSERT_TRUE(cond, msg)                                                           \
+  do {                                                                                   \
+    g_tests_run++;                                                                       \
+    if (!(cond)) {                                                                       \
+      fprintf(stderr, "TEST FAIL (%s:%d): %s\n", __FILE__, __LINE__, (msg));             \
+      g_test_failures++;                                                                 \
+    }                                                                                    \
+  } while (0)
+
+#define ASSERT_EQ_U64(got, exp, msg)                                                     \
+  do {                                                                                   \
+    g_tests_run++;                                                                       \
+    uint64_t _g = (uint64_t)(got);                                                       \
+    uint64_t _e = (uint64_t)(exp);                                                       \
+    if (_g != _e) {                                                                      \
+      fprintf(stderr, "TEST FAIL (%s:%d): %s: got 0x%" PRIx64 " (%" PRIu64               \
+                      "), expected 0x%" PRIx64 " (%" PRIu64 ")\n",                       \
+              __FILE__, __LINE__, (msg), _g, _g, _e, _e);                                \
+      g_test_failures++;                                                                 \
+    }                                                                                    \
+  } while (0)
+
+static void write_temp_file(const char *dir, const char *name, const char *content, char *out_path,
+                            size_t out_cap) {
+  int n = snprintf(out_path, out_cap, "%s/%s", dir, name);
+  ASSERT_TRUE(n > 0 && (size_t)n < out_cap, "temp path fits");
+  FILE *fp = fopen(out_path, "w");
+  ASSERT_TRUE(fp != NULL, "fopen temp file for write");
+  if (!fp) return;
+  fputs(content, fp);
+  fclose(fp);
+}
+
+static void test_lookup_kernel_unistd64(const char *tmpdir) {
+  char hdr[PATH_MAX];
+  write_temp_file(
+      tmpdir, "unistd_64.h",
+      "#ifndef _TEST_UNISTD_64_H\n"
+      "#define\t__NR_mseal\t462\n"
+      "   #define   __NR_setxattrat   463\n"
+      "\t#define\t__NR_file_setattr\t\t469 /* comment */\n"
+      "  #  define\t__NR_syscalls\t470\n"
+      "#define __NR_prefix_match 999\n"
+      "#define __NR_prefix 111\n"
+      "#define __NR_badnum 123abc\n"
+      "#endif\n",
+      hdr, sizeof(hdr));
+
+  uint64_t v = 0;
+  ASSERT_TRUE(lookup_kernel_unistd64(hdr, "mseal", &v), "tab-separated #define\\t__NR_mseal\\t462");
+  ASSERT_EQ_U64(v, 462, "__NR_mseal value");
+
+  v = 0;
+  ASSERT_TRUE(lookup_kernel_unistd64(hdr, "setxattrat", &v),
+              "leading spaces + multi-space __NR_setxattrat");
+  ASSERT_EQ_U64(v, 463, "__NR_setxattrat value");
+
+  v = 0;
+  ASSERT_TRUE(lookup_kernel_unistd64(hdr, "file_setattr", &v),
+              "leading tab + trailing comment __NR_file_setattr");
+  ASSERT_EQ_U64(v, 469, "__NR_file_setattr value");
+
+  v = 0;
+  ASSERT_TRUE(lookup_kernel_unistd64(hdr, "syscalls", &v), "whitespace between # and define");
+  ASSERT_EQ_U64(v, 470, "__NR_syscalls value");
+
+  v = 0;
+  ASSERT_TRUE(lookup_kernel_unistd64(hdr, "prefix", &v), "exact macro boundary match");
+  ASSERT_EQ_U64(v, 111, "__NR_prefix should not match __NR_prefix_match");
+
+  v = 0;
+  ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "badnum", &v), "reject trailing garbage on number");
+
+  v = 0;
+  ASSERT_TRUE(!lookup_kernel_unistd64(hdr, "nonexistent", &v), "missing macro returns false");
+}
+
+static void test_eval_antt_expr_and_overflows(const char *tmpdir) {
+  reset_parser_state();
+  uint64_t v = 0;
+
+  ASSERT_TRUE(eval_antt_expr("neg (1 # 64)", &v, NULL), "eval neg (1 # 64)");
+  ASSERT_EQ_U64(v, 0xFFFFFFFFFFFFFFFFULL, "neg (1 # 64) == UINT64_MAX");
+
+  ASSERT_TRUE(eval_antt_expr("neg (1 # 32)", &v, NULL), "eval neg (1 # 32)");
+  ASSERT_EQ_U64(v, 0xFFFFFFFFULL, "neg (1 # 32) == 0xFFFFFFFF");
+
+  ASSERT_TRUE(eval_antt_expr("neg (1 # 16)", &v, NULL), "eval neg (1 # 16)");
+  ASSERT_EQ_U64(v, 0xFFFFULL, "neg (1 # 16) == 0xFFFF");
+
+  ASSERT_TRUE(eval_antt_expr("neg (1 # 8)", &v, NULL), "eval neg (1 # 8)");
+  ASSERT_EQ_U64(v, 0xFFULL, "neg (1 # 8) == 0xFF");
+
+  ASSERT_TRUE(eval_antt_expr("neg (1 # 1)", &v, NULL), "eval neg (1 # 1)");
+  ASSERT_EQ_U64(v, 0x1ULL, "neg (1 # 1) == 0x1");
+
+  ASSERT_TRUE(eval_antt_expr("neg (5 # 12)", &v, NULL), "eval neg (5 # 12)");
+  ASSERT_EQ_U64(v, 0xFFBULL, "neg (5 # 12) == 0xFFB");
+
+  ASSERT_TRUE(eval_antt_expr("neg (0 # 64)", &v, NULL), "eval neg (0 # 64)");
+  ASSERT_EQ_U64(v, 0ULL, "neg (0 # 64) == 0");
+
+  ASSERT_TRUE(eval_antt_expr("neg (0x80000000 # 32)", &v, NULL), "eval neg (0x80000000 # 32)");
+  ASSERT_EQ_U64(v, 0x80000000ULL, "neg (0x80000000 # 32) == 0x80000000");
+
+  ASSERT_TRUE(eval_antt_expr("0x12345 # 16", &v, NULL), "eval 0x12345 # 16");
+  ASSERT_EQ_U64(v, 0x2345ULL, "0x12345 # 16 masks to 16 bits");
+
+  ASSERT_TRUE(eval_antt_expr("0xFFFFFFFFFFFFFFFF # 48", &v, NULL), "eval 48-bit mask");
+  ASSERT_EQ_U64(v, 0xFFFFFFFFFFFFULL, "48-bit mask");
+
+  ASSERT_TRUE(eval_antt_expr("0xFFFFFFFFFFFFFFFF # 64", &v, NULL), "eval 64-bit mask");
+  ASSERT_EQ_U64(v, 0xFFFFFFFFFFFFFFFFULL, "64-bit mask");
+
+  ASSERT_TRUE(eval_antt_expr("0xFF # 1", &v, NULL), "eval 1-bit mask");
+  ASSERT_EQ_U64(v, 1ULL, "1-bit mask");
+
+  ASSERT_TRUE(!eval_antt_expr("1 # 0", &v, NULL), "width 0 rejected");
+  ASSERT_TRUE(!eval_antt_expr("1 # 65", &v, NULL), "width 65 rejected");
+  ASSERT_TRUE(!eval_antt_expr("neg (1 # 0)", &v, NULL), "neg width 0 rejected");
+  ASSERT_TRUE(!eval_antt_expr("neg (1 # 65)", &v, NULL), "neg width 65 rejected");
+  ASSERT_TRUE(!eval_antt_expr("neg (1)", &v, NULL), "untyped neg rejected");
+  ASSERT_TRUE(!eval_antt_expr("2 ^ 64", &v, NULL), "2 ^ 64 overflow rejected");
+
+  /* Constant width propagation through neg (CONST) */
+  char p[PATH_MAX];
+  write_temp_file(tmpdir, "WidthConst.antt",
+                  "unfoldable pub ONE64 : Word 64\n"
+                  "ONE64 = 1 # 64\n"
+                  "unfoldable pub NEG_ONE64 : Word 64\n"
+                  "NEG_ONE64 = neg (ONE64)\n",
+                  p, sizeof(p));
+  ASSERT_TRUE(parse_antt_constants_file(tmpdir, "WidthConst.antt"), "parse WidthConst.antt");
+  const AnttConst *c = find_const("NEG_ONE64");
+  ASSERT_TRUE(c != NULL, "NEG_ONE64 parsed");
+  if (c) ASSERT_EQ_U64(c->value, 0xFFFFFFFFFFFFFFFFULL, "NEG_ONE64 == UINT64_MAX");
+  check_file_const_eq("WidthConst.antt", "NEG_ONE64", 0xFFFFFFFFFFFFFFFFULL, "test");
+  ASSERT_EQ_U64(g_failures, 0, "check_file_const_eq passes for NEG_ONE64");
+
+  /* Static array capacity overflows must increment g_failures */
+  int saved_err = suppress_stderr_begin();
+  reset_parser_state();
+  g_nconsts = MAX_CONSTS;
+  write_temp_file(tmpdir, "OverflowConst.antt",
+                  "unfoldable pub EXTRA : ℕ\n"
+                  "EXTRA = 42\n",
+                  p, sizeof(p));
+  parse_antt_constants_file(tmpdir, "OverflowConst.antt");
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "MAX_CONSTS overflow increments g_failures");
+
+  saved_err = suppress_stderr_begin();
+  reset_parser_state();
+  g_nsyscalls = MAX_SYSCALLS;
+  write_temp_file(tmpdir, "Sysno.antt",
+                  "numbers = [\n"
+                  "  (5, Sysno.setxattr),\n"
+                  "]\n",
+                  p, sizeof(p));
+  parse_sysno_file(tmpdir);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "MAX_SYSCALLS overflow increments g_failures");
+
+  saved_err = suppress_stderr_begin();
+  reset_parser_state();
+  g_nforeign_prctls = sizeof(g_foreign_prctls) / sizeof(g_foreign_prctls[0]);
+  write_temp_file(tmpdir, "Commands.antt",
+                  "foreignPrctls = [ 25 ]\n",
+                  p, sizeof(p));
+  parse_foreign_prctls(tmpdir);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "g_foreign_prctls overflow increments g_failures");
+
+  saved_err = suppress_stderr_begin();
+  reset_parser_state();
+  g_nvdso_names = 16;
+  write_temp_file(tmpdir, "Vdso.antt",
+                  "vdsoNames = [\n"
+                  "  (clock_gettime, [ 0x63 # 8 ]),\n"
+                  "]\n",
+                  p, sizeof(p));
+  parse_vdso_file(tmpdir);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "vdsoNames capacity overflow increments g_failures");
+}
+
+static void test_sysno_multi_tuple_and_comments(const char *tmpdir) {
+  char p[PATH_MAX];
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Sysno.antt",
+      "unfoldable pub numbers : List (ℕ × Sysno)\n"
+      "numbers = [\n"
+      "  (5, Sysno.setxattr), (6, Sysno.lsetxattr), (7, Sysno.fsetxattr),\n"
+      "  -- (99, Sysno.commented_out),\n"
+      "  (8, Sysno.getxattr), -- (98, Sysno.trailing_comment)\n"
+      "  {- (97, Sysno.block_commented), -}\n"
+      "  (9, Sysno.lgetxattr) ] -- trailing after close\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_sysno_file(tmpdir), "parse multi-tuple Sysno.antt");
+  ASSERT_EQ_U64(g_failures, 0, "no failures parsing multi-tuple Sysno.antt");
+  ASSERT_EQ_U64(g_nsyscalls, 5, "parsed all 5 real syscalls");
+  if (g_nsyscalls == 5) {
+    ASSERT_EQ_U64(g_syscalls[0].num, 5, "syscall 0 num");
+    ASSERT_TRUE(strcmp(g_syscalls[0].name, "setxattr") == 0, "syscall 0 name");
+    ASSERT_EQ_U64(g_syscalls[1].num, 6, "syscall 1 num");
+    ASSERT_TRUE(strcmp(g_syscalls[1].name, "lsetxattr") == 0, "syscall 1 name");
+    ASSERT_EQ_U64(g_syscalls[2].num, 7, "syscall 2 num");
+    ASSERT_TRUE(strcmp(g_syscalls[2].name, "fsetxattr") == 0, "syscall 2 name");
+    ASSERT_EQ_U64(g_syscalls[3].num, 8, "syscall 3 num");
+    ASSERT_TRUE(strcmp(g_syscalls[3].name, "getxattr") == 0, "syscall 3 name");
+    ASSERT_EQ_U64(g_syscalls[4].num, 9, "syscall 4 num");
+    ASSERT_TRUE(strcmp(g_syscalls[4].name, "lgetxattr") == 0, "syscall 4 name");
+  }
+
+  /* Single-line numbers = [ ... ] */
+  reset_parser_state();
+  write_temp_file(tmpdir, "Sysno.antt",
+                  "numbers = [ (63, Sysno.read), (64, Sysno.write) ]\n", p, sizeof(p));
+  ASSERT_TRUE(parse_sysno_file(tmpdir), "parse single-line Sysno.antt");
+  ASSERT_EQ_U64(g_nsyscalls, 2, "parsed 2 syscalls from single-line list");
+}
+
+static void test_foreign_prctls_comments(const char *tmpdir) {
+  char p[PATH_MAX];
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Commands.antt",
+      "unfoldable pub foreignPrctls : List ℕ\n"
+      "foreignPrctls =\n"
+      "  [ 0, 5, -- 50, 51 are SVE and [99] is not closing bracket\n"
+      "    -- 54, 55, 56 PAC options must not be parsed\n"
+      "    {- 60, 61, 74 block comment -}\n"
+      "    25, 26 ]\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_foreign_prctls(tmpdir), "parse foreignPrctls with comments");
+  ASSERT_EQ_U64(g_failures, 0, "no failures parsing foreignPrctls with comments");
+  ASSERT_EQ_U64(g_nforeign_prctls, 4, "parsed exactly 4 non-comment foreign prctls");
+  ASSERT_TRUE(has_foreign_prctl(0), "0 present");
+  ASSERT_TRUE(has_foreign_prctl(5), "5 present");
+  ASSERT_TRUE(has_foreign_prctl(25), "25 present");
+  ASSERT_TRUE(has_foreign_prctl(26), "26 present");
+  ASSERT_TRUE(!has_foreign_prctl(50), "50 from -- comment ignored");
+  ASSERT_TRUE(!has_foreign_prctl(51), "51 from -- comment ignored");
+  ASSERT_TRUE(!has_foreign_prctl(54), "54 from -- comment ignored");
+  ASSERT_TRUE(!has_foreign_prctl(60), "60 from block comment ignored");
+  ASSERT_TRUE(!has_foreign_prctl(99), "99 from -- comment ignored");
+}
+
+static void test_vdso_constructor_association(const char *tmpdir) {
+  char p[PATH_MAX];
+
+  /* Valid Vdso.antt with comments and multi-line entry */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "unfoldable pub vdsoPrefix : List Byte\n"
+      "vdsoPrefix =\n"
+      "    [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ] -- 0x41 ignored\n"
+      "unfoldable pub vdsoNames : List (Sysno × List Byte)\n"
+      "vdsoNames = [\n"
+      "  (clock_gettime, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8 ]), -- 0x41\n"
+      "  (clock_getres, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x72 # 8, 0x65 # 8, 0x73 # 8 ]),\n"
+      "  (gettimeofday, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8, 0x6F # 8,\n"
+      "        0x66 # 8, 0x64 # 8, 0x61 # 8, 0x79 # 8 ]),\n"
+      "  (getrandom,\n"
+      "      [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x61 # 8, 0x6E # 8, 0x64 # 8, 0x6F # 8, 0x6D # 8 ]),\n"
+      "  (Sysno.rt_sigreturn, [ 0x72 # 8, 0x74 # 8, 0x5F # 8, 0x73 # 8, 0x69 # 8, 0x67 # 8, 0x72 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x75 # 8, 0x72 # 8, 0x6E # 8 ]),\n"
+      "]\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_vdso_file(tmpdir), "parse valid Vdso.antt");
+  verify_vdso();
+  ASSERT_EQ_U64(g_failures, 0, "valid Vdso.antt passes verify_vdso");
+
+  /* Swapping constructors (clock_getres paired with clock_gettime bytes, and vice versa) must FAIL */
+  reset_parser_state();
+  write_temp_file(
+      tmpdir, "Vdso.antt",
+      "unfoldable pub vdsoPrefix : List Byte\n"
+      "vdsoPrefix =\n"
+      "    [ 0x5F # 8, 0x5F # 8, 0x6B # 8, 0x65 # 8, 0x72 # 8, 0x6E # 8, 0x65 # 8, 0x6C # 8, 0x5F # 8 ]\n"
+      "unfoldable pub vdsoNames : List (Sysno × List Byte)\n"
+      "vdsoNames = [\n"
+      "  (clock_getres, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8 ]),\n"
+      "  (clock_gettime, [ 0x63 # 8, 0x6C # 8, 0x6F # 8, 0x63 # 8, 0x6B # 8, 0x5F # 8, 0x67 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x72 # 8, 0x65 # 8, 0x73 # 8 ]),\n"
+      "  (gettimeofday, [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x74 # 8, 0x69 # 8, 0x6D # 8, 0x65 # 8, 0x6F # 8,\n"
+      "        0x66 # 8, 0x64 # 8, 0x61 # 8, 0x79 # 8 ]),\n"
+      "  (getrandom,\n"
+      "      [ 0x67 # 8, 0x65 # 8, 0x74 # 8, 0x72 # 8, 0x61 # 8, 0x6E # 8, 0x64 # 8, 0x6F # 8, 0x6D # 8 ]),\n"
+      "  (rt_sigreturn, [ 0x72 # 8, 0x74 # 8, 0x5F # 8, 0x73 # 8, 0x69 # 8, 0x67 # 8, 0x72 # 8, 0x65 # 8,\n"
+      "        0x74 # 8, 0x75 # 8, 0x72 # 8, 0x6E # 8 ]),\n"
+      "]\n",
+      p, sizeof(p));
+  ASSERT_TRUE(parse_vdso_file(tmpdir), "parse swapped Vdso.antt");
+  int saved_err = suppress_stderr_begin();
+  verify_vdso();
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "swapped vDSO constructors must fail verify_vdso");
+}
+
+static void seed_nr_syscalls_const(uint64_t val) {
+  reset_parser_state();
+  strcpy(g_consts[0].name, "NR_syscalls");
+  g_consts[0].value = val;
+  g_consts[0].width = 0;
+  strcpy(g_consts[0].file, "Limits.antt");
+  g_nconsts = 1;
+}
+
+static void test_pre618_host_headers(const char *tmpdir) {
+  char hdr[PATH_MAX];
+
+  /* Linux 6.18 header passes */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_file_setattr 469\n"
+                  "#define __NR_syscalls 470\n",
+                  hdr, sizeof(hdr));
+  verify_nr_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "Linux 6.18 header (__NR_syscalls=470) passes");
+
+  /* Future Linux 6.19+ header passes */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_file_setattr 469\n"
+                  "#define __NR_syscalls 472\n",
+                  hdr, sizeof(hdr));
+  verify_nr_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "Linux 6.19+ header (__NR_syscalls=472) passes");
+
+  /* Broken Linux 6.18 header (defines __NR_file_setattr 469 but __NR_syscalls 469) fails */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_file_setattr 469\n"
+                  "#define __NR_syscalls 469\n",
+                  hdr, sizeof(hdr));
+  int saved_err = suppress_stderr_begin();
+  verify_nr_syscalls(hdr);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "broken Linux 6.18 header (__NR_syscalls=469) fails");
+
+  /* Ubuntu 24.04 Linux 6.8 host header (__NR_syscalls=462, no __NR_file_setattr) passes */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_lsm_list_modules 461\n"
+                  "#define __NR_syscalls 462\n",
+                  hdr, sizeof(hdr));
+  verify_nr_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "Ubuntu 24.04 Linux 6.8 header (__NR_syscalls=462) passes");
+
+  /* Tab-separated Linux 6.8 host header passes */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "\t#define\t__NR_lsm_list_modules\t461\n"
+                  "\t#define\t__NR_syscalls\t462\n",
+                  hdr, sizeof(hdr));
+  verify_nr_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "tab-separated Linux 6.8 header passes");
+
+  /* Linux 6.11 host header (__NR_mseal=462, __NR_syscalls=463) passes */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_mseal 462\n"
+                  "#define __NR_syscalls 463\n",
+                  hdr, sizeof(hdr));
+  verify_nr_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "Linux 6.11 header (__NR_syscalls=463) passes");
+
+  /* Broken pre-6.18 host header (__NR_lsm_list_modules=461, __NR_syscalls=460) fails */
+  seed_nr_syscalls_const(470);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_lsm_list_modules 461\n"
+                  "#define __NR_syscalls 460\n",
+                  hdr, sizeof(hdr));
+  saved_err = suppress_stderr_begin();
+  verify_nr_syscalls(hdr);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "inconsistent pre-6.18 header (__NR_syscalls < highest+1) fails");
+
+  /* Wrong AArch64User NR_syscalls still fails even on pre-6.18 host header */
+  seed_nr_syscalls_const(462);
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "#define __NR_lsm_list_modules 461\n"
+                  "#define __NR_syscalls 462\n",
+                  hdr, sizeof(hdr));
+  saved_err = suppress_stderr_begin();
+  verify_nr_syscalls(hdr);
+  suppress_stderr_end(saved_err);
+  ASSERT_TRUE(g_failures > 0, "wrong AArch64User NR_syscalls=462 still fails");
+
+  /* verify_syscalls detects a tab-formatted kernel unistd_64.h mismatch on unified syscalls */
+  reset_parser_state();
+  const size_t nexp = sizeof(g_expected_syscalls) / sizeof(g_expected_syscalls[0]);
+  for (size_t i = 0; i < nexp; i++) {
+    g_syscalls[i].num = g_expected_syscalls[i].nr;
+    strcpy(g_syscalls[i].name, g_expected_syscalls[i].name);
+  }
+  g_nsyscalls = nexp;
+  write_temp_file(tmpdir, "unistd_64.h",
+                  "\t#define\t__NR_mseal\t462\n"
+                  "\t#define\t__NR_file_setattr\t469\n",
+                  hdr, sizeof(hdr));
+  verify_syscalls(hdr);
+  ASSERT_EQ_U64(g_failures, 0, "verify_syscalls passes with tab-formatted matching unistd_64.h");
+}
+
+int main(void) {
+  char tmpl[] = "/tmp/test_check_uapi_XXXXXX";
+  char *tmpdir = mkdtemp(tmpl);
+  if (!tmpdir) {
+    perror("mkdtemp");
+    return 1;
+  }
+
+  test_lookup_kernel_unistd64(tmpdir);
+  test_eval_antt_expr_and_overflows(tmpdir);
+  test_sysno_multi_tuple_and_comments(tmpdir);
+  test_foreign_prctls_comments(tmpdir);
+  test_vdso_constructor_association(tmpdir);
+  test_pre618_host_headers(tmpdir);
+
+  /* Clean up temp files created */
+  const char *tmp_files[] = {
+    "unistd_64.h", "WidthConst.antt", "OverflowConst.antt",
+    "Sysno.antt",  "Commands.antt",   "Vdso.antt",
+  };
+  char path[PATH_MAX];
+  for (size_t i = 0; i < sizeof(tmp_files) / sizeof(tmp_files[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", tmpdir, tmp_files[i]);
+    unlink(path);
+  }
+  rmdir(tmpdir);
+
+  if (g_test_failures > 0) {
+    fprintf(stderr, "FAILED: %d/%d assertions failed\n", g_test_failures, g_tests_run);
+    return 1;
+  }
+  printf("PASS: %d/%d check_uapi unit tests passed\n", g_tests_run, g_tests_run);
+  return 0;
+}
