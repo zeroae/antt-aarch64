@@ -28,9 +28,12 @@ use AArch64.Decode as Decode
 use AArch64.Encode as Encode
 use AArch64.Insn.ExecUnit as ExecUnit
 use AArch64.Insn.FpSimd.FloatEnv as FloatEnv
+use AArch64.Insn.FpSimd.LdSt as FpLdSt
 use AArch64.Insn.FpSimd.ScalarFp as ScalarFp
+use AArch64.Insn.Mem as InsnMem
 use AArch64.Insn.Sem as Sem
 use AArch64.Isa as Isa
+use AArch64.Machine.Memory as Mem
 use AArch64.Machine.Prog as Prog
 use AArch64.Machine.Request as Req
 use AArch64.Machine.Step as Step
@@ -69,7 +72,9 @@ pub from AArch64.Proofs.Bytes use
     seenBy_eq_applyLog, stepLoad_read_agree_seenBy, vacq_le_preReleaseView, vcap_le_preReleaseView,
     vdmb_le_preReleaseView, vdmbst_le_preReleaseView, visb_le_preReleaseView, vrd_le_preReleaseView,
     vwr_le_preReleaseView, written_outside
-from AArch64.Proofs.Certify use blkBranch, csCons, csNil, psBlocked, psBranch, psDone, uStart
+from AArch64.Proofs.Certify use
+    blkBranch, blkChoice, blkExit, blkLoad, blkTranslate, csCons, csNil, psBlocked, psBranch,
+    psDone, uStart
 pub from AArch64.Proofs.Certify use
     AllPromisesFulfilled, BlockedAbove, CertifiedEquiv, CertifiedToUncert, CertifiedToUncert_run,
     CertifiedToUncert_step, CertifiedToUncert_steps, CleanAnswer, CleanStep, CleanSteps,
@@ -161,6 +166,7 @@ from AArch64.Proofs.Unfold use all
 from AArch64.Proofs.Unfold.Base use base
 from AArch64.Proofs.Unfold.FpSimd use fpsimd
 from AArch64.Proofs.Unfold.Int use int
+from AArch64.Proofs.Unfold.Mem use mem
 use AArch64.State.Exception as Exc
 use AArch64.State.Flags as Flags
 use AArch64.State.FpControl as FpControl
@@ -176,7 +182,7 @@ use AArch64.Syntax.Alias as Alias
 use AArch64.Syntax.Instr as Instr
 use AArch64.Syntax.Operand as Operand
 use AArch64.Theory.Theorems as Theorems
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
 from native.Decide use ℕ_discrete
 from native.Int use diff, neg_of_nat, of_nat
 from std.Bool use Bool, false, true
@@ -845,6 +851,151 @@ fp_view_respecting_regression_check =
           ],
           λ _. omega, λ _. refl, λ _. omega, λ h. absurd (omega h), λ _. omega, λ _. refl, refl,
           refl)))
+
+-- Ticket #74 regression proof: concrete `ProgSim 0` inhabitants (at `X2` view 9) connecting
+-- integer `LDNP` (`AArch64.Insn.Mem.execPair`) and FP/SIMD `LDNP`
+-- (`AArch64.Insn.FpSimd.LdSt.execFpPair`) directly to `AArch64.Proofs.Certify.ProgSim`
+-- (`ViewRespecting`), plus concrete `Profile-strict` & `Profile-permissive` `Step.stepAnswer`
+-- checks (at `X2` view 1) confirming `Req.load` enforces `addrView = 1`.
+blkAlignedPairSca :
+    {loc : Addr.Loc} {av : RegFile.View} {r : Regs.Regs}
+    {k : (Sem.SVal ℕ × Sem.SVal ℕ) × Regs.Regs → Prog.Prog (Unit {0} × Regs.Regs)} (elemBytes : ℕ)
+    → 0 < av
+    → BlockedAbove 0 (
+        Prog.Prog-bind
+          (Prog.Prog-bind (InsnMem.loadPairSca loc elemBytes true av r) k)
+          λ a. Prog.done a.1)
+unfolding mem
+blkAlignedPairSca _ hAv = blkChoice (elim [
+  | true ↦ blkChoice (elim [ true ↦ blkLoad (inl hAv) | false ↦ blkLoad (inl hAv) ])
+  | false ↦ blkLoad (inl hAv)
+])
+
+blkAlignedPairLoad :
+    {ea : Bits 64} {r : Regs.Regs}
+    {cont : (Addr.Loc × Bool × Bool) × Regs.Regs → Prog.Prog (Unit {0} × Regs.Regs)}
+    → ((loc : Addr.Loc)
+        → BlockedAbove 0 (Prog.Prog-bind (cont ((loc, true, false), r)) λ a. Prog.done a.1))
+    → (tr : Trans.Translation)
+    → BlockedAbove 0 (
+        Prog.Prog-bind
+          (Prog.Prog-bind
+            (elim tr as (λ _. Sem.Sem (Addr.Loc × Bool × Bool)) [
+              | Trans.fault cause ↦ Sem.raise (Exc.dataAbort ea cause false)
+              | Trans.ok loc attr ↦ elim attr as (λ _. Sem.Sem (Addr.Loc × Bool × Bool)) [
+                | Trans.normal ↦ Sem.ret (loc, true, false)
+                | Trans.device ↦ Sem.ret (loc, true, false)
+              ]
+            ]
+              r)
+            cont)
+          λ a. Prog.done a.1)
+unfolding mem
+blkAlignedPairLoad _ (Trans.fault _) = blkExit
+blkAlignedPairLoad hLoad (Trans.ok loc Trans.normal) = hLoad loc
+blkAlignedPairLoad hLoad (Trans.ok loc Trans.device) = hLoad loc
+
+pub ldnp_view_respecting_regression_check :
+    let cpu = CpuModel.CpuModel-baseline in
+    let x0 = Operand.regZr (0 # 5) in
+    let x1 = Operand.regZr (1 # 5) in
+    let x2Sp = Operand.regSp (2 # 5) in
+    let mkBase : Bits 64 → RegFile.View → Regs.Regs = λ x2Val x2Vw.
+      let r0 =
+        Regs.initRegs
+          (record Regs.zeroUserRegs {
+            gpr = RegFile.GprMap-set Regs.zeroUserRegs.gpr RegFile.x2 x2Val;
+          })
+          SysRegs.el0SystemRegs in
+      record r0 {
+        views = record r0.views { gpr = RegFile.GprMap-set r0.views.gpr RegFile.x2 x2Vw };
+      } in
+    let rS = mkBase (8192 # 64) 9 in
+    let rT = mkBase (8256 # 64) 9 in
+    let execIntLdnp : Instr.PairOp → Bits 32 → Regs.Regs → Prog.Prog Regs.Regs =
+      λ op word r. Sem.exec (InsnMem.execPair cpu word op Instr.pairNonTemp (0 # 7) x1 x2Sp x0) r in
+    let execFpLdnp : Instr.FpPairOp → Bits 32 → Regs.Regs → Prog.Prog Regs.Regs = λ op word r.
+      Sem.exec
+        (FpLdSt.execFpPair cpu word op Instr.pairNonTemp (0 # 7) RegFile.v1 x2Sp RegFile.v0)
+        r in
+    -- 1) `LDNP X0, X1, [X2]` and `LDNP W0, W1, [X2]` with `X2` at view 9 (> cap 0)
+    --    and differing base addresses (`8192` vs `8256`): blocked above cap 0 across all translation
+    --    and tearing branches because `Req.load` preserves `addrView = 9`.
+    let pIntX_S = execIntLdnp Instr.pairLdpX (2822767680 # 32) rS in
+    let pIntX_T = execIntLdnp Instr.pairLdpX (2822767680 # 32) rT in
+    let pIntW_S = execIntLdnp Instr.pairLdpW (675284032 # 32) rS in
+    let pIntW_T = execIntLdnp Instr.pairLdpW (675284032 # 32) rT in
+    -- 2) FP `LDNP S0, S1, [X2]` and `LDNP D0, D1, [X2]` with `X2` at view 9 (> cap 0):
+    --    blocked above cap 0 across all translation and tearing branches.
+    let pFpS_S = execFpLdnp Instr.fpPairLdpS (742392896 # 32) rS in
+    let pFpS_T = execFpLdnp Instr.fpPairLdpS (742392896 # 32) rT in
+    let pFpD_S = execFpLdnp Instr.fpPairLdpD (1816134720 # 32) rS in
+    let pFpD_T = execFpLdnp Instr.fpPairLdpD (1816134720 # 32) rT in
+    -- 3) Concrete `Profile-strict` & `Profile-permissive` machine check:
+    --    stepping `LDNP X0, X1, [X2]` and `LDNP D0, D1, [X2]` (with `X2` at view 1 and a
+    --    1-message log) through `Step.stepAnswer` under both `Profile-strict` and
+    --    `Profile-permissive` refuses `tread = 0` (`< addrView = 1`) and succeeds at `tread = 1`
+    --    with `addrView = 1` and `vpost = 1`.
+    let rView1 = mkBase (8192 # 64) 1 in
+    let pIntX_V1 = execIntLdnp Instr.pairLdpX (2822767680 # 32) rView1 in
+    let pFpD_V1 = execFpLdnp Instr.fpPairLdpD (1816134720 # 32) rView1 in
+    let c0 : Step.Idx 1 = Step.Idx-ofLt 0 omega in
+    let zeroMem = Table.const {K = Addr.PAddr} (0 # 8) in
+    let m1 = record (Mem.Memory-init zeroMem) {
+      log = [ record { tid = Mem.processor c0; bytes = [ (9000, 1 # 8) ] } ];
+    } in
+    let loc16 = Addr.contiguous 8192 16 in
+    let zeroVal16 = Addr.Contents-read zeroMem loc16 in
+    let stepPairLoad : Profile.Profile
+        → RegFile.View
+        → Prog.Prog Regs.Regs
+        → Option (RegFile.View × Step.StepEvent) =
+      λ prof tread p0.
+        let cfg : Step.Config 1 = record {
+          cpu = λ _. cpu;
+          profile = prof;
+          translate = Step.flatTranslate;
+        } in
+        elim p0 [
+          | Prog.step req0 k0 ↦ elim (Step.stepAnswer cfg c0 req0 m1 Step.actTranslate) [
+            | none ↦ none
+            | some r1 ↦ elim (k0 r1.0) [
+              | Prog.step req1 k1 ↦ elim (Step.stepAnswer cfg c0 req1 r1.1 (Step.actChoice false)) [
+                | none ↦ none
+                | some r2 ↦ elim (k1 r2.0) [
+                  | Prog.step (Req.load loc ord excl av cv) _ ↦
+                      elim (Step.stepAnswer cfg c0
+                        (Req.load loc ord excl av cv)
+                        r2.1
+                        (Step.actLoad tread)) [ none ↦ none | some r3 ↦ some (av, r3.2) ]
+                  | _ ↦ none
+                ]
+              ]
+              | _ ↦ none
+            ]
+          ]
+          | _ ↦ none
+        ] in
+    let expectedLoadEv = Step.evMem (Mem.evLoad loc16 Req.plain false 1 0 zeroVal16 1) in
+    ProgSim 0 pIntX_S pIntX_T
+    × ProgSim 0 pIntW_S pIntW_T
+    × ProgSim 0 pFpS_S pFpS_T
+    × ProgSim 0 pFpD_S pFpD_T
+    × (stepPairLoad Profile.Profile-strict 0 pIntX_V1 ≡ none)
+    × (stepPairLoad Profile.Profile-permissive 0 pIntX_V1 ≡ none)
+    × (stepPairLoad Profile.Profile-strict 1 pIntX_V1 ≡ some (1, expectedLoadEv))
+    × (stepPairLoad Profile.Profile-permissive 1 pIntX_V1 ≡ some (1, expectedLoadEv))
+    × (stepPairLoad Profile.Profile-strict 0 pFpD_V1 ≡ none)
+    × (stepPairLoad Profile.Profile-permissive 0 pFpD_V1 ≡ none)
+    × (stepPairLoad Profile.Profile-strict 1 pFpD_V1 ≡ some (1, expectedLoadEv))
+    × (stepPairLoad Profile.Profile-permissive 1 pFpD_V1 ≡ some (1, expectedLoadEv))
+unfolding fpsimd mem
+ldnp_view_respecting_regression_check =
+    (psBlocked (blkTranslate (blkAlignedPairLoad λ _. blkAlignedPairSca 8 omega)),
+      psBlocked (blkTranslate (blkAlignedPairLoad λ _. blkAlignedPairSca 4 omega)),
+      psBlocked (blkTranslate (blkAlignedPairLoad λ _. blkAlignedPairSca 4 omega)),
+      psBlocked (blkTranslate (blkAlignedPairLoad λ _. blkAlignedPairSca 8 omega)), refl, refl,
+      refl, refl, refl, refl, refl, refl)
 
 -- Canonical 11-theorem master bundle inhabiting `AArch64.Theory.Theorems.AllTheorems`
 -- with zero axioms.
