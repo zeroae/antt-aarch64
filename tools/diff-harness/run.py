@@ -29,6 +29,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -95,14 +97,24 @@ def resolve_antt_binary() -> Tuple[Path, Path]:
     """Resolve the direct native `@zeroae/antt` binary and its std/native lib directory."""
     env_bin = os.environ.get("ANTT_BIN")
     if env_bin is not None:
-        p = Path(env_bin)
+        if not env_bin:
+            raise RuntimeError(
+                f"ANTT_BIN={env_bin!r} does not exist or is not executable"
+            )
+        if os.sep in env_bin or (os.altsep and os.altsep in env_bin):
+            p = Path(env_bin)
+        else:
+            found = shutil.which(env_bin)
+            p = Path(found) if found is not None else Path(env_bin)
         if not p.is_file() or not os.access(p, os.X_OK):
             raise RuntimeError(
                 f"ANTT_BIN={env_bin!r} does not exist or is not executable"
             )
         antt_bin = p.resolve()
         try:
-            home_out = subprocess.check_output([str(antt_bin), "home"], text=True).strip()
+            home_out = subprocess.check_output(
+                [str(antt_bin), "home"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
             if home_out:
                 home_lib = Path(home_out).resolve() / "lib"
                 if home_lib.is_dir():
@@ -181,6 +193,30 @@ def ensure_native_exec() -> Path:
     return NATIVE_BIN
 
 
+_FATAL_SIGNAL_RE = re.compile(r"\bnative_exec: fatal signal (\d+) on case (-?\d+)\b")
+
+
+class NativeExecError(RuntimeError):
+    """Raised when `native_exec` exits non-zero or violates its wire protocol."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        signal_num: int | None = None,
+        case_index: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.signal_num = signal_num
+        self.case_index = case_index
+
+
+class NativeUnsupportedInstructionError(NativeExecError):
+    """Raised when `native_exec` terminates with SIGILL on an unsupported instruction."""
+
+
 def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
     """Execute `cases` natively on AArch64 silicon; updates each case's exact runtime
     `pre.pc`, indirect branch register, scratch `arena_base`, `host_dczid`, and bound
@@ -219,9 +255,24 @@ def _exec_native(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
     dt = time.perf_counter() - t0
     if res.returncode != 0:
         err = res.stderr.strip()
-        raise RuntimeError(
+        msg = (
             f"native_exec failed with exit code {res.returncode}"
             + (f": {err}" if err else "")
+        )
+        m = _FATAL_SIGNAL_RE.search(err)
+        sig_num = int(m.group(1)) if m else None
+        case_idx = int(m.group(2)) if m else None
+        if (
+            res.returncode == 128 + int(signal.SIGILL)
+            and sig_num == int(signal.SIGILL)
+            and case_idx is not None
+            and case_idx >= 0
+        ):
+            raise NativeUnsupportedInstructionError(
+                msg, returncode=res.returncode, signal_num=sig_num, case_index=case_idx
+            )
+        raise NativeExecError(
+            msg, returncode=res.returncode, signal_num=sig_num, case_index=case_idx
         )
 
     raw_lines = res.stdout.strip().splitlines()
@@ -304,6 +355,32 @@ def run_native_batch(cases: Sequence[TestCase]) -> Tuple[List[RegState], float]:
 def run_native_mem_batch(cases: Sequence[TestCase]) -> Tuple[List[MemExpected], float]:
     """Execute memory/atomic/barrier/cache `cases` natively with scratch-arena diff capture."""
     return _exec_native(cases)
+
+
+def _filter_valid_xml(
+    cases: Sequence[TestCase],
+    run_batch: Callable[[Sequence[TestCase]], Tuple[List[RegState], float]] = run_native_batch,
+) -> List[TestCase]:
+    """Return the subset of `cases` supported on host silicon, dropping only SIGILL vectors.
+
+    Protocol errors, timeouts, SIGSEGV, and any other `RuntimeError` propagate loudly.
+    """
+    if not cases:
+        return []
+    valid: List[TestCase] = []
+
+    def _bisect(lo: int, hi: int) -> None:
+        try:
+            run_batch(cases[lo:hi])
+            valid.extend(cases[lo:hi])
+        except NativeUnsupportedInstructionError:
+            if hi - lo > 1:
+                mid = (lo + hi) // 2
+                _bisect(lo, mid)
+                _bisect(mid, hi)
+
+    _bisect(0, len(cases))
+    return valid
 
 
 # ---------------------------------------------------------------------------
@@ -1934,19 +2011,7 @@ def main() -> int:
     # Optional: validate ALL silicon-valid live independent `emit_vectors.py` simd_dp encodings!
     if args.xml_vectors:
         raw_xml_cases = build_xml_simd_cases(seed=args.seed, has_fp16=has_fp16)
-        xml_cases: List[TestCase] = []
-
-        def _filter_valid_xml(lo: int, hi: int) -> None:
-            try:
-                run_native_batch(raw_xml_cases[lo:hi])
-                xml_cases.extend(raw_xml_cases[lo:hi])
-            except RuntimeError:
-                if hi - lo > 1:
-                    mid = (lo + hi) // 2
-                    _filter_valid_xml(lo, mid)
-                    _filter_valid_xml(mid, hi)
-
-        _filter_valid_xml(0, len(raw_xml_cases))
+        xml_cases = _filter_valid_xml(raw_xml_cases)
         xml_expected, dt_xnat = run_native_batch(xml_cases)
         rc_x, dt_xantt, out_x = run_sharded_fp_check(
             antt_bin, lib_dir, cache_dir, xml_cases, xml_expected, has_fp16, shards, jobs

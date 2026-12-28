@@ -275,6 +275,10 @@ static inline uint8_t scratch_init_byte(size_t off) {
     return (uint8_t)((off * 37u + 165u) & 0xFFu);
 }
 
+static inline uint8_t scratch_pad_byte(size_t off) {
+    return (uint8_t)(((off * 29u + 0xA5u) & 0xFEu) | 1u);
+}
+
 static uint32_t encode_b(const uint8_t *from, const uint8_t *to) {
     intptr_t diff = to - from;
     uint32_t imm26 = ((uint32_t)(diff / 4)) & 0x03ffffffu;
@@ -387,7 +391,32 @@ int main(void) {
     }
 
     long ps = sysconf(_SC_PAGESIZE);
-    size_t page_sz = (ps > 0 && (size_t)ps >= SCRATCH_SIZE) ? (size_t)ps : SCRATCH_SIZE;
+    if (ps <= 0) {
+        perror("sysconf _SC_PAGESIZE");
+        munmap(buf, JIT_REGION_SIZE);
+        return 1;
+    }
+    size_t host_page_sz = (size_t)ps;
+    size_t page_sz = host_page_sz >= SCRATCH_SIZE ? host_page_sz : SCRATCH_SIZE;
+    const char *env_ps = getenv("NATIVE_EXEC_SCRATCH_PAGE_SIZE");
+    if (env_ps != NULL && env_ps[0] != '\0') {
+        if (env_ps[0] < '0' || env_ps[0] > '9') {
+            fprintf(stderr, "invalid NATIVE_EXEC_SCRATCH_PAGE_SIZE: %s\n", env_ps);
+            munmap(buf, JIT_REGION_SIZE);
+            return 2;
+        }
+        char *end = NULL;
+        errno = 0;
+        unsigned long long v = strtoull(env_ps, &end, 10);
+        if (errno != 0 || end == env_ps || *end != '\0' || v < page_sz || v > 1048576ULL ||
+            (v & (v - 1ULL)) != 0 || (v % host_page_sz) != 0 || (v % SCRATCH_SIZE) != 0) {
+            fprintf(stderr, "invalid NATIVE_EXEC_SCRATCH_PAGE_SIZE: %s\n", env_ps);
+            munmap(buf, JIT_REGION_SIZE);
+            return 2;
+        }
+        page_sz = (size_t)v;
+    }
+
     uint8_t *scratch_map = (uint8_t *)mmap(SCRATCH_MMAP_HINT, 3u * page_sz, PROT_NONE,
                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (scratch_map == MAP_FAILED) {
@@ -395,13 +424,33 @@ int main(void) {
         munmap(buf, JIT_REGION_SIZE);
         return 1;
     }
-    uint8_t *scratch = scratch_map + page_sz;
-    if (mprotect(scratch, page_sz, PROT_READ | PROT_WRITE) != 0) {
+    uint8_t *scratch_rw = scratch_map + page_sz;
+    if (mprotect(scratch_rw, page_sz, PROT_READ | PROT_WRITE) != 0) {
         perror("mprotect scratch RW");
         munmap(scratch_map, 3u * page_sz);
         munmap(buf, JIT_REGION_SIZE);
         return 1;
     }
+    size_t pad_sz = page_sz - SCRATCH_SIZE;
+    uint8_t *pad_expected = NULL;
+    if (pad_sz > 0) {
+        pad_expected = (uint8_t *)malloc(pad_sz);
+        if (pad_expected == NULL) {
+            perror("malloc pad_expected");
+            munmap(scratch_map, 3u * page_sz);
+            munmap(buf, JIT_REGION_SIZE);
+            return 1;
+        }
+        for (size_t i = 0; i < pad_sz; i++) {
+            uint8_t b = scratch_pad_byte(i);
+            scratch_rw[i] = b;
+            pad_expected[i] = b;
+        }
+    }
+    // Place the 4 KiB logical arena at the end of the writable page so offset
+    // SCRATCH_SIZE (4096) immediately faults on the upper PROT_NONE guard page
+    // on 4 KiB, 16 KiB, and 64 KiB page-size hosts alike.
+    uint8_t *scratch = scratch_rw + pad_sz;
     uint64_t arena_base = (uint64_t)(uintptr_t)scratch;
     uint64_t host_dczid = read_dczid_el0();
     uint8_t scratch_pre[SCRATCH_SIZE];
@@ -747,6 +796,22 @@ int main(void) {
             __builtin___clear_cache((char *)lit_slot, (char *)(lit_slot + lit_size));
         }
 
+        if (pad_sz > 0 && memcmp(scratch_rw, pad_expected, pad_sz) != 0) {
+            size_t first_off = 0;
+            while (first_off < pad_sz && scratch_rw[first_off] == pad_expected[first_off]) {
+                first_off++;
+            }
+            ptrdiff_t rel_off = (ptrdiff_t)first_off - (ptrdiff_t)pad_sz;
+            fprintf(stderr,
+                    "native_exec: scratch arena lower padding modified on case %d "
+                    "at offset %td (expected 0x%02x, got 0x%02x)\n",
+                    case_idx, rel_off,
+                    (unsigned int)pad_expected[first_off],
+                    (unsigned int)scratch_rw[first_off]);
+            rc = 1;
+            break;
+        }
+
         unsigned int out_nib = (unsigned int)((post.nzcv >> 28) & 0xFu);
         printf("%" PRIx64 " %x %" PRIx64 " %" PRIx64 " %" PRIx64 " %" PRIx64 " %" PRIx64,
                pc_in, out_nib, post.pc, post.sp, post.tpidr_el0, post.fpcr, post.fpsr);
@@ -779,6 +844,7 @@ int main(void) {
     }
 
     free(line);
+    free(pad_expected);
     munmap(scratch_map, 3u * page_sz);
     munmap(buf, JIT_REGION_SIZE);
     return rc;
