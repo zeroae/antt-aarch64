@@ -400,16 +400,14 @@ int main(void) {
     size_t page_sz = host_page_sz >= SCRATCH_SIZE ? host_page_sz : SCRATCH_SIZE;
     const char *env_ps = getenv("NATIVE_EXEC_SCRATCH_PAGE_SIZE");
     if (env_ps != NULL && env_ps[0] != '\0') {
-        if (env_ps[0] < '0' || env_ps[0] > '9') {
-            fprintf(stderr, "invalid NATIVE_EXEC_SCRATCH_PAGE_SIZE: %s\n", env_ps);
-            munmap(buf, JIT_REGION_SIZE);
-            return 2;
-        }
         char *end = NULL;
         errno = 0;
-        unsigned long long v = strtoull(env_ps, &end, 10);
-        if (errno != 0 || end == env_ps || *end != '\0' || v < page_sz || v > 1048576ULL ||
-            (v & (v - 1ULL)) != 0 || (v % host_page_sz) != 0 || (v % SCRATCH_SIZE) != 0) {
+        unsigned long long v = (env_ps[0] >= '0' && env_ps[0] <= '9')
+                                   ? strtoull(env_ps, &end, 10)
+                                   : 0ULL;
+        if (end == NULL || errno != 0 || end == env_ps || *end != '\0' || v < page_sz ||
+            v > 1048576ULL || (v & (v - 1ULL)) != 0 || (v % host_page_sz) != 0 ||
+            (v % SCRATCH_SIZE) != 0) {
             fprintf(stderr, "invalid NATIVE_EXEC_SCRATCH_PAGE_SIZE: %s\n", env_ps);
             munmap(buf, JIT_REGION_SIZE);
             return 2;

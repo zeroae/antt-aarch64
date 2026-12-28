@@ -323,11 +323,23 @@ class TestNativeExec(unittest.TestCase):
         self.assertNotIsInstance(segv_ctx.exception, NativeUnsupportedInstructionError)
         self.assertIn("fatal signal 11", str(segv_ctx.exception))
 
-        # Protocol/framing RuntimeError must also propagate loudly.
-        def failing_protocol(_batch: list[TestCase]):
-            raise RuntimeError("Expected 3 native outputs, got 1")
+        # Protocol/framing errors from _exec_native raise NativeExecError (not SIGILL) and propagate loudly.
+        from unittest import mock
 
-        with self.assertRaisesRegex(RuntimeError, "Expected 3 native outputs, got 1"):
+        bad_stdout = subprocess.CompletedProcess(
+            args=[str(NATIVE_BIN)], returncode=0, stdout="deadbeef\n", stderr=""
+        )
+        with mock.patch("run.subprocess.run", return_value=bad_stdout):
+            with self.assertRaises(NativeExecError) as proto_ctx:
+                _filter_valid_xml([nop_a, nop_b])
+        self.assertNotIsInstance(proto_ctx.exception, NativeUnsupportedInstructionError)
+        self.assertIn("Expected 2 native outputs, got 1", str(proto_ctx.exception))
+
+        # Generic runner RuntimeError must also propagate loudly.
+        def failing_protocol(_batch: list[TestCase]):
+            raise RuntimeError("runner transport failure")
+
+        with self.assertRaisesRegex(RuntimeError, "runner transport failure"):
             _filter_valid_xml([nop_a, nop_b], run_batch=failing_protocol)
 
     def test_scratch_arena_load_store_sp_and_diff(self) -> None:
