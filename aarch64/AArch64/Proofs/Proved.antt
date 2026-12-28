@@ -1,10 +1,11 @@
 -- Headline theorems and public-interface verification checks for AArch64.
 
+use AArch64.Arith.Ieee as Ieee
 use AArch64.Base.Address as Addr
 from AArch64.Base.Bits use
-    add, allOnes, bit, eqb, field, lane, msb, mul, neg, ofBool, ofBytes, ofInt, ofNat32, ofNat64,
-    setBit, sext, sle, slice, slt, splice, sub, toBytes, toInt, udiv, ule, ult, umod, zext, ~~~◌,
-    ◌#◌, ◌&&&◌, ◌+++◌, ◌<<<◌, ◌>>>◌, ◌^^^◌, ◌|||◌
+    Bits, add, allOnes, bit, eqb, field, lane, msb, mul, neg, ofBool, ofBytes, ofInt, ofNat32,
+    ofNat64, setBit, sext, sle, slice, slt, splice, sub, toBytes, toInt, udiv, ule, ult, umod, zext,
+    ~~~◌, ◌#◌, ◌&&&◌, ◌+++◌, ◌<<<◌, ◌>>>◌, ◌^^^◌, ◌|||◌
 pub from AArch64.Base.Bits use
     discrete as Bits_discrete, ext as Bits_ext, toNat_lt as Bits_toNat_lt,
     toNat_ofNat as Bits_toNat_ofNat
@@ -26,6 +27,8 @@ pub from AArch64.Config.Profile use Profile-Le_permissive
 use AArch64.Decode as Decode
 use AArch64.Encode as Encode
 use AArch64.Insn.ExecUnit as ExecUnit
+use AArch64.Insn.FpSimd.FloatEnv as FloatEnv
+use AArch64.Insn.FpSimd.ScalarFp as ScalarFp
 use AArch64.Insn.Sem as Sem
 use AArch64.Isa as Isa
 use AArch64.Machine.Prog as Prog
@@ -65,7 +68,7 @@ pub from AArch64.Proofs.Bytes use
     stepLoad_read_agree_seenBy, vacq_le_preReleaseView, vcap_le_preReleaseView,
     vdmb_le_preReleaseView, vdmbst_le_preReleaseView, visb_le_preReleaseView, vrd_le_preReleaseView,
     vwr_le_preReleaseView, written_outside
-from AArch64.Proofs.Certify use csCons, csNil, uStart
+from AArch64.Proofs.Certify use blkBranch, csCons, csNil, psBlocked, psBranch, psDone, uStart
 pub from AArch64.Proofs.Certify use
     AllPromisesFulfilled, BlockedAbove, CertifiedEquiv, CertifiedToUncert, CertifiedToUncert_run,
     CertifiedToUncert_step, CertifiedToUncert_steps, CleanAnswer, CleanStep, CleanSteps,
@@ -89,8 +92,9 @@ pub from AArch64.Proofs.Encode use
 pub from AArch64.Proofs.FpArith use
     advsimd_int_rdm_shuffle_check, crc_arith_int_unfold_check, estimate_check,
     float_arith_and_compare_check, float_env_trap_and_qc_check, float_lane_and_convert_check,
-    float_trap_priority_and_fz_check, fpcontrol_check, ieee_core_add_sub_mul_check,
-    ieee_div_sqrt_muladd_check, ieee_round_cmp_cvt_int_check
+    float_trap_priority_and_fz_check, fp_trap_branch_view_check, fpcontrol_check,
+    fpsr_dep_view_check, ieee_core_add_sub_mul_check, ieee_div_sqrt_muladd_check,
+    ieee_round_cmp_cvt_int_check
 pub from AArch64.Proofs.FpSimdLdSt use
     codec_advsimd_struct_check, codec_fp_single_lit_pair_check, exec_advsimd_struct_check,
     exec_fp_single_lit_pair_check
@@ -151,9 +155,11 @@ pub from AArch64.Proofs.PromiseFirst use
     serveEvents_append, serveEvents_nil, serveEvents_none, serveEvents_some
 from AArch64.Proofs.Unfold use all
 from AArch64.Proofs.Unfold.Base use base
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
 from AArch64.Proofs.Unfold.Int use int
 use AArch64.State.Exception as Exc
 use AArch64.State.Flags as Flags
+use AArch64.State.FpControl as FpControl
 use AArch64.State.RegFile as RegFile
 pub from AArch64.State.RegFile use
     GprMap-ext, GprMap-get_const, GprMap-get_ofFn, GprMap-get_set_other, GprMap-get_set_same,
@@ -742,6 +748,99 @@ uncert_external_step_check isa cfg s i hReady =
     let u : UncertStep isa cfg s _ _ = uStart {s = s} i hReady in
     let st = uncertStepIn u in
     let tr = Lts.cons st Lts.nil in (tr, csCons (rw (uncertStepOf_in u) tt) csNil)
+
+-- Ticket #73 regression proof: concrete `ProgSim 0` inhabitants connecting `FloatEnv`
+-- (`accumulateFpsr` unconditional view join + `Req.branch depView` on trap-enabled CPUs) directly
+-- to `AArch64.Proofs.Certify.ProgSim` / `RegsSim` (`ViewRespecting`).
+pub fp_view_respecting_regression_check :
+    let word = 505554976 # 32 in
+    let cpuBase = CpuModel.CpuModel-baseline in
+    let cpuTrapIoc = record cpuBase {
+      fpTraps = Table.set ⦃d = CpuModel.FloatException-discrete⦄ cpuBase.fpTraps CpuModel.ioc true;
+    } in
+    let mkFaddState : Bits 64 → RegFile.View → Bits 128 → RegFile.View → Regs.Regs =
+      λ fpcrVal fpcrVw v1Val v1Vw.
+        let r0 =
+          Regs.initRegs
+            (record Regs.zeroUserRegs {
+              fpcr = fpcrVal;
+              vec =
+                  RegFile.VecMap-set
+                    (RegFile.VecMap-set Regs.zeroUserRegs.vec RegFile.v1 v1Val)
+                    RegFile.v2
+                    (1069547520 # 128);
+            })
+            SysRegs.el0SystemRegs in
+        record r0 {
+          views = record r0.views {
+            vec = RegFile.VecMap-set r0.views.vec RegFile.v1 v1Vw;
+            fpcr = fpcrVw;
+          };
+        } in
+    let execFadd : CpuModel.CpuModel → Regs.Regs → Prog.Prog Regs.Regs = λ cpu r.
+      Sem.exec
+        (ScalarFp.execFloatDp2 cpu word Instr.fpS Instr.fpAdd RegFile.v2 RegFile.v1 RegFile.v0)
+        r in
+    -- 1) Issue #73 `FADD S0, S1, S2` (`V1` at view 5, `S2 = 1.5f`, `S1 = 2.5f` vs `S1 = 0.1f`):
+    --    both runs finish in `Prog.done` with `views.fpsr = 5`, so `ProgSim 0` (`RegsSim 0`) holds!
+    let pExact = execFadd cpuBase (mkFaddState (0 # 64) 0 (1075838976 # 128) 5) in
+    let pInexact = execFadd cpuBase (mkFaddState (0 # 64) 0 (1036831949 # 128) 5) in
+    -- 2) Trap-enabled CPU with `FPCR.IOE = 1` (`views.fpcr = 0`) and operand `V1` at view 5:
+    --    Stage 1 steps via `psBranch` on `Req.branch 0` (≤ cap 0), then Stage 2 blocks the source
+    --    at `Req.branch 5` (`psBlocked (blkBranch omega)`). Both sides' branch traces are checked
+    --    in `fp_trap_branch_view_check`.
+    let pTrapOpS = execFadd cpuTrapIoc (mkFaddState (256 # 64) 0 (1075838976 # 128) 5) in
+    let pTrapOpT = execFadd cpuTrapIoc (mkFaddState (256 # 64) 0 (2141192193 # 128) 5) in
+    -- 3) Trap-enabled CPU with `FPCR` at view 5 (`IOE = 0` vs `IOE = 1`, `V1 = sNaN` at view 0):
+    --    Stage 1 blocks the source at `Req.branch 5` (`psBlocked (blkBranch omega)`).
+    let pTrapFpcrS = execFadd cpuTrapIoc (mkFaddState (0 # 64) 5 (2141192193 # 128) 0) in
+    let pTrapFpcrT = execFadd cpuTrapIoc (mkFaddState (256 # 64) 5 (2141192193 # 128) 0) in
+    -- 4) `commitVectorFp` on trap-enabled CPU with `views.fpcr = 0`, `depView = 5`:
+    --    Stage 1 steps via `psBranch` on `Req.branch 0`, then Stage 2 blocks at `Req.branch 5`.
+    let rIoe = Regs.initRegs (record Regs.zeroUserRegs { fpcr = 256 # 64 }) SysRegs.el0SystemRegs in
+    let laneOk : Ieee.FloatResult (Bits 32) = Ieee.mkResult (1065353216 # 32) FpControl.flagIxc in
+    let laneTr : Ieee.FloatResult (Bits 32) = Ieee.mkResult (2143289344 # 32) FpControl.flagIoc in
+    let execVec : _ → Prog.Prog Regs.Regs = λ lanes.
+      Sem.exec
+        (FloatEnv.withFpEnv cpuTrapIoc word λ fpcrSv.
+          FloatEnv.commitVectorFp 64 32 cpuTrapIoc fpcrSv.0
+            (0 # 64)
+            0 lanes 5
+            λ v vw. Sem.writeVecScalar RegFile.v0 (Sem.sval v vw))
+        rIoe in
+    -- 5) Trap-capable CPU with `FPCR = 0` (`views.fpcr = 0`) and operand `V1` at view 5:
+    --    Stage 1 steps via `psBranch` on `Req.branch 0` and Stage 2 emits NO operand branch,
+    --    completing directly in `psDone` with `RegsSim 0` (no false operand control dependency).
+    let pTrapsOffS = execFadd cpuTrapIoc (mkFaddState (0 # 64) 0 (1075838976 # 128) 5) in
+    let pTrapsOffT = execFadd cpuTrapIoc (mkFaddState (0 # 64) 0 (1036831949 # 128) 5) in
+    ProgSim 0 pExact pInexact
+    × ProgSim 0 pTrapOpS pTrapOpT
+    × ProgSim 0 pTrapFpcrS pTrapFpcrT
+    × ProgSim 0 (execVec [ laneOk, laneOk ]) (execVec [ laneOk, laneTr ])
+    × ProgSim 0 pTrapsOffS pTrapsOffT
+unfolding fpsimd
+fp_view_respecting_regression_check =
+    (psDone (λ _. omega, λ _. refl, λ _. omega, refl, λ _. omega, λ _. refl, λ _ _. omega,
+        λ _ _. refl, λ _ _. omega,
+        elim [
+          | RegFile.v0 ↦ λ h. absurd (omega h)
+          | RegFile.v1 ↦ λ h. absurd (omega h)
+          | _ ↦ λ _. refl
+        ],
+        λ _. omega, λ _. refl, λ _. omega, λ h. absurd (omega h), λ _. omega, λ _. refl, refl,
+        refl),
+      psBranch (λ _. omega) (psBlocked (blkBranch omega)), psBlocked (blkBranch omega),
+      psBranch (λ _. omega) (psBlocked (blkBranch omega)),
+      psBranch (λ _. omega)
+        (psDone (λ _. omega, λ _. refl, λ _. omega, refl, λ _. omega, λ _. refl, λ _ _. omega,
+          λ _ _. refl, λ _ _. omega,
+          elim [
+            | RegFile.v0 ↦ λ h. absurd (omega h)
+            | RegFile.v1 ↦ λ h. absurd (omega h)
+            | _ ↦ λ _. refl
+          ],
+          λ _. omega, λ _. refl, λ _. omega, λ h. absurd (omega h), λ _. omega, λ _. refl, refl,
+          refl)))
 
 -- Canonical 11-theorem master bundle inhabiting `AArch64.Theory.Theorems.AllTheorems`
 -- with zero axioms.
