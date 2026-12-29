@@ -6145,6 +6145,178 @@ unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState mkS
     readSlice readSliceOrZero defaultChoiceAnswer
 robust_list_and_exit_cleanup_check = refl
 
+-- Helpers for #238 (`Robust.handleFutexDeath` pending-lock owner wake regression check).
+pub robustIsFutexReq : LinuxIface.Request → Bool
+robustIsFutexReq (LinuxIface.Request.syscall Sysno.Sysno.futex _ _) = true
+robustIsFutexReq _ = false
+
+pub robustWorldReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
+robustWorldReply (LinuxIface.Request.syscall Sysno.Sysno.futex _ _) =
+    some (record { result = 0 # 64; outputs = []; signal = none })
+robustWorldReply _ = none
+
+pub robustRunDeath : {α : Type 0}
+    → ℕ
+    → LinuxState.State
+    → List (ℕ × List Byte)
+    → ℕ
+    → List LinuxIface.Request
+    → KernelProg LinuxIface.interface LinuxState.State α
+    → Option (LinuxState.State × List (ℕ × List Byte) × ℕ × List LinuxIface.Request)
+robustRunDeath zero _ _ _ _ _ = none
+robustRunDeath (suc _) st bufs writes sent (ret _) = some (st, bufs, writes, sent)
+robustRunDeath (suc _) _ _ _ _ (kProgExit _) = none
+robustRunDeath {α = α} (suc fuel) st bufs writes sent (ask q k) =
+    elim q
+        as (λ r.
+          (AArch64User.Machine.KernelProg.KernelReq-Ans r
+            → KernelProg LinuxIface.interface LinuxState.State α)
+          → Option (LinuxState.State × List (ℕ × List Byte) × ℕ × List LinuxIface.Request)) [
+            | KernelReq.choose c ↦
+                λ cont. robustRunDeath fuel st bufs writes sent (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont. robustRunDeath fuel (g st) bufs writes sent (cont st)
+            | KernelReq.peek buf ↦ λ cont.
+                let res =
+                  cond (MmPages.MmState-bufferMustFault st.mm buf) none
+                    (some (readSliceOrZero bufs (toNat buf.start) buf.size)) in
+                robustRunDeath fuel st bufs writes sent (cont (res, st))
+            | KernelReq.rmw addr f ↦ λ cont.
+                let old = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero bufs (toNat addr) 4) in
+                let next = f (old, st) in
+                robustRunDeath fuel next.1 ((toNat addr, toBytes next.0) ∷ bufs) (suc writes) sent
+                  (cont (old, st))
+            | KernelReq.store addr bs ↦
+                λ cont. robustRunDeath fuel st ((toNat addr, bs) ∷ bufs) (suc writes) sent (cont tt)
+            | KernelReq.drain ↦ λ cont. robustRunDeath fuel st bufs writes sent (cont tt)
+            | KernelReq.send req f ↦
+                λ cont. robustRunDeath fuel (f st) bufs writes (req ∷ sent) (cont tt)
+            | KernelReq.receive req admit isReady ↦ λ cont. elim (robustWorldReply req) [
+              | some reply ↦ elim (admit reply st) [
+                | some st' ↦ robustRunDeath fuel st' bufs writes sent (cont (some reply))
+                | none ↦ none
+              ]
+              | none ↦ cond (isReady st) (robustRunDeath fuel st bufs writes sent (cont none)) none
+            ]
+            | _ ↦ λ _. none
+          ]
+      k
+
+-- Regression check (#238): `Robust.handleFutexDeath` through `Exit.releaseThreadMemory` must not
+-- wake waiters (or send an external `FUTEX_WAKE`) when a pending robust lock is owned by another
+-- thread with `FUTEX_WAITERS` clear. Covers all 7 pending-lock rows, an external shared futex
+-- (no `Request.syscall Sysno.futex` for row 1, plus positive control on row 3), and a non-pending
+-- robust-list entry owned by another thread (no wake and no store).
+pub robust_pending_futex_death_owner_check :
+    let st0 = sampleSyncState in
+    let headAddr = 0x200300 # 64 in
+    let entryAddr = 0x200400 # 64 in
+    let entryPiAddr = 0x200401 # 64 in
+    let lockAddr = 0x200408 # 64 in
+    let sharedKey : AArch64.Base.Bits.Bits 64 → LinuxState.FutexKey =
+      λ a. record { address = a; isPrivate = false; mask = Flags.FUTEX_BITSET_MATCH_ANY } in
+    let t0Exit : LinuxState.KernelTask = record (LinuxState.task st0 0) {
+      robustList = headAddr;
+      clearChildTid = 0 # 64;
+    } in
+    let stInt : LinuxState.State = record st0 {
+      mm = record st0.mm { vm = record st0.mm.vm { futexQueue = [ (1, sharedKey lockAddr) ] } };
+      current = record st0.current { group = record st0.current.group { ending = [ t0Exit ] } };
+    } in
+    let extFm : LinuxState.FileMap = record {
+      pages = record { first = 512; count = 1 };
+      file = 1 # 64;
+      offset = 0;
+      frame = 512;
+      shared = true;
+      neverWritable = false;
+      segment = false;
+      number = 1;
+    } in
+    let stExt : LinuxState.State = record st0 {
+      mm = record st0.mm {
+        frames = record st0.mm.frames {
+          shared = set ⦃d = ℕ_discrete⦄ st0.mm.frames.shared 512 true;
+          pageCache = [ extFm ];
+        };
+        vm = record st0.mm.vm {
+          files = [ extFm ];
+          lastMapping = set ⦃d = ℕ_discrete⦄ st0.mm.vm.lastMapping 512 1;
+        };
+      };
+      current = record st0.current { group = record st0.current.group { ending = [ t0Exit ] } };
+    } in
+    let pendingBufs : Bool → Bits 32 → List (ℕ × List Byte) = λ inherits word. [
+      (0x200300, toBytes headAddr),
+      (0x200308, toBytes (8 # 64)),
+      (0x200310, toBytes (cond inherits entryPiAddr entryAddr)),
+      (0x200408, toBytes word),
+    ] in
+    let checkIntRow : Bool → Bits 32 → Bool → Bits 32 → ℕ → Bool =
+      λ inherits initWord expectWake expectWord expectWrites.
+        elim (robustRunDeath 120 stInt
+          (pendingBufs inherits initWord)
+          0 []
+          (LinuxExit.releaseThreadMemory t0Exit false)) [
+            | some r ↦
+                let stDone = r.0 in
+                let wordAfter = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero r.1 0x200408 4) in
+                let expectedQueueLen = cond expectWake 0 1 in
+                eqb (length stDone.futexQueue) expectedQueueLen
+                && bits_eqb wordAfter expectWord
+                && eqb r.2 expectWrites
+                && eqb (length r.3) 0
+            | none ↦ false
+          ] in
+    let checkExtRow : Bits 32 → Bool → Bool = λ initWord expectFutexReq.
+      LinuxFutex.State-isExternalFutex stExt (sharedKey lockAddr)
+      && elim (robustRunDeath 120 stExt
+          (pendingBufs false initWord)
+          0 []
+          (LinuxExit.releaseThreadMemory t0Exit false)) [
+            | some r ↦
+                let wordAfter = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero r.1 0x200408 4) in
+                let sawFutex = not (list_all r.3 λ q. not (robustIsFutexReq q)) in
+                bits_eqb wordAfter initWord
+                && eqb r.2 0
+                && cond expectFutexReq (sawFutex && eqb (length r.3) 1) (eqb (length r.3) 0)
+            | none ↦ false
+          ] in
+    let nonPendingBufs : Bits 32 → List (ℕ × List Byte) = λ word. [
+      (0x200300, toBytes entryAddr),
+      (0x200308, toBytes (8 # 64)),
+      (0x200310, toBytes (0 # 64)),
+      (0x200400, toBytes headAddr),
+      (0x200408, toBytes word),
+    ] in
+    let checkNonPending : Bits 32 → Bool = λ word.
+      elim (robustRunDeath 120 stInt
+        (nonPendingBufs word)
+        0 []
+        (LinuxExit.releaseThreadMemory t0Exit false)) [
+          | some r ↦
+              let wordAfter = AArch64.Base.Bits.ofBytes 32 (readSliceOrZero r.1 0x200408 4) in
+              eqb (length r.0.futexQueue) 1
+              && bits_eqb wordAfter word
+              && eqb r.2 0
+              && eqb (length r.3) 0
+          | none ↦ false
+        ] in
+    (checkIntRow false (101 # 32) false (101 # 32) 0 ≡ true)
+    × (checkIntRow false (0x80000065 # 32) false (0x80000065 # 32) 0 ≡ true)
+    × (checkIntRow false (0 # 32) true (0 # 32) 0 ≡ true)
+    × (checkIntRow false (0xC0000000 # 32) true (0xC0000000 # 32) 0 ≡ true)
+    × (checkIntRow false (100 # 32) false (0x40000000 # 32) 1 ≡ true)
+    × (checkIntRow false (0x80000064 # 32) true (0xC0000000 # 32) 1 ≡ true)
+    × (checkIntRow true (101 # 32) false (101 # 32) 0 ≡ true)
+    × (checkExtRow (101 # 32) false ≡ true)
+    × (checkExtRow (0 # 32) true ≡ true)
+    × (checkNonPending (101 # 32) ≡ true)
+    × (checkNonPending (0x80000065 # 32) ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState readSlice
+    readSliceOrZero defaultChoiceAnswer robustIsFutexReq robustWorldReply robustRunDeath
+robust_pending_futex_death_owner_check =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
 -- Concrete `refl` check for `rseq` registration, `rseqReturn` CPU-ID/area update, `EBUSY`/`EPERM`/
 -- `EINVAL` error paths, and `RSEQ_FLAG_UNREGISTER` teardown.
 pub rseq_registration_and_update_check :
