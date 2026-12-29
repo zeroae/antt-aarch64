@@ -7,10 +7,10 @@ from AArch64.Config.Choice use storesReorder, tearDcZva
 from AArch64.Config.CpuModel use CpuModel
 from AArch64.Insn.Mem use splitToBytes, storeSlicesOrdered
 from AArch64.Insn.Sem use
-    Sem, getHidden, getSys, lift1, pureVal, raise, readDaif, readFlags, readFpcr, readFpsr,
-    readTpidrEl0, readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqPlatform, reqStore,
-    reqTranslate, ret, setHidden, stop, stuck, writeDaif, writeFlags, writeFpcr, writeFpsr,
-    writeTpidrEl0, writeXZr, ◌>>=◌
+    SVal, Sem, commitBranch, getHidden, getSys, lift1, pureVal, raise, readDaif, readFlags,
+    readFpcr, readFpsr, readTpidrEl0, readXZr, reqBarrier, reqCacheOp, reqChoice, reqClearExcl,
+    reqPlatform, reqStore, reqTranslate, ret, setHidden, stop, stuck, writeDaif, writeFlags,
+    writeFpcr, writeFpsr, writeTpidrEl0, writeXZr, ◌>>=◌, ◌>>◌
 from AArch64.Machine.Request use
     BarrierKind, CacheOp, ShareDomain, counter, dcCvau, dmb, dsb, full, icIvau, instruction, isb,
     ish, ld, nsh, osh, other, plain, readSysReg, st, sy, sysReg, wfe, wfi
@@ -320,7 +320,39 @@ execMrs cpu word sr rt =
                           -- Pure Linux-exposed EL1 ID registers, or architectural EL0 fallback
                           (execMrsEl1Id cpu word sr rt)))))))))))
 
--- EL0 `MSR sysreg, Xt` execution (masks RES0/unimplemented bits on `FPCR` and `FPSR`).
+-- Whether `FEAT_AFP` (`ID_AA64MMFR1_EL1.AFP[47:44]`) is advertised: `FPCR.AH`, `FIZ` and `NEP`.
+unfoldable pub hasAfp : CpuModel → Bool
+hasAfp cpu = not (nat_eqb (idField 44 cpu.idRegs.id_aa64mmfr1_el1) 0)
+
+-- Whether `FEAT_EBF16` (`ID_AA64ISAR1_EL1.BF16[47:44] >= 2`) is advertised: `FPCR.EBF`. A value of 1
+-- is `FEAT_BF16`, which has the instructions but not the control bit.
+unfoldable pub hasEbf16 : CpuModel → Bool
+hasEbf16 cpu = nat_leb 2 (idField 44 cpu.idRegs.id_aa64isar1_el1)
+
+-- `FPCR` bits that hardware may keep and `Fpcr-maskBits64` drops, so that a write setting one is
+-- unmodelled: `AH`/`FIZ`/`NEP` (`[2:0]`) and `EBF` (`[13]`) on a CPU that advertises them, and on
+-- every CPU the AArch32 `Len` (`[18:16]`) and `Stride` (`[21:20]`). A Cortex-A725 keeps `Len` and
+-- `Stride` and a Cortex-X925 does not, and no feature field of the ID registers says which.
+unfoldable pub fpcrUnmodelledMask : CpuModel → ℕ
+fpcrUnmodelledMask cpu =
+    bit_or 0x370000 (bit_or (cond (hasAfp cpu) 7 0) (cond (hasEbf16 cpu) 0x2000 0))
+
+-- `FPSR` bits that hardware may keep and `Fpsr-maskBits64` drops: the AArch32 `NZCV` (`[31:28]`).
+-- A Cortex-X925 keeps them and a Cortex-A725 does not.
+unfoldable pub fpsrUnmodelledMask : ℕ
+fpsrUnmodelledMask = 0xF0000000
+
+-- Guard an `FPCR`/`FPSR` write of `v`: stop at `Unmodelled.instruction` when `v` has a one in
+-- `unmodelled`. The stop depends on the value, so `Req.branch` on its Dependency View comes first,
+-- for every value (`ViewRespecting`, as in `guardFpTrap`). A write that does not stop thus has a
+-- control dependency on its source, which hardware need not have (ADR-0001-010).
+unfoldable pub guardFpUnmodelled : Bits 32 → ℕ → SVal (Bits 64) → Sem (Unit {0}) → Sem (Unit {0})
+guardFpUnmodelled word unmodelled v body =
+    commitBranch v.1
+    >> cond (nat_eqb (bit_and v.0.val unmodelled) 0) body (stuck (instruction word))
+
+-- EL0 `MSR sysreg, Xt` execution. `FPCR` and `FPSR` mask RES0/unimplemented bits, and stop as
+-- unmodelled on a value that sets a bit which hardware may keep and the model does not hold.
 unfoldable pub execMsrReg : CpuModel → Bits 32 → Bits 16 → RegOrZr → Sem (Unit {0})
 execMsrReg cpu word sr rt =
     let id = sr.val in
@@ -328,12 +360,15 @@ execMsrReg cpu word sr rt =
       cond (nat_eqb id sysRegFpcr.val)
         (getSys >>= λ s.
           cond (nat_eqb (cpacr_fpen s).val 3)
-            (readXZr rt.code >>= λ v. writeFpcr (lift1 (Fpcr-maskBits64 cpu) v))
+            (readXZr rt.code >>= λ v.
+              guardFpUnmodelled word (fpcrUnmodelledMask cpu) v
+                (writeFpcr (lift1 (Fpcr-maskBits64 cpu) v)))
             (raise (fpAccessTrap word)))
         (cond (nat_eqb id sysRegFpsr.val)
           (getSys >>= λ s.
             cond (nat_eqb (cpacr_fpen s).val 3)
-              (readXZr rt.code >>= λ v. writeFpsr (lift1 Fpsr-maskBits64 v))
+              (readXZr rt.code >>= λ v.
+                guardFpUnmodelled word fpsrUnmodelledMask v (writeFpsr (lift1 Fpsr-maskBits64 v)))
               (raise (fpAccessTrap word)))
           (cond (nat_eqb id sysRegTpidrEl0.val) (readXZr rt.code >>= writeTpidrEl0) (
             cond (nat_eqb id sysRegDaif.val)
