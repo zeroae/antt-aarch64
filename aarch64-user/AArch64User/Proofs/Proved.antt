@@ -8802,6 +8802,11 @@ pub data ExitTraceEvent : Type 0 where
   syncAtExit : ExitTraceEvent
   otherReq : ExitTraceEvent
 
+pub data ExitStopAt : Type 0 where
+  runToEnd : ExitStopAt
+  beforeStore : ExitStopAt
+  beforeExit : ExitStopAt
+
 pub data ExitRunState (α : Type 0) : Type 0 where
   exited :
       (status : Option LinuxIface.ExitStatus) (notice : Option LinuxIface.Notice)
@@ -8813,61 +8818,56 @@ pub data ExitRunState (α : Type 0) : Type 0 where
       → ExitRunState α
   stuck : ExitRunState α
 
-pub exitSyncReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
-exitSyncReply LinuxIface.Request.syncAtExit = some tt
-exitSyncReply (LinuxIface.Request.syscall Sysno.Sysno.futex _ _) =
+pub exitWorldReply : (q : LinuxIface.Request) → Option (LinuxIface.Request-Reply q)
+exitWorldReply LinuxIface.Request.syncAtExit = some tt
+exitWorldReply (LinuxIface.Request.syscall Sysno.Sysno.futex _ _) =
     some (record { result = 0 # 64; outputs = []; signal = none })
-exitSyncReply _ = none
+exitWorldReply _ = none
 
 pub stepExitProg : {α : Type 0}
-    → Bool
-    → Bool
+    → ExitStopAt
     → ℕ
     → LinuxState.State
     → List ExitTraceEvent
     → KernelProg LinuxIface.interface LinuxState.State α
     → ExitRunState α
-stepExitProg _ _ zero _ _ _ = ExitRunState.stuck
-stepExitProg _ _ (suc _) _ _ (ret _) = ExitRunState.stuck
-stepExitProg stopBeforeExit _ (suc _) st trace (kProgExit (KernelExit.thread f)) =
-    cond stopBeforeExit (ExitRunState.paused st trace (kProgExit (KernelExit.thread f)))
-      let te = f st in ExitRunState.exited te.status te.notice te.state trace
-stepExitProg _ _ (suc _) _ _ (kProgExit _) = ExitRunState.stuck
-stepExitProg {α = α} stopBeforeExit stopAtStore (suc fuel) st trace (ask q k) =
+stepExitProg _ zero _ _ _ = ExitRunState.stuck
+stepExitProg _ (suc _) _ _ (ret _) = ExitRunState.stuck
+stepExitProg stopAt (suc _) st trace (kProgExit (KernelExit.thread f)) = elim stopAt [
+  | ExitStopAt.beforeExit ↦ ExitRunState.paused st trace (kProgExit (KernelExit.thread f))
+  | _ ↦ let te = f st in ExitRunState.exited te.status te.notice te.state trace
+]
+stepExitProg _ (suc _) _ _ (kProgExit _) = ExitRunState.stuck
+stepExitProg {α = α} stopAt (suc fuel) st trace (ask q k) =
     elim q
         as (λ r.
           (AArch64User.Machine.KernelProg.KernelReq-Ans r
             → KernelProg LinuxIface.interface LinuxState.State α)
           → ExitRunState α) [
-            | KernelReq.choose c ↦ λ cont.
-                stepExitProg stopBeforeExit stopAtStore fuel st trace (cont (defaultChoiceAnswer c))
-            | KernelReq.getModify g ↦
-                λ cont. stepExitProg stopBeforeExit stopAtStore fuel (g st) trace (cont st)
-            | KernelReq.unpin _ ↦
-                λ cont. stepExitProg stopBeforeExit stopAtStore fuel st trace (cont tt)
-            | KernelReq.drain ↦
-                λ cont. stepExitProg stopBeforeExit stopAtStore fuel st trace (cont tt)
-            | KernelReq.notify _ ↦
-                λ cont. stepExitProg stopBeforeExit stopAtStore fuel st trace (cont tt)
-            | KernelReq.store a bs ↦ λ cont.
-                cond stopAtStore (ExitRunState.paused st trace (ask (KernelReq.store a bs) cont)) (
-                  stepExitProg stopBeforeExit stopAtStore fuel st
-                    (trace ++ [ ExitTraceEvent.stored a ]) (cont tt))
+            | KernelReq.choose c ↦
+                λ cont. stepExitProg stopAt fuel st trace (cont (defaultChoiceAnswer c))
+            | KernelReq.getModify g ↦ λ cont. stepExitProg stopAt fuel (g st) trace (cont st)
+            | KernelReq.unpin _ ↦ λ cont. stepExitProg stopAt fuel st trace (cont tt)
+            | KernelReq.drain ↦ λ cont. stepExitProg stopAt fuel st trace (cont tt)
+            | KernelReq.notify _ ↦ λ cont. stepExitProg stopAt fuel st trace (cont tt)
+            | KernelReq.store a bs ↦ λ cont. elim stopAt [
+              | ExitStopAt.beforeStore ↦
+                  ExitRunState.paused st trace (ask (KernelReq.store a bs) cont)
+              | _ ↦ stepExitProg stopAt fuel st (trace ++ [ ExitTraceEvent.stored a ]) (cont tt)
+            ]
             | KernelReq.send req f ↦ λ cont.
                 let ev : ExitTraceEvent = elim req [
                   | LinuxIface.Request.syncAtExit ↦ ExitTraceEvent.syncAtExit
                   | _ ↦ ExitTraceEvent.otherReq
                 ] in
-                stepExitProg stopBeforeExit stopAtStore fuel (f st) (trace ++ [ ev ]) (cont tt)
-            | KernelReq.receive req admit isReady ↦ λ cont. elim (exitSyncReply req) [
+                stepExitProg stopAt fuel (f st) (trace ++ [ ev ]) (cont tt)
+            | KernelReq.receive req admit isReady ↦ λ cont. elim (exitWorldReply req) [
               | some reply ↦ elim (admit reply st) [
-                | some st' ↦
-                    stepExitProg stopBeforeExit stopAtStore fuel st' trace (cont (some reply))
+                | some st' ↦ stepExitProg stopAt fuel st' trace (cont (some reply))
                 | none ↦ ExitRunState.stuck
               ]
               | none ↦
-                  cond (isReady st)
-                    (stepExitProg stopBeforeExit stopAtStore fuel st trace (cont none))
+                  cond (isReady st) (stepExitProg stopAt fuel st trace (cont none))
                     ExitRunState.stuck
             ]
             | _ ↦ λ _. ExitRunState.stuck
@@ -8883,17 +8883,35 @@ syncFollowsLastStoreGo addr sawStore _ (ExitTraceEvent.syncAtExit ∷ rest) =
 syncFollowsLastStoreGo addr sawStore syncedAfter (ExitTraceEvent.otherReq ∷ rest) =
     syncFollowsLastStoreGo addr sawStore syncedAfter rest
 
+pub syncFollowsLastStore : U64 → List ExitTraceEvent → Bool
+syncFollowsLastStore addr = syncFollowsLastStoreGo addr false false
+
 pub hasSyncAtExit : List ExitTraceEvent → Bool
 hasSyncAtExit [] = false
 hasSyncAtExit (ExitTraceEvent.syncAtExit ∷ _) = true
 hasSyncAtExit (_ ∷ rest) = hasSyncAtExit rest
 
--- Ticket #223: Regression check for `Exit.exitThread` re-reading live `tasks` after
--- `releaseThreadMemory` (and `Exit.endProcess` removing its thread from `tasks` before
--- `releaseThreadMemory`), ensuring `Request.syncAtExit` follows the last `clearChildTid` store to
--- a writable shared file mapping while preserving non-last thread exits.
+pub hasStoredAt : U64 → List ExitTraceEvent → Bool
+hasStoredAt _ [] = false
+hasStoredAt addr (ExitTraceEvent.stored a ∷ rest) = bits_eqb a addr || hasStoredAt addr rest
+hasStoredAt addr (_ ∷ rest) = hasStoredAt addr rest
+
+pub isThreadExitedNotice : Option LinuxIface.Notice → Bool
+isThreadExitedNotice (some LinuxIface.Notice.threadExited) = true
+isThreadExitedNotice _ = false
+
+pub isFinishedExitedNotice : AArch64.Base.Bits.Bits 8 → Option LinuxIface.Notice → Bool
+isFinishedExitedNotice code (some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.exited c))) =
+    bits_eqb c code
+isFinishedExitedNotice _ _ = false
+
+-- Ticket #223: Regression check for `Exit.exitThread` syncing from live `tasks` after
+-- `releaseThreadMemory` (without altering which thread owns `processEnd` / exit status) and
+-- `Exit.endProcess` removing its thread from `tasks` before `releaseThreadMemory`, ensuring
+-- `Request.syncAtExit` follows the last `clearChildTid` store to a writable shared file mapping.
 pub exit_thread_sync_files_after_store_check :
     let tidAddr : U64 = 0x200000 # 64 in
+    let tidAddr1 : U64 = 0x200004 # 64 in
     let sharedFile : LinuxState.FileMap = record {
       number = 1;
       file = 77 # 64;
@@ -8906,6 +8924,7 @@ pub exit_thread_sync_files_after_store_check :
     } in
     let t0 = LinuxState.KernelTask-new 0 (100 # 64) tidAddr (0 # 64) in
     let t1 = LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64) in
+    let t1WithTid = LinuxState.KernelTask-new 1 (101 # 64) tidAddr1 (0 # 64) in
     let stSharedRoot = record sampleSigState {
       mm = record sampleSigState.mm {
         frames = record sampleSigState.mm.frames {
@@ -8925,37 +8944,34 @@ pub exit_thread_sync_files_after_store_check :
         };
       };
     } in
+    let stSharedRootBothTids = record stSharedRoot {
+      current = record stSharedRoot.current {
+        group = record stSharedRoot.current.group { tasks = [ t0, t1WithTid ] };
+      };
+    } in
     let stSharedChild = record stSharedRoot {
       current = record stSharedRoot.current {
         group = record stSharedRoot.current.group { isRoot = false };
       };
     } in
-    let isThreadExitedNotice : Option LinuxIface.Notice → Bool = elim [
-      | some LinuxIface.Notice.threadExited ↦ true
-      | _ ↦ false
-    ] in
-    let isFinishedExitedNotice : AArch64.Base.Bits.Bits 8 → Option LinuxIface.Notice → Bool =
-      λ code n. elim n [
-        | some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.exited c)) ↦ bits_eqb c code
-        | _ ↦ false
-      ] in
     -- 1. Thread 1 exits via `exitThread` while thread 0 is in `releaseThreadMemory` (before its
-    --    `clearChildTid` store): thread 0 must send `syncAtExit` after its store.
+    --    `clearChildTid` store): thread 0 sends `syncAtExit` after its store, and thread 1's
+    --    status `6` (last to leave `tasks`) wins over thread 0's status `5`.
     let raceExitThreadOk : Bool =
-      elim (stepExitProg false true 80 stSharedChild []
-        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
+      elim (stepExitProg ExitStopAt.beforeStore 80 stSharedChild []
+        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
           | ExitRunState.paused st0 tr0 prog0 ↦
-              elim (stepExitProg false false 80 st0 tr0
-                (LinuxExit.exitThread {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (0 # 8)))) [
+              elim (stepExitProg ExitStopAt.runToEnd 80 st0 tr0
+                (LinuxExit.exitThread {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (6 # 8)))) [
                   | ExitRunState.exited none n1 st1 tr1 ↦
                       isThreadExitedNotice n1
                       && eqb (length st1.tasks) 0
                       && eqb (length st1.threads) 1
                       && eqb (length st1.ending) 0
-                      && elim (stepExitProg false false 80 st1 tr1 prog0) [
+                      && elim (stepExitProg ExitStopAt.runToEnd 80 st1 tr1 prog0) [
                         | ExitRunState.exited none n2 st2 tr2 ↦
-                            isFinishedExitedNotice (0 # 8) n2
-                            && syncFollowsLastStoreGo tidAddr false false tr2
+                            isFinishedExitedNotice (6 # 8) n2
+                            && syncFollowsLastStore tidAddr tr2
                             && eqb (length st2.ending) 0
                         | _ ↦ false
                       ]
@@ -8963,23 +8979,73 @@ pub exit_thread_sync_files_after_store_check :
                 ]
           | _ ↦ false
         ] in
-    -- 2. Thread 0 is in `exitThread` (`releaseThreadMemory`), and thread 1 has gone through
+    -- 2. Thread 0 (`exit(5)`) leaves `tasks` first, thread 1 (`exit(6)`) leaves `tasks` second
+    --    and pauses before `KernelExit.thread`: thread 0 syncs and exits via `threadEnd` without
+    --    setting `groupExit = 5` or cutting short the run, so thread 1 finishes with status `6`
+    --    (both non-root and alone-root).
+    let twoExitStatusChildOk : Bool =
+      elim (stepExitProg ExitStopAt.beforeStore 80 stSharedChild []
+        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
+          | ExitRunState.paused st0 tr0 prog0 ↦
+              elim (stepExitProg ExitStopAt.beforeExit 80 st0 tr0
+                (LinuxExit.exitThread {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (6 # 8)))) [
+                  | ExitRunState.paused st1 tr1 prog1 ↦
+                      elim (stepExitProg ExitStopAt.runToEnd 80 st1 tr1 prog0) [
+                        | ExitRunState.exited none n2 st2 tr2 ↦
+                            isThreadExitedNotice n2
+                            && syncFollowsLastStore tidAddr tr2
+                            && elim (stepExitProg ExitStopAt.runToEnd 80 st2 tr2 prog1) [
+                              | ExitRunState.exited none n3 st3 _ ↦
+                                  isFinishedExitedNotice (6 # 8) n3 && eqb (length st3.ending) 0
+                              | _ ↦ false
+                            ]
+                        | _ ↦ false
+                      ]
+                  | _ ↦ false
+                ]
+          | _ ↦ false
+        ] in
+    let twoExitNoEarlyEndRootOk : Bool =
+      elim (stepExitProg ExitStopAt.beforeStore 80 stSharedRootBothTids []
+        (LinuxExit.exitThread {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (6 # 8)))) [
+          | ExitRunState.paused st0 tr0 prog1 ↦
+              elim (stepExitProg ExitStopAt.beforeStore 80 st0 tr0
+                (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
+                  | ExitRunState.paused st1 tr1 prog0 ↦
+                      elim (stepExitProg ExitStopAt.runToEnd 80 st1 tr1 prog1) [
+                        | ExitRunState.exited none n1 st2 tr2 ↦
+                            isThreadExitedNotice n1
+                            && hasStoredAt tidAddr1 tr2
+                            && elim (stepExitProg ExitStopAt.runToEnd 80 st2 tr2 prog0) [
+                              | ExitRunState.exited (some (LinuxIface.ExitStatus.exited code)) _ _
+                                    tr3 ↦
+                                  bits_eqb code (5 # 8) && syncFollowsLastStore tidAddr tr3
+                              | _ ↦ false
+                            ]
+                        | _ ↦ false
+                      ]
+                  | _ ↦ false
+                ]
+          | _ ↦ false
+        ] in
+    -- 3. Thread 0 is in `exitThread` (`releaseThreadMemory`), and thread 1 has gone through
     --    `endProcess` and its own `syncFiles` but has not ended yet: `tasks` is already empty, so
-    --    thread 0 sends `syncAtExit` after its store (both non-root and alone-root).
+    --    thread 0 sends `syncAtExit` after its store and exits via `threadEnd`, then thread 1
+    --    finishes with its group-exit status `7` (both non-root and alone-root).
     let raceEndProcessChildOk : Bool =
-      elim (stepExitProg false true 80 stSharedChild []
+      elim (stepExitProg ExitStopAt.beforeStore 80 stSharedChild []
         (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
           | ExitRunState.paused st0 tr0 prog0 ↦
-              elim (stepExitProg true false 80 st0 tr0
+              elim (stepExitProg ExitStopAt.beforeExit 80 st0 tr0
                 (LinuxExit.endProcess {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (7 # 8)))) [
                   | ExitRunState.paused st1 tr1 prog1 ↦
                       eqb (length st1.tasks) 0
                       && hasSyncAtExit tr1
-                      && elim (stepExitProg false false 80 st1 tr1 prog0) [
+                      && elim (stepExitProg ExitStopAt.runToEnd 80 st1 tr1 prog0) [
                         | ExitRunState.exited none n2 st2 tr2 ↦
                             isThreadExitedNotice n2
-                            && syncFollowsLastStoreGo tidAddr false false tr2
-                            && elim (stepExitProg false false 80 st2 tr2 prog1) [
+                            && syncFollowsLastStore tidAddr tr2
+                            && elim (stepExitProg ExitStopAt.runToEnd 80 st2 tr2 prog1) [
                               | ExitRunState.exited none n3 st3 _ ↦
                                   isFinishedExitedNotice (7 # 8) n3 && eqb (length st3.ending) 0
                               | _ ↦ false
@@ -8991,27 +9057,34 @@ pub exit_thread_sync_files_after_store_check :
           | _ ↦ false
         ] in
     let raceEndProcessRootOk : Bool =
-      elim (stepExitProg false true 80 stSharedRoot []
-        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
+      elim (stepExitProg ExitStopAt.beforeStore 80 stSharedRoot []
+        (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
           | ExitRunState.paused st0 tr0 prog0 ↦
-              elim (stepExitProg true false 80 st0 tr0
+              elim (stepExitProg ExitStopAt.beforeExit 80 st0 tr0
                 (LinuxExit.endProcess {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (7 # 8)))) [
-                  | ExitRunState.paused st1 tr1 _ ↦
+                  | ExitRunState.paused st1 tr1 prog1 ↦
                       eqb (length st1.tasks) 0
                       && hasSyncAtExit tr1
-                      && elim (stepExitProg false false 80 st1 tr1 prog0) [
-                        | ExitRunState.exited (some (LinuxIface.ExitStatus.exited code)) _ _ tr2 ↦
-                            bits_eqb code (7 # 8) && syncFollowsLastStoreGo tidAddr false false tr2
+                      && elim (stepExitProg ExitStopAt.runToEnd 80 st1 tr1 prog0) [
+                        | ExitRunState.exited none n2 st2 tr2 ↦
+                            isThreadExitedNotice n2
+                            && syncFollowsLastStore tidAddr tr2
+                            && elim (stepExitProg ExitStopAt.runToEnd 80 st2 tr2 prog1) [
+                              | ExitRunState.exited (some (LinuxIface.ExitStatus.exited code)) _ _
+                                    _ ↦
+                                  bits_eqb code (7 # 8)
+                              | _ ↦ false
+                            ]
                         | _ ↦ false
                       ]
                   | _ ↦ false
                 ]
           | _ ↦ false
         ] in
-    -- 3. A thread that leaves while another thread is still in `tasks` ends without `syncAtExit`,
+    -- 4. A thread that leaves while another thread is still in `tasks` ends without `syncAtExit`,
     --    and the process goes on.
     let nonLastThreadOk : Bool =
-      elim (stepExitProg false false 80 stSharedChild []
+      elim (stepExitProg ExitStopAt.runToEnd 80 stSharedChild []
         (LinuxExit.exitThread {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (0 # 8)))) [
           | ExitRunState.exited none n stAfter tr ↦
               isThreadExitedNotice n
@@ -9022,18 +9095,33 @@ pub exit_thread_sync_files_after_store_check :
           | _ ↦ false
         ] in
     (raceExitThreadOk ≡ true)
+    × (twoExitStatusChildOk ≡ true)
+    × (twoExitNoEarlyEndRootOk ≡ true)
     × (raceEndProcessChildOk ≡ true)
     × (raceEndProcessRootOk ≡ true)
     × (nonLastThreadOk ≡ true)
 unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProg
-    exitSyncReply syncFollowsLastStoreGo hasSyncAtExit
-exit_thread_sync_files_after_store_check = (refl, refl, refl, refl)
+    exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo hasSyncAtExit hasStoredAt
+    isThreadExitedNotice isFinishedExitedNotice
+exit_thread_sync_files_after_store_check = (refl, refl, refl, refl, refl, refl)
 
 -- Ticket #223 (absorbs #222): Regression check for `Exit.endProcess` removing its thread from
--- `tasks` before `releaseThreadMemory` so `threadEnd` clears it from `ending` (for non-root
--- processes and root processes with a child), keeps `lastStacks` exact, preserves pre-existing
--- `ending` entries, and preserves first-group-exit-status-wins.
+-- `tasks` before `releaseThreadMemory` (while still passing pre-removal `task x i` to
+-- `releaseThreadMemory`) so `threadEnd` clears it from `ending` (for non-root processes and root
+-- processes with a child), keeps `lastStacks` exact, preserves pre-existing `ending` entries, and
+-- preserves first-group-exit-status-wins.
 pub end_process_ending_and_last_stacks_check :
+    let tidAddr : U64 = 0x200000 # 64 in
+    let sharedFile : LinuxState.FileMap = record {
+      number = 1;
+      file = 77 # 64;
+      pages = record { first = 512; count = 1 };
+      offset = 0;
+      frame = 512;
+      shared = true;
+      segment = false;
+      neverWritable = false;
+    } in
     let alt0 : LinuxState.AltStack = record {
       base = 0x201000 # 64;
       size = 0x4000 # 64;
@@ -9044,14 +9132,22 @@ pub end_process_ending_and_last_stacks_check :
       size = 0x8000 # 64;
       flags = 0 # 32;
     } in
-    let t0 = record (LinuxState.KernelTask-new 0 (100 # 64) (0 # 64) (0 # 64)) {
-      altStack = alt0;
-    } in
+    let t0 = record (LinuxState.KernelTask-new 0 (100 # 64) tidAddr (0 # 64)) { altStack = alt0 } in
     let t1 = record (LinuxState.KernelTask-new 1 (101 # 64) (0 # 64) (0 # 64)) {
       altStack = alt1;
     } in
     let t2 = LinuxState.KernelTask-new 2 (102 # 64) (0 # 64) (0 # 64) in
     let stChildMulti = record sampleSigState {
+      mm = record sampleSigState.mm {
+        frames = record sampleSigState.mm.frames {
+          shared = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.frames.shared 512 true;
+          pageCache = [ sharedFile ];
+        };
+        vm = record sampleSigState.mm.vm {
+          files = [ sharedFile ];
+          lastMapping = set ⦃d = ℕ_discrete⦄ sampleSigState.mm.vm.lastMapping 512 1;
+        };
+      };
       current = record sampleSigState.current {
         group = record sampleSigState.current.group {
           isRoot = false;
@@ -9099,32 +9195,26 @@ pub end_process_ending_and_last_stacks_check :
     let u64ListEq : List U64 → List U64 → Bool = LinuxKernel.u64ListEqb in
     let isExitedOpt : AArch64.Base.Bits.Bits 8 → Option LinuxIface.ExitStatus → Bool =
       λ code o. elim o [ some (LinuxIface.ExitStatus.exited c) ↦ bits_eqb c code | _ ↦ false ] in
-    let isThreadExitedNotice : Option LinuxIface.Notice → Bool = elim [
-      | some LinuxIface.Notice.threadExited ↦ true
-      | _ ↦ false
-    ] in
-    let isFinishedExitedNotice : AArch64.Base.Bits.Bits 8 → Option LinuxIface.Notice → Bool =
-      λ code n. elim n [
-        | some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.exited c)) ↦ bits_eqb c code
-        | _ ↦ false
-      ] in
     let lastMaskIsNone : U64 → List (U64 × Option U64) → Bool =
       λ tid xs. elim xs [ [ (id, none) ] ↦ bits_eqb id tid | _ ↦ false ] in
-    -- 1. Non-root multi-threaded process: `endProcess 0 (exited 7)` leaves thread 0 out of `ending`
-    --    and `tasks`, records one `lastStacks` entry `[0x4000]`, records dying `lastMasks` `(100, none)`,
-    --    and a subsequent `endProcess 1 (exited 9)` preserves first status `7` and adds `0x8000`.
+    -- 1. Non-root multi-threaded process: `endProcess 0 (exited 7)` still clears thread 0's
+    --    pre-removal `clearChildTid` (followed by `syncAtExit`), leaves thread 0 out of `ending`
+    --    and `tasks`, records one `lastStacks` entry `[0x4000]`, records dying `lastMasks`
+    --    `(100, none)`, and a subsequent `endProcess 1 (exited 9)` preserves first status `7` and
+    --    adds `0x8000`.
     let nonRootOk : Bool =
-      elim (stepExitProg false false 80 stChildMulti []
+      elim (stepExitProg ExitStopAt.runToEnd 80 stChildMulti []
         (LinuxExit.endProcess {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (7 # 8)))) [
-          | ExitRunState.exited none n1 st1 _ ↦
+          | ExitRunState.exited none n1 st1 tr1 ↦
               isThreadExitedNotice n1
+              && syncFollowsLastStore tidAddr tr1
               && eqb (length st1.ending) 0
               && eqb (length st1.tasks) 1
               && eqb (length st1.threads) 1
               && u64ListEq st1.lastStacks [ 0x4000 # 64 ]
               && lastMaskIsNone (100 # 64) st1.lastMasks
               && isExitedOpt (7 # 8) st1.groupExit
-              && elim (stepExitProg false false 80 st1 []
+              && elim (stepExitProg ExitStopAt.runToEnd 80 st1 []
                   (LinuxExit.endProcess {α = UserRegs} 1 (LinuxIface.ExitStatus.exited (9 # 8)))) [
                     | ExitRunState.exited none n2 st2 _ ↦
                         isFinishedExitedNotice (7 # 8) n2
@@ -9138,7 +9228,7 @@ pub end_process_ending_and_last_stacks_check :
     -- 2. Root multi-threaded process with a child (`alone = false`): `endProcess 0 (exited 7)`
     --    leaves thread 0 out of `ending` and `tasks` with `lastStacks = [0x4000]`.
     let rootWithChildOk : Bool =
-      elim (stepExitProg false false 80 stRootWithChild []
+      elim (stepExitProg ExitStopAt.runToEnd 80 stRootWithChild []
         (LinuxExit.endProcess {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (7 # 8)))) [
           | ExitRunState.exited none n1 st1 _ ↦
               isThreadExitedNotice n1
@@ -9152,7 +9242,7 @@ pub end_process_ending_and_last_stacks_check :
     -- 3. Pre-existing sibling `t2` in `ending` and `lastStacks = [0x2000]`: `endProcess 0` clears
     --    thread 0 from `ending` (keeping `t2`) and adds only `0x4000` to `lastStacks`.
     let preservesOtherEndingOk : Bool =
-      elim (stepExitProg false false 80 stChildWithOtherEnding []
+      elim (stepExitProg ExitStopAt.runToEnd 80 stChildWithOtherEnding []
         (LinuxExit.endProcess {α = UserRegs} 0 (LinuxIface.ExitStatus.exited (7 # 8)))) [
           | ExitRunState.exited none n1 st1 _ ↦
               isThreadExitedNotice n1
@@ -9163,7 +9253,8 @@ pub end_process_ending_and_last_stacks_check :
         ] in
     (nonRootOk ≡ true) × (rootWithChildOk ≡ true) × (preservesOtherEndingOk ≡ true)
 unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProg
-    exitSyncReply
+    exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice
+    isFinishedExitedNotice
 end_process_ending_and_last_stacks_check = (refl, refl, refl)
 
 -- ---------------------------------------------------------------------------
