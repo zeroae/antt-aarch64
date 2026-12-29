@@ -1007,8 +1007,9 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
     add("systemmove", "MSR NZCV, XZR", enc_msr_reg(SYSREG_NZCV, 31), RegState(0xF, 0, 0, 0, [0] * 31))
 
     # FPCR: ARMv8.2-A baseline writable bits [26:22] (AHP/DN/FZ/RMode = 0x07C0_0000) + RES0 noise
-    # in [63:32], [31:27], [15:14], [12:3] (0xDEAD_BEEF_F800_DFF8, omitting bit 13 FEAT_EBF16
-    # FPCR.EBF), identically RAZ/WI on baseline & modern ARMv8/v9 silicon.
+    # in [63:32], [31:27], [15:14], [12:3] (0xDEAD_BEEF_F800_DFF8), identically RAZ/WI on baseline &
+    # modern ARMv8/v9 silicon. The noise omits the bits that some CPUs keep and `MSR FPCR` stops on
+    # as unmodelled: [2:0] AH/FIZ/NEP, [13] EBF, [18:16] Len and [21:20] Stride.
     fpcr_vals = [0x0, 0x0040_0000, 0x07C0_0000] if quick else [
         0x0,
         0x0040_0000,  # RMode = RP (01)
@@ -1044,8 +1045,8 @@ def build_class_corpus(seed: int = 0xA64_2026, quick: bool = False) -> List[Test
     )
 
     # FPSR: writable bits 0x0800_009F (QC, IDC, IXC/UFC/OFC/DZC/IOC) + RES0 noise in
-    # [63:32], [26:8], [6:5] (0xFFFF_FFFF_07FF_FF60), omitting [31:28] which are RW on AArch32-capable
-    # cores and RAZ/WI on AArch64-only cores.
+    # [63:32], [26:8], [6:5] (0xFFFF_FFFF_07FF_FF60), omitting [31:28] which some CPUs keep
+    # (Cortex-X925) and others drop (Cortex-A725), so `MSR FPSR` stops on them as unmodelled.
     fpsr_vals = [0x0, 0x0000_009F, 0x0800_009F] if quick else [
         0x0,
         0x0000_0001,  # IOC
