@@ -308,20 +308,26 @@ fitsExec x i args next (OrError.ok y) =
 
 -- Once the other threads have ended, the caller has the number of the process, unless this is
 -- killed, and their last stores to files are synced, as Linux calls `de_thread` before `exec_mmap`.
--- Then the next program starts via `KernelReq.exec` (resetting Dependency Views to `zeroViews` and
+-- A failing `execve` then sets `SIGSEGV` unless a kill already won, matching `bprm_execve`. Then
+-- the next program starts via `KernelReq.exec` (resetting Dependency Views to `zeroViews` and
 -- clearing `xclb`) or the process leaves the model.
-unfoldable pub finishExec : (scope : Scope) (i : ℕ) (g : NextProgram) → M UserRegs
-finishExec scope i g =
+unfoldable pub finishExec : (scope : Scope) (i : ℕ) (g : NextProgram) (fails : Bool) → M UserRegs
+finishExec scope i g fails =
     let isSole : List ℕ → Bool = λ ts. elim ts [ [ j ] ↦ nat_eqb j i | _ ↦ false ] in
-    block (λ x. isSole x.threads) >> modifyState (becomeLeader i) >> syncFiles >> get >>= λ x.
-    cond (scope.programs g && State-inExec x)
-      (demand (loadable (File-ofList g.file) (State-nextLaunch x i g))
-        >> request {I = interface} (KernelReq.exec g Notice.execDone))
-      (exit (KernelExit.thread (processEnd i (replaced g))))
+    block (λ x. isSole x.threads)
+    >> modifyState (becomeLeader i)
+    >> syncFiles
+    >> when fails (modifyState (setGroupExit (killed SIGSEGV)))
+    >> get
+    >>= λ x.
+        cond (scope.programs g && State-inExec x)
+          (demand (loadable (File-ofList g.file) (State-nextLaunch x i g))
+            >> request {I = interface} (KernelReq.exec g Notice.execDone))
+          (exit (KernelExit.thread (processEnd i (replaced g))))
 
 -- The other threads end, and the caller takes the number of the process unless it is killed
 -- first. The signals of POSIX timers go before it lets go of its memory, or `later`. A failure
--- kills.
+-- kills in `finishExec`, after the wait and file sync.
 unfoldable pub beginNewExec : (scope : Scope) (i : ℕ) (g : NextProgram) (fails : Bool) → M UserRegs
 beginNewExec scope i g fails =
     getModifyState (λ y. cond (ThreadGroup-dying y.group) y (setGroupExit (replaced g) y)) >>= λ x.
@@ -338,9 +344,8 @@ beginNewExec scope i g fails =
           chance Chance.timersLinger >>= λ later.
           when (not later) dropTimers
           >> releaseThreadMemory (record (task x i) { tid = x.pid }) true
-          >> when fails (modifyState (setGroupExit (killed SIGSEGV)))
           >> when later dropTimers
-          >> finishExec scope i g
+          >> finishExec scope i g fails
 
 -- Linux reads the path first, by words of 8 bytes, if it finds memory for it.
 unfoldable pub loadNext :

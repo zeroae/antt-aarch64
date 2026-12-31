@@ -9738,6 +9738,120 @@ unfolding all tinyElfBytes sampleMmState sampleKernelState sampleSigState defaul
     isThreadExitedNotice exitRaceAddr exitRaceState isReplacedStatus exitRun
 begin_new_exec_syncs_after_wait_check = (refl, refl, refl, refl, refl, refl)
 
+-- Ticket #253 (#248): Failing multi-threaded `execve` (`fails = true`) defers
+-- `ExitStatus.killed SIGSEGV` until after `finishExec` has waited for sibling threads, promoted
+-- the execing thread via `becomeLeader`, and completed `syncFiles`.
+pub begin_new_exec_failing_multithreaded_check :
+    let g : LinuxIface.NextProgram = record {
+      path = [ 0x73 # 8, 0x68 # 8 ];
+      file = tinyElfBytes ElfNum.EM_AARCH64;
+      interpreter = [];
+      auxv = [
+        (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
+        (ElfNum.AT_HWCAP, 0 # 64),
+        (ElfNum.AT_HWCAP2, 0 # 64),
+        (ElfNum.AT_UID, 0 # 64),
+        (ElfNum.AT_EUID, 0 # 64),
+        (ElfNum.AT_GID, 0 # 64),
+        (ElfNum.AT_EGID, 0 # 64),
+        (ElfNum.AT_SECURE, 0 # 64),
+        (ElfNum.AT_CLKTCK, 100 # 64),
+      ];
+      args = [ [ 0x73 # 8, 0x68 # 8 ] ];
+      env = [];
+      blocked = 0 # 64;
+      fixedLayout = false;
+      descriptors = [];
+    } in
+    let scope : Bool → LinuxState.Scope =
+      λ inModel. record { children = λ _. false; programs = λ _. inModel } in
+    let race : LinuxState.State
+        → (inModel : Bool) (meanwhile : LinuxState.State → LinuxState.State)
+          (check : (ExitStopAt → ExitRunState UserRegs) → Bool)
+        → Bool =
+      λ start inModel meanwhile check.
+        elim (exitRun ExitStopAt.runToEnd start []
+          (ExecveCall.beginNewExec (scope inModel) 1 g true)) [
+            | ExitRunState.paused st0 tr0 prog1 ↦
+                elim (exitRun ExitStopAt.runToEnd
+                  (meanwhile st0)
+                  tr0
+                  (LinuxExit.exitThread 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
+                    | ExitRunState.exited none n1 st1 tr1 ↦
+                        isThreadExitedNotice n1
+                        && not (syncFollowsLastStore exitRaceAddr tr1)
+                        && check λ stopAt. exitRun stopAt st1 tr1 prog1
+                    | _ ↦ false
+                  ]
+            | _ ↦ false
+          ] in
+    let firstProcess = exitRaceState true true exitRaceAddr in
+    let otherProcess = exitRaceState false true exitRaceAddr in
+    let same : LinuxState.State → LinuxState.State = λ st. st in
+    let sigkillToPid : LinuxIface.SigInfo = record {
+      target = 100 # 64;
+      processDirected = false;
+      signo = Sig.SIGKILL;
+      code = none;
+      fields = 0 # 256;
+      queued = none;
+    } in
+    let killDuringSync : (LinuxState.State → LinuxState.State)
+        → (ExitStopAt → ExitRunState UserRegs)
+        → Bool =
+      λ inject run. elim (run ExitStopAt.beforeSync) [
+        | ExitRunState.paused st trace prog ↦
+            elim (exitRun ExitStopAt.runToEnd (inject st) trace prog) [
+              | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ tr2 ↦
+                  eqb signo Sig.SIGKILL && syncFollowsLastStore exitRaceAddr tr2
+              | _ ↦ false
+            ]
+        | _ ↦ false
+      ] in
+    -- 1. `SIGKILL` while waiting for sibling threads syncs sibling stores and ends with `SIGKILL`.
+    (race firstProcess true
+        (LinuxState.setGroupExit (LinuxIface.ExitStatus.killed Sig.SIGKILL))
+        (λ run. elim (run ExitStopAt.runToEnd) [
+          | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ trace ↦
+              eqb signo Sig.SIGKILL && syncFollowsLastStore exitRaceAddr trace
+          | _ ↦ false
+        ])
+      ≡ true)
+    -- 2. `SIGKILL` during `syncFiles` overrides `replaced` and ends with `SIGKILL` (not `SIGSEGV`).
+    × (race firstProcess true same
+          (killDuringSync (LinuxState.setGroupExit (LinuxIface.ExitStatus.killed Sig.SIGKILL)))
+        ≡ true)
+    -- 3. A PID-targeted `SIGKILL` delivered during `syncFiles` finds the surviving non-leader
+    --    thread (now with `tid = x.pid`) and ends the process with `SIGKILL`.
+    × (race firstProcess true same (killDuringSync (SigPending.postExternal sigkillToPid false))
+        ≡ true)
+    -- 4. With no competing `SIGKILL`, non-leader thread 1 has `tid = x.pid` at `beforeSync`.
+    × (race firstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
+      | ExitRunState.paused st _ _ ↦ bits_eqb (LinuxState.task st 1).tid (100 # 64)
+      | _ ↦ false
+    ])
+        ≡ true)
+    -- 5. With no competing `SIGKILL` and `scope.programs g = true`, the process syncs sibling exit
+    --    stores, never executes `KernelReq.exec`, and terminates with `ExitStatus.killed SIGSEGV`.
+    × (race firstProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
+      | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ trace ↦
+          eqb signo Sig.SIGSEGV && syncFollowsLastStore exitRaceAddr trace
+      | _ ↦ false
+    ])
+        ≡ true)
+    -- 6. Same for a non-root process (`Notice.finished (ExitStatus.killed SIGSEGV)`).
+    × (race otherProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
+      | ExitRunState.exited none
+            (some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.killed signo))) _ trace ↦
+          eqb signo Sig.SIGSEGV && syncFollowsLastStore exitRaceAddr trace
+      | _ ↦ false
+    ])
+        ≡ true)
+unfolding all tinyElfBytes sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer
+    stepExitProg stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo
+    isThreadExitedNotice exitRaceAddr exitRaceState exitRun
+begin_new_exec_failing_multithreaded_check = (refl, refl, refl, refl, refl, refl)
+
 -- `Exit.exitGroup` does not act on a state that another thread can make out of date: thread 1 reads
 -- a state with nothing observable, and only then thread 0 maps a shared file and sets its
 -- `clearChildTid`.
