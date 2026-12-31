@@ -1459,6 +1459,7 @@ runMmProg (suc fuel) st d o f (ask q k) =
           → MmOutcome _) [
             | KernelReq.choose c ↦ λ cont. runMmProg fuel st d o f (cont (defaultChoiceAnswer c))
             | KernelReq.getModify g ↦ λ cont. runMmProg fuel (g st) d o f (cont st)
+            | KernelReq.getModifyNotify g ↦ λ cont. runMmProg fuel (g st).0 d o f (cont st)
             | KernelReq.scanNonzero g ↦ λ cont. runMmProg fuel (g (λ _. true) st) d o f (cont tt)
             | KernelReq.drain ↦ λ cont. runMmProg fuel st (suc d) o f (cont tt)
             | KernelReq.drainOther j ↦ λ cont. runMmProg fuel st d (j ∷ o) f (cont tt)
@@ -3710,6 +3711,14 @@ runMmTraceWith (suc fuel) st isShrink hook d o oAfter flushes seenShrink okBefor
                 let seen' = seenShrink || sh in
                 let oAfter' = cond sh [] oAfter in
                 runMmTraceWith fuel st' isShrink hook d o oAfter' flushes seen' ok' (cont st)
+            | KernelReq.getModifyNotify g ↦ λ cont.
+                let st' = (g st).0 in
+                let sh = isShrink st st' in
+                let allDrained = leb 1 d && hasNat o 0 && hasNat o 1 in
+                let ok' = cond (sh && not seenShrink) allDrained okBefore in
+                let seen' = seenShrink || sh in
+                let oAfter' = cond sh [] oAfter in
+                runMmTraceWith fuel st' isShrink hook d o oAfter' flushes seen' ok' (cont st)
             | KernelReq.scanNonzero g ↦ λ cont.
                 runMmTraceWith fuel (g (λ _. true) st) isShrink hook d o oAfter flushes seenShrink
                   okBefore (cont tt)
@@ -5621,6 +5630,10 @@ runSyncProg {α = α} (suc fuel) st bufs d others fl fl1 ns (ask q k) =
                 λ cont. runSyncProg fuel st bufs d others fl fl1 ns (cont (defaultChoiceAnswer c))
             | KernelReq.getModify g ↦
                 λ cont. runSyncProg fuel (g st) bufs d others fl fl1 ns (cont st)
+            | KernelReq.getModifyNotify g ↦ λ cont.
+                let res = g st in
+                let ns' : List LinuxIface.Notice = elim res.1 [ none ↦ ns | some n ↦ n ∷ ns ] in
+                runSyncProg fuel res.0 bufs d others fl fl1 ns' (cont st)
             | KernelReq.pinRead buf ↦ λ cont.
                 runSyncProg fuel st bufs d others fl fl1 ns
                   (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
@@ -7972,6 +7985,8 @@ runVdsoProgWith {α = α} choice (suc fuel) st views bufs (ask q k) =
                 λ cont. runVdsoProgWith choice fuel st views' bufs (cont (choice c))
             | KernelReq.getModify g ↦
                 λ cont. runVdsoProgWith choice fuel (g st) views' bufs (cont st)
+            | KernelReq.getModifyNotify g ↦
+                λ cont. runVdsoProgWith choice fuel (g st).0 views' bufs (cont st)
             | KernelReq.pinRead buf ↦ λ cont.
                 runVdsoProgWith choice fuel st views' bufs
                   (cont (readSliceOrZero bufs (toNat buf.start) buf.size))
@@ -8999,7 +9014,8 @@ exit_thread_last_stacks_and_ending_check = (refl, refl, refl, refl)
 -- Ticket #223 (absorbs #222): Interleaved trace runner for `Exit.exitThread` and
 -- `Exit.endProcess` regression checks. Records memory stores and `Request.syncAtExit` requests
 -- in execution order, with pause points before `KernelReq.store`, before `Request.syncAtExit`,
--- before `KernelExit.thread`, after `KernelReq.choose`, and after any emitted `Notice`. A
+-- before `KernelExit.thread`, after `KernelReq.choose`, after any emitted `Notice`, or when fuel
+-- reaches zero (`pauseOnFuel`, used with fuel `1` to observe a single kernel step). A
 -- `KernelReq.block` that is not ready always pauses.
 pub data ExitTraceEvent : Type 0 where
   stored : (addr : U64) → ExitTraceEvent
@@ -9014,6 +9030,7 @@ pub data ExitStopAt : Type 0 where
   beforeExit : ExitStopAt
   afterChoice : ExitStopAt
   afterNotice : ExitStopAt
+  pauseOnFuel : ExitStopAt
 
 pub data ExitRunState (α : Type 0) : Type 0 where
   exited :
@@ -9045,7 +9062,10 @@ pub stepExitProgWith : {α : Type 0}
     → List ExitTraceEvent
     → KernelProg LinuxIface.interface LinuxState.State α
     → ExitRunState α
-stepExitProgWith _ _ zero _ _ _ = ExitRunState.stuck
+stepExitProgWith _ stopAt zero st trace prog = elim stopAt [
+  | ExitStopAt.pauseOnFuel ↦ ExitRunState.paused st trace prog
+  | _ ↦ ExitRunState.stuck
+]
 stepExitProgWith _ _ (suc _) _ _ (ret _) = ExitRunState.stuck
 stepExitProgWith _ stopAt (suc _) st trace (kProgExit (KernelExit.thread f)) = elim stopAt [
   | ExitStopAt.beforeExit ↦ ExitRunState.paused st trace (kProgExit (KernelExit.thread f))
@@ -9585,7 +9605,68 @@ pub exitRun :
     → List ExitTraceEvent
     → KernelProg LinuxIface.interface LinuxState.State UserRegs
     → ExitRunState UserRegs
-exitRun stopAt = stepExitProg stopAt 160
+exitRun = exitRunWith defaultChoiceAnswer
+
+-- Execute exactly one `KernelReq` step and pause with the resulting state, trace, and continuation.
+pub exitStepOne :
+    ((c : LinuxIface.KernelChoice) → LinuxIface.KernelChoice-Ans c)
+    → LinuxState.State
+    → List ExitTraceEvent
+    → KernelProg LinuxIface.interface LinuxState.State UserRegs
+    → ExitRunState UserRegs
+exitStepOne choice = stepExitProgWith choice ExitStopAt.pauseOnFuel 1
+
+pub exitRaceProgram : LinuxIface.NextProgram
+exitRaceProgram = record {
+  path = [ 0x73 # 8, 0x68 # 8 ];
+  file = tinyElfBytes ElfNum.EM_AARCH64;
+  interpreter = [];
+  auxv = [
+    (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
+    (ElfNum.AT_HWCAP, 0 # 64),
+    (ElfNum.AT_HWCAP2, 0 # 64),
+    (ElfNum.AT_UID, 0 # 64),
+    (ElfNum.AT_EUID, 0 # 64),
+    (ElfNum.AT_GID, 0 # 64),
+    (ElfNum.AT_EGID, 0 # 64),
+    (ElfNum.AT_SECURE, 0 # 64),
+    (ElfNum.AT_CLKTCK, 100 # 64),
+  ];
+  args = [ [ 0x73 # 8, 0x68 # 8 ] ];
+  env = [];
+  blocked = 0 # 64;
+  fixedLayout = false;
+  descriptors = [];
+}
+
+pub exitRaceFirstProcess : LinuxState.State
+exitRaceFirstProcess = exitRaceState true true exitRaceAddr
+
+pub exitRaceOtherProcess : LinuxState.State
+exitRaceOtherProcess = exitRaceState false true exitRaceAddr
+
+-- Thread 1 waits in `beginNewExec ... fails`. After `meanwhile`, thread 0 stores and ends without
+-- a sync, and `check` receives how thread 1 continues.
+pub beginNewExecRace :
+    (fails : Bool) (start : LinuxState.State) (inModel : Bool)
+    (meanwhile : LinuxState.State → LinuxState.State)
+    (check : (ExitStopAt → ExitRunState UserRegs) → Bool)
+    → Bool
+beginNewExecRace fails start inModel meanwhile check =
+    let scope : LinuxState.Scope = record { children = λ _. false; programs = λ _. inModel } in
+    elim (exitRun ExitStopAt.runToEnd start []
+      (ExecveCall.beginNewExec scope 1 exitRaceProgram fails)) [
+        | ExitRunState.paused st0 tr0 prog1 ↦
+            elim (exitRun ExitStopAt.runToEnd (meanwhile st0) tr0
+              (LinuxExit.exitThread 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
+                | ExitRunState.exited none n1 st1 tr1 ↦
+                    isThreadExitedNotice n1
+                    && not (syncFollowsLastStore exitRaceAddr tr1)
+                    && check λ stopAt. exitRun stopAt st1 tr1 prog1
+                | _ ↦ false
+              ]
+        | _ ↦ false
+      ]
 
 -- `Exit.processEnd` does not end the run of an alone first process while another thread may still
 -- store to a file.
@@ -9634,61 +9715,15 @@ pub process_end_waits_for_last_sync_check :
       | _ ↦ false
     ])
         ≡ true)
-unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProg
-    stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice
-    exitRaceAddr exitRaceState isExitedWith exitRun
+unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProgWith
+    exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice exitRaceAddr
+    exitRaceState isExitedWith exitRun exitRunWith
 process_end_waits_for_last_sync_check = (refl, refl, refl)
 
 -- `Execve.Call.beginNewExec` syncs files once the other threads have ended, as Linux calls
 -- `de_thread` before `exec_mmap`.
 pub begin_new_exec_syncs_after_wait_check :
-    let g : LinuxIface.NextProgram = record {
-      path = [ 0x73 # 8, 0x68 # 8 ];
-      file = tinyElfBytes ElfNum.EM_AARCH64;
-      interpreter = [];
-      auxv = [
-        (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
-        (ElfNum.AT_HWCAP, 0 # 64),
-        (ElfNum.AT_HWCAP2, 0 # 64),
-        (ElfNum.AT_UID, 0 # 64),
-        (ElfNum.AT_EUID, 0 # 64),
-        (ElfNum.AT_GID, 0 # 64),
-        (ElfNum.AT_EGID, 0 # 64),
-        (ElfNum.AT_SECURE, 0 # 64),
-        (ElfNum.AT_CLKTCK, 100 # 64),
-      ];
-      args = [ [ 0x73 # 8, 0x68 # 8 ] ];
-      env = [];
-      blocked = 0 # 64;
-      fixedLayout = false;
-      descriptors = [];
-    } in
-    let scope : Bool → LinuxState.Scope =
-      λ inModel. record { children = λ _. false; programs = λ _. inModel } in
-    -- Thread 1 waits in `execve`. After `meanwhile`, thread 0 stores and ends without a sync, and
-    -- `check` gets how thread 1 goes on.
-    let race : LinuxState.State
-        → (inModel : Bool) (meanwhile : LinuxState.State → LinuxState.State)
-          (check : (ExitStopAt → ExitRunState UserRegs) → Bool)
-        → Bool =
-      λ start inModel meanwhile check.
-        elim (exitRun ExitStopAt.runToEnd start []
-          (ExecveCall.beginNewExec (scope inModel) 1 g false)) [
-            | ExitRunState.paused st0 tr0 prog1 ↦
-                elim (exitRun ExitStopAt.runToEnd
-                  (meanwhile st0)
-                  tr0
-                  (LinuxExit.exitThread 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
-                    | ExitRunState.exited none n1 st1 tr1 ↦
-                        isThreadExitedNotice n1
-                        && not (syncFollowsLastStore exitRaceAddr tr1)
-                        && check λ stopAt. exitRun stopAt st1 tr1 prog1
-                    | _ ↦ false
-                  ]
-            | _ ↦ false
-          ] in
-    let firstProcess = exitRaceState true true exitRaceAddr in
-    let otherProcess = exitRaceState false true exitRaceAddr in
+    let race = beginNewExecRace false in
     let same : LinuxState.State → LinuxState.State = λ st. st in
     let endsReplaced : (ExitStopAt → ExitRunState UserRegs) → Bool = λ run.
       elim (run ExitStopAt.runToEnd) [
@@ -9697,29 +9732,29 @@ pub begin_new_exec_syncs_after_wait_check :
         | _ ↦ false
       ] in
     -- 1. The next program is in the model: the sync comes before `KernelReq.exec`.
-    (race firstProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
+    (race exitRaceFirstProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
       | ExitRunState.execed tr ↦ syncFollowsLastStore exitRaceAddr tr
       | _ ↦ false
     ])
       ≡ true)
     -- 2. The next program is outside the model, and the process is not the first.
-    × (race otherProcess false same (λ run. elim (run ExitStopAt.runToEnd) [
+    × (race exitRaceOtherProcess false same (λ run. elim (run ExitStopAt.runToEnd) [
       | ExitRunState.exited none (some (LinuxIface.Notice.finished status)) _ tr ↦
           isReplacedStatus (some status) && syncFollowsLastStore exitRaceAddr tr
       | _ ↦ false
     ])
         ≡ true)
     -- 3. The same for a first process that is alone: thread 1 waits before it ends the run.
-    × (race firstProcess false same endsReplaced ≡ true)
+    × (race exitRaceFirstProcess false same endsReplaced ≡ true)
     -- 4. The same if thread 0 maps the file only while thread 1 waits.
     × (race
           (exitRaceState true false exitRaceAddr)
           false
-          (λ st. record st { mm = firstProcess.mm })
+          (λ st. record st { mm = exitRaceFirstProcess.mm })
           endsReplaced
         ≡ true)
     -- 5. A kill while thread 1 waits still takes the place of `ExitStatus.replaced`.
-    × (race firstProcess true
+    × (race exitRaceFirstProcess true
           (LinuxState.setGroupExit (LinuxIface.ExitStatus.killed Sig.SIGKILL))
           (λ run. elim (run ExitStopAt.runToEnd) [
             | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ tr ↦
@@ -9728,65 +9763,22 @@ pub begin_new_exec_syncs_after_wait_check :
           ])
         ≡ true)
     -- 6. Thread 1 has the number of the process by the time of the sync.
-    × (race firstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
+    × (race exitRaceFirstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
       | ExitRunState.paused st _ _ ↦ bits_eqb (LinuxState.task st 1).tid (100 # 64)
       | _ ↦ false
     ])
         ≡ true)
 unfolding all tinyElfBytes sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer
-    stepExitProg stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo
-    isThreadExitedNotice exitRaceAddr exitRaceState isReplacedStatus exitRun
+    stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice
+    exitRaceAddr exitRaceState exitRaceProgram exitRaceFirstProcess exitRaceOtherProcess
+    beginNewExecRace isReplacedStatus exitRun exitRunWith
 begin_new_exec_syncs_after_wait_check = (refl, refl, refl, refl, refl, refl)
 
 -- Ticket #253 (#248): Failing multi-threaded `execve` (`fails = true`) defers
 -- `ExitStatus.killed SIGSEGV` until after `finishExec` has waited for sibling threads, promoted
 -- the execing thread via `becomeLeader`, and completed `syncFiles`.
 pub begin_new_exec_failing_multithreaded_check :
-    let g : LinuxIface.NextProgram = record {
-      path = [ 0x73 # 8, 0x68 # 8 ];
-      file = tinyElfBytes ElfNum.EM_AARCH64;
-      interpreter = [];
-      auxv = [
-        (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
-        (ElfNum.AT_HWCAP, 0 # 64),
-        (ElfNum.AT_HWCAP2, 0 # 64),
-        (ElfNum.AT_UID, 0 # 64),
-        (ElfNum.AT_EUID, 0 # 64),
-        (ElfNum.AT_GID, 0 # 64),
-        (ElfNum.AT_EGID, 0 # 64),
-        (ElfNum.AT_SECURE, 0 # 64),
-        (ElfNum.AT_CLKTCK, 100 # 64),
-      ];
-      args = [ [ 0x73 # 8, 0x68 # 8 ] ];
-      env = [];
-      blocked = 0 # 64;
-      fixedLayout = false;
-      descriptors = [];
-    } in
-    let scope : Bool → LinuxState.Scope =
-      λ inModel. record { children = λ _. false; programs = λ _. inModel } in
-    let race : LinuxState.State
-        → (inModel : Bool) (meanwhile : LinuxState.State → LinuxState.State)
-          (check : (ExitStopAt → ExitRunState UserRegs) → Bool)
-        → Bool =
-      λ start inModel meanwhile check.
-        elim (exitRun ExitStopAt.runToEnd start []
-          (ExecveCall.beginNewExec (scope inModel) 1 g true)) [
-            | ExitRunState.paused st0 tr0 prog1 ↦
-                elim (exitRun ExitStopAt.runToEnd
-                  (meanwhile st0)
-                  tr0
-                  (LinuxExit.exitThread 0 (LinuxIface.ExitStatus.exited (5 # 8)))) [
-                    | ExitRunState.exited none n1 st1 tr1 ↦
-                        isThreadExitedNotice n1
-                        && not (syncFollowsLastStore exitRaceAddr tr1)
-                        && check λ stopAt. exitRun stopAt st1 tr1 prog1
-                    | _ ↦ false
-                  ]
-            | _ ↦ false
-          ] in
-    let firstProcess = exitRaceState true true exitRaceAddr in
-    let otherProcess = exitRaceState false true exitRaceAddr in
+    let race = beginNewExecRace true in
     let same : LinuxState.State → LinuxState.State = λ st. st in
     let sigkillToPid : LinuxIface.SigInfo = record {
       target = 100 # 64;
@@ -9796,20 +9788,8 @@ pub begin_new_exec_failing_multithreaded_check :
       fields = 0 # 256;
       queued = none;
     } in
-    let killDuringSync : (LinuxState.State → LinuxState.State)
-        → (ExitStopAt → ExitRunState UserRegs)
-        → Bool =
-      λ inject run. elim (run ExitStopAt.beforeSync) [
-        | ExitRunState.paused st trace prog ↦
-            elim (exitRun ExitStopAt.runToEnd (inject st) trace prog) [
-              | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ tr2 ↦
-                  eqb signo Sig.SIGKILL && syncFollowsLastStore exitRaceAddr tr2
-              | _ ↦ false
-            ]
-        | _ ↦ false
-      ] in
     -- 1. `SIGKILL` while waiting for sibling threads syncs sibling stores and ends with `SIGKILL`.
-    (race firstProcess true
+    (race exitRaceFirstProcess true
         (LinuxState.setGroupExit (LinuxIface.ExitStatus.killed Sig.SIGKILL))
         (λ run. elim (run ExitStopAt.runToEnd) [
           | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ trace ↦
@@ -9817,30 +9797,37 @@ pub begin_new_exec_failing_multithreaded_check :
           | _ ↦ false
         ])
       ≡ true)
-    -- 2. `SIGKILL` during `syncFiles` overrides `replaced` and ends with `SIGKILL` (not `SIGSEGV`).
-    × (race firstProcess true same
-          (killDuringSync (LinuxState.setGroupExit (LinuxIface.ExitStatus.killed Sig.SIGKILL)))
+    -- 2. A PID-targeted `SIGKILL` delivered during `syncFiles` finds the surviving non-leader
+    --    thread (now with `tid = x.pid`), overrides `replaced`, and ends the process with
+    --    `SIGKILL` (not `SIGSEGV`).
+    × (race exitRaceFirstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
+      | ExitRunState.paused st trace prog ↦
+          elim (exitRun ExitStopAt.runToEnd
+            (SigPending.postExternal sigkillToPid false st)
+            trace prog) [
+              | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ tr2 ↦
+                  eqb signo Sig.SIGKILL && syncFollowsLastStore exitRaceAddr tr2
+              | _ ↦ false
+            ]
+      | _ ↦ false
+    ])
         ≡ true)
-    -- 3. A PID-targeted `SIGKILL` delivered during `syncFiles` finds the surviving non-leader
-    --    thread (now with `tid = x.pid`) and ends the process with `SIGKILL`.
-    × (race firstProcess true same (killDuringSync (SigPending.postExternal sigkillToPid false))
-        ≡ true)
-    -- 4. With no competing `SIGKILL`, non-leader thread 1 has `tid = x.pid` at `beforeSync`.
-    × (race firstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
+    -- 3. With no competing `SIGKILL`, non-leader thread 1 has `tid = x.pid` at `beforeSync`.
+    × (race exitRaceFirstProcess true same (λ run. elim (run ExitStopAt.beforeSync) [
       | ExitRunState.paused st _ _ ↦ bits_eqb (LinuxState.task st 1).tid (100 # 64)
       | _ ↦ false
     ])
         ≡ true)
-    -- 5. With no competing `SIGKILL` and `scope.programs g = true`, the process syncs sibling exit
+    -- 4. With no competing `SIGKILL` and `scope.programs g = true`, the process syncs sibling exit
     --    stores, never executes `KernelReq.exec`, and terminates with `ExitStatus.killed SIGSEGV`.
-    × (race firstProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
+    × (race exitRaceFirstProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
       | ExitRunState.exited (some (LinuxIface.ExitStatus.killed signo)) _ _ trace ↦
           eqb signo Sig.SIGSEGV && syncFollowsLastStore exitRaceAddr trace
       | _ ↦ false
     ])
         ≡ true)
-    -- 6. Same for a non-root process (`Notice.finished (ExitStatus.killed SIGSEGV)`).
-    × (race otherProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
+    -- 5. Same for a non-root process (`Notice.finished (ExitStatus.killed SIGSEGV)`).
+    × (race exitRaceOtherProcess true same (λ run. elim (run ExitStopAt.runToEnd) [
       | ExitRunState.exited none
             (some (LinuxIface.Notice.finished (LinuxIface.ExitStatus.killed signo))) _ trace ↦
           eqb signo Sig.SIGSEGV && syncFollowsLastStore exitRaceAddr trace
@@ -9848,9 +9835,10 @@ pub begin_new_exec_failing_multithreaded_check :
     ])
         ≡ true)
 unfolding all tinyElfBytes sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer
-    stepExitProg stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo
-    isThreadExitedNotice exitRaceAddr exitRaceState exitRun
-begin_new_exec_failing_multithreaded_check = (refl, refl, refl, refl, refl, refl)
+    stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice
+    exitRaceAddr exitRaceState exitRaceProgram exitRaceFirstProcess exitRaceOtherProcess
+    beginNewExecRace exitRun exitRunWith
+begin_new_exec_failing_multithreaded_check = (refl, refl, refl, refl, refl)
 
 -- `Exit.exitGroup` does not act on a state that another thread can make out of date: thread 1 reads
 -- a state with nothing observable, and only then thread 0 maps a shared file and sets its
@@ -9887,9 +9875,9 @@ pub exit_group_syncs_file_mapped_after_read_check :
       ]
     ]
         ≡ true)
-unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProg
-    stepExitProgWith exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice
-    exitRaceAddr exitRaceState isExitedWith exitRun afterFirstRead
+unfolding all sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer stepExitProgWith
+    exitWorldReply syncFollowsLastStore syncFollowsLastStoreGo isThreadExitedNotice exitRaceAddr
+    exitRaceState isExitedWith exitRun exitRunWith afterFirstRead
 exit_group_syncs_file_mapped_after_read_check = (refl, refl)
 
 -- Ticket #252 (#247): `Exit.endProcess` atomically checks `ThreadGroup-dying`, claims `groupExit`,
@@ -9899,27 +9887,6 @@ exit_group_syncs_file_mapped_after_read_check = (refl, refl)
 pub end_process_atomic_notice_check :
     let stRoot = exitRaceState true false (0 # 64) in
     let stChild = exitRaceState false false (0 # 64) in
-    let g : LinuxIface.NextProgram = record {
-      path = [ 0x73 # 8, 0x68 # 8 ];
-      file = tinyElfBytes ElfNum.EM_AARCH64;
-      interpreter = [];
-      auxv = [
-        (ElfNum.AT_MINSIGSTKSZ, 4720 # 64),
-        (ElfNum.AT_HWCAP, 0 # 64),
-        (ElfNum.AT_HWCAP2, 0 # 64),
-        (ElfNum.AT_UID, 0 # 64),
-        (ElfNum.AT_EUID, 0 # 64),
-        (ElfNum.AT_GID, 0 # 64),
-        (ElfNum.AT_EGID, 0 # 64),
-        (ElfNum.AT_SECURE, 0 # 64),
-        (ElfNum.AT_CLKTCK, 100 # 64),
-      ];
-      args = [ [ 0x73 # 8, 0x68 # 8 ] ];
-      env = [];
-      blocked = 0 # 64;
-      fixedLayout = false;
-      descriptors = [];
-    } in
     let scope : LinuxState.Scope = record { children = λ _. false; programs = λ _. true } in
     let noEnding : List ExitTraceEvent → Bool =
       λ tr. elim (endingNotices tr) [ [] ↦ true | _ ↦ false ] in
@@ -9931,53 +9898,75 @@ pub end_process_atomic_notice_check :
       λ tr. elim (endingNotices tr) [ [ none ] ↦ true | _ ↦ false ] in
     let isKilledWith : Sig.Signo → Option LinuxIface.ExitStatus → Bool =
       λ sig st. elim st [ some (LinuxIface.ExitStatus.killed s) ↦ eqb s sig | _ ↦ false ] in
+    let tasks01 : LinuxState.State → Bool =
+      λ st. elim st.tasks [ [ t0, t1 ] ↦ eqb t0.thread 0 && eqb t1.thread 1 | _ ↦ false ] in
     let onlyTask0 : LinuxState.State → Bool =
       λ st. elim st.tasks [ [ t ] ↦ eqb t.thread 0 | _ ↦ false ] in
-    -- 1. Winning `endProcess` with `Chance.endHeard = true`: at the exact step `Notice.ending` is
-    --    emitted, `groupExit` is already `some (exited 7)` and thread 1 is already removed from
-    --    `tasks`; a competing `exitGroup 0 (exited 9)` emits no notice and the process finishes
-    --    with 7.
+    -- 1. Winning `endProcess` with `Chance.endHeard = true`: starting paused at `afterChoice`
+    --    (with `groupExit = none`, thread 1 still in `tasks`, and `endingNotices = []`), a single
+    --    kernel step (`exitStepOne`) atomically claims `groupExit = some (exited 7)`, removes
+    --    thread 1 from `tasks`, AND emits `[Notice.ending (some (exited 7))]`; a competing
+    --    `exitGroup 0 (exited 9)` emits no notice and the process finishes with 7.
     let winHeardOk : Bool =
       elim (exitRunWith
         (endHeardChoice true)
-        ExitStopAt.afterNotice stChild []
+        ExitStopAt.afterChoice stChild []
         (LinuxExit.endProcess 1 (LinuxIface.ExitStatus.exited (7 # 8)))) [
-          | ExitRunState.paused st1 tr1 prog1 ↦
-              oneEndingExited 7 tr1
-              && isExitedWith 7 st1.groupExit
-              && onlyTask0 st1
-              && eqb (length st1.ending) 1
-              && elim (exitRunWith
-                  (endHeardChoice true)
-                  ExitStopAt.runToEnd st1 tr1
-                  (LinuxExit.exitGroup 0 (LinuxIface.ExitStatus.exited (9 # 8)))) [
-                    | ExitRunState.exited none n0 st2 tr2 ↦
-                        isThreadExitedNotice n0
-                        && oneEndingExited 7 tr2
-                        && elim (exitRunWith
-                            (endHeardChoice true)
-                            ExitStopAt.runToEnd st2 tr2 prog1) [
-                              | ExitRunState.exited none n1 _ tr3 ↦
-                                  isFinishedExitedNotice (7 # 8) n1 && oneEndingExited 7 tr3
-                              | _ ↦ false
-                            ]
-                    | _ ↦ false
-                  ]
+          | ExitRunState.paused st0 tr0 prog1 ↦
+              Elf.optIsNone st0.groupExit
+              && tasks01 st0
+              && eqb (length st0.ending) 0
+              && noEnding tr0
+              && elim (exitStepOne (endHeardChoice true) st0 tr0 prog1) [
+                | ExitRunState.paused st1 tr1 prog2 ↦
+                    oneEndingExited 7 tr1
+                    && isExitedWith 7 st1.groupExit
+                    && onlyTask0 st1
+                    && eqb (length st1.ending) 1
+                    && elim (exitRunWith
+                        (endHeardChoice true)
+                        ExitStopAt.runToEnd st1 tr1
+                        (LinuxExit.exitGroup 0 (LinuxIface.ExitStatus.exited (9 # 8)))) [
+                          | ExitRunState.exited none n0 st2 tr2 ↦
+                              isThreadExitedNotice n0
+                              && oneEndingExited 7 tr2
+                              && elim (exitRunWith
+                                  (endHeardChoice true)
+                                  ExitStopAt.runToEnd st2 tr2 prog2) [
+                                    | ExitRunState.exited none n1 _ tr3 ↦
+                                        isFinishedExitedNotice (7 # 8) n1 && oneEndingExited 7 tr3
+                                    | _ ↦ false
+                                  ]
+                          | _ ↦ false
+                        ]
+                | _ ↦ false
+              ]
           | _ ↦ false
         ] in
-    -- 2. Winning `endProcess` with `Chance.endHeard = false`: `groupExit` is claimed and thread 1
-    --    is removed from `tasks` before `processEnd`, with zero `Notice.ending` emitted.
+    -- 2. Winning `endProcess` with `Chance.endHeard = false`: starting paused at `afterChoice`
+    --    (with `groupExit = none`, thread 1 still in `tasks`, and `endingNotices = []`), a single
+    --    kernel step (`exitStepOne`) atomically claims `groupExit = some (exited 7)` and removes
+    --    thread 1 from `tasks` while emitting zero `Notice.ending`, and the process finishes with 7.
     let winSilentOk : Bool =
       elim (exitRunWith
         (endHeardChoice false)
-        ExitStopAt.beforeExit stRoot []
+        ExitStopAt.afterChoice stRoot []
         (LinuxExit.endProcess 1 (LinuxIface.ExitStatus.exited (7 # 8)))) [
-          | ExitRunState.paused st1 tr1 prog1 ↦
-              noEnding tr1
-              && isExitedWith 7 st1.groupExit
-              && onlyTask0 st1
-              && elim (exitRunWith (endHeardChoice false) ExitStopAt.runToEnd st1 tr1 prog1) [
-                | ExitRunState.exited status _ _ tr2 ↦ isExitedWith 7 status && noEnding tr2
+          | ExitRunState.paused st0 tr0 prog1 ↦
+              Elf.optIsNone st0.groupExit
+              && tasks01 st0
+              && eqb (length st0.ending) 0
+              && noEnding tr0
+              && elim (exitStepOne (endHeardChoice false) st0 tr0 prog1) [
+                | ExitRunState.paused st1 tr1 prog2 ↦
+                    noEnding tr1
+                    && isExitedWith 7 st1.groupExit
+                    && onlyTask0 st1
+                    && eqb (length st1.ending) 1
+                    && elim (exitRunWith (endHeardChoice false) ExitStopAt.runToEnd st1 tr1 prog2) [
+                      | ExitRunState.exited status _ _ tr2 ↦ isExitedWith 7 status && noEnding tr2
+                      | _ ↦ false
+                    ]
                 | _ ↦ false
               ]
           | _ ↦ false
@@ -10028,7 +10017,7 @@ pub end_process_atomic_notice_check :
               && elim (exitRunWith
                   (endHeardChoice true)
                   ExitStopAt.runToEnd st0 tr0
-                  (ExecveCall.beginNewExec scope 0 g false)) [
+                  (ExecveCall.beginNewExec scope 0 exitRaceProgram false)) [
                     | ExitRunState.paused st1 tr1 prog0 ↦
                         isReplacedStatus st1.groupExit
                         && noEnding tr1
@@ -10098,8 +10087,77 @@ pub end_process_atomic_notice_check :
     × (lastReplyNoticeOk ≡ true)
 unfolding all tinyElfBytes sampleMmState sampleKernelState sampleSigState defaultChoiceAnswer
     endHeardChoice stepExitProgWith exitWorldReply endingNotices isThreadExitedNotice
-    isFinishedExitedNotice exitRaceState isExitedWith isReplacedStatus exitRunWith
+    isFinishedExitedNotice exitRaceState exitRaceProgram isExitedWith isReplacedStatus exitRunWith
+    exitStepOne
 end_process_atomic_notice_check = (refl, refl, refl, refl, refl, refl)
+
+-- Regression check (Spec #250): `KernelProg` runners (`runVdsoProgWith`, `runSyncProg`,
+-- `runMmProg`, `runMmTraceWith`) handle `KernelReq.getModifyNotify` instead of returning stuck.
+pub vdso_runner_get_modify_notify_check :
+    let vdsoOut = runVdsoProg 160 false sampleSyncState zeroViews [] (
+      LinuxKernel.fault MmAlloc.any 0 zeroUserRegs
+        (excDataAbort (0x200010 # 64) AArch64.State.Translation.AbortCause.tlbConflict false)) in
+    let st3 : LinuxState.State → LinuxState.State =
+      LinuxState.setGroupExit (LinuxIface.ExitStatus.exited (3 # 8)) in
+    let notice3 : LinuxIface.Notice =
+      LinuxIface.Notice.ending (some (LinuxIface.ExitStatus.exited (3 # 8))) in
+    let gNotify : LinuxState.State → LinuxState.State × Option LinuxIface.Notice =
+      λ st. (st3 st, some notice3) in
+    let gSilent : LinuxState.State → LinuxState.State × Option LinuxIface.Notice =
+      λ st. (st3 st, none) in
+    let progNotify : KernelProg LinuxIface.interface LinuxState.State LinuxState.State =
+      ask (KernelReq.getModifyNotify gNotify) λ old. ret old in
+    let progSilent : KernelProg LinuxIface.interface LinuxState.State LinuxState.State =
+      ask (KernelReq.getModifyNotify gSilent) λ old. ret old in
+    let progTrace : KernelProg LinuxIface.interface LinuxState.State LinuxState.State =
+      ask drain λ _. ask (drainOther 0) λ _. ask (drainOther 1) λ _.
+        ask
+          (KernelReq.getModifyNotify gNotify)
+          λ old. ask (drainOther 0) λ _. ask (drainOther 1) λ _. ret old in
+    let isShrink : LinuxState.State → LinuxState.State → Bool =
+      λ a b. Elf.optIsNone a.groupExit && not (Elf.optIsNone b.groupExit) in
+    -- 1. `runVdsoProg 160 false` on a `tlbConflict` data abort hits `Exit.endProcess`
+    --    (`KernelReq.getModifyNotify`) and exits with `killed SIGKILL` instead of `sigStuck`.
+    (elim vdsoOut [ SigOutcome.sigExited status _ ↦ status | _ ↦ none ]
+      ≡ some (LinuxIface.ExitStatus.killed Sig.SIGKILL))
+    -- 2. `runSyncProg` passes the old state, updates state, and records `some n` (or preserves
+    --    `ns` on `none`).
+    × (elim (runSyncProg 10 sampleSyncState [] 0 [] 0 false [] progNotify) [
+      | SyncOutcome.syncOk old stAfter _ _ _ _ _ [ n ] ↦
+          Elf.optIsNone old.groupExit && isExitedWith 3 stAfter.groupExit && elim n [
+            | LinuxIface.Notice.ending (some (LinuxIface.ExitStatus.exited c)) ↦ eqb (toNat c) 3
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ]
+        ≡ true)
+    × (elim (runSyncProg 10 sampleSyncState [] 0 [] 0 false [] progSilent) [
+      | SyncOutcome.syncOk old stAfter _ _ _ _ _ [] ↦
+          Elf.optIsNone old.groupExit && isExitedWith 3 stAfter.groupExit
+      | _ ↦ false
+    ]
+        ≡ true)
+    -- 3. `runMmProg` passes the old state and updates state on `getModifyNotify`.
+    × (elim (runMmProg 10 sampleSyncState 0 [] 0 progNotify) [
+      | MmOutcome.ok old stAfter _ _ _ ↦
+          Elf.optIsNone old.groupExit && isExitedWith 3 stAfter.groupExit
+      | _ ↦ false
+    ]
+        ≡ true)
+    -- 4. `runMmTraceWith` passes the old state, updates state, and tracks `isShrink`.
+    × (elim (runMmTrace 20 sampleSyncState isShrink 0 [] [] false false progTrace) [
+      | MmTraceOutcome.trOk old stAfter drainedBefore drainedAfter ↦
+          Elf.optIsNone old.groupExit
+          && isExitedWith 3 stAfter.groupExit
+          && drainedBefore
+          && drainedAfter
+      | _ ↦ false
+    ]
+        ≡ true)
+unfolding all sampleMmState sampleKernelState sampleSigState sampleSyncState runVdsoProg
+    runVdsoProgWith vdsoChoiceAnswer defaultChoiceAnswer vdsoWorldReply mockWorldReply readSlice
+    readSliceOrZero runSyncProg runMmProg runMmTrace runMmTraceWith hasNat isExitedWith
+vdso_runner_get_modify_notify_check = (refl, refl, refl, refl, refl)
 
 -- ---------------------------------------------------------------------------
 -- Ticket #82: Multi-threaded process lifecycle (`Abi.Wait`, `Children`, `Wait`, `Fork`,
