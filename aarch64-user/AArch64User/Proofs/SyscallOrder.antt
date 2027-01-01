@@ -1,15 +1,18 @@
--- "System calls order memory" (docs/adr/0001-008), checked on a program of two threads. Thread 0
--- stores 1 to `x` with `STLR` and then calls `write`. Thread 1 makes a call of its own and then loads
--- `x` with `LDAR`. Once the trace has the `write` before thread 1's call, the load can't give the 0
--- that `x` held at the start.
+-- "System calls order memory" (docs/adr/0001-008), checked on two programs. In each, one thread stores 1
+-- to `x` with `STLR` and then calls `write`, and another thread makes a call of its own and then loads
+-- `x` with `LDAR`. Once the trace has the `write` before the other call, the load can't give the 0 that
+-- `x` held at the start. The other call is `getpid`, `getppid` or `clone`. At the end,
+-- `answer_synchronizes` says the like of every `KernelAnswer` with an event.
 --
 -- This rests on the assumption at `syncMem` in `Machine.Step`. Neither the Arm ARM nor Linux promises
 -- it, and without `syncMem` the load may give 0.
 
+from AArch64.Base.Address use PAddr
 from AArch64.Base.Bits use Bits, ofNat, toBytes, ◌#◌
 from AArch64.Base.List use range
+from AArch64.Base.Table use get, get_ofFn, get_set_other, get_set_same
 from AArch64.Isa use aarch64Isa
-from AArch64.Machine.Memory use Memory, immediate, stepLoad
+from AArch64.Machine.Memory use Agent-discrete, Memory, Memory-clearExcl, immediate, stepLoad
 from AArch64.Machine.Prog use step
 from AArch64.Machine.Request use load as reqLoad
 from AArch64.State.RegFile use View
@@ -30,12 +33,18 @@ from AArch64User.Linux.Interface use
     interface
 from AArch64User.Linux.Kernel use linux
 from AArch64User.Linux.State use SeccompFilter-allowAll, State
-from AArch64User.Machine.Interface use Event, OrError
-from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Interface use Event, Interface, OrError
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans, ask
+from AArch64User.Machine.Step use
+    KernelAnswer, UserMachine-afterExec, UserMachine-afterFork, clearExclThreads, clearPrefetched,
+    drainMem, fillFrames, syncMem, syncThreadView
+from AArch64User.Machine.UserConfig use UserConfig
 from AArch64User.Machine.UserMachine use
     Agent-thread, Thread, Threads-get, UserMachine, absent, inKernel, ready, running
 from AArch64User.Proofs.Unfold use all as unfoldAll
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from native.Bool use eqb as nat_eqb, leb-eq-false_iff
 from native.Decide use ℕ_discrete
 from native.List use length
@@ -44,9 +53,9 @@ from std.List use List, Option-to_list, [], flat_map, map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
--- ## The program
+-- ## The programs
 
--- `call` is thread 1's system call.
+-- Thread 0 stores and writes. `call` is thread 1's system call.
 --
 -- 0x400078  mov  x0, #0x0f00
 -- 0x40007c  movk x0, #0x5, lsl #16   ; CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM
@@ -67,17 +76,51 @@ from std.Path use refl, ◌≡◌
 -- 0x4000b8  svc  #0
 -- 0x4000bc  ldar w2, [x20]
 -- 0x4000c0  b    0x4000c0
-pub code : (call : Sysno) → List (Bits 32)
-code call = [ 0xD281E000 # 32, 0xF2A000A0 # 32, 0x910003E1 # 32, 0xD10043F4 # 32, 0xD2801B88 # 32,
-    0xD4000001 # 32, 0xB4000120 # 32, 0x52800021 # 32, 0x889FFE81 # 32, 0xD2800020 # 32,
-    0x910003E1 # 32, 0xD2800022 # 32, 0xD2800808 # 32, 0xD4000001 # 32, 0x14000000 # 32,
-    ofNat 32 (0xD2800008 + 32 * number call), 0xD4000001 # 32, 0x88DFFE82 # 32, 0x14000000 # 32 ]
+pub afterCall : (call : Sysno) → List (Bits 32)
+afterCall call = [ 0xD281E000 # 32, 0xF2A000A0 # 32, 0x910003E1 # 32, 0xD10043F4 # 32,
+    0xD2801B88 # 32, 0xD4000001 # 32, 0xB4000120 # 32, 0x52800021 # 32, 0x889FFE81 # 32,
+    0xD2800020 # 32, 0x910003E1 # 32, 0xD2800022 # 32, 0xD2800808 # 32, 0xD4000001 # 32,
+    0x14000000 # 32, ofNat 32 (0xD2800008 + 32 * number call), 0xD4000001 # 32, 0x88DFFE82 # 32,
+    0x14000000 # 32 ]
+
+-- Thread 1 stores and writes. Thread 0's system call is a second `clone`, with the same flags: neither
+-- `CLONE_PARENT_SETTID` nor `CLONE_CHILD_SETTID`, with which the kernel would drain again.
+--
+-- 0x400078  mov  x0, #0x0f00
+-- 0x40007c  movk x0, #0x5, lsl #16   ; CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM
+-- 0x400080  mov  x1, sp
+-- 0x400084  sub  x20, sp, #16        ; x
+-- 0x400088  mov  x8, #220            ; clone
+-- 0x40008c  svc  #0
+-- 0x400090  cbz  x0, 0x4000b4
+-- 0x400094  mov  x0, #0x0f00         ; thread 0
+-- 0x400098  movk x0, #0x5, lsl #16
+-- 0x40009c  mov  x1, sp
+-- 0x4000a0  svc  #0                  ; clone
+-- 0x4000a4  cbz  x0, 0x4000b0
+-- 0x4000a8  ldar w2, [x20]
+-- 0x4000ac  b    0x4000ac
+-- 0x4000b0  b    0x4000b0            ; thread 2
+-- 0x4000b4  mov  w1, #1              ; thread 1
+-- 0x4000b8  stlr w1, [x20]
+-- 0x4000bc  mov  x0, #1
+-- 0x4000c0  mov  x1, sp
+-- 0x4000c4  mov  x2, #1
+-- 0x4000c8  mov  x8, #64             ; write(1, sp, 1)
+-- 0x4000cc  svc  #0
+-- 0x4000d0  b    0x4000d0
+pub afterClone : List (Bits 32)
+afterClone = [ 0xD281E000 # 32, 0xF2A000A0 # 32, 0x910003E1 # 32, 0xD10043F4 # 32, 0xD2801B88 # 32,
+    0xD4000001 # 32, 0xB4000120 # 32, 0xD281E000 # 32, 0xF2A000A0 # 32, 0x910003E1 # 32,
+    0xD4000001 # 32, 0xB4000060 # 32, 0x88DFFE82 # 32, 0x14000000 # 32, 0x14000000 # 32,
+    0x52800021 # 32, 0x889FFE81 # 32, 0xD2800020 # 32, 0x910003E1 # 32, 0xD2800022 # 32,
+    0xD2800808 # 32, 0xD4000001 # 32, 0x14000000 # 32 ]
 
 -- A static executable with one readable and executable segment at `0x400000`, which holds the file's
 -- headers and then the code.
-pub file : (call : Sysno) → Elf.File
-file call =
-    let size = 120 + 4 * length (code call) in
+pub file : (code : List (Bits 32)) → Elf.File
+file code =
+    let size = 120 + 4 * length code in
     Elf.File-ofList (
       [ 0x7F # 8, 0x45 # 8, 0x4C # 8, 0x46 # 8, 2 # 8, 1 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8,
         0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
@@ -102,7 +145,7 @@ file call =
       ++ toBytes (size # 64)
       ++ toBytes (size # 64)
       ++ toBytes (4096 # 64)
-      ++ flat_map (λ w. toBytes w) (code call))
+      ++ flat_map (λ w. toBytes w) code)
 
 pub launch : Loaded.Launch
 launch = record {
@@ -145,11 +188,12 @@ chosen (KernelChoice.faultCode _) = 0 # 64
 chosen (KernelChoice.bits width) = ofNat width 0
 chosen (KernelChoice.bytes size) = map (λ _. 0 # 8) (range size)
 
--- The world gives thread 1 the number 101, and says 1 to every system call.
-pub replyOf : (q : Request) → Option (interface.Reply q)
-replyOf Request.threadId = some (OrError.ok (101 # 64))
-replyOf (Request.syscall _ _ _) = some (record { result = 1 # 64; outputs = []; signal = none })
-replyOf _ = none
+-- The world gives threads 1 and 2 the numbers 101 and 102, and says 1 to every system call. There are
+-- `count` threads so far.
+pub replyOf : (count : ℕ) (q : Request) → Option (interface.Reply q)
+replyOf count Request.threadId = some (OrError.ok (ofNat 64 (100 + count)))
+replyOf _ (Request.syscall _ _ _) = some (record { result = 1 # 64; outputs = []; signal = none })
+replyOf _ _ = none
 
 pub choiceFor :
     KernelProg interface State UserRegs → Option ((c : KernelChoice) × interface.Answer c)
@@ -160,7 +204,7 @@ choiceFor _ = none
 pub replyFor :
     State → KernelProg interface State UserRegs → Option ((q : Request) × interface.Reply q)
 replyFor x (ask (KernelReq.receive q _ mayEnd) _) =
-    cond (mayEnd x) none (elim (replyOf q) [ none ↦ none | some a ↦ some (q, a) ])
+    cond (mayEnd x) none (elim (replyOf (length x.tasks) q) [ none ↦ none | some a ↦ some (q, a) ])
 replyFor _ _ = none
 
 -- The next step of thread `i`. The kernel reads the newest bytes.
@@ -207,18 +251,37 @@ pub isLoading : Thread interface State → Bool
 isLoading (running _ _ (step (reqLoad _ _ _ _ _) _)) = true
 isLoading _ = false
 
--- Thread 0 has stored to `x` and is back from its `write`. Then thread 1 has made its call, and its
--- `LDAR` is about to load.
-pub beforeLoad : (call : Sysno) → Option Run
-beforeLoad call =
-    elim (Load.load (Host.boot host) (file call) launch
+-- The thread is in a `clone`, past its drain, and the next step starts the new thread.
+pub isSpawning : Thread interface State → Bool
+isSpawning (inKernel _ _ (ask (KernelReq.spawn _ _ _ _) _)) = true
+isSpawning _ = false
+
+-- The threads take turns. In each, one thread runs until the condition holds of it.
+pub runTurns : List (ℕ × (Thread interface State → Bool)) → Run → Option Run
+runTurns [] r = some r
+runTurns ((i, stop) ∷ rest) r = elim (runTo 200 i stop r) [
+  | none ↦ none
+  | some r1 ↦ runTurns rest r1
+]
+
+pub runCode : (code : List (Bits 32)) → List (ℕ × (Thread interface State → Bool)) → Option Run
+runCode code turns =
+    elim (Load.load (Host.boot host) (file code) launch
       (record { random = 0 # 128; pid = 100 # 64 })) [
         | none ↦ none
-        | some s ↦ elim (runTo 200 0 (isAt 0x4000B0) (s, [])) [
-          | none ↦ none
-          | some r ↦ runTo 200 1 isLoading r
-        ]
+        | some s ↦ runTurns turns (s, [])
       ]
+
+-- Thread 0 has stored to `x` and is back from its `write`. Then thread 1 has made its call, and its
+-- `LDAR` is about to load.
+pub callThenLoad : (call : Sysno) → Option Run
+callThenLoad call = runCode (afterCall call) [ (0, isAt 0x4000B0), (1, isLoading) ]
+
+-- Thread 0 has made thread 1, and is about to start thread 2. Then thread 1 has stored to `x` and is
+-- back from its `write`. Then thread 0 has started thread 2, and its `LDAR` is about to load.
+pub cloneThenLoad : Option Run
+cloneThenLoad =
+    runCode afterClone [ (0, isAt 0x400094), (0, isSpawning), (1, isAt 0x4000D0), (0, isLoading) ]
 
 -- What the trace shows by then.
 pub traceOf : Option Run → List (Event interface)
@@ -234,69 +297,193 @@ loadAt m i (running _ _ (step (reqLoad loc ord excl av cv) _)) tread =
     ]
 loadAt _ _ _ _ = none
 
--- What thread 1's `LDAR` gives.
-pub loaded : Option Run → (tread : View) → Option ℕ
-loaded none _ = none
-loaded (some r) tread = loadAt r.0.mem 1 (Threads-get r.0.threads 1) tread
+-- What the `LDAR` of thread `i` gives.
+pub loaded : (i : ℕ) → Option Run → (tread : View) → Option ℕ
+loaded _ none _ = none
+loaded i (some r) tread = loadAt r.0.mem i (Threads-get r.0.threads i) tread
 
 -- ## The checks
 
--- The start of each trace: the `clone`, and thread 0's `write`.
-pub written : List (Event interface)
-written =
+-- `write`, as thread `i` makes it.
+pub writeBy : (i : ℕ) → List (Event interface)
+writeBy i =
     let q =
       Request.syscall Sysno.write [ Arg.value (1 # 64), Arg.input [ 1 # 8 ], Arg.value (1 # 64) ]
         false in
-    [ Event.reply 0 Request.threadId (OrError.ok (101 # 64)),
-      Event.notice 0 (Notice.started 1 (101 # 64)), Event.request 0 q,
-      Event.reply 0 q (record { result = 1 # 64; outputs = []; signal = none }) ]
-
--- `getpid`, which the kernel answers with a notice (`KernelAnswer.notify`).
-pub getpid_after_write :
-    traceOf (beforeLoad Sysno.getpid)
-    ≡ written ++ [ Event.notice 1 (Notice.answered Sysno.getpid (100 # 64)) ]
-unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
-    isLoading beforeLoad traceOf written
-getpid_after_write = refl
+    [ Event.request i q, Event.reply i q (record { result = 1 # 64; outputs = []; signal = none }) ]
 
 -- No load is later than the log.
-loaded_late : (r : Option Run) (tread : View)
+loaded_late : (i : ℕ) (r : Option Run) (tread : View)
     → length (elim r [ none ↦ [] | some r ↦ r.0.mem.log ]) < tread
-    → loaded r tread ≡ none
+    → loaded i r tread ≡ none
 unfolding loaded loadAt stepLoad
-loaded_late none _ _ = refl
-loaded_late (some r) tread h = go (Threads-get r.0.threads 1)
+loaded_late _ none _ _ = refl
+loaded_late i (some r) tread h = go (Threads-get r.0.threads i)
   where
-    go : (t : Thread interface State) → loadAt r.0.mem 1 t tread ≡ none
+    go : (t : Thread interface State) → loadAt r.0.mem i t tread ≡ none
     go (running _ _ (step (reqLoad _ _ _ _ _) _)) =
         rw ((leb-eq-false_iff tread (length r.0.mem.log)).1 h) refl
     go _ = refl
 
--- Thread 1's `LDAR` after `call`. It can't load from the start, where `x` is 0. It can load thread 0's
+-- The `LDAR` of thread `i` can't load from the start, where `x` is 0. It can load the other thread's
 -- store, which is all there is in the log.
-abbrev pub LoadsStore : (call : Sysno) → Type 0
-LoadsStore call =
-    (loaded (beforeLoad call) 0 ≡ none)
-    × (loaded (beforeLoad call) 1 ≡ some 1)
-    × ((tread : View) → 1 < tread → loaded (beforeLoad call) tread ≡ none)
+abbrev pub LoadsStore : (i : ℕ) → Option Run → Type 0
+LoadsStore i r =
+    (loaded i r 0 ≡ none)
+    × (loaded i r 1 ≡ some 1)
+    × ((tread : View) → 1 < tread → loaded i r tread ≡ none)
 
-pub ldar_after_getpid : LoadsStore Sysno.getpid
-unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
-    isLoading beforeLoad loadAt loaded
-ldar_after_getpid = (refl, refl, λ tread h. loaded_late (beforeLoad Sysno.getpid) tread h)
+-- `getpid`, which the kernel answers with a notice (`KernelAnswer.notify`).
+pub getpid_after_write :
+    traceOf (callThenLoad Sysno.getpid)
+    ≡ [ Event.reply 0 Request.threadId (OrError.ok (101 # 64)),
+        Event.notice 0 (Notice.started 1 (101 # 64)) ]
+      ++ writeBy 0
+      ++ [ Event.notice 1 (Notice.answered Sysno.getpid (100 # 64)) ]
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading callThenLoad afterCall traceOf writeBy
+getpid_after_write = refl
+
+pub ldar_after_getpid : LoadsStore 1 (callThenLoad Sysno.getpid)
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading callThenLoad afterCall loadAt loaded
+ldar_after_getpid = (refl, refl, λ tread h. loaded_late 1 (callThenLoad Sysno.getpid) tread h)
 
 -- `getppid`, which the world answers (`KernelAnswer.send` and `receive`), by a row that is
 -- `Locking.never` and so runs no `KernelReq.drain`.
 pub getppid_after_write :
     let q = Request.syscall Sysno.getppid [] false in
-    traceOf (beforeLoad Sysno.getppid)
-    ≡ written ++ [ Event.request 1 q,
-        Event.reply 1 q (record { result = 1 # 64; outputs = []; signal = none }) ]
-unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
-    isLoading beforeLoad traceOf written
+    traceOf (callThenLoad Sysno.getppid)
+    ≡ [ Event.reply 0 Request.threadId (OrError.ok (101 # 64)),
+        Event.notice 0 (Notice.started 1 (101 # 64)) ]
+      ++ writeBy 0
+      ++ [ Event.request 1 q,
+          Event.reply 1 q (record { result = 1 # 64; outputs = []; signal = none }) ]
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading callThenLoad afterCall traceOf writeBy
 getppid_after_write = refl
 
-pub ldar_after_getppid : LoadsStore Sysno.getppid
-unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
-    isLoading beforeLoad loadAt loaded
-ldar_after_getppid = (refl, refl, λ tread h. loaded_late (beforeLoad Sysno.getppid) tread h)
+pub ldar_after_getppid : LoadsStore 1 (callThenLoad Sysno.getppid)
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading callThenLoad afterCall loadAt loaded
+ldar_after_getppid = (refl, refl, λ tread h. loaded_late 1 (callThenLoad Sysno.getppid) tread h)
+
+-- `clone`, whose last event is the notice of the new thread (`KernelAnswer.spawn`). The caller has
+-- drained before it, and not after.
+pub clone_after_write :
+    traceOf cloneThenLoad
+    ≡ [ Event.reply 0 Request.threadId (OrError.ok (101 # 64)),
+        Event.notice 0 (Notice.started 1 (101 # 64)),
+        Event.reply 0 Request.threadId (OrError.ok (102 # 64)) ]
+      ++ writeBy 1
+      ++ [ Event.notice 0 (Notice.started 2 (102 # 64)) ]
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading cloneThenLoad afterClone isSpawning traceOf writeBy
+clone_after_write = refl
+
+pub ldar_after_clone : LoadsStore 0 cloneThenLoad
+unfolding unfoldAll file launch host chosen replyOf choiceFor replyFor action runTo runTurns runCode
+    isAt isLoading cloneThenLoad afterClone isSpawning loadAt loaded
+ldar_after_clone = (refl, refl, λ tread h. loaded_late 0 cloneThenLoad tread h)
+
+-- ## Every rule with an event
+
+-- Of a kernel step of thread `i` that takes `before` to `after`: the thread has no open promise, and
+-- no later load of it gives a byte older than what the log held.
+abbrev pub Synchronizes : (i : ℕ) (before after : Memory ℕ) → Type 0
+Synchronizes i before after =
+    ((get before.local (Agent-thread i)).prom ≡ [])
+    × ((a : PAddr) → length before.log ≤ get (get after.local (Agent-thread i)).coh a)
+
+pub isGetModifyNotify : {I : Interface} {κ : Type 0} → KernelReq I κ → Bool
+isGetModifyNotify (KernelReq.getModifyNotify _) = true
+isGetModifyNotify _ = false
+
+coh_syncMem : (m : Memory ℕ) (i : ℕ) (a : PAddr)
+    → length m.log ≤ get (get (syncMem m i).local (Agent-thread i)).coh a
+unfolding syncMem syncThreadView
+coh_syncMem m i a =
+    rw (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread i) _, get_ofFn _ a)
+      omega
+
+coh_drained : (m : Memory ℕ) (i : ℕ) (a : PAddr)
+    → length m.log ≤ get (get (drainMem m i).local (Agent-thread i)).coh a
+unfolding syncMem drainMem
+coh_drained m i a = coh_syncMem m i a
+
+-- The drain of a thread, perhaps another one, leaves no thread with an older view.
+coh_drainMem : (m : Memory ℕ) (i j : ℕ) (a : PAddr) {bound : ℕ}
+    → bound ≤ get (get m.local (Agent-thread i)).coh a
+    → bound ≤ get (get (drainMem m j).local (Agent-thread i)).coh a
+unfolding drainMem syncThreadView
+coh_drainMem m i j a h = elim (Agent-discrete ⦃d = ℕ_discrete⦄ (Agent-thread i) (Agent-thread j)) [
+  | yes eq ↦
+      rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread j) _,
+          get_ofFn _ a)
+        (omega (rw eq at h))
+  | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) h
+]
+
+coh_clearExclThreads : (cleared : List ℕ) (m : Memory ℕ) (i : ℕ) (a : PAddr) {bound : ℕ}
+    → bound ≤ get (get m.local (Agent-thread i)).coh a
+    → bound ≤ get (get (clearExclThreads m cleared).local (Agent-thread i)).coh a
+unfolding clearExclThreads Memory-clearExcl
+coh_clearExclThreads [] _ _ _ h = h
+coh_clearExclThreads (j ∷ rest) m i a h =
+    coh_clearExclThreads rest (Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread j)) i a
+      (elim (Agent-discrete ⦃d = ℕ_discrete⦄ (Agent-thread i) (Agent-thread j)) [
+        | yes eq ↦
+            rw (eq, get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local (Agent-thread j) _)
+              (rw eq at h)
+        | no ne ↦ rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local _ ne) h
+      ])
+
+-- Each answer of the kernel with an event synchronizes its caller. Only `getModifyNotify` doesn't. A
+-- process uses it as it ends, after a drain, and its caller runs no more of the program.
+pub answer_synchronizes :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {q : KernelReq I κ} {a : KernelReq-Ans q} {e : Option (Event I)} {t : UserMachine I κ}
+    → KernelAnswer h K s i q a e t
+    → optIsSome e ≡ true
+    → isGetModifyNotify q ≡ false
+    → Synchronizes i s.mem t.mem
+unfolding optIsSome isGetModifyNotify clearPrefetched fillFrames UserMachine-afterFork
+    UserMachine-afterExec
+answer_synchronizes (KernelAnswer.choose _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.getModify _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.getModifyNotify _ _) _ other = absurd (cc other)
+answer_synchronizes (KernelAnswer.scanNonzero _ _ _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.pinRead _ _) some? _ = absurd (cc some?)
+answer_synchronizes KernelAnswer.pin some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.pinLoose _ _ _) some? _ = absurd (cc some?)
+answer_synchronizes KernelAnswer.unpin some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.peek _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.load _ _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.store _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.rmw _ _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.drain _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.drainOther _ _) some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.flushCode _) some? _ = absurd (cc some?)
+answer_synchronizes KernelAnswer.resetViews some? _ = absurd (cc some?)
+answer_synchronizes (KernelAnswer.wake _) some? _ = absurd (cc some?)
+answer_synchronizes {s = s} {i = i} (KernelAnswer.spawn {j = j} _ clean cleared _) _ _ = (clean,
+    λ a.
+      coh_clearExclThreads cleared _ i a
+        (coh_drainMem (syncMem s.mem i) i j a (coh_syncMem s.mem i a)))
+answer_synchronizes (KernelAnswer.noSpawn _) some? _ = absurd (cc some?)
+answer_synchronizes {s = s} {i = i} (KernelAnswer.fork {j = j} _ _ _ _ clean cleared _) _ _ =
+    (clean,
+      λ a.
+        coh_clearExclThreads cleared _ i a
+          (coh_drainMem (fillFrames (syncMem s.mem i) _ _ _) i j a (coh_syncMem s.mem i a)))
+answer_synchronizes (KernelAnswer.noFork _ _) some? _ = absurd (cc some?)
+answer_synchronizes {s = s} {i = i} (KernelAnswer.forkOutside _ clean) _ _ =
+    (clean, coh_syncMem s.mem i)
+answer_synchronizes {s = s} {i = i} (KernelAnswer.exec _ _ clean cleared _) _ _ =
+    (clean, λ a. coh_clearExclThreads cleared _ i a (coh_drained s.mem i a))
+answer_synchronizes {s = s} {i = i} (KernelAnswer.notify clean) _ _ = (clean, coh_syncMem s.mem i)
+answer_synchronizes {s = s} {i = i} (KernelAnswer.send clean cleared _) _ _ =
+    (clean, λ a. coh_clearExclThreads cleared _ i a (coh_syncMem s.mem i a))
+answer_synchronizes {s = s} {i = i} (KernelAnswer.receive _ clean cleared _) _ _ =
+    (clean, λ a. coh_clearExclThreads cleared _ i a (coh_syncMem s.mem i a))
+answer_synchronizes (KernelAnswer.noReply _) some? _ = absurd (cc some?)
