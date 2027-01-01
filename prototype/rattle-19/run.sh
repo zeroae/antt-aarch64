@@ -21,6 +21,18 @@ case "${1:-}" in
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# accepted FOLDER TARGET: no error, hole, warning or axiom. It prints the last line.
+accepted() {
+    if ! (cd "$work/$1" && "$antt" check --no-cache "$2") >"$work/log" 2>&1 \
+        || grep -E ': (warning|axiom): |[1-9][0-9]* with holes' "$work/log"; then
+        cat "$work/log"
+        echo "FAIL: $1/$2" >&2
+        exit 1
+    fi
+    tail -1 "$work/log"
+}
+
 mkdir "$work/prototype"
 cp -R "$root/aarch64" "$root/aarch64-user" "$root/aarch64-demo" "$work/"
 cp -R "$here" "$work/prototype/rattle-19"
@@ -28,7 +40,7 @@ cd "$work"
 if [ -n "$patch" ]; then
     patch -s -p1 <"$patch"
     patch -s -p1 <"$here/with-blocker-b.patch"
-    (cd aarch64-demo && "$antt" check --no-cache AArch64Demo | tail -1)
-    (cd aarch64-user && "$antt" check --no-cache AArch64User | tail -1)
+    accepted aarch64-user AArch64User
+    accepted aarch64-demo AArch64Demo
 fi
-"$antt" check --no-cache prototype/rattle-19/src | tail -1
+accepted prototype/rattle-19 src
