@@ -84,7 +84,7 @@ test("Mode 2 accepts direct node_modules mounts under @zeroae/antt@0.0.261231 wi
     });
 
     const logs = [];
-    const result = verifyMode2Project({
+    const mode = verifyMode2Project({
       dir: consumerDir,
       projectName: "consumer_m2",
       pkgDir,
@@ -92,7 +92,7 @@ test("Mode 2 accepts direct node_modules mounts under @zeroae/antt@0.0.261231 wi
       log: (msg) => logs.push(msg),
     });
 
-    assert.equal(result.mode, "direct-node-modules");
+    assert.equal(mode, "direct-node-modules");
     assert.equal(fs.existsSync(path.join(consumerDir, ".antt", "pkg")), false);
     assert.equal(logs.length, 1);
     assert.match(logs[0], /direct node_modules.*@zeroae\/antt@0\.0\.261231/);
@@ -270,7 +270,7 @@ test("Mode 2 preserves .antt/pkg/<name> symlink validation when antt init emits 
     });
 
     const logs = [];
-    const result = verifyMode2Project({
+    const mode = verifyMode2Project({
       dir: consumerDir,
       projectName: "consumer_m2",
       pkgDir,
@@ -278,7 +278,7 @@ test("Mode 2 preserves .antt/pkg/<name> symlink validation when antt init emits 
       log: (msg) => logs.push(msg),
     });
 
-    assert.equal(result.mode, "dot-antt-pkg");
+    assert.equal(mode, "dot-antt-pkg");
     assert.equal(logs.length, 1);
     assert.match(logs[0], /\.antt\/pkg\/<name>.*@zeroae\/antt@0\.0\.261231/);
   });
@@ -355,7 +355,7 @@ test("Mode 2 preserves @zeroae/antt@0.0.261222 fallback synthesis when neither m
     });
 
     const logs = [];
-    const result = verifyMode2Project({
+    const mode = verifyMode2Project({
       dir: consumerDir,
       projectName: "consumer_m2",
       pkgDir,
@@ -363,7 +363,7 @@ test("Mode 2 preserves @zeroae/antt@0.0.261222 fallback synthesis when neither m
       log: (msg) => logs.push(msg),
     });
 
-    assert.equal(result.mode, "legacy-fallback");
+    assert.equal(mode, "legacy-fallback");
     assert.equal(logs.length, 1);
     assert.match(logs[0], /@zeroae\/antt@0\.0\.261222.*direct node_modules.*\.antt\/pkg\/<name>/);
 

@@ -233,7 +233,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     log(
       `Mode 2: verified native \`antt init\` direct node_modules discovery (@zeroae/antt@${anttPkgVersion})`,
     );
-    return { mode: "direct-node-modules", project };
+    return "direct-node-modules";
   }
 
   if (hasNativePkgDiscovery) {
@@ -249,7 +249,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     log(
       `Mode 2: verified native \`antt init\` .antt/pkg/<name> discovery (@zeroae/antt@${anttPkgVersion})`,
     );
-    return { mode: "dot-antt-pkg", project };
+    return "dot-antt-pkg";
   }
 
   const canSynthesizeLegacyFallback =
@@ -292,7 +292,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     project.mounts[libName] = `.antt/pkg/${libName}`;
   }
   writeJson(projFile, project);
-  return { mode: "legacy-fallback", project };
+  return "legacy-fallback";
 }
 
 // Prepares a Mode 2 consumer by invoking the installed `@zeroae/antt`'s `antt init` first.
@@ -348,7 +348,7 @@ function main() {
 
   // 0a. Run Mode 2 discovery branch unit tests
   console.log("=== Mode 2 discovery branch unit tests ===");
-  run("node", ["--test", path.join(ROOT, "scripts", "test-npm-install.test.mjs")], ROOT);
+  run(process.execPath, ["--test", path.join(ROOT, "scripts", "test-npm-install.test.mjs")], ROOT);
 
   // 0b. Assert root package.json contract
   const rootPkg = readJson(path.join(ROOT, "package.json"));
