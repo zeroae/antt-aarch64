@@ -1,0 +1,302 @@
+-- "System calls order memory" (docs/adr/0001-008), checked on a program of two threads. Thread 0
+-- stores 1 to `x` with `STLR` and then calls `write`. Thread 1 makes a call of its own and then loads
+-- `x` with `LDAR`. Once the trace has the `write` before thread 1's call, the load can't give the 0
+-- that `x` held at the start.
+--
+-- This rests on the assumption at `syncMem` in `Machine.Step`. Neither the Arm ARM nor Linux promises
+-- it, and without `syncMem` the load may give 0.
+
+from AArch64.Base.Bits use Bits, ofNat, toBytes, ◌#◌
+from AArch64.Base.List use range
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use Memory, immediate, stepLoad
+from AArch64.Machine.Prog use step
+from AArch64.Machine.Request use load as reqLoad
+from AArch64.State.RegFile use View
+from AArch64.State.Regs use UserRegs
+from AArch64.State.SystemRegs use initHiddenRegs
+use AArch64User.Abi.Elf as Elf
+from AArch64User.Abi.ElfNumbers use EM_AARCH64, STK_LIM
+from AArch64User.Abi.Errno use EPERM
+from AArch64User.Abi.Sysno use Sysno, number
+from AArch64User.Exec.Interp use UserMachineAction, UserOracle-default, next
+use AArch64User.Exec.Load as Load
+from AArch64User.Exec.PlainHost use plainHost
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs
+use AArch64User.Linux.Execve.Loaded as Loaded
+use AArch64User.Linux.Host as Host
+from AArch64User.Linux.Interface use
+    AllocVerdict, Arg, KernelChoice, KernelChoice-discrete, Notice, Request, Request-discrete,
+    interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.State use SeccompFilter-allowAll, State
+from AArch64User.Machine.Interface use Event, OrError
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Thread, Threads-get, UserMachine, absent, inKernel, ready, running
+from AArch64User.Proofs.Unfold use all as unfoldAll
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from native.Bool use eqb as nat_eqb, leb-eq-false_iff
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, Option-to_list, [], flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## The program
+
+-- `call` is thread 1's system call.
+--
+-- 0x400078  mov  x0, #0x0f00
+-- 0x40007c  movk x0, #0x5, lsl #16   ; CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM
+-- 0x400080  mov  x1, sp              ; the threads may share this stack: nothing is pushed
+-- 0x400084  sub  x20, sp, #16        ; x, a word of the stack that holds 0
+-- 0x400088  mov  x8, #220            ; clone
+-- 0x40008c  svc  #0
+-- 0x400090  cbz  x0, 0x4000b4
+-- 0x400094  mov  w1, #1              ; thread 0
+-- 0x400098  stlr w1, [x20]
+-- 0x40009c  mov  x0, #1
+-- 0x4000a0  mov  x1, sp
+-- 0x4000a4  mov  x2, #1
+-- 0x4000a8  mov  x8, #64             ; write(1, sp, 1)
+-- 0x4000ac  svc  #0
+-- 0x4000b0  b    0x4000b0
+-- 0x4000b4  mov  x8, #call           ; thread 1
+-- 0x4000b8  svc  #0
+-- 0x4000bc  ldar w2, [x20]
+-- 0x4000c0  b    0x4000c0
+pub code : (call : Sysno) → List (Bits 32)
+code call = [ 0xD281E000 # 32, 0xF2A000A0 # 32, 0x910003E1 # 32, 0xD10043F4 # 32, 0xD2801B88 # 32,
+    0xD4000001 # 32, 0xB4000120 # 32, 0x52800021 # 32, 0x889FFE81 # 32, 0xD2800020 # 32,
+    0x910003E1 # 32, 0xD2800022 # 32, 0xD2800808 # 32, 0xD4000001 # 32, 0x14000000 # 32,
+    ofNat 32 (0xD2800008 + 32 * number call), 0xD4000001 # 32, 0x88DFFE82 # 32, 0x14000000 # 32 ]
+
+-- A static executable with one readable and executable segment at `0x400000`, which holds the file's
+-- headers and then the code.
+pub file : (call : Sysno) → Elf.File
+file call =
+    let size = 120 + 4 * length (code call) in
+    Elf.File-ofList (
+      [ 0x7F # 8, 0x45 # 8, 0x4C # 8, 0x46 # 8, 2 # 8, 1 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8,
+        0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+      ++ toBytes (2 # 16)
+      ++ toBytes (EM_AARCH64 # 16)
+      ++ toBytes (1 # 32)
+      ++ toBytes (0x400078 # 64)
+      ++ toBytes (64 # 64)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0 # 32)
+      ++ toBytes (64 # 16)
+      ++ toBytes (56 # 16)
+      ++ toBytes (1 # 16)
+      ++ toBytes (0 # 16)
+      ++ toBytes (0 # 16)
+      ++ toBytes (0 # 16)
+      ++ toBytes (1 # 32)
+      ++ toBytes (5 # 32)
+      ++ toBytes (0 # 64)
+      ++ toBytes (0x400000 # 64)
+      ++ toBytes (0x400000 # 64)
+      ++ toBytes (size # 64)
+      ++ toBytes (size # 64)
+      ++ toBytes (4096 # 64)
+      ++ flat_map (λ w. toBytes w) (code call))
+
+pub launch : Loaded.Launch
+launch = record {
+  path = [ 0x73 # 8 ];
+  args = [ [ 0x73 # 8 ] ];
+  env = [];
+  stackLimit = STK_LIM;
+  auxv = [];
+  blocked = 0 # 64;
+  ignored = 0 # 64;
+  seccomp = SeccompFilter-allowAll;
+  interpreter = Elf.File-ofList [];
+  fixedLayout = true;
+  descriptors = [ 0, 1, 2 ];
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+}
+
+-- Two cores.
+pub host : Host.Host
+host = plainHost 1
+
+-- ## Running it
+
+-- An allowed answer to each choice that the specification leaves to Linux.
+pub chosen : (c : KernelChoice) → interface.Answer c
+chosen (KernelChoice.chance _) = false
+chosen (KernelChoice.errno usual _) = usual
+chosen KernelChoice.anyErrno = EPERM
+chosen (KernelChoice.upTo _) = 0
+chosen (KernelChoice.cpu _) = 0
+chosen (KernelChoice.index _) = 0
+chosen KernelChoice.retries = 0
+chosen (KernelChoice.verdict _ _ _) = AllocVerdict.allow 0
+chosen (KernelChoice.growth _) = []
+chosen KernelChoice.uid = 0 # 32
+chosen (KernelChoice.faultCode _) = 0 # 64
+chosen (KernelChoice.bits width) = ofNat width 0
+chosen (KernelChoice.bytes size) = map (λ _. 0 # 8) (range size)
+
+-- The world gives thread 1 the number 101, and says 1 to every system call.
+pub replyOf : (q : Request) → Option (interface.Reply q)
+replyOf Request.threadId = some (OrError.ok (101 # 64))
+replyOf (Request.syscall _ _ _) = some (record { result = 1 # 64; outputs = []; signal = none })
+replyOf _ = none
+
+pub choiceFor :
+    KernelProg interface State UserRegs → Option ((c : KernelChoice) × interface.Answer c)
+choiceFor (ask (KernelReq.choose c) _) = some (c, chosen c)
+choiceFor _ = none
+
+-- A wait that may end without a reply does so.
+pub replyFor :
+    State → KernelProg interface State UserRegs → Option ((q : Request) × interface.Reply q)
+replyFor x (ask (KernelReq.receive q _ mayEnd) _) =
+    cond (mayEnd x) none (elim (replyOf q) [ none ↦ none | some a ↦ some (q, a) ])
+replyFor _ _ = none
+
+-- The next step of thread `i`. The kernel reads the newest bytes.
+pub action : (s : UserMachine interface State) (i : ℕ)
+    → Thread interface State
+    → UserMachineAction interface State host.config
+unfolding host plainHost
+action _ _ absent = UserMachineAction.stutter
+action _ i (ready _ _) =
+    UserMachineAction.start i (record { val = 0; isLt = tt }) (UserConfig-systemRegs host.config)
+      initHiddenRegs []
+action _ i (running _ _ _) = UserMachineAction.execute i UserOracle-default []
+action s i (inKernel _ _ rest) = UserMachineAction.kernel i (record {
+  ts = λ _. length s.mem.log;
+  tread = 0;
+  mode = immediate;
+  pieces = none;
+  choice = choiceFor rest;
+  reply = replyFor s.kernel rest;
+  junk = [];
+  cleared = [];
+})
+
+-- The machine, and its trace from the start.
+abbrev pub Run : Type 0
+Run = UserMachine interface State × List (Event interface)
+
+-- Thread `i` runs until `stop` holds of it, in at most `fuel` steps.
+pub runTo : (fuel i : ℕ) (stop : Thread interface State → Bool) → Run → Option Run
+runTo zero _ _ _ = none
+runTo (suc fuel) i stop (s, trace) =
+    let t = Threads-get s.threads i in
+    cond (stop t) (some (s, trace)) (elim (next aarch64Isa host.config linux s (action s i t)) [
+      | none ↦ none
+      | some r ↦ runTo fuel i stop (r.1, trace ++ Option-to_list r.0.1)
+    ])
+
+-- The thread is between two instructions, and `pc` is the next one.
+pub isAt : (pc : ℕ) → Thread interface State → Bool
+isAt pc (ready u _) = nat_eqb u.pc.val pc
+isAt _ _ = false
+
+pub isLoading : Thread interface State → Bool
+isLoading (running _ _ (step (reqLoad _ _ _ _ _) _)) = true
+isLoading _ = false
+
+-- Thread 0 has stored to `x` and is back from its `write`. Then thread 1 has made its call, and its
+-- `LDAR` is about to load.
+pub beforeLoad : (call : Sysno) → Option Run
+beforeLoad call =
+    elim (Load.load (Host.boot host) (file call) launch
+      (record { random = 0 # 128; pid = 100 # 64 })) [
+        | none ↦ none
+        | some s ↦ elim (runTo 200 0 (isAt 0x4000B0) (s, [])) [
+          | none ↦ none
+          | some r ↦ runTo 200 1 isLoading r
+        ]
+      ]
+
+-- What the trace shows by then.
+pub traceOf : Option Run → List (Event interface)
+traceOf none = []
+traceOf (some r) = r.1
+
+-- What a load of thread `i` gives at time `tread` of the log, if it may load there. 0 is the start.
+pub loadAt : Memory ℕ → (i : ℕ) → Thread interface State → (tread : View) → Option ℕ
+loadAt m i (running _ _ (step (reqLoad loc ord excl av cv) _)) tread =
+    elim (stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread) [
+      | none ↦ none
+      | some r ↦ some r.0.val
+    ]
+loadAt _ _ _ _ = none
+
+-- What thread 1's `LDAR` gives.
+pub loaded : Option Run → (tread : View) → Option ℕ
+loaded none _ = none
+loaded (some r) tread = loadAt r.0.mem 1 (Threads-get r.0.threads 1) tread
+
+-- ## The checks
+
+-- The start of each trace: the `clone`, and thread 0's `write`.
+pub written : List (Event interface)
+written =
+    let q =
+      Request.syscall Sysno.write [ Arg.value (1 # 64), Arg.input [ 1 # 8 ], Arg.value (1 # 64) ]
+        false in
+    [ Event.reply 0 Request.threadId (OrError.ok (101 # 64)),
+      Event.notice 0 (Notice.started 1 (101 # 64)), Event.request 0 q,
+      Event.reply 0 q (record { result = 1 # 64; outputs = []; signal = none }) ]
+
+-- `getpid`, which the kernel answers with a notice (`KernelAnswer.notify`).
+pub getpid_after_write :
+    traceOf (beforeLoad Sysno.getpid)
+    ≡ written ++ [ Event.notice 1 (Notice.answered Sysno.getpid (100 # 64)) ]
+unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
+    isLoading beforeLoad traceOf written
+getpid_after_write = refl
+
+-- No load is later than the log.
+loaded_late : (r : Option Run) (tread : View)
+    → length (elim r [ none ↦ [] | some r ↦ r.0.mem.log ]) < tread
+    → loaded r tread ≡ none
+unfolding loaded loadAt stepLoad
+loaded_late none _ _ = refl
+loaded_late (some r) tread h = go (Threads-get r.0.threads 1)
+  where
+    go : (t : Thread interface State) → loadAt r.0.mem 1 t tread ≡ none
+    go (running _ _ (step (reqLoad _ _ _ _ _) _)) =
+        rw ((leb-eq-false_iff tread (length r.0.mem.log)).1 h) refl
+    go _ = refl
+
+-- Thread 1's `LDAR` after `call`. It can't load from the start, where `x` is 0. It can load thread 0's
+-- store, which is all there is in the log.
+abbrev pub LoadsStore : (call : Sysno) → Type 0
+LoadsStore call =
+    (loaded (beforeLoad call) 0 ≡ none)
+    × (loaded (beforeLoad call) 1 ≡ some 1)
+    × ((tread : View) → 1 < tread → loaded (beforeLoad call) tread ≡ none)
+
+pub ldar_after_getpid : LoadsStore Sysno.getpid
+unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
+    isLoading beforeLoad loadAt loaded
+ldar_after_getpid = (refl, refl, λ tread h. loaded_late (beforeLoad Sysno.getpid) tread h)
+
+-- `getppid`, which the world answers (`KernelAnswer.send` and `receive`), by a row that is
+-- `Locking.never` and so runs no `KernelReq.drain`.
+pub getppid_after_write :
+    let q = Request.syscall Sysno.getppid [] false in
+    traceOf (beforeLoad Sysno.getppid)
+    ≡ written ++ [ Event.request 1 q,
+        Event.reply 1 q (record { result = 1 # 64; outputs = []; signal = none }) ]
+unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
+    isLoading beforeLoad traceOf written
+getppid_after_write = refl
+
+pub ldar_after_getppid : LoadsStore Sysno.getppid
+unfolding unfoldAll code file launch host chosen replyOf choiceFor replyFor action runTo isAt
+    isLoading beforeLoad loadAt loaded
+ldar_after_getppid = (refl, refl, λ tread h. loaded_late (beforeLoad Sysno.getppid) tread h)
