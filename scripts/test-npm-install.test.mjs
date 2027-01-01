@@ -383,151 +383,93 @@ test("Mode 2 preserves @zeroae/antt@0.0.261222 fallback synthesis when neither m
   });
 });
 
-test("Mode 2 legacy fallback rejects misdirected package.json#antt.libraries target without creating .antt/pkg", () => {
-  withReadOnlyFixture(
-    ({ pkgDir, consumerDir }) => {
-      const projFile = path.join(consumerDir, "antt-project.json");
-      const initialMounts = {
-        std: ".antt/lib",
-        native: ".antt/lib/native",
-      };
-      writeJson(projFile, {
-        name: "consumer_m2",
-        mounts: initialMounts,
-        "native-extensions": ["nat"],
-      });
-
-      const logs = [];
-      assert.throws(
-        () =>
-          verifyMode2Project({
-            dir: consumerDir,
-            projectName: "consumer_m2",
-            pkgDir,
-            anttPkgVersion: "0.0.261222",
-            log: (msg) => logs.push(msg),
-          }),
-        (err) => {
-          assert.equal(err.code, "ERR_ASSERTION");
-          assert.match(err.message, /AArch64User/);
-          return true;
-        },
-      );
-      assert.equal(
-        fs.lstatSync(path.join(consumerDir, ".antt", "pkg"), { throwIfNoEntry: false }),
-        undefined,
-        "invalid legacy fallback target must not create .antt/pkg",
-      );
-      assert.deepEqual(JSON.parse(fs.readFileSync(projFile, "utf8")).mounts, initialMounts);
-      assert.deepEqual(logs, []);
+const legacyFallbackRejectionCases = [
+  {
+    label: "wrong relative path in package.json#antt.libraries",
+    expectedMessage: /AArch64User must be aarch64-user, got ".*decoy-user"/,
+    setupPkg: ({ root, pkgDir }) => {
+      const decoyDir = path.join(root, "decoy-user");
+      fs.mkdirSync(decoyDir, { recursive: true });
+      const pkgJsonPath = path.join(pkgDir, "package.json");
+      const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      pkgJson.antt.libraries.AArch64User = path.relative(pkgDir, decoyDir);
+      writeJson(pkgJsonPath, pkgJson);
     },
-    {
-      setupPkg: ({ root, pkgDir }) => {
-        const decoyDir = path.join(root, "decoy-user");
-        fs.mkdirSync(decoyDir, { recursive: true });
-        const pkgJsonPath = path.join(pkgDir, "package.json");
-        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
-        pkgJson.antt.libraries.AArch64User = path.relative(pkgDir, decoyDir);
-        writeJson(pkgJsonPath, pkgJson);
+  },
+  {
+    label: "missing relative path in package.json#antt.libraries",
+    expectedMessage: /AArch64User must be aarch64-user, got "missing-user"/,
+    setupPkg: ({ pkgDir }) => {
+      const pkgJsonPath = path.join(pkgDir, "package.json");
+      const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      pkgJson.antt.libraries.AArch64User = "missing-user";
+      writeJson(pkgJsonPath, pkgJson);
+    },
+  },
+  {
+    label: "missing unpacked library folder",
+    expectedMessage: /AArch64User \(aarch64-user\) does not exist/,
+    setupPkg: ({ pkgDir }) => {
+      fs.rmSync(path.join(pkgDir, "aarch64-user"), { recursive: true, force: true });
+    },
+  },
+  {
+    label: "symlinked decoy library folder",
+    expectedMessage: /AArch64User \(aarch64-user\) points to unexpected target/,
+    setupPkg: ({ root, pkgDir }) => {
+      const decoyDir = path.join(root, "decoy-user");
+      fs.mkdirSync(decoyDir, { recursive: true });
+      const userDir = path.join(pkgDir, "aarch64-user");
+      fs.rmSync(userDir, { recursive: true, force: true });
+      fs.symlinkSync(decoyDir, userDir, "junction");
+    },
+  },
+];
+
+for (const tc of legacyFallbackRejectionCases) {
+  test(`Mode 2 legacy fallback rejects ${tc.label} without creating .antt/pkg`, () => {
+    withReadOnlyFixture(
+      ({ pkgDir, consumerDir }) => {
+        const projFile = path.join(consumerDir, "antt-project.json");
+        const initialMounts = {
+          std: ".antt/lib",
+          native: ".antt/lib/native",
+        };
+        writeJson(projFile, {
+          name: "consumer_m2",
+          mounts: initialMounts,
+          "native-extensions": ["nat"],
+        });
+
+        const logs = [];
+        assert.throws(
+          () =>
+            verifyMode2Project({
+              dir: consumerDir,
+              projectName: "consumer_m2",
+              pkgDir,
+              anttPkgVersion: "0.0.261222",
+              log: (msg) => logs.push(msg),
+            }),
+          (err) => {
+            assert.equal(err.code, "ERR_ASSERTION", `${tc.label}: expected ERR_ASSERTION`);
+            assert.match(err.message, tc.expectedMessage, `${tc.label}: unexpected error message`);
+            return true;
+          },
+          `${tc.label}: expected verifyMode2Project to reject`,
+        );
+        assert.equal(
+          fs.lstatSync(path.join(consumerDir, ".antt", "pkg"), { throwIfNoEntry: false }),
+          undefined,
+          `${tc.label}: must not create .antt/pkg`,
+        );
+        assert.deepEqual(JSON.parse(fs.readFileSync(projFile, "utf8")).mounts, initialMounts);
+        assert.deepEqual(logs, []);
       },
-    },
-  );
-});
-
-test("Mode 2 legacy fallback rejects missing relative path in package.json#antt.libraries without creating .antt/pkg", () => {
-  withReadOnlyFixture(
-    ({ pkgDir, consumerDir }) => {
-      const projFile = path.join(consumerDir, "antt-project.json");
-      const initialMounts = {
-        std: ".antt/lib",
-        native: ".antt/lib/native",
-      };
-      writeJson(projFile, {
-        name: "consumer_m2",
-        mounts: initialMounts,
-        "native-extensions": ["nat"],
-      });
-
-      const logs = [];
-      assert.throws(
-        () =>
-          verifyMode2Project({
-            dir: consumerDir,
-            projectName: "consumer_m2",
-            pkgDir,
-            anttPkgVersion: "0.0.261222",
-            log: (msg) => logs.push(msg),
-          }),
-        (err) => {
-          assert.equal(err.code, "ERR_ASSERTION");
-          assert.match(err.message, /AArch64User/);
-          return true;
-        },
-      );
-      assert.equal(
-        fs.lstatSync(path.join(consumerDir, ".antt", "pkg"), { throwIfNoEntry: false }),
-        undefined,
-        "missing legacy fallback path must not create .antt/pkg",
-      );
-      assert.deepEqual(JSON.parse(fs.readFileSync(projFile, "utf8")).mounts, initialMounts);
-      assert.deepEqual(logs, []);
-    },
-    {
-      setupPkg: ({ pkgDir }) => {
-        const pkgJsonPath = path.join(pkgDir, "package.json");
-        const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
-        pkgJson.antt.libraries.AArch64User = "missing-user";
-        writeJson(pkgJsonPath, pkgJson);
-      },
-    },
-  );
-});
-
-test("Mode 2 legacy fallback rejects missing unpacked library folder without creating .antt/pkg", () => {
-  withReadOnlyFixture(
-    ({ pkgDir, consumerDir }) => {
-      const projFile = path.join(consumerDir, "antt-project.json");
-      const initialMounts = {
-        std: ".antt/lib",
-        native: ".antt/lib/native",
-      };
-      writeJson(projFile, {
-        name: "consumer_m2",
-        mounts: initialMounts,
-        "native-extensions": ["nat"],
-      });
-
-      const logs = [];
-      assert.throws(
-        () =>
-          verifyMode2Project({
-            dir: consumerDir,
-            projectName: "consumer_m2",
-            pkgDir,
-            anttPkgVersion: "0.0.261222",
-            log: (msg) => logs.push(msg),
-          }),
-        (err) => {
-          assert.equal(err.code, "ERR_ASSERTION");
-          assert.match(err.message, /AArch64User.*does not exist/);
-          return true;
-        },
-      );
-      assert.equal(
-        fs.lstatSync(path.join(consumerDir, ".antt", "pkg"), { throwIfNoEntry: false }),
-        undefined,
-        "missing unpacked library folder must not create .antt/pkg",
-      );
-      assert.deepEqual(JSON.parse(fs.readFileSync(projFile, "utf8")).mounts, initialMounts);
-      assert.deepEqual(logs, []);
-    },
-    {
-      setupPkg: ({ pkgDir }) => {
-        fs.rmSync(path.join(pkgDir, "aarch64-user"), { recursive: true, force: true });
-      },
-    },
-  );
-});
+      { setupPkg: tc.setupPkg },
+    );
+  });
+}
 
 test("Mode 2 rejects unrecognized antt init mount layouts with version, observed mounts, and .antt/pkg presence", () => {
   const cases = [
@@ -695,6 +637,51 @@ for (const anttPkgVersion of ["0.0.261222", "0.0.261231"]) {
     });
   });
 }
+
+test("Mode 2 reports .antt/pkg exists=false with ERR_ASSERTION when .antt is a regular file", () => {
+  withReadOnlyFixture(({ pkgDir, consumerDir }) => {
+    linkLocalPackage(consumerDir, pkgDir);
+    fs.writeFileSync(path.join(consumerDir, ".antt"), "not a directory\n");
+    const mounts = {
+      std: ".antt/lib",
+      native: ".antt/lib/native",
+    };
+    writeJson(path.join(consumerDir, "antt-project.json"), {
+      name: "consumer_m2",
+      mounts,
+      "native-extensions": ["nat"],
+    });
+
+    const logs = [];
+    assert.throws(
+      () =>
+        verifyMode2Project({
+          dir: consumerDir,
+          projectName: "consumer_m2",
+          pkgDir,
+          anttPkgVersion: "0.0.261231",
+          log: (msg) => logs.push(msg),
+        }),
+      (err) => {
+        assert.equal(err.code, "ERR_ASSERTION");
+        assert.ok(
+          err.message.includes("@zeroae/antt@0.0.261231"),
+          `message missing version: ${err.message}`,
+        );
+        assert.ok(
+          err.message.includes(`mounts=${JSON.stringify(mounts)}`),
+          `message missing observed mounts: ${err.message}`,
+        );
+        assert.ok(
+          err.message.includes(".antt/pkg exists=false"),
+          `message should report .antt/pkg exists=false: ${err.message}`,
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(logs, []);
+  });
+});
 
 test("Mode 2 rejects auto-mounted repo-only AArch64Demo alongside direct node_modules mounts", () => {
   withReadOnlyFixture(({ pkgDir, consumerDir }) => {

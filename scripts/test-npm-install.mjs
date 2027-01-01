@@ -97,6 +97,18 @@ function chmodRecursive(target, mode) {
   fs.chmodSync(target, mode);
 }
 
+function pathEntryExists(target) {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 function isDirectRun() {
   if (!process.argv[1]) return false;
   try {
@@ -252,7 +264,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     return "dot-antt-pkg";
   }
 
-  const pkgLinkDirExists = fs.lstatSync(pkgLinkDir, { throwIfNoEntry: false }) !== undefined;
+  const pkgLinkDirExists = pathEntryExists(pkgLinkDir);
   const canSynthesizeLegacyFallback =
     anttPkgVersion === LEGACY_ANTT_INIT_FALLBACK_VERSION &&
     project.mounts?.AArch64 === undefined &&
@@ -276,6 +288,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     ["AArch64", "AArch64User"],
     "unpacked package.json#antt.libraries must expose only AArch64 and AArch64User",
   );
+  const realPkgDir = fs.realpathSync(pkgDir);
   const resolvedTargets = [];
   for (const [libName, { folder }] of Object.entries(LIBRARIES)) {
     assert.equal(
@@ -290,7 +303,7 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     );
     assert.equal(
       fs.realpathSync(targetPath),
-      fs.realpathSync(path.join(pkgDir, folder)),
+      path.join(realPkgDir, folder),
       `Mode 2: unpacked package.json#antt.libraries.${libName} (${libs[libName]}) points to unexpected target`,
     );
     resolvedTargets.push([libName, targetPath]);
