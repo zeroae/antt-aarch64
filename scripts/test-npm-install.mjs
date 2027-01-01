@@ -269,10 +269,6 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
       `mount nor .antt/pkg/ was emitted.`,
   );
 
-  log(
-    `Mode 2: \`antt init\` on @zeroae/antt@${anttPkgVersion} did not emit direct node_modules or .antt/pkg/<name> mounts; ` +
-      "synthesizing .antt/pkg/<name> symlinks from unpacked package.json#antt.libraries",
-  );
   const discoveredPkg = readJson(path.join(pkgDir, "package.json"));
   const libs = discoveredPkg.antt?.libraries || {};
   assert.deepEqual(
@@ -280,16 +276,35 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     ["AArch64", "AArch64User"],
     "unpacked package.json#antt.libraries must expose only AArch64 and AArch64User",
   );
+  const resolvedTargets = [];
+  for (const [libName, { folder }] of Object.entries(LIBRARIES)) {
+    assert.equal(
+      libs[libName],
+      folder,
+      `Mode 2: unpacked package.json#antt.libraries.${libName} must be ${folder}, got ${JSON.stringify(libs[libName])}`,
+    );
+    const targetPath = path.resolve(pkgDir, libs[libName]);
+    assert.ok(
+      fs.existsSync(targetPath),
+      `Mode 2: unpacked package.json#antt.libraries.${libName} (${libs[libName]}) does not exist at ${targetPath}`,
+    );
+    assert.equal(
+      fs.realpathSync(targetPath),
+      fs.realpathSync(path.join(pkgDir, folder)),
+      `Mode 2: unpacked package.json#antt.libraries.${libName} (${libs[libName]}) points to unexpected target`,
+    );
+    resolvedTargets.push([libName, targetPath]);
+  }
+  log(
+    `Mode 2: \`antt init\` on @zeroae/antt@${anttPkgVersion} did not emit direct node_modules or .antt/pkg/<name> mounts; ` +
+      "synthesizing .antt/pkg/<name> symlinks from unpacked package.json#antt.libraries",
+  );
   fs.mkdirSync(pkgLinkDir, { recursive: true });
   if (!fs.existsSync(path.join(dir, ".antt", ".gitignore"))) {
     fs.writeFileSync(path.join(dir, ".antt", ".gitignore"), "*\n");
   }
-  for (const [libName, relPath] of Object.entries(libs)) {
-    fs.symlinkSync(
-      path.resolve(pkgDir, relPath),
-      path.join(pkgLinkDir, libName),
-      "junction",
-    );
+  for (const [libName, targetPath] of resolvedTargets) {
+    fs.symlinkSync(targetPath, path.join(pkgLinkDir, libName), "junction");
     project.mounts[libName] = `.antt/pkg/${libName}`;
   }
   writeJson(projFile, project);
