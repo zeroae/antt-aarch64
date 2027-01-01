@@ -586,102 +586,99 @@ test("Mode 2 rejects unrecognized antt init mount layouts with version, observed
   }
 });
 
-for (const anttPkgVersion of ["0.0.261222", "0.0.261231"]) {
-  test(`Mode 2 detects dangling .antt/pkg symlink on @zeroae/antt@${anttPkgVersion} and rejects with .antt/pkg exists=true`, () => {
-    withReadOnlyFixture(({ root, pkgDir, consumerDir }) => {
-      linkLocalPackage(consumerDir, pkgDir);
+const dotAnttAnomalyCases = [
+  {
+    label: "dangling .antt/pkg symlink",
+    expectedExists: true,
+    expectedExtra: null,
+    setupConsumer: ({ root, consumerDir }) => {
       fs.mkdirSync(path.join(consumerDir, ".antt"), { recursive: true });
       fs.symlinkSync(
         path.join(root, "does-not-exist"),
         path.join(consumerDir, ".antt", "pkg"),
         "junction",
       );
-      const mounts = {
-        std: ".antt/lib",
-        native: ".antt/lib/native",
-      };
-      writeJson(path.join(consumerDir, "antt-project.json"), {
-        name: "consumer_m2",
-        mounts,
-        "native-extensions": ["nat"],
+    },
+  },
+  {
+    label: "regular-file .antt",
+    expectedExists: false,
+    expectedExtra: ".antt is not a directory",
+    setupConsumer: ({ consumerDir }) => {
+      fs.writeFileSync(path.join(consumerDir, ".antt"), "not a directory\n");
+    },
+  },
+];
+
+for (const tc of dotAnttAnomalyCases) {
+  for (const anttPkgVersion of ["0.0.261222", "0.0.261231"]) {
+    test(`Mode 2 rejects ${tc.label} on @zeroae/antt@${anttPkgVersion} with .antt/pkg exists=${tc.expectedExists}`, () => {
+      withReadOnlyFixture(({ root, pkgDir, consumerDir }) => {
+        linkLocalPackage(consumerDir, pkgDir);
+        tc.setupConsumer({ root, consumerDir });
+        const projFile = path.join(consumerDir, "antt-project.json");
+        const mounts = {
+          std: ".antt/lib",
+          native: ".antt/lib/native",
+        };
+        writeJson(projFile, {
+          name: "consumer_m2",
+          mounts,
+          "native-extensions": ["nat"],
+        });
+
+        const logs = [];
+        assert.throws(
+          () =>
+            verifyMode2Project({
+              dir: consumerDir,
+              projectName: "consumer_m2",
+              pkgDir,
+              anttPkgVersion,
+              log: (msg) => logs.push(msg),
+            }),
+          (err) => {
+            assert.equal(
+              err.code,
+              "ERR_ASSERTION",
+              `${tc.label} (${anttPkgVersion}): expected ERR_ASSERTION`,
+            );
+            assert.ok(
+              err.message.includes(`@zeroae/antt@${anttPkgVersion}`),
+              `${tc.label} (${anttPkgVersion}): message missing version: ${err.message}`,
+            );
+            assert.ok(
+              err.message.includes(`mounts=${JSON.stringify(mounts)}`),
+              `${tc.label} (${anttPkgVersion}): message missing observed mounts: ${err.message}`,
+            );
+            assert.ok(
+              err.message.includes(`.antt/pkg exists=${tc.expectedExists}`),
+              `${tc.label} (${anttPkgVersion}): message should report .antt/pkg exists=${tc.expectedExists}: ${err.message}`,
+            );
+            if (tc.expectedExtra) {
+              assert.ok(
+                err.message.includes(tc.expectedExtra),
+                `${tc.label} (${anttPkgVersion}): message should report ${tc.expectedExtra}: ${err.message}`,
+              );
+            } else {
+              assert.ok(
+                !err.message.includes("not a directory"),
+                `${tc.label} (${anttPkgVersion}): message should not report not a directory: ${err.message}`,
+              );
+            }
+            return true;
+          },
+        );
+        assert.deepEqual(
+          JSON.parse(fs.readFileSync(projFile, "utf8")).mounts,
+          mounts,
+          `${tc.label} (${anttPkgVersion}): must leave antt-project.json mounts unchanged`,
+        );
+        assert.deepEqual(logs, [], `${tc.label} (${anttPkgVersion}): must not log on rejection`);
       });
-
-      const logs = [];
-      assert.throws(
-        () =>
-          verifyMode2Project({
-            dir: consumerDir,
-            projectName: "consumer_m2",
-            pkgDir,
-            anttPkgVersion,
-            log: (msg) => logs.push(msg),
-          }),
-        (err) => {
-          assert.equal(err.code, "ERR_ASSERTION", `${anttPkgVersion}: expected ERR_ASSERTION`);
-          assert.ok(
-            err.message.includes(`@zeroae/antt@${anttPkgVersion}`),
-            `${anttPkgVersion}: message missing version: ${err.message}`,
-          );
-          assert.ok(
-            err.message.includes(`mounts=${JSON.stringify(mounts)}`),
-            `${anttPkgVersion}: message missing observed mounts: ${err.message}`,
-          );
-          assert.ok(
-            err.message.includes(".antt/pkg exists=true"),
-            `${anttPkgVersion}: message should report .antt/pkg exists=true: ${err.message}`,
-          );
-          return true;
-        },
-      );
-      assert.deepEqual(logs, [], `${anttPkgVersion}: must not log on rejection`);
     });
-  });
+  }
 }
-
-test("Mode 2 reports .antt/pkg exists=false with ERR_ASSERTION when .antt is a regular file", () => {
-  withReadOnlyFixture(({ pkgDir, consumerDir }) => {
-    linkLocalPackage(consumerDir, pkgDir);
-    fs.writeFileSync(path.join(consumerDir, ".antt"), "not a directory\n");
-    const mounts = {
-      std: ".antt/lib",
-      native: ".antt/lib/native",
-    };
-    writeJson(path.join(consumerDir, "antt-project.json"), {
-      name: "consumer_m2",
-      mounts,
-      "native-extensions": ["nat"],
-    });
-
-    const logs = [];
-    assert.throws(
-      () =>
-        verifyMode2Project({
-          dir: consumerDir,
-          projectName: "consumer_m2",
-          pkgDir,
-          anttPkgVersion: "0.0.261231",
-          log: (msg) => logs.push(msg),
-        }),
-      (err) => {
-        assert.equal(err.code, "ERR_ASSERTION");
-        assert.ok(
-          err.message.includes("@zeroae/antt@0.0.261231"),
-          `message missing version: ${err.message}`,
-        );
-        assert.ok(
-          err.message.includes(`mounts=${JSON.stringify(mounts)}`),
-          `message missing observed mounts: ${err.message}`,
-        );
-        assert.ok(
-          err.message.includes(".antt/pkg exists=false"),
-          `message should report .antt/pkg exists=false: ${err.message}`,
-        );
-        return true;
-      },
-    );
-    assert.deepEqual(logs, []);
-  });
-});
 
 test("Mode 2 rejects auto-mounted repo-only AArch64Demo alongside direct node_modules mounts", () => {
   withReadOnlyFixture(({ pkgDir, consumerDir }) => {
