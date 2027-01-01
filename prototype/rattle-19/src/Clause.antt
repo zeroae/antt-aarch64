@@ -1,0 +1,478 @@
+-- What the clause means and what it gives.
+--
+-- 1. It asks nothing of a thread that is blocked or has ended (`blocked_owes`), nor of one whose
+--    next step isn't a load.
+-- 2. `coh` after the load says exactly whether the load got a store or a later one (`load_exact`).
+-- 3. In a fair run each store in the log is seen from some time on (`settles`), and one time does
+--    for all stores that are in the log by time `t`, all threads and all bytes (`settled`). This is
+--    the shape of `to_writes` in Rattle's `IsFair`.
+
+from AArch64.Base.Address use
+    Bytes, Bytes-loc, Contents, Loc, Loc-Value, Loc-place, PAddr, byteAfter, overlap
+from AArch64.Base.Bits use Byte
+from AArch64.Base.Table use Table, get, get_set_other, get_set_same, set
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Agent, Agent-discrete, Agent-eqb, FwdItem, Memory, Msg, ThreadView, WriteMode, cohMax, device,
+    exclusive, exclusiveAux, fulfill, isPromisedAt, msgAt, msgAtAux, processor, readByteAt,
+    readByteLatestFulfilled, readByteLatestFulfilledAux, readBytesFrom, read_from, stepLoad,
+    stepRmwUpdate, updateCoh
+from AArch64.Machine.Request use MemOrder
+from AArch64.Proofs.Bytes use
+    Agent_eq_of_eqb, fulfill_some_msgAt, latestTimeAt_def, latestTimeAt_ge_of_msgAt,
+    latestTimeAt_le_time, msgAt_bounds, msgAt_cons_of_some
+from AArch64.State.RegFile use View
+from AArch64User.Machine.Closed use Closed
+from AArch64User.Machine.Interface use Interface
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.Properties use
+    Closed-blocked, Often, Run, Run-Fair, Thread-loads, closedLts
+from AArch64User.Machine.Step use Activity
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Thread, Threads-get, absent, inKernel, ready, running
+from AArch64User.Machine.World use World
+from AArch64User.Proofs.Basics use split_bool, split_option
+from AArch64User.Proofs.Visible use Extends, Extends_trans, coh_reads, extends_closed, updateCoh_ge
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Decide use dec_le, ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, Memᴰ, [], any, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+some_eq {ℓ} : {A : Type ℓ} {a b : A} → some a ≡ some b → a ≡ b
+some_eq h = cc h
+
+cond_some {ℓ} : {A : Type ℓ} {b : Bool} {x : Option A} {a : A}
+    → cond b x none ≡ some a
+    → (b ≡ true) × (x ≡ some a)
+cond_some {b = true} h = (refl, h)
+cond_some {b = false} h = absurd (cc h)
+
+opt_some {ℓ κ} : {A : Type ℓ} {B : Type κ} (o : Option A) {f : A → Option B} {b : B}
+    → elim o [ none ↦ none | some a ↦ f a ] ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+opt_some none h = absurd (cc h)
+opt_some (some a) h = (a, refl, h)
+
+msgAtAux_le :
+    (k : ℕ) (log : List (Msg ℕ)) (w : View) (msg : Msg ℕ) → msgAtAux k log w ≡ some msg → w ≤ k
+unfolding msgAtAux
+msgAtAux_le _ [] _ _ h = absurd (cc h)
+msgAtAux_le zero (_ ∷ _) _ _ h = absurd (cc h)
+msgAtAux_le (suc k) (m ∷ ms) w msg h =
+    split_bool (eqb (suc k) w) (λ heq. omega ((eqb-eq-true_iff (suc k) w).0 heq))
+      λ hne. omega (msgAtAux_le k ms w msg (rw hne at h))
+
+-- ## 1. Who owes nothing
+
+owes_by :
+    {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) (i : ℕ)
+    (th : Thread I κ)
+    → Threads-get s.threads i ≡ th
+    → Closed-blocked K W s i ≡ true
+    → Thread-loads th ≡ []
+unfolding Closed-blocked Thread-loads
+owes_by _ _ _ _ absent _ _ = refl
+owes_by _ _ _ _ (ready _ _) _ _ = refl
+owes_by _ _ _ _ (inKernel _ _ _) _ _ = refl
+owes_by _ _ _ _ (running _ _ _) e h = absurd (cc (rw e at h))
+
+pub blocked_owes :
+    {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) (i : ℕ)
+    → Closed-blocked K W s i ≡ true
+    → Thread-loads (Threads-get s.threads i) ≡ []
+blocked_owes K W s i h = owes_by K W s i (Threads-get s.threads i) refl h
+
+-- ## 2. `coh` tells exactly what a load got
+
+-- `coh` of a byte rises no further than the store that the load got.
+coh_within :
+    (init : Contents) (log : List (Msg ℕ)) (fwdb : Table PAddr (Option FwdItem))
+    (coh : Table PAddr View) (ord : MemOrder) (loc : Loc) (tread : View) (a : PAddr)
+    → get (readBytesFrom init log fwdb coh ord loc tread).2 a
+      ≤ max (get coh a) (readByteAt init log tread a).1
+unfolding readBytesFrom
+coh_within _ _ _ _ _ [] _ _ = omega
+coh_within init log fwdb coh ord (b ∷ rest) tread a =
+    let tw = (readByteAt init log tread b).1 in
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh b (max (get coh b) tw) in
+    let ih = coh_within init log fwdb coh1 ord rest tread a in
+    elim (ℕ_discrete a b) [
+      | yes eq ↦
+          let h : get coh1 a ≡ max (get coh b) tw =
+            rw eq (get_set_same ⦃d = ℕ_discrete⦄ coh b (max (get coh b) tw)) in
+          omega (ih, h, ap (get coh) eq, ap (λ c. (readByteAt init log tread c).1) eq)
+      | no ne ↦
+          let h : get coh1 a ≡ get coh a =
+            get_set_other ⦃d = ℕ_discrete⦄ coh (max (get coh b) tw) ne in
+          omega (ih, h)
+    ]
+
+cohMax_ge :
+    (coh : Table PAddr View) (loc : Loc) (a : PAddr) → Memᴰ a loc → get coh a ≤ cohMax coh loc
+unfolding cohMax
+cohMax_ge _ [] _ mem = elim mem [ ]
+cohMax_ge coh (b ∷ rest) a (Memᴰ.head eq) = rw eq omega
+cohMax_ge coh (b ∷ rest) a (Memᴰ.tail mem) = omega (cohMax_ge coh rest a mem)
+
+-- A store of time `w` to `a` is in the log.
+pub Stored : Memory ℕ → View → PAddr → Type 0
+Stored m w a =
+    (msg : Msg ℕ) × (b : Byte) × (msgAt m.log w ≡ some msg) × (byteAfter msg.bytes a ≡ some b)
+
+stored_reads : (m : Memory ℕ) (w tread : View) (a : PAddr)
+    → Stored m w a
+    → w ≤ tread
+    → w ≤ (readByteAt m.initial m.log tread a).1
+unfolding Stored
+stored_reads m w tread a (msg, b, hMsg, hByte) hLe =
+    rw (latestTimeAt_def m tread a) at (latestTimeAt_ge_of_msgAt m w tread msg a b hMsg hLe hByte)
+
+-- The load got the store of time `w`, or a later one, if and only if `w` is at most `coh` after it.
+pub load_exact :
+    {m m' : Memory ℕ} {i : ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv tread : View}
+    {val : Loc-Value loc} {pv : View} (w : View) (a : PAddr)
+    → stepLoad ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord excl av cv tread ≡ some (val, pv, m')
+    → Memᴰ a loc
+    → Stored m w a
+    → ((w ≤ (readByteAt m.initial m.log tread a).1) → w ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((w ≤ get (get m'.local (Agent-thread i)).coh a)
+          → w ≤ (readByteAt m.initial m.log tread a).1)
+unfolding stepLoad readBytesFrom read_from
+load_exact {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread} w a h mem st =
+    let ag = Agent-thread i in
+    let tv = get m.local ag in
+    let rd = readBytesFrom m.initial m.log tv.fwdb tv.coh ord loc tread in
+    let (hOk, h1) = cond_some h in
+    let hCoh : get (get m'.local ag).coh a ≡ get rd.2 a =
+      ap (λ r. get (get r.2.local ag).coh a) (sym (some_eq h1))
+      ∙ ap (λ v. get v.coh a) (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _) in
+    let hMax : cohMax tv.coh loc ≤ tread =
+      (leb-eq-true_iff (cohMax tv.coh loc) tread).0 (grind_qf hOk) in
+    let hIn = cohMax_ge tv.coh loc a mem in
+    let hUp = coh_within m.initial m.log tv.fwdb tv.coh ord loc tread a in
+    let hDown = coh_reads m.initial m.log tv.fwdb tv.coh ord loc tread a mem in
+    (λ hr. omega (hr, hDown, hCoh),
+      λ hc. elim (dec_le w tread) [
+        | yes hLe ↦ stored_reads m w tread a st hLe
+        | no nLe ↦ omega (nLe, hc, hCoh, hUp, hIn, hMax)
+      ])
+
+-- The same for an atomic instruction that stores, and the store of another agent. `coh` is then the
+-- time of its own store, and no store of another agent lies between what it read and that.
+
+updateCoh_le : (coh : Table PAddr View) (loc : Loc) (t : View) (a : PAddr)
+    → get (updateCoh coh loc t) a ≤ max (get coh a) t
+unfolding updateCoh
+updateCoh_le _ [] _ _ = omega
+updateCoh_le coh (b ∷ rest) t a =
+    let coh1 = set ⦃d = ℕ_discrete⦄ coh b (max (get coh b) t) in
+    let ih = updateCoh_le coh1 rest t a in
+    elim (ℕ_discrete a b) [
+      | yes eq ↦
+          let h : get coh1 a ≡ max (get coh b) t =
+            rw eq (get_set_same ⦃d = ℕ_discrete⦄ coh b (max (get coh b) t)) in
+          omega (ih, h, ap (get coh) eq)
+      | no ne ↦
+          let h : get coh1 a ≡ get coh a =
+            get_set_other ⦃d = ℕ_discrete⦄ coh (max (get coh b) t) ne in
+          omega (ih, h)
+    ]
+
+any_mem : (loc : Loc) (a : PAddr) → Memᴰ a loc → any loc (λ b. eqb a b) ≡ true
+unfolding any
+any_mem [] _ mem = elim mem [ ]
+any_mem (b ∷ rest) a (Memᴰ.head e) =
+    let h : eqb a b ≡ true = (eqb-eq-true_iff a b).1 e in grind_qf h
+any_mem (b ∷ rest) a (Memᴰ.tail mem) =
+    split_bool (eqb a b) (λ e. grind_qf e) λ e. rw e (any_mem rest a mem)
+
+overlaps : (bs : Bytes) (loc : Loc) (a : PAddr) (b : Byte)
+    → byteAfter bs a ≡ some b
+    → Memᴰ a loc
+    → overlap (Bytes-loc bs) loc ≡ true
+unfolding byteAfter overlap Bytes-loc any
+overlaps [] _ _ _ h _ = absurd (cc h)
+overlaps ((p, b0) ∷ bs) loc a b h mem =
+    split_option (byteAfter bs a)
+      (λ hn.
+        split_bool (eqb p a)
+          (λ he.
+            let e : p ≡ a = (eqb-eq-true_iff p a).0 he in
+            let hAny : any loc (λ c. eqb p c) ≡ true = rw e (any_mem loc a mem) in rw hAny refl)
+          λ he. absurd (cc (rw (hn, he) at h)))
+      λ b1 hs.
+        let ih = overlaps bs loc a b1 hs mem in
+        split_bool (any loc λ c. eqb p c) (λ he. rw he refl) λ he. rw he ih
+
+noneBetween :
+    (tid : Agent ℕ) (loc : Loc) (tread twrite : View) (k : ℕ) (log : List (Msg ℕ)) (w : View)
+    (msg : Msg ℕ)
+    → exclusiveAux ⦃d = ℕ_discrete⦄ tid loc tread twrite k log ≡ true
+    → msgAtAux k log w ≡ some msg
+    → msg.tid ≢ tid
+    → overlap (Bytes-loc msg.bytes) loc ≡ true
+    → w < twrite
+    → w ≤ tread
+unfolding exclusiveAux msgAtAux
+noneBetween _ _ _ _ _ [] _ _ _ h _ _ _ = absurd (cc h)
+noneBetween _ _ _ _ zero (_ ∷ _) _ _ _ h _ _ _ = absurd (cc h)
+noneBetween tid loc tread twrite (suc k) (m ∷ ms) w msg hx h hne hov hlt =
+    let conflict =
+      ltb tread (suc k)
+      && ltb (suc k) twrite
+      && not (Agent-eqb ⦃d = ℕ_discrete⦄ m.tid tid)
+      && overlap (Bytes-loc m.bytes) loc in
+    split_bool conflict (λ hc. absurd (cc (rw hc at hx)))
+      λ hc.
+        split_bool (eqb (suc k) w)
+          (λ he.
+            let e : suc k ≡ w = (eqb-eq-true_iff (suc k) w).0 he in
+            let em : m ≡ msg = some_eq (rw he at h) in
+            let ht : Agent-eqb ⦃d = ℕ_discrete⦄ m.tid tid ≡ false =
+              split_bool (Agent-eqb ⦃d = ℕ_discrete⦄ m.tid tid)
+                (λ hq.
+                  absurd (hne (ap (λ x. x.tid) (sym em) ∙ Agent_eq_of_eqb ⦃d = ℕ_discrete⦄ hq)))
+                λ hq. hq in
+            let ho : overlap (Bytes-loc m.bytes) loc ≡ true = rw em hov in
+            let hw : ltb (suc k) twrite ≡ true = grind (e, hlt) in
+            let hr : ltb tread (suc k) ≡ false = grind_qf (rw (ht, ho, hw) at hc) in grind (hr, e))
+          λ he. noneBetween tid loc tread twrite k ms w msg (rw hc at hx) (rw he at h) hne hov hlt
+
+-- What both ways of storing have in common.
+rmw_by :
+    (m : Memory ℕ) (tid : Agent ℕ) (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View)
+    (ord : MemOrder) (loc : Loc) (tread twrite w : View) (a : PAddr) (msg : Msg ℕ) (b : Byte)
+    → cohMax coh loc ≤ tread
+    → exclusive ⦃d = ℕ_discrete⦄ tid loc tread twrite m.log ≡ true
+    → msgAt m.log w ≡ some msg
+    → byteAfter msg.bytes a ≡ some b
+    → msg.tid ≢ tid
+    → w ≢ twrite
+    → Memᴰ a loc
+    → ((w ≤ (readByteAt m.initial m.log tread a).1)
+        → w ≤ get (updateCoh (readBytesFrom m.initial m.log fwdb coh ord loc tread).2 loc twrite) a)
+      × ((w ≤ get (updateCoh (readBytesFrom m.initial m.log fwdb coh ord loc tread).2 loc twrite) a)
+          → w ≤ (readByteAt m.initial m.log tread a).1)
+unfolding exclusive msgAt Stored
+rmw_by m tid fwdb coh ord loc tread twrite w a msg b hMax hx hMsg hb hne hw mem =
+    let coh1 = (readBytesFrom m.initial m.log fwdb coh ord loc tread).2 in
+    let hIn = cohMax_ge coh loc a mem in
+    let hUp = coh_within m.initial m.log fwdb coh ord loc tread a in
+    let hDown = coh_reads m.initial m.log fwdb coh ord loc tread a mem in
+    let hLt : tread < twrite = (ltb-eq-true_iff tread twrite).0 (grind_qf hx) in
+    let hRead : (readByteAt m.initial m.log tread a).1 ≤ tread =
+      rw (latestTimeAt_def m tread a) at (latestTimeAt_le_time m tread a) in
+    (λ hr. omega (hr, hDown, updateCoh_ge coh1 loc twrite a),
+      λ hc.
+        stored_reads m w tread a (msg, b, hMsg, hb)
+          (noneBetween tid loc tread twrite (length m.log) m.log w msg (grind_qf hx) hMsg hne
+            (overlaps msg.bytes loc a b hb mem)
+            (omega (hc, updateCoh_le coh1 loc twrite a, hUp, hIn, hMax, hLt, hw, hRead))))
+
+pub rmw_exact :
+    {m m' : Memory ℕ} {i : ℕ} {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv tread : View}
+    {newVal oldVal : Loc-Value loc} {pv : View} (mode : WriteMode) (w : View) (a : PAddr)
+    (msg : Msg ℕ) (b : Byte)
+    → stepRmwUpdate ⦃d = ℕ_discrete⦄ m (Agent-thread i) loc ord rdd av dv cv newVal tread mode
+      ≡ some (oldVal, pv, m')
+    → Memᴰ a loc
+    → msgAt m.log w ≡ some msg
+    → byteAfter msg.bytes a ≡ some b
+    → msg.tid ≢ Agent-thread i
+    → ((w ≤ (readByteAt m.initial m.log tread a).1) → w ≤ get (get m'.local (Agent-thread i)).coh a)
+      × ((w ≤ get (get m'.local (Agent-thread i)).coh a)
+          → w ≤ (readByteAt m.initial m.log tread a).1)
+unfolding stepRmwUpdate read_from
+rmw_exact {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread} WriteMode.immediate w a
+      msg b h mem hMsg hb hne =
+    let ag = Agent-thread i in
+    let tv = get m.local ag in
+    let twrite = suc (length m.log) in
+    let (hOk, h1) = cond_some h in
+    let (hOk2, h2) = cond_some h1 in
+    let hCoh : get (get m'.local ag).coh a
+        ≡ get (updateCoh (readBytesFrom m.initial m.log tv.fwdb tv.coh ord loc tread).2 loc twrite)
+            a =
+      ap (λ r. get (get r.2.local ag).coh a) (sym (some_eq h2))
+      ∙ ap (λ v. get v.coh a) (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _) in
+    let hMax : cohMax tv.coh loc ≤ tread =
+      (leb-eq-true_iff (cohMax tv.coh loc) tread).0 (grind_qf hOk) in
+    let hw = msgAt_bounds m.log w msg hMsg in
+    rw hCoh (
+      rmw_by m ag tv.fwdb tv.coh ord loc tread twrite w a msg b hMax (grind_qf hOk2) hMsg hb hne
+        (λ e. omega (e, hw)) mem)
+rmw_exact {m = m} {m' = m'} {i = i} {loc = loc} {ord = ord} {tread = tread} {newVal = newVal}
+      (WriteMode.fulfillAt twrite) w a msg b h mem hMsg hb hne =
+    let ag = Agent-thread i in
+    let tv = get m.local ag in
+    let (hOk, h1) = cond_some h in
+    let (hOk2, h2) = cond_some h1 in
+    let (prom', hFul, h3) =
+      opt_some (fulfill ⦃d = ℕ_discrete⦄ ag (Loc-place loc newVal) twrite tv.prom m.log) h2 in
+    let (own, hOwn, hTid, _) =
+      fulfill_some_msgAt ⦃d = ℕ_discrete⦄ ag (Loc-place loc newVal) twrite tv.prom prom' m.log
+        hFul in
+    let hCoh : get (get m'.local ag).coh a
+        ≡ get (updateCoh (readBytesFrom m.initial m.log tv.fwdb tv.coh ord loc tread).2 loc twrite)
+            a =
+      ap (λ r. get (get r.2.local ag).coh a) (sym (some_eq h3))
+      ∙ ap (λ v. get v.coh a) (get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag _) in
+    let hMax : cohMax tv.coh loc ≤ tread =
+      (leb-eq-true_iff (cohMax tv.coh loc) tread).0 (grind_qf hOk) in
+    rw hCoh (
+      rmw_by m ag tv.fwdb tv.coh ord loc tread twrite w a msg b hMax (grind_qf hOk2) hMsg hb hne
+        (λ e. hne (ap (λ x. x.tid) (some_eq (sym hMsg ∙ ap (msgAt m.log) e ∙ hOwn)) ∙ hTid)) mem)
+
+-- ## 3. What a fair run gives
+
+fulfilled_ge :
+    (init : Contents) (loc : Table (Agent ℕ) ThreadView) (k : ℕ) (log : List (Msg ℕ)) (w : View)
+    (msg : Msg ℕ) (a : PAddr) (b : Byte)
+    → msgAtAux k log w ≡ some msg
+    → isPromisedAt loc msg.tid w ≡ false
+    → byteAfter msg.bytes a ≡ some b
+    → w ≤ (readByteLatestFulfilledAux init loc k log a).1
+unfolding msgAtAux readByteLatestFulfilledAux
+fulfilled_ge _ _ _ [] _ _ _ _ h _ _ = absurd (cc h)
+fulfilled_ge _ _ zero (_ ∷ _) _ _ _ _ h _ _ = absurd (cc h)
+fulfilled_ge init loc (suc k) (m ∷ ms) w msg a b h hp hb =
+    split_bool (eqb (suc k) w)
+      (λ heq.
+        let e : suc k ≡ w = (eqb-eq-true_iff (suc k) w).0 heq in
+        let em : m ≡ msg = some_eq (rw heq at h) in
+        let hb' : byteAfter m.bytes a ≡ some b = rw em hb in
+        let hp' : isPromisedAt loc m.tid (suc k) ≡ false = rw (em, e) hp in rw (hb', hp') (omega e))
+      λ hne.
+        let h' : msgAtAux k ms w ≡ some msg = rw hne at h in
+        let ih = fulfilled_ge init loc k ms w msg a b h' hp hb in
+        let hw = msgAtAux_le k ms w msg h' in
+        split_option (byteAfter m.bytes a) (λ hn. rw hn ih)
+          λ _ hs.
+            rw hs (split_bool (isPromisedAt loc m.tid (suc k)) (λ hq. rw hq ih) λ hq. rw hq omega)
+
+stays : (new log : List (Msg ℕ)) (w : View) (msg : Msg ℕ)
+    → msgAt log w ≡ some msg
+    → msgAt (new ++ log) w ≡ some msg
+stays [] _ _ _ h = h
+stays (m ∷ ms) log w msg h = msgAt_cons_of_some m msg (ms ++ log) w (stays ms log w msg h)
+
+later : {I : Interface} {κ ω : Type 0} (state : ℕ → Closed I κ ω)
+    → ((n : ℕ) → Extends (state n).mem (state (suc n)).mem)
+    → (t d : ℕ) → Extends (state t).mem (state (t + d)).mem
+later state _ t zero = let e : t + 0 ≡ t = omega in rw e (record { new = []; grown = refl })
+later state grows t (suc d) =
+    let e : t + suc d ≡ suc (t + d) = omega in
+    rw e (Extends_trans (later state grows t d) (grows (t + d)))
+
+mod _ {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s : Closed I κ ω} (run : Run isa h K W s) where
+  -- From time `u` on, each load of a byte that `msg` stored gets that store, of time `w`, or a later
+  -- one.
+  abbrev pub SeenFrom : (u w : ℕ) → Msg ℕ → Type 0
+  SeenFrom u w msg =
+      (n i : ℕ) (a : PAddr) (b : Byte)
+      → u ≤ n
+      → byteAfter msg.bytes a ≡ some b
+      → (run.label n).activity ≡ Activity.progress i
+      → Memᴰ a (Thread-loads (Threads-get (run.state n).threads i))
+      → w ≤ get (get (run.state (suc n)).mem.local (Agent-thread i)).coh a
+
+  -- One store of an agent that has no open promise again and again, which for a thread is the clause
+  -- `drains`.
+  pub settles :
+      Run-Fair run
+      → (t w : ℕ) (msg : Msg ℕ) → msgAt (run.state t).mem.log w ≡ some msg
+      → Often (λ u. (get (run.state u).mem.local msg.tid).prom ≡ [])
+      → (u : ℕ) × SeenFrom u w msg
+  unfolding readByteLatestFulfilled msgAt isPromisedAt closedLts any
+  settles fair t w msg hMsg drained =
+      let (t1, hLe, hProm) = drained t in
+      let e : t + (t1 - t) ≡ t1 = omega hLe in
+      let grow : Extends (run.state t).mem (run.state t1).mem =
+        rw e at (later run.state (λ n. extends_closed (run.step n)) t (t1 - t)) in
+      let hMsg1 : msgAt (run.state t1).mem.log w ≡ some msg =
+        rw grow.grown (stays grow.new (run.state t).mem.log w msg hMsg) in
+      let m1 = (run.state t1).mem in
+      let (u, sees) = fair.completes t1 in
+      (u,
+        λ n i a b hu hb hAct mem.
+          omega
+            (fulfilled_ge m1.initial m1.local (length m1.log) m1.log w msg a b hMsg1 (rw hProm refl)
+                hb,
+              sees n i a hu hAct mem))
+
+  -- Every store that is in the log by time `t`, with one bound for all of them, all threads and all
+  -- bytes. Devices never promise, and that is taken as given here (`devices`).
+  pub settled :
+      Run-Fair run
+      → ((d : ℕ) → Often λ u. (get (run.state u).mem.local (device d)).prom ≡ [])
+      → (t : ℕ)
+      → (u : ℕ) × ((w : ℕ) (msg : Msg ℕ)
+          → msgAt (run.state t).mem.log w ≡ some msg
+          → SeenFrom u w msg)
+  unfolding Agent-thread
+  settled fair devices t =
+      let (u, sees) = upTo (length (run.state t).mem.log) in
+      (u, λ w msg hMsg. sees w msg (msgAt_bounds (run.state t).mem.log w msg hMsg).1 hMsg)
+    where
+      drained : (ag : Agent ℕ) → Often λ u. (get (run.state u).mem.local ag).prom ≡ []
+      drained (processor j) = fair.drains j
+      drained (device d) = devices d
+
+      one : (w : ℕ) (found : Option (Msg ℕ))
+          → msgAt (run.state t).mem.log w ≡ found
+          → (u : ℕ) × ((msg : Msg ℕ) → msgAt (run.state t).mem.log w ≡ some msg → SeenFrom u w msg)
+      one _ none e = (0, λ _ hMsg. absurd (cc (e, hMsg)))
+      one w (some m0) e =
+          let (u, sees) = settles fair t w m0 e (drained m0.tid) in
+          (u, λ msg hMsg. subst (SeenFrom u w) (some_eq (sym e ∙ hMsg)) sees)
+
+      upTo : (k : ℕ)
+          → (u : ℕ) × ((w : ℕ) (msg : Msg ℕ)
+              → w ≤ k
+              → msgAt (run.state t).mem.log w ≡ some msg
+              → SeenFrom u w msg)
+      upTo zero =
+          let (u, sees) = one 0 _ refl in
+          (u,
+            λ w msg hw hMsg.
+              let e : w ≡ 0 = omega hw in
+              subst (λ v. SeenFrom u v msg) (sym e)
+                (sees msg (subst (λ v. msgAt (run.state t).mem.log v ≡ some msg) e hMsg)))
+      upTo (suc k) =
+          let (u1, sees1) = upTo k in
+          let (u2, sees2) = one (suc k) _ refl in
+          (max u1 u2,
+            λ w msg hw hMsg n i a b hu hb hAct mem. elim (ℕ_discrete w (suc k)) [
+              | yes e ↦
+                  let hMsg' : msgAt (run.state t).mem.log (suc k) ≡ some msg =
+                    subst (λ v. msgAt (run.state t).mem.log v ≡ some msg) e hMsg in
+                  omega (e, sees2 msg hMsg' n i a b (omega hu) hb hAct mem)
+              | no ne ↦ sees1 w msg (omega (hw, ne)) hMsg n i a b (omega hu) hb hAct mem
+            ])
+
+  -- The same the other way round: the loads that miss a store all come before time `u`. In the order
+  -- of an SC run they have to come before the store, so this is the bound that `Order` asks for.
+  pub misses :
+      Run-Fair run
+      → (t w : ℕ) (msg : Msg ℕ) → msgAt (run.state t).mem.log w ≡ some msg
+      → Often (λ u. (get (run.state u).mem.local msg.tid).prom ≡ [])
+      → (u : ℕ) × ((n i : ℕ) (a : PAddr) (b : Byte)
+          → byteAfter msg.bytes a ≡ some b
+          → (run.label n).activity ≡ Activity.progress i
+          → Memᴰ a (Thread-loads (Threads-get (run.state n).threads i))
+          → get (get (run.state (suc n)).mem.local (Agent-thread i)).coh a < w
+          → n < u)
+  misses fair t w msg hMsg drained =
+      let (u, sees) = settles fair t w msg hMsg drained in
+      (u,
+        λ n i a b hb hAct mem hlt. elim (dec_le u n) [
+          | yes hu ↦ absurd (omega (hlt, sees n i a b hu hb hAct mem))
+          | no nle ↦ omega nle
+        ])

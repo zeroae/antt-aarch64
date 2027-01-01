@@ -1,0 +1,588 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the interpreter's steps to steps of the machine: `Good` is a check that computes, and
+-- `stepAt` turns it into a `Step` of the closed system for each step of a schedule.
+
+from AArch64.Base.Address use PAddr
+from AArch64.Base.Bits use eqb as bits_eqb, ◌#◌
+from AArch64.Base.Lts use Steps, cons, nil
+from AArch64.Base.Table use Table, get, get_set_other, get_set_same, set
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use Agent, Agent-discrete, Memory, Msg, ThreadView, XclItem
+from AArch64.State.Regs use UserRegs
+from AArch64User.Exec.Interp use
+    KernelOracle, KernelProg-Valid, KernelReq-Valid, UserMachineAction-Valid, UserOracle-default,
+    UserStepValid, kernelStep, next, userStep
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs_userMode
+from AArch64User.Linux.Interface use KernelChoice-discrete, Request, Request-discrete, interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.State use State
+from AArch64User.Machine.Closed use Closed, Label, Step as ClosedStep, ofMachine, sync
+from AArch64User.Machine.Interface use Event, OrError
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask, exit as kExit, ret
+from AArch64User.Machine.Properties use Reachable, closedLts
+from AArch64User.Machine.Step use
+    Activity, NoDanglingPromises, SeqCertify, Step as MachineStep, StepLabel, UserCertify
+from AArch64User.Machine.UserMachine use
+    Agent-thread, Thread, Threads-get, ViewConsistent, absent, inKernel, ready, running, seenBy,
+    setThread, threadReadMin, viewConsistentAt
+from AArch64User.Machine.World use Step as WorldStep, World
+from AArch64User.Proofs.Interp use next_sound
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle19.Setup use Machine, act, go, host, oracleOf, sysRegs
+from native.Bool use leb, leb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use drop, length
+from native.Nat use zero-add
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The world
+
+-- It gives a new thread the number 101, and says 1 to every other system call.
+unfoldable pub honest : (q : Request) → interface.Reply q → Bool
+honest Request.threadId (OrError.ok id) = bits_eqb id (101 # 64)
+honest (Request.syscall _ _ _) r = bits_eqb r.result (1 # 64)
+honest _ _ = false
+
+unfoldable pub world : World interface (Unit {0})
+world = record {
+  Initial = λ _ _. Unit {0};
+  input = λ w _. w;
+  describes = λ _ _ _. true;
+  Replies = λ _ _ q r _. honest q r ≡ true;
+  willReply = λ _ _ _. true;
+  Samples = λ _ _ _ _ _. ⊥;
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+abbrev pub Conf : Type 0
+Conf = Closed interface State (Unit {0})
+
+-- ## Checks that compute
+
+unfoldable pub cleanView : ThreadView → Bool
+cleanView tv = elim tv.prom [ [] ↦ elim tv.xclb [ none ↦ true | some _ ↦ false ] | _ ∷ _ ↦ false ]
+
+-- No agent has promised anything or holds a reservation.
+abbrev pub Clean : Machine → Type 0
+Clean s = (ag : Agent ℕ) → ((get s.mem.local ag).prom ≡ []) × ((get s.mem.local ag).xclb ≡ none)
+
+cleanView_sound : (tv : ThreadView) → cleanView tv ≡ true → (tv.prom ≡ []) × (tv.xclb ≡ none)
+unfolding cleanView
+cleanView_sound tv h = go tv.prom tv.xclb h
+  where
+    go : (ps : List ℕ) (x : Option XclItem)
+        → (elim ps [ [] ↦ elim x [ none ↦ true | some _ ↦ false ] | _ ∷ _ ↦ false ]) ≡ true
+        → (ps ≡ []) × (x ≡ none)
+    go [] none _ = (refl, refl)
+    go [] (some _) e = absurd (cc e)
+    go (_ ∷ _) _ e = absurd (cc e)
+
+-- The requests of kernel code for which `reqValid` has a proof. Only a move that says so may read
+-- user memory.
+unfoldable pub plainReq : (mayRead : Bool) → KernelReq interface State → Bool
+plainReq _ (KernelReq.choose _) = true
+plainReq _ (KernelReq.getModify _) = true
+plainReq _ (KernelReq.block _) = true
+plainReq _ KernelReq.drain = true
+plainReq _ (KernelReq.spawn _ _ _ _) = true
+plainReq _ (KernelReq.notify _) = true
+plainReq _ (KernelReq.send _ _) = true
+plainReq _ (KernelReq.receive _ _ _) = true
+plainReq mayRead (KernelReq.pinLoose _) = mayRead
+plainReq _ _ = false
+
+unfoldable pub plainProg : (mayRead : Bool) → KernelProg interface State UserRegs → Bool
+plainProg _ (ret _) = true
+plainProg mayRead (ask q _) = plainReq mayRead q
+plainProg _ _ = false
+
+unfoldable pub plainThread : (mayRead : Bool) → Thread interface State → Bool
+plainThread mayRead (inKernel _ _ rest) = plainProg mayRead rest
+plainThread _ _ = true
+
+-- Thread `i` may read the newest byte at every address.
+abbrev pub Bounded : Machine → ℕ → Type 0
+Bounded s i = (a : PAddr) → leb (threadReadMin s.mem i a) (length s.mem.log) ≡ true
+
+newest : (s : Machine) (i : ℕ) → Bounded s i → ViewConsistent s.mem i λ _. length s.mem.log
+unfolding viewConsistentAt
+newest s i h a = rw (h a, (leb-eq-true_iff (length s.mem.log) (length s.mem.log)).1 omega) refl
+
+reqValid :
+    (s t : Machine) (i : ℕ) (o : KernelOracle interface) (q : KernelReq interface State)
+    (mayRead : Bool)
+    → plainReq mayRead q ≡ true
+    → (mayRead ≡ true → ViewConsistent s.mem i o.ts)
+    → NoDanglingPromises linux s t.kernel t.mem
+    → KernelReq-Valid linux s i o t q
+unfolding plainReq
+reqValid _ _ _ _ (KernelReq.choose _) _ _ _ _ = tt
+reqValid _ _ _ _ (KernelReq.getModify _) _ _ _ d = d
+reqValid _ _ _ _ (KernelReq.block _) _ _ _ _ = tt
+reqValid _ _ _ _ KernelReq.drain _ _ _ _ = tt
+reqValid _ _ _ _ (KernelReq.spawn _ _ _ _) _ _ _ d = d
+reqValid _ _ _ _ (KernelReq.notify _) _ _ _ _ = tt
+reqValid _ _ _ _ (KernelReq.send _ _) _ _ _ d = d
+reqValid _ _ _ _ (KernelReq.receive _ _ _) _ _ _ d = d
+reqValid _ _ _ _ (KernelReq.pinLoose _) _ h c _ = c h
+reqValid _ _ _ _ _ _ h _ _ = absurd (cc h)
+
+abbrev pub Next : Type 0
+Next = Option (StepLabel interface × Machine)
+
+-- The step that `next` gave ends in `t`.
+endsIn : {l l' : StepLabel interface} {t t' : Machine}
+    → ◌≡◌ {A = Next} (some (l', t')) (some (l, t))
+    → (ag : Agent ℕ) → Clean t
+    → (get t'.mem.local ag).prom ≡ []
+endsIn {l = l} {t = t} e ag ct =
+    let back : Next → Machine = elim [ none ↦ t | some x ↦ x.1 ] in
+    ap (λ o. (get (back o).mem.local ag).prom) e ∙ (ct ag).0
+
+execValid :
+    (s : Machine) (i : ℕ) (l : StepLabel interface) (t : Machine)
+    (res : Option (StepLabel interface × Thread interface State × Memory ℕ))
+    → Clean t
+    → ◌≡◌ {A = Next}
+        (elim res [ none ↦ none | some x ↦ some (x.0, record (setThread s i x.1) { mem = x.2 }) ])
+        (some (l, t))
+    → UserStepValid aarch64Isa host.config linux s i [] res
+execValid _ _ _ _ none _ _ = tt
+execValid _ i _ _ (some (_, _, _)) ct e =
+    (UserCertify.done (endsIn e (Agent-thread i) ct), SeqCertify.done λ ag. endsIn e ag ct)
+
+kernValid :
+    (s : Machine) (i : ℕ) (l : StepLabel interface) (t : Machine)
+    (rest : KernelProg interface State UserRegs) (o : KernelOracle interface)
+    (res : Option (Option (Event interface) × Machine)) (mayRead : Bool)
+    → plainProg mayRead rest ≡ true
+    → (mayRead ≡ true → ViewConsistent s.mem i o.ts)
+    → Clean s
+    → Clean t
+    → ◌≡◌ {A = Next}
+        (elim res [ none ↦ none | some x ↦ some ((Activity.progress i, x.0), x.1) ])
+        (some (l, t))
+    → elim res as (λ _. Type 0) [
+      | none ↦ Unit {0}
+      | some x ↦
+          KernelProg-Valid linux (seenBy linux s i) i o x.1 rest
+          × SeqCertify aarch64Isa host.config linux x.1
+    ]
+unfolding plainProg seenBy
+kernValid _ _ _ _ _ _ none _ _ _ _ _ _ = tt
+kernValid s i l t rest o (some (ev, t')) mayRead plain view cs ct e =
+    (prog rest plain, SeqCertify.done λ ag. endsIn e ag ct)
+  where
+    ct' : Clean t'
+    ct' =
+        let back : Next → Machine = elim [ none ↦ t' | some x ↦ x.1 ] in
+        subst Clean (sym (ap back e)) ct
+
+    prog : (p : KernelProg interface State UserRegs)
+        → plainProg mayRead p ≡ true
+        → KernelProg-Valid linux (seenBy linux s i) i o t' p
+    prog (ret _) _ = tt
+    prog (ask q _) h =
+        reqValid (seenBy linux s i) t' i o q mayRead h view
+          λ j _. inr ((cs (Agent-thread j)).0, (ct' (Agent-thread j)).1)
+    prog (kExit _) h = absurd (cc h)
+
+-- What `next` asks for beyond its own checks, where no thread has promised anything.
+valid :
+    (s : Machine) (i r : ℕ) (l : StepLabel interface) (t : Machine) (th : Thread interface State)
+    (mayRead : Bool)
+    → Threads-get s.threads i ≡ th
+    → Clean s
+    → Clean t
+    → plainThread mayRead th ≡ true
+    → (mayRead ≡ true → Bounded s i)
+    → next aarch64Isa host.config linux s (act s i r th) ≡ some (l, t)
+    → UserMachineAction-Valid aarch64Isa host.config linux s (act s i r th)
+unfolding act next plainThread seenBy setThread sysRegs oracleOf
+valid _ _ _ _ _ absent _ _ _ _ _ _ _ = tt
+valid s i _ l t (ready u v) _ hg _ ct _ _ e =
+    let e1 = rw hg at e in
+    (UserConfig-systemRegs_userMode host.config, tt,
+      rw hg
+        (UserCertify.done (endsIn e1 (Agent-thread i) ct), SeqCertify.done λ ag. endsIn e1 ag ct))
+valid s i r l t (running _ _ _) _ _ _ ct _ _ e =
+    execValid s i l t
+      (userStep host.config linux (seenBy linux s i) i (Threads-get s.threads i)
+        (record UserOracle-default { tread = r }))
+      ct e
+valid s i _ l t (inKernel pins views rest) mayRead hg cs ct plain view e =
+    let e1 = rw hg at e in
+    rw hg (
+      kernValid s i l t rest (oracleOf s rest)
+        (kernelStep linux (seenBy linux s i) i pins views rest (oracleOf s rest)) mayRead plain
+        (λ h. newest s i (view h)) cs ct e1)
+
+machineStep : (s : Machine) (i r : ℕ) (l : StepLabel interface) (t : Machine) (mayRead : Bool)
+    → Clean s
+    → Clean t
+    → plainThread mayRead (Threads-get s.threads i) ≡ true
+    → (mayRead ≡ true → Bounded s i)
+    → go s i r ≡ some (l, t)
+    → MachineStep aarch64Isa host.config linux s l t
+unfolding go
+machineStep s i r l t mayRead cs ct plain view e =
+    next_sound aarch64Isa host.config linux s l t (act s i r (Threads-get s.threads i))
+      (valid s i r l t (Threads-get s.threads i) mayRead refl cs ct plain view e) e
+
+-- ## Steps of the closed system, along a schedule
+
+-- The world has an answer to this event: it gives the replies that it owes, and nothing else.
+unfoldable pub heard : Option (Event interface) → Bool
+heard none = true
+heard (some (Event.request _ _)) = true
+heard (some (Event.notice _ _)) = true
+heard (some (Event.reply _ q a)) = honest q a
+heard (some (Event.sample _ _ _)) = false
+heard (some (Event.act _)) = false
+
+unfoldable pub put : Conf → StepLabel interface × Machine → Conf
+put p x = record {
+  machine = x.1;
+  world = p.world;
+  trace = elim x.0.1 [ none ↦ p.trace | some e ↦ p.trace ++ [ e ] ];
+}
+
+unfoldable pub labelOf : StepLabel interface × Machine → Label
+labelOf x = record { activity = x.0.0; task = none }
+
+closedStep : (p : Conf) (act : Activity) (ev : Option (Event interface)) (t : Machine)
+    → MachineStep aarch64Isa host.config linux p.machine (act, ev) t
+    → heard ev ≡ true
+    → ClosedStep aarch64Isa host.config linux world p
+        (labelOf ((act, ev), t))
+        (put p ((act, ev), t))
+unfolding heard put labelOf world
+closedStep _ _ none _ st _ = ofMachine st
+closedStep _ _ (some (Event.request _ _)) _ st _ = sync st WorldStep.request
+closedStep _ _ (some (Event.notice _ _)) _ st _ = sync st WorldStep.notice
+closedStep _ _ (some (Event.reply _ _ _)) _ st h = sync st (WorldStep.reply h)
+closedStep _ _ (some (Event.sample _ _ _)) _ _ h = absurd (cc h)
+closedStep _ _ (some (Event.act _)) _ _ h = absurd (cc h)
+
+-- One move of a schedule.
+pub data Move : Type 0 where
+  -- Thread `i` takes a step that changes no thread's `ThreadView`.
+  steps : (i : ℕ) → Move
+  -- The same, where kernel code reads user memory.
+  reads : (i : ℕ) → Move
+  -- Thread `i` takes a step that changes the `ThreadView` of thread `k`.
+  turns : (i k : ℕ) → Move
+  -- Thread `i` loads the newest bytes of time `r` of the log.
+  loads : (i r : ℕ) → Move
+
+unfoldable pub mover : Move → ℕ
+mover (steps i) = i
+mover (reads i) = i
+mover (turns i _) = i
+mover (loads i _) = i
+
+unfoldable pub reader : Move → ℕ
+reader (loads _ r) = r
+reader _ = 0
+
+unfoldable pub turned : Move → Option ℕ
+turned (turns _ k) = some k
+turned (loads i _) = some i
+turned _ = none
+
+unfoldable pub isRead : Move → Bool
+isRead (reads _) = true
+isRead _ = false
+
+-- The moves of one instruction of thread `i`: `start`, translation and fetch, then the rest.
+unfoldable pub plain : ℕ → List Move
+plain i = [ steps i, steps i, steps i, steps i ]
+
+unfoldable pub branch : ℕ → List Move
+branch i = [ steps i, steps i, steps i, turns i i, steps i ]
+
+unfoldable pub access : ℕ → List Move
+access i = [ steps i, steps i, steps i, steps i, turns i i, steps i ]
+
+unfoldable pub accessAt : (r i : ℕ) → List Move
+accessAt r i = [ steps i, steps i, steps i, steps i, loads i r, steps i ]
+
+-- `SVC`, which clears the exclusive reservation.
+unfoldable pub call : ℕ → List Move
+call i = [ steps i, steps i, steps i, turns i i ]
+
+-- Kernel code of `clone` in thread 0: the seventh move drains it and the eighth starts thread 1.
+unfoldable pub cloning : List Move
+cloning = [ steps 0, steps 0, steps 0, steps 0, steps 0, steps 0, turns 0 0, turns 0 1, steps 0,
+    steps 0, steps 0 ]
+
+unfoldable pub nextConf : Conf → ℕ → ℕ → Conf
+nextConf p i r = elim (go p.machine i r) [ none ↦ p | some x ↦ put p x ]
+
+unfoldable pub nextLabel : Conf → ℕ → ℕ → Label
+nextLabel p i r = elim (go p.machine i r) [
+  | none ↦ record { activity = Activity.background; task = none }
+  | some x ↦ labelOf x
+]
+
+-- The state after `n` moves, and the label of move `n`.
+unfoldable pub at : ℕ → List Move → Conf → Conf
+at zero _ p = p
+at (suc _) [] p = p
+at (suc n) (x ∷ rest) p = at n rest (nextConf p (mover x) (reader x))
+
+unfoldable pub labelAt : ℕ → List Move → Conf → Label
+labelAt _ [] _ = record { activity = Activity.background; task = none }
+labelAt zero (x ∷ _) p = nextLabel p (mover x) (reader x)
+labelAt (suc n) (x ∷ rest) p = labelAt n rest (nextConf p (mover x) (reader x))
+
+abbrev pub Views : Type 0
+Views = Table (Agent ℕ) ThreadView
+
+-- The views of all agents after each move.
+unfoldable pub viewsOf : List Move → Conf → List Views
+viewsOf [] _ = []
+viewsOf (x ∷ rest) p =
+    (nextConf p (mover x) (reader x)).machine.mem.local
+    ∷ viewsOf rest (nextConf p (mover x) (reader x))
+
+-- The same if each move changes the view that it names, and no other.
+unfoldable pub changed : Option ℕ → Views → Views → Views
+changed none old _ = old
+changed (some k) old new =
+    set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ old (Agent-thread k) (get new (Agent-thread k))
+
+unfoldable pub changesOf : List Move → Conf → List Views
+changesOf [] _ = []
+changesOf (x ∷ rest) p =
+    changed (turned x) p.machine.mem.local (nextConf p (mover x) (reader x)).machine.mem.local
+    ∷ changesOf rest (nextConf p (mover x) (reader x))
+
+-- Every state meets `watch`, every changed view is clean, and every move is a step that `valid` and
+-- `closedStep` cover.
+unfoldable pub good : (watch : Conf → Bool) → List Move → Conf → Bool
+good watch [] p = watch p
+good watch (x ∷ rest) p =
+    watch p
+    && (plainThread (isRead x) (Threads-get p.machine.threads (mover x))
+        && elim (go p.machine (mover x) (reader x)) [
+          | none ↦ false
+          | some r ↦
+              heard r.0.1
+              && (elim (turned x) [
+                | none ↦ true
+                | some k ↦ cleanView (get r.1.mem.local (Agent-thread k))
+              ]
+                  && good watch rest (put p r))
+        ])
+
+-- At each move that reads user memory, the thread may read the newest bytes.
+abbrev pub Reads : List Move → Conf → Type 0
+Reads [] _ = Unit {0}
+Reads (steps i ∷ rest) p = Reads rest (nextConf p i 0)
+Reads (reads i ∷ rest) p = Bounded p.machine i × Reads rest (nextConf p i 0)
+Reads (turns i _ ∷ rest) p = Reads rest (nextConf p i 0)
+Reads (loads i r ∷ rest) p = Reads rest (nextConf p i r)
+
+-- What is to be checked of a schedule from `p`.
+pub record Good (watch : Conf → Bool) (sched : List Move) (p : Conf) : Type 0 where
+  pub clean : Clean p.machine
+  pub views : viewsOf sched p ≡ changesOf sched p
+  pub covered : good watch sched p ≡ true
+  pub newest : Reads sched p
+
+and_l : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_l true _ _ = refl
+and_l false _ h = h
+
+pub and_r : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_r true _ h = h
+and_r false _ h = absurd (cc h)
+
+good_watch : (watch : Conf → Bool) (sched : List Move) (p : Conf)
+    → good watch sched p ≡ true
+    → watch p ≡ true
+unfolding good
+good_watch _ [] _ h = h
+good_watch _ (_ ∷ _) _ h = and_l _ _ h
+
+cleanChanged : (old new : Views) (x : Option ℕ)
+    → ((ag : Agent ℕ) → ((get old ag).prom ≡ []) × ((get old ag).xclb ≡ none))
+    → (elim x [ none ↦ true | some k ↦ cleanView (get new (Agent-thread k)) ]) ≡ true
+    → (ag : Agent ℕ)
+    → ((get (changed x old new) ag).prom ≡ []) × ((get (changed x old new) ag).xclb ≡ none)
+unfolding changed
+cleanChanged _ _ none h _ ag = h ag
+cleanChanged old new (some k) h ok ag = elim (Agent-discrete ⦃d = ℕ_discrete⦄ ag (Agent-thread k)) [
+  | yes eq ↦
+      rw (eq,
+          get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ old (Agent-thread k)
+            (get new (Agent-thread k)))
+        (cleanView_sound (get new (Agent-thread k)) ok)
+  | no ne ↦
+      rw (get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ old (get new (Agent-thread k)) ne)
+        (h ag)
+]
+
+headEq : {A : Type 0} {a b : A} {xs ys : List A} → ◌≡◌ {A = List A} (a ∷ xs) (b ∷ ys) → a ≡ b
+headEq e = cc e
+
+tailEq : {A : Type 0} {a b : A} {xs ys : List A} → ◌≡◌ {A = List A} (a ∷ xs) (b ∷ ys) → xs ≡ ys
+tailEq e = cc e
+
+-- One move, and the rest of the check.
+good_step : (watch : Conf → Bool) (x : Move) (rest : List Move) (p : Conf)
+    → Good watch (x ∷ rest) p
+    → ClosedStep aarch64Isa host.config linux world p
+        (nextLabel p (mover x) (reader x))
+        (nextConf p (mover x) (reader x))
+      × Good watch rest (nextConf p (mover x) (reader x))
+unfolding good nextLabel viewsOf changesOf mover reader isRead nextConf
+good_step watch x rest p h =
+    split (go p.machine (mover x) (reader x)) refl (and_r _ _ (and_r _ _ h.covered))
+      (headEq h.views) (tailEq h.views)
+  where
+    readsOf : (y : Move)
+        → Reads (y ∷ rest) p
+        → (isRead y ≡ true → Bounded p.machine (mover y))
+          × Reads rest (nextConf p (mover y) (reader y))
+    readsOf (steps _) k = (λ e. absurd (cc e), k)
+    readsOf (reads _) k = (λ _. k.0, k.1)
+    readsOf (turns _ _) k = (λ e. absurd (cc e), k)
+    readsOf (loads _ _) k = (λ e. absurd (cc e), k)
+
+    split : (res : Next)
+        → go p.machine (mover x) (reader x) ≡ res
+        → (elim res [
+          | none ↦ false
+          | some r ↦
+              heard r.0.1
+              && (elim (turned x) [
+                | none ↦ true
+                | some k ↦ cleanView (get r.1.mem.local (Agent-thread k))
+              ]
+                  && good watch rest (put p r))
+        ])
+          ≡ true
+        → (nextConf p (mover x) (reader x)).machine.mem.local
+          ≡ changed
+              (turned x)
+              p.machine.mem.local
+              (nextConf p (mover x) (reader x)).machine.mem.local
+        → viewsOf rest (nextConf p (mover x) (reader x))
+          ≡ changesOf rest (nextConf p (mover x) (reader x))
+        → ClosedStep aarch64Isa host.config linux world p
+            (nextLabel p (mover x) (reader x))
+            (nextConf p (mover x) (reader x))
+          × Good watch rest (nextConf p (mover x) (reader x))
+    split none _ k _ _ = absurd (cc k)
+    split (some ((act', ev), t)) e k hd tl =
+        let next : nextConf p (mover x) (reader x) ≡ put p ((act', ev), t) =
+          unfold nextConf in rw e refl in
+        let label : nextLabel p (mover x) (reader x) ≡ labelOf ((act', ev), t) = rw e refl in
+        let hd' : t.mem.local ≡ changed (turned x) p.machine.mem.local t.mem.local =
+          unfold put in rw next at hd in
+        let clean1 : Clean t = λ ag. rw hd' (
+          cleanChanged p.machine.mem.local t.mem.local (turned x) h.clean (and_l _ _ (and_r _ _ k))
+            ag) in
+        (rw (next, label)
+            (closedStep p act' ev t
+              (machineStep p.machine (mover x) (reader x) (act', ev) t (isRead x) h.clean clean1
+                (and_l _ _ (and_r _ _ h.covered)) (readsOf x h.newest).0 e)
+              (and_l _ _ k)),
+          record {
+            clean = rw next unfold put in clean1;
+            views = tl;
+            covered = rw next (and_r _ _ (and_r _ _ k));
+            newest = (readsOf x h.newest).1;
+          })
+
+-- Move `n` of a good schedule is a step of the closed system.
+pub stepAt : (watch : Conf → Bool) (n : ℕ) (sched : List Move) (p : Conf)
+    → n < length sched
+    → Good watch sched p
+    → ClosedStep aarch64Isa host.config linux world
+        (at n sched p)
+        (labelAt n sched p)
+        (at (suc n) sched p)
+unfolding at labelAt
+stepAt _ _ [] _ lt _ = absurd omega
+stepAt watch zero (x ∷ rest) p _ h = (good_step watch x rest p h).0
+stepAt watch (suc n) (x ∷ rest) p lt h =
+    stepAt watch n rest (nextConf p (mover x) (reader x)) omega (good_step watch x rest p h).1
+
+-- Every state of a good schedule is clean and meets `watch`.
+pub hereAt : (watch : Conf → Bool) (n : ℕ) (sched : List Move) (p : Conf)
+    → Good watch sched p
+    → Clean (at n sched p).machine × (watch (at n sched p) ≡ true)
+unfolding at
+hereAt watch zero sched p h = (h.clean, good_watch watch sched p h.covered)
+hereAt watch (suc _) [] p h = (h.clean, good_watch watch [] p h.covered)
+hereAt watch (suc n) (x ∷ rest) p h =
+    hereAt watch n rest (nextConf p (mover x) (reader x)) (good_step watch x rest p h).1
+
+-- Every state of a good schedule can be reached.
+pub reachedAt : (watch : Conf → Bool) (n : ℕ) (sched : List Move) (p : Conf)
+    → n ≤ length sched
+    → Good watch sched p
+    → Reachable aarch64Isa host.config linux world p (at n sched p)
+unfolding closedLts at
+reachedAt watch n sched p le h = let (ls, path) = go n sched p le h in (p, ls, refl, path)
+  where
+    go : (n : ℕ) (sched : List Move) (q : Conf)
+        → n ≤ length sched
+        → Good watch sched q
+        → (ls : List Label) × Steps
+            (closedLts aarch64Isa host.config linux world p)
+            q ls
+            (at n sched q)
+    go zero _ _ _ _ = ([], nil)
+    go (suc _) [] _ le _ = absurd omega
+    go (suc n) (x ∷ rest) q le h =
+        let (here, more) = good_step watch x rest q h in
+        let (ls, path) = go n rest (nextConf q (mover x) (reader x)) omega more in
+        (nextLabel q (mover x) (reader x) ∷ ls, cons here path)
+
+-- ## A log that stays as it is
+
+abbrev pub Log : Type 0
+Log = List (Msg ℕ)
+
+unfoldable pub logsOf : List Move → Conf → List Log
+logsOf [] p = [ p.machine.mem.log ]
+logsOf (x ∷ rest) p = p.machine.mem.log ∷ logsOf rest (nextConf p (mover x) (reader x))
+
+unfoldable pub same : List Move → Log → List Log
+same [] l = [ l ]
+same (_ ∷ rest) l = l ∷ same rest l
+
+pub logAt : (l : Log) (n : ℕ) (sched : List Move) (p : Conf)
+    → logsOf sched p ≡ same sched l
+    → (at n sched p).machine.mem.log ≡ l
+unfolding logsOf same at
+logAt _ zero [] _ h = headEq h
+logAt _ zero (_ ∷ _) _ h = headEq h
+logAt _ (suc _) [] _ h = headEq h
+logAt l (suc n) (x ∷ rest) p h = logAt l n rest (nextConf p (mover x) (reader x)) (tailEq h)
+
+pub at_add : (n r : ℕ) (sched : List Move) (p : Conf)
+    → n ≤ length sched
+    → at (n + r) sched p ≡ at r (drop n sched) (at n sched p)
+unfolding at
+at_add zero r sched p _ = rw (zero-add r) refl
+at_add (suc _) _ [] _ h = absurd omega
+at_add (suc n) r (x ∷ rest) p h =
+    let e : suc n + r ≡ suc (n + r) = omega in
+    rw e (at_add n r rest (nextConf p (mover x) (reader x)) omega)
+
+-- What a schedule's states and checks unfold to.
+pub unfolding moves = (world, honest, heard, put, labelOf, mover, reader, turned, isRead, plain,
+    branch, access, accessAt, call, cloning, nextConf, nextLabel, at, labelAt, cleanView, plainReq,
+    plainProg, plainThread, viewsOf, changed, changesOf, good, logsOf, same)

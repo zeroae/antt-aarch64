@@ -1,0 +1,217 @@
+-- Runs of two threads that take the moves of a schedule, and then its last moves for ever. What a
+-- fair run needs is checked on those last moves.
+
+from AArch64.Base.Address use PAddr
+from AArch64.Base.Table use get
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use readByteLatestFulfilled
+from AArch64User.Linux.Interface use interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.State use State
+from AArch64User.Machine.AddressSpace use optIsSome
+from AArch64User.Machine.Closed use Label
+from AArch64User.Machine.Properties use
+    Closed-blocked, Often, Run, Run-Fair, Thread-loads, closedLts
+from AArch64User.Machine.Step use Activity
+from AArch64User.Machine.UserMachine use Agent-thread, Thread, Threads-get, seenBy
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle19.Setup use host
+from Rattle19.Sound use
+    Conf, Good, Move, at, at_add, hereAt, labelAt, mover, nextConf, reader, stepAt, world
+from native.Bool use ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Memᴰ, [], all, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- The clause of `Closed-Fair` that this prototype adds, by itself.
+abbrev pub Completes : (state : ℕ → Conf) (label : ℕ → Label) → Type 0
+Completes state label =
+    (t : ℕ)
+    → (u : ℕ) × ((n i : ℕ) (a : PAddr)
+        → u ≤ n
+        → (label n).activity ≡ Activity.progress i
+        → Memᴰ a (Thread-loads (Threads-get (state n).threads i))
+        → (readByteLatestFulfilled (state t).mem a).1
+          ≤ get (get (state (suc n)).mem.local (Agent-thread i)).coh a)
+
+-- The four clauses that `Closed-Fair` has without it.
+pub record Fair-before (state : ℕ → Conf) (label : ℕ → Label) : Type 0 where
+  pub runs : (i : ℕ)
+      → Often λ u.
+        ((label u).activity ≡ Activity.commit i) ⊎ (Closed-blocked linux world (state u) i ≡ true)
+  pub drains : (i : ℕ) → Often λ u. (get (state u).mem.local (Agent-thread i)).prom ≡ []
+  pub moves : (k : ℕ)
+      → Often λ u.
+        ((label u).task ≡ std.Option.some k)
+        ⊎ (world.willMove (state u).world k ≡ false)
+        ⊎ (optIsSome (state u).status ≡ true)
+  pub delivers : (i : ℕ)
+      → Often λ u.
+        ((label u).activity ≡ Activity.signal i)
+        ⊎ (linux.signalPending (seenBy linux (state u).machine i).kernel i ≡ false)
+        ⊎ (Closed-blocked linux world (state u) i ≡ true)
+
+-- The first `start` moves of `sched` and then the other `suc more`, again and again.
+pub record Lasso (watch : Conf → Bool) (first : Conf) (sched : List Move) (start more : ℕ)
+    : Type 0 where
+  pub rounds : length sched ≡ start + suc more
+  pub good : Good watch sched first
+  pub back : at (start + suc more) sched first ≡ at start sched first
+  -- Both threads finish an instruction in each round, and neither has a signal to take.
+  pub commit : (i : ℕ)
+      → ((r : ℕ) × (r ≤ more) × ((labelAt (start + r) sched first).activity ≡ Activity.commit i))
+        ⊎ (Closed-blocked linux world (at start sched first) i ≡ true)
+  pub signals : (i : ℕ)
+      → (linux.signalPending (seenBy linux (at start sched first).machine i).kernel i ≡ false)
+        ⊎ (Closed-blocked linux world (at start sched first) i ≡ true)
+
+-- A test of every state along a schedule.
+unfoldable pub passes : (Conf → Bool) → List Move → Conf → Bool
+passes test [] p = test p
+passes test (m ∷ rest) p = test p && passes test rest (nextConf p (mover m) (reader m))
+
+passesAt : (test : Conf → Bool) (n : ℕ) (sched : List Move) (p : Conf)
+    → passes test sched p ≡ true
+    → test (at n sched p) ≡ true
+unfolding passes at
+passesAt _ zero [] _ h = h
+passesAt _ zero (_ ∷ _) _ h = grind_qf h
+passesAt _ (suc _) [] _ h = h
+passesAt test (suc n) (m ∷ rest) p h =
+    passesAt test n rest (nextConf p (mover m) (reader m)) (grind_qf h)
+
+-- No thread's next step loads.
+unfoldable pub loadsNothing : Conf → Bool
+loadsNothing p = all p.machine.threads λ th. elim (Thread-loads th) [ [] ↦ true | _ ∷ _ ↦ false ]
+
+loadsNothing_get : (ths : List (Thread interface State)) (i : ℕ)
+    → all ths (λ th. elim (Thread-loads th) [ [] ↦ true | _ ∷ _ ↦ false ]) ≡ true
+    → Thread-loads (Threads-get ths i) ≡ []
+unfolding all Threads-get
+loadsNothing_get [] _ _ = unfold Thread-loads in refl
+loadsNothing_get (th ∷ _) zero h = go (Thread-loads th) (grind_qf h)
+  where
+    go : (l : List PAddr) → (elim l [ [] ↦ true | _ ∷ _ ↦ false ]) ≡ true → l ≡ []
+    go [] _ = refl
+    go (_ ∷ _) e = absurd (cc e)
+loadsNothing_get (_ ∷ rest) (suc i) h = loadsNothing_get rest i (grind_qf h)
+
+back0 : (n : ℕ) → n ≡ n + 0
+back0 n = omega
+
+mod _ {watch : Conf → Bool} {first : Conf} {sched : List Move} {start more : ℕ}
+    (it : Lasso watch first sched start more) where
+  unfoldable pub place : ℕ → ℕ
+  place t = cond (ltb t start) t (start + (t - start) % suc more)
+
+  pub place_next : (t : ℕ)
+      → ((place (suc t) ≡ suc (place t)) × (place t < start + more))
+        ⊎ ((place t ≡ start + more) × (place (suc t) ≡ start))
+  unfolding place
+  place_next t = grind
+
+  pub place_hit : (t r : ℕ) → r ≤ more → place (start + suc more * t + r) ≡ start + r
+  unfolding place
+  place_hit t r h = grind
+
+  unfoldable pub state : ℕ → Conf
+  state t = at (place t) sched first
+
+  unfoldable pub label : ℕ → Label
+  label t = labelAt (place t) sched first
+
+  pub step : (t : ℕ)
+      → (closedLts aarch64Isa host.config linux world first).step
+          (state t)
+          (label t)
+          (state (suc t))
+  unfolding closedLts state label
+  step t = elim (place_next t) [
+    | inl (e, lt) ↦ rw e (stepAt watch (place t) sched first (omega (it.rounds, lt)) it.good)
+    | inr (e70, e55) ↦
+        let e : suc (start + more) ≡ start + suc more = omega in
+        rw (e70, e55, ← it.back, ← e)
+          (stepAt watch (start + more) sched first (omega it.rounds) it.good)
+  ]
+
+  unfoldable pub run : place 0 ≡ 0 → Run aarch64Isa host.config linux world first
+  unfolding closedLts state at
+  run h0 = record { run = record { state = state; label = label; start = rw h0 refl; step = step } }
+
+  -- Place `start + r` comes again after every `t`.
+  pub again : {P : ℕ → Type 0} (r : ℕ) → r ≤ more → P (start + r) → Often λ u. P (place u)
+  again {P} r h p t = (start + suc more * t + r, omega, subst P (sym (place_hit t r h)) p)
+
+  pub fair_before : Fair-before state label
+  unfolding state label world
+  fair_before = record {
+    runs = λ i. elim (it.commit i) [
+      | inl (r, h, e) ↦
+          again
+            {P = λ n.
+              ((labelAt n sched first).activity ≡ Activity.commit i)
+              ⊎ (Closed-blocked linux world (at n sched first) i ≡ true)}
+            r h (inl e)
+      | inr e ↦
+          again
+            {P = λ n.
+              ((labelAt n sched first).activity ≡ Activity.commit i)
+              ⊎ (Closed-blocked linux world (at n sched first) i ≡ true)}
+            0 omega (inr (atStart i e))
+    ];
+    drains = λ i t. (t, omega, ((hereAt watch (place t) sched first it.good).0 (Agent-thread i)).0);
+    moves = λ _ t. (t, omega, inr (inl refl));
+    delivers = λ i.
+        again
+          {P = λ n.
+            ((labelAt n sched first).activity ≡ Activity.signal i)
+            ⊎ (linux.signalPending (seenBy linux (at n sched first).machine i).kernel i ≡ false)
+            ⊎ (Closed-blocked linux world (at n sched first) i ≡ true)}
+          0 omega
+          (inr (
+            subst
+              (λ n.
+                (linux.signalPending (seenBy linux (at n sched first).machine i).kernel i ≡ false)
+                ⊎ (Closed-blocked linux world (at n sched first) i ≡ true))
+              (back0 start) (it.signals i)));
+  }
+    where
+      atStart : (i : ℕ)
+          → Closed-blocked linux world (at start sched first) i ≡ true
+          → Closed-blocked linux world (at (start + 0) sched first) i ≡ true
+      atStart i e =
+          subst (λ n. Closed-blocked linux world (at n sched first) i ≡ true) (back0 start) e
+
+  pub fair : (h0 : place 0 ≡ 0) → Completes state label → Run-Fair (run h0)
+  unfolding run
+  fair _ completes = record {
+    runs = fair_before.runs;
+    drains = fair_before.drains;
+    moves = fair_before.moves;
+    delivers = fair_before.delivers;
+    completes = completes;
+  }
+
+  -- What holds of every state of the loop.
+  pub inLoop : (test : Conf → Bool)
+      → passes test (drop start sched) (at start sched first) ≡ true
+      → (n : ℕ) → start ≤ n
+      → test (state n) ≡ true
+  unfolding state place
+  inLoop test h n hLe =
+      let r = (n - start) % suc more in
+      let e : cond (ltb n start) n (start + r) ≡ start + r = grind in
+      rw (e, at_add start r sched first (omega it.rounds))
+        (passesAt test r (drop start sched) (at start sched first) h)
+
+  -- A run in which no thread loads any more, from some time on, has nothing left to see. What its
+  -- loads got before makes no difference.
+  pub loads_no_more :
+      passes loadsNothing (drop start sched) (at start sched first) ≡ true → Completes state label
+  unfolding loadsNothing
+  loads_no_more h t = (start,
+      λ n i a hLe _ mem.
+        elim (rw (loadsNothing_get (state n).machine.threads i (inLoop loadsNothing h n hLe)) at
+          mem) [ ])

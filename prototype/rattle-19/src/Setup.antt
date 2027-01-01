@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A two-thread program for `AArch64User`, and a driver for the model's own interpreter.
+
+from AArch64.Base.Bits use Bits, Byte, ofNat, toBytes, ◌#◌
+from AArch64.Base.List use range
+from AArch64.Isa use aarch64Isa
+from AArch64.Machine.Memory use immediate
+from AArch64.Machine.Step use Idx
+from AArch64.State.Regs use UserRegs
+from AArch64.State.SystemRegs use SystemRegs, initHiddenRegs
+use AArch64User.Abi.Elf as Elf
+from AArch64User.Abi.ElfNumbers use EM_AARCH64, STK_LIM
+from AArch64User.Abi.Errno use EPERM
+from AArch64User.Exec.Interp use KernelOracle, UserMachineAction, UserOracle-default, next
+use AArch64User.Exec.Load as Load
+from AArch64User.Exec.PlainHost use plainHost
+from AArch64User.Exec.SystemRegs use UserConfig-systemRegs
+use AArch64User.Linux.Execve.Loaded as Loaded
+use AArch64User.Linux.Host as Host
+from AArch64User.Linux.Interface use
+    AllocVerdict, KernelChoice, KernelChoice-discrete, Request, Request-discrete, interface
+from AArch64User.Linux.Kernel use linux
+from AArch64User.Linux.State use Boot, SeccompFilter-allowAll, State
+from AArch64User.Machine.Interface use OrError
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, ask
+from AArch64User.Machine.Step use StepLabel
+from AArch64User.Machine.UserMachine use
+    Thread, Threads-get, UserMachine, absent, inKernel, ready, running
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, [], flat_map, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A static `EM_AARCH64` executable with one readable and executable segment at `0x400000`, which
+-- holds the file headers and then `code`, at the entry `0x400078`.
+unfoldable pub elfBytes : (code : List (Bits 32)) → List Byte
+elfBytes code =
+    let size = 120 + 4 * length code in
+    [ 0x7F # 8, 0x45 # 8, 0x4C # 8, 0x46 # 8, 2 # 8, 1 # 8, 1 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8,
+      0 # 8, 0 # 8, 0 # 8, 0 # 8, 0 # 8 ]
+    ++ toBytes (2 # 16)
+    ++ toBytes (EM_AARCH64 # 16)
+    ++ toBytes (1 # 32)
+    ++ toBytes (0x400078 # 64)
+    ++ toBytes (64 # 64)
+    ++ toBytes (0 # 64)
+    ++ toBytes (0 # 32)
+    ++ toBytes (64 # 16)
+    ++ toBytes (56 # 16)
+    ++ toBytes (1 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (0 # 16)
+    ++ toBytes (1 # 32)
+    ++ toBytes (5 # 32)
+    ++ toBytes (0 # 64)
+    ++ toBytes (0x400000 # 64)
+    ++ toBytes (0x400000 # 64)
+    ++ toBytes (size # 64)
+    ++ toBytes (size # 64)
+    ++ toBytes (4096 # 64)
+    ++ flat_map (λ w. toBytes w) code
+
+unfoldable pub launch : Loaded.Launch
+launch = record {
+  path = [ 0x73 # 8 ];
+  args = [ [ 0x73 # 8 ] ];
+  env = [];
+  stackLimit = STK_LIM;
+  auxv = [];
+  blocked = 0 # 64;
+  ignored = 0 # 64;
+  seccomp = SeccompFilter-allowAll;
+  interpreter = Elf.File-ofList [];
+  fixedLayout = true;
+  descriptors = [ 0, 1, 2 ];
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+}
+
+-- Two cores.
+unfoldable pub host : Host.Host
+host = plainHost 1
+
+unfoldable pub boot : Boot
+boot = Host.boot host
+
+unfoldable pub choices : Load.LoaderChoices
+choices = record { random = 0 # 128; pid = 100 # 64 }
+
+unfoldable pub sysRegs : SystemRegs
+sysRegs = UserConfig-systemRegs host.config
+
+unfoldable pub core : Idx (suc host.config.lastCore)
+unfolding host plainHost
+core = record { val = 0; isLt = tt }
+
+-- An allowed answer to each choice that the specification leaves to Linux.
+unfoldable pub defaultAnswer : (c : KernelChoice) → interface.Answer c
+defaultAnswer (KernelChoice.chance _) = false
+defaultAnswer (KernelChoice.errno usual _) = usual
+defaultAnswer KernelChoice.anyErrno = EPERM
+defaultAnswer (KernelChoice.upTo _) = 0
+defaultAnswer (KernelChoice.cpu _) = 0
+defaultAnswer (KernelChoice.index _) = 0
+defaultAnswer KernelChoice.retries = 0
+defaultAnswer (KernelChoice.verdict _ _ _) = AllocVerdict.allow 0
+defaultAnswer (KernelChoice.growth _) = []
+defaultAnswer KernelChoice.uid = 0 # 32
+defaultAnswer (KernelChoice.faultCode _) = 0 # 64
+defaultAnswer (KernelChoice.bits width) = ofNat width 0
+defaultAnswer (KernelChoice.bytes size) = map (λ _. 0 # 8) (range size)
+
+-- The world gives a new thread the number 101, and says 1 to every other system call.
+unfoldable pub replyOf : (q : Request) → Option (interface.Reply q)
+replyOf Request.threadId = some (OrError.ok (101 # 64))
+replyOf (Request.syscall _ _ _) = some (record { result = 1 # 64; outputs = []; signal = none })
+replyOf _ = none
+
+unfoldable pub file : (code : List (Bits 32)) → Elf.File
+file code = Elf.File-ofList (elfBytes code)
+
+unfoldable pub parsed : (code : List (Bits 32)) → Elf.Elf
+parsed code = record {
+  kind = Elf.Kind.exec;
+  entry = 0x400078;
+  segments = [
+    record {
+      addr = 0x400000;
+      memSize = 120 + 4 * length code;
+      offset = 0;
+      fileSize = 120 + 4 * length code;
+      readable = true;
+      writable = false;
+      executable = true;
+    },
+  ];
+  emptySegments = [];
+  alignments = [ 4096 ];
+  phdr = 0x400040;
+  phnum = 1;
+  executableStack = false;
+  interpreter = none;
+}
+
+abbrev pub Machine : Type 0
+Machine = UserMachine interface State
+
+unfoldable pub choiceOf :
+    KernelProg interface State UserRegs → Option ((c : KernelChoice) × interface.Answer c)
+choiceOf (ask (KernelReq.choose c) _) = some (c, defaultAnswer c)
+choiceOf _ = none
+
+-- A wait that may end without a reply does so.
+unfoldable pub replyIn :
+    State → KernelProg interface State UserRegs → Option ((q : Request) × interface.Reply q)
+replyIn x (ask (KernelReq.receive q _ mayEnd) _) =
+    cond (mayEnd x) none (elim (replyOf q) [ none ↦ none | some a ↦ some (q, a) ])
+replyIn _ _ = none
+
+-- What settles the next step of kernel code in `s`. The kernel reads the newest bytes.
+unfoldable pub oracleOf :
+    (s : Machine) → KernelProg interface State UserRegs → KernelOracle interface
+oracleOf s rest = record {
+  ts = λ _. length s.mem.log;
+  tread = 0;
+  mode = immediate;
+  pieces = none;
+  choice = choiceOf rest;
+  reply = replyIn s.kernel rest;
+  junk = [];
+  cleared = [];
+}
+
+-- The process that `execve` of the program leaves.
+unfoldable pub image : (code : List (Bits 32)) → Machine
+image code =
+    Loaded.ProcessImage-machine
+      (Load.processImage (Load.program boot launch choices (file code) (parsed code)) none boot
+        launch choices)
+      boot launch
+
+-- The next step of thread `i`, by its kind. User code loads the newest bytes of time `r`.
+unfoldable pub act :
+    (s : Machine) (i r : ℕ) → Thread interface State → UserMachineAction interface State host.config
+act _ _ _ absent = UserMachineAction.stutter
+act _ i _ (ready _ _) = UserMachineAction.start i core sysRegs initHiddenRegs []
+act _ i r (running _ _ _) = UserMachineAction.execute i (record UserOracle-default { tread = r }) []
+act s i _ (inKernel _ _ rest) = UserMachineAction.kernel i (oracleOf s rest)
+
+unfoldable pub go : (s : Machine) (i r : ℕ) → Option (StepLabel interface × Machine)
+go s i r = next aarch64Isa host.config linux s (act s i r (Threads-get s.threads i))
+
+-- All of this file, for a proof that runs the driver.
+pub unfolding setup = (elfBytes, launch, host, boot, choices, sysRegs, core, file, parsed, image,
+    defaultAnswer, replyOf, choiceOf, replyIn, oracleOf, act, go)
