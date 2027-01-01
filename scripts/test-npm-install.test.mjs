@@ -497,6 +497,58 @@ test("Mode 2 rejects unrecognized antt init mount layouts with version, observed
   }
 });
 
+for (const anttPkgVersion of ["0.0.261222", "0.0.261231"]) {
+  test(`Mode 2 detects dangling .antt/pkg symlink on @zeroae/antt@${anttPkgVersion} and rejects with .antt/pkg exists=true`, () => {
+    withReadOnlyFixture(({ root, pkgDir, consumerDir }) => {
+      linkLocalPackage(consumerDir, pkgDir);
+      fs.mkdirSync(path.join(consumerDir, ".antt"), { recursive: true });
+      fs.symlinkSync(
+        path.join(root, "does-not-exist"),
+        path.join(consumerDir, ".antt", "pkg"),
+        "junction",
+      );
+      const mounts = {
+        std: ".antt/lib",
+        native: ".antt/lib/native",
+      };
+      writeJson(path.join(consumerDir, "antt-project.json"), {
+        name: "consumer_m2",
+        mounts,
+        "native-extensions": ["nat"],
+      });
+
+      const logs = [];
+      assert.throws(
+        () =>
+          verifyMode2Project({
+            dir: consumerDir,
+            projectName: "consumer_m2",
+            pkgDir,
+            anttPkgVersion,
+            log: (msg) => logs.push(msg),
+          }),
+        (err) => {
+          assert.equal(err.code, "ERR_ASSERTION", `${anttPkgVersion}: expected ERR_ASSERTION`);
+          assert.ok(
+            err.message.includes(`@zeroae/antt@${anttPkgVersion}`),
+            `${anttPkgVersion}: message missing version: ${err.message}`,
+          );
+          assert.ok(
+            err.message.includes(`mounts=${JSON.stringify(mounts)}`),
+            `${anttPkgVersion}: message missing observed mounts: ${err.message}`,
+          );
+          assert.ok(
+            err.message.includes(".antt/pkg exists=true"),
+            `${anttPkgVersion}: message should report .antt/pkg exists=true: ${err.message}`,
+          );
+          return true;
+        },
+      );
+      assert.deepEqual(logs, [], `${anttPkgVersion}: must not log on rejection`);
+    });
+  });
+}
+
 test("Mode 2 rejects auto-mounted repo-only AArch64Demo alongside direct node_modules mounts", () => {
   withReadOnlyFixture(({ pkgDir, consumerDir }) => {
     linkLocalPackage(consumerDir, pkgDir);

@@ -252,16 +252,17 @@ export function verifyMode2Project({ dir, projectName, pkgDir, anttPkgVersion, l
     return "dot-antt-pkg";
   }
 
+  const pkgLinkDirExists = fs.lstatSync(pkgLinkDir, { throwIfNoEntry: false }) !== undefined;
   const canSynthesizeLegacyFallback =
     anttPkgVersion === LEGACY_ANTT_INIT_FALLBACK_VERSION &&
     project.mounts?.AArch64 === undefined &&
     project.mounts?.AArch64User === undefined &&
-    !fs.existsSync(pkgLinkDir);
+    !pkgLinkDirExists;
 
   assert.ok(
     canSynthesizeLegacyFallback,
     `Mode 2: unexpected antt init result on @zeroae/antt@${anttPkgVersion}: ` +
-      `mounts=${JSON.stringify(project.mounts)}, .antt/pkg exists=${fs.existsSync(pkgLinkDir)}. ` +
+      `mounts=${JSON.stringify(project.mounts)}, .antt/pkg exists=${pkgLinkDirExists}. ` +
       `Expected direct node_modules/@zeroae/antt-aarch64/{aarch64,aarch64-user} or ` +
       `.antt/pkg/{AArch64,AArch64User} mounts; fallback synthesis is restricted strictly to ` +
       `@zeroae/antt@${LEGACY_ANTT_INIT_FALLBACK_VERSION} when neither AArch64 nor AArch64User ` +
