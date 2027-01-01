@@ -26,5 +26,5 @@ The rest is scaffolding. `Setup.antt` and `Sound.antt` come from Rattle's `docs/
 | `src/Never.antt` | A thread that loads the old value once, and never loads the address again, stays fair (`fair`). By the "views move on" wording it wouldn't (`notFloor`). |
 | `src/While.antt` | A thread that loads the old value three times after the store has finished, and then the new one, stays fair (`fair`, `gets`). |
 | `src/Clause.antt` | A blocked or ended thread owes nothing (`blocked_owes`). `coh` tells exactly what a load or an atomic got (`load_exact`, `rmw_exact`). In a fair run one bound does for all stores made by time `t` (`settled`). |
-| `src/Order.antt` | With such a bound, no cycle and finitely many threads, an infinite run can be put in an order that starts with step 0 and leaves none out (`linear`). Without a bound it can't (`bound_needed`, `no_order`). |
+| `src/Order.antt` | With such a bound, no cycle and finitely many threads, an infinite run can be put in an order that leaves no step out (`linear`). A rank, such as the time in the log, replaces the last two conditions (`linearByRank`). Without a bound it can't (`bound_needed`, `no_order`). |
 | `with-blocker-b.patch` | What changes here when Blocker B's patch is applied first: two lines in a proof, three patterns, and one move of the schedules. |
