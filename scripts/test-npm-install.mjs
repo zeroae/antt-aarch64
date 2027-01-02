@@ -530,14 +530,17 @@ checked_aarch64 = aarch64_proved
 `;
 
     // Combined consumer importing headline theorem bundles from both AArch64 and AArch64User, the
-    // lemmas about a thread's views, and the results that Rattle imports by module. `pub from` counts
-    // as a use, so nothing warns.
+    // lemmas about a thread's views, what `CertWithin_of_WX` needs, and the results that Rattle imports
+    // by module. `pub from` counts as a use, so nothing warns.
     const combinedSrc = `from AArch64.Proofs.Proved use allProved as aarch64_proved
 pub from AArch64.Proofs.Proved use RcscSync, stepBarrier_dmb_ish_post
 from AArch64.Theory.Theorems use AllTheorems as AArch64AllTheorems
 from AArch64User.Proofs.Proved use allProved as aarch64_user_proved
 pub from AArch64User.Proofs.Proved use
-    Closed-Steps_memory_grows, UserAnswer_to_armMemory, drainMem_syncs_views, syncMem_syncs_views
+    CertWithin_of_WX, Closed-Steps_memory_grows, KernelAnswer_threads, KernelReq-Starts,
+    KernelStep_initial, Prog-NotInsnStuck_bind, RunsWithin, Threads-all_set,
+    UserAnswer_to_armMemory, WxGrows_refl, WxInvariant, WxMemory_init, cycleWithin_storesIn,
+    drainMem_syncs_views, syncMem_syncs_views
 from AArch64User.Theorems use AllTheorems as AArch64UserAllTheorems
 pub from AArch64User.Proofs.Fair use
     drainAll, drainAllAux, drainAll_preserves_kernel_status, userStepCert_to_userStep
