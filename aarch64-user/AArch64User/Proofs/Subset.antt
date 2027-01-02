@@ -13,7 +13,8 @@ from AArch64.Base.Bits use
     Bits, Byte, ext, mask32, ofBytes, ofNat32, ofNat64, toNat, toNat_lt, trunc32
 from AArch64.Base.List use contains, filterBool, range, rangeFrom
 from AArch64.Base.Lts use Steps, Steps-single, Steps-trans, cons, nil
-from AArch64.Base.Table use Table, const, get, get_set_other, get_set_same, ofFn, set
+from AArch64.Base.Table use
+    Table, const, ext as table_ext, get, get_ofFn, get_set_other, get_set_same, ofFn, set
 from AArch64.Config.CpuModel use
     CpuModel, EntryPoint, exception, instruction as epInstruction, interrupt
 from AArch64.Config.Profile use Profile
@@ -54,7 +55,7 @@ from AArch64User.Machine.AddressSpace use
 from AArch64User.Machine.Closed use Closed, Label, Step as ClosedStep
 from AArch64User.Machine.Interface use Event, Interface, SampleSource, notice
 from AArch64User.Machine.Kernel use
-    Kernel, MayReach, MayReachBytes, Unpromised, reach as kernelReach
+    Kernel, MayReach, MayReachBytes, MayReachLoc, Unpromised, reach as kernelReach
 from AArch64User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans, ask, block, receive
 from AArch64User.Machine.Modelled use Closed-Modelled, Thread-Modelled, UserMachine-Modelled
 from AArch64User.Machine.Pins use
@@ -86,11 +87,11 @@ from AArch64User.Proofs.Basics use
     mem_map, mem_map_of_mem, mem_of_contains, mem_right, mem_singleton, split_option
 from AArch64User.Proofs.Fair use userStepCert_to_userStep
 from AArch64User.Proofs.Lent use
-    Thread-contest_running, Threads-get_contest, byteAfter_none_of_not_mem, cond_some, locEq_eq,
-    opt_some
+    Step-threads, Thread-contest_running, Threads-get_contest, byteAfter_none_of_not_mem, cond_some,
+    locEq_eq, opt_some
 from AArch64User.Proofs.Reach use Kernel-lookup_reach
 from AArch64User.Proofs.Threads use
-    Threads-ext, Threads-get_set_ne, Threads-get_set_same, Threads-length_set
+    Threads-all_set, Threads-ext, Threads-get_set_ne, Threads-get_set_same, Threads-length_set
 from AArch64User.Proofs.WriteSafe use
     AnswersIn, Prog-StoresIn, Prog-StoresIn_next, Prog-StoresIn_stores, Req-StoresIn, TranslatesIn,
     Within, cycleWithin_storesIn, spaceTranslate_translatesIn, translateByte_write_lookup
@@ -3164,7 +3165,7 @@ pub data Prog-NotInsnStuck {A : Type 0} : Prog A → Type 0 where
       → ((a : Resp q) → Prog-NotInsnStuck (k a))
       → Prog-NotInsnStuck (step q k)
 
-Prog-NotInsnStuck_bind : {A B : Type 0} {p : Prog A} {f : A → Prog B}
+pub Prog-NotInsnStuck_bind : {A B : Type 0} {p : Prog A} {f : A → Prog B}
     → Prog-NotInsnStuck p
     → ((a : A) → Prog-NotInsnStuck (f a))
     → Prog-NotInsnStuck (Prog-bind p f)
@@ -3468,6 +3469,15 @@ fillFrames_adds : {S : PAddr → Type 0} (m : Memory ℕ) (first count : ℕ) (n
     → Adds S m (fillFrames m first count new)
 unfolding fillFrames
 fillFrames_adds _ _ _ _ = adds_same refl refl
+
+fillFrames_none : (m : Memory ℕ) (count : ℕ) (new : Contents)
+    → count ≡ 0
+    → (fillFrames m count count new).initial ≡ m.initial
+unfolding fillFrames
+fillFrames_none m count new e = table_ext λ a.
+    let empty : (nat_leb count (a / pageBytes) && ltb (a / pageBytes) (count + count)) ≡ false =
+      grind e in
+    get_ofFn _ a ∙ rw empty refl
 
 promise_keeps : {S : PAddr → Type 0} (m : Memory ℕ) (i : Agent ℕ) (bs : Bytes)
     → Within S (Bytes-loc bs)
@@ -3968,6 +3978,7 @@ abbrev ThreadStrays :
 ThreadStrays Data K x t =
     (r : Regs) (d : Bool) (la : Bits 64) (size : ℕ) (acc : Access) (k : Translation → Prog Regs)
     → t ≡ running r d (step (reqTranslate la size acc) k)
+    → (loc : Loc) → MayReachLoc K x acc.kind la size loc
     → StraysIn Data K x acc.kind (toNat la) size
 
 translatesIn_mono : {S S' : PAddr → Type 0} {kind : AccessKind} (tr : Translation)
@@ -4012,7 +4023,7 @@ mod _ {I : Interface} {κ : Type 0} {small : InstrSet} {h : UserConfig} {K : Ker
         (spaceTranslate_translatesIn (K.space s.kernel) la sz acc))
   userAnswer_fits {r = r} {d = d} {k = k} hSp _ hStray
         (UserAnswer.unpromised {la = la} {sz = sz} {acc = acc} {loc = loc} strays) =
-      let hIn = hStray r d la sz acc k refl in
+      let hIn = hStray r d la sz acc k refl loc strays in
       (λ hKind loc' attr e.
           translate_ok (K.space s.kernel) la sz acc loc (strays_execute hKind hIn strays) ∙ e,
         λ hKind. strays_store hSp.writable hKind hIn strays)
@@ -4074,6 +4085,25 @@ wxGrows_trans :
 wxGrows_trans f g = record {
   moreCode = λ a b hc. g.moreCode a b (f.moreCode a b hc);
   moreData = λ a hd. g.moreData a (f.moreData a hd);
+}
+
+-- Memory after a step that adds only stores to data, and leaves the code of the new layout in place.
+wxMemory_grows :
+    {L : Type 0} {Code : L → PAddr → Byte → Type 0} {Data : L → PAddr → Type 0} {g g' : L}
+    {m m' : Memory ℕ}
+    → WxGrows Code Data g g'
+    → WxMemory (Code g) (Data g) m
+    → Adds (Data g) m m'
+    → CodeIn (Code g') m'
+    → WxMemory (Code g') (Data g') m'
+wxMemory_grows f hm adds hCode = record {
+  code = hCode;
+  stored = λ msg hIn a hA.
+      f.moreData a
+        (elim (adds.log msg hIn) [ inl hOld ↦ hm.stored msg hOld a hA | inr hNew ↦ hNew a hA ]);
+  prefetched = λ ag pf hIn.
+      let (hLoc, hBytes) = hm.prefetched ag pf (adds.prefetched ag pf hIn) in
+      (hLoc, λ ab hAb. f.moreCode ab.0 ab.1 (hBytes ab hAb));
 }
 
 -- The stores of an instruction go where its translations led, and another thread may have made more
@@ -4195,15 +4225,17 @@ mod _ {I : Interface} {κ L : Type 0} {small : InstrSet} {h : UserConfig}
         space = λ _. sp;
         unpromised = λ _ _ _. Unpromised.faults;
       } in
-      user_step {K = strict} hSp hm (λ _ _ _ _ _ _ _ _ _ _ _ hMay. absurd (cc hMay.1))
+      user_step {K = strict} hSp hm (λ _ _ _ _ _ _ _ _ _ _ _ _ _ hMay. absurd (cc hMay.1))
         (userStepCert_to_userStep {K = strict} {s = record s { mem = _ }} mode ok).1 ht
 
 -- ## A step of the kernel
 
--- The request gives memory no new initial contents. Only `fork`, for a child in the model, and
--- `exec` do.
+-- The request gives memory no new initial contents. Only `exec` does, and a `fork` that copies frames
+-- for a child in the model. One that copies none, as for a thread that stores its own number, does
+-- not.
 abbrev pub KernelReq-KeepsInitial : {I : Interface} {κ : Type 0} → KernelReq I κ → Type 0
-KernelReq-KeepsInitial (KernelReq.fork child) = child.inModel ≡ false
+KernelReq-KeepsInitial {κ = κ} (KernelReq.fork child) =
+    (child.inModel ≡ false) ⊎ ((x : κ) → child.copied x ≡ 0)
 KernelReq-KeepsInitial (KernelReq.exec _ _) = ⊥
 KernelReq-KeepsInitial _ = Unit {0}
 
@@ -4309,7 +4341,15 @@ mod _ {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : User
           (keeps_trans (clearPrefetched_keeps _ _) (clearExclThreads_keeps _ cleared))))
   kernelAnswer_keeps _ (KernelAnswer.noSpawn _) = kernel_keeps keeps_refl
   kernelAnswer_keeps _ (KernelAnswer.fork _ inModel _ _ _ cleared _) =
-      (λ e. absurd (cc (sym inModel ∙ e)),
+      (λ hNo. elim hNo [
+        | inl outside ↦ absurd (cc (sym inModel ∙ outside))
+        | inr copiesNone ↦
+            (clearExclThreads_keeps {S = S} _ cleared).0
+            ∙ (clearPrefetched_keeps {S = S} _ _).0
+            ∙ (drainMem_keeps {S = S} _ _).0
+            ∙ fillFrames_none _ _ _ (copiesNone _)
+            ∙ (syncMem_keeps {S = S} _ _).0
+      ],
         adds_trans (syncMem_keeps _ _).1 (
           adds_trans (fillFrames_adds _ _ _ _) (
             adds_trans (drainMem_keeps _ _).1
@@ -4351,8 +4391,8 @@ mod _ {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : User
         ] in
       kernel_keeps (applyCopyOut_keeps _ _ pieces (copyingTo_within pieces same hLoc))
 
--- A step of the kernel keeps the initial contents, unless it may load a program. So `CodeIn` holds
--- on.
+-- A step of the kernel keeps the initial contents, unless it may load a program or copy memory for a
+-- child. So `CodeIn` holds on.
 pub KernelStep_initial :
     {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
     {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs} {e : Option (Event I)}
@@ -4368,33 +4408,41 @@ KernelStep_initial st hNo =
 -- A program that never writes its code. The caller picks what code and data are: `Code g a b` says
 -- that the byte `b` of a program is at address `a`, and `Data g a` that `a` may be written. Both may
 -- grow while the process runs, as when it makes a child or loads another program, so they depend on
--- a `Layout`. `Holds g x` is the caller's own invariant: with the kernel in state `x`, memory is
--- laid out as `g` says. A program whose layout is fixed takes `Unit` for it.
+-- a `Layout`. A program whose layout is fixed takes `Unit` for it. What was data once never becomes
+-- code, not even a page that was writable and never written.
 --
--- A user step leaves the kernel's state alone, so only `kernel` and `act` must keep `Holds`. They and
--- `strays` start from a reachable state, where promises have been certified, and may use whatever the
--- caller has shown of those, such as where each thread is in its program.
-pub record WxInvariant {I : Interface} {κ ω : Type 0} (small : InstrSet) (h : UserConfig)
-    (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) : Type 1 where
-  pub Layout : Type 0
-  pub Code : Layout → PAddr → Byte → Type 0
-  pub Data : Layout → PAddr → Type 0
-  pub Holds : Layout → κ → Type 0
+-- `Holds g x ts` is the caller's own invariant: with the kernel in state `x` and the threads at `ts`,
+-- memory is laid out as `g` says. It may also say where the threads are, for example that none is
+-- about to map a page for writing and executing. The caller shows that steps of the program, the
+-- kernel and the world keep it, and may use that they start from a reachable state. Promises,
+-- prefetching, forgetting and certificates are not the caller's business.
+--
+-- Code is in the initial contents of memory: from the start, or since an `exec` or a `fork`. Code that
+-- is stored later, by the program or by the kernel, is not covered.
+pub record WxInvariant {I : Interface} {κ ω Layout : Type 0} (Code : Layout → PAddr → Byte → Type 0)
+    (Data : Layout → PAddr → Type 0) (Holds : Layout → κ → Threads I κ → Type 0) (small : InstrSet)
+    (h : UserConfig) (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) : Type 0 where
   -- No page is both writable and executable: what a thread may write, itself or through the
   -- kernel, is data, what it may execute is code, and no byte is both.
-  pub apart : {g : Layout} {x : κ} → Holds g x → (a : PAddr) (b : Byte) → Code g a b → Data g a → ⊥
-  pub writable : {g : Layout} {x : κ}
-      → Holds g x
+  pub apart : {g : Layout} {x : κ} {ts : Threads I κ}
+      → Holds g x ts
+      → (a : PAddr) (b : Byte) → Code g a b
+      → Data g a
+      → ⊥
+  pub writable : {g : Layout} {x : κ} {ts : Threads I κ}
+      → Holds g x ts
       → (i la a : ℕ) → lookup (kernelReach K (K.viewOf i x)) write la ≡ some a
       → Data g a
-  pub executable : {g : Layout} {x : κ}
-      → Holds g x
+  pub executable : {g : Layout} {x : κ} {ts : Threads I κ}
+      → Holds g x ts
       → (i la a : ℕ) → lookup (K.space (K.viewOf i x)) execute la ≡ some a
       → (b : Byte) × Code g a b
-  -- Every word that a thread may fetch is in `small` and never stuck, on every core and with any
-  -- registers.
-  pub decodes : {g : Layout} {x : κ}
-      → Holds g x
+  -- Every aligned word that a thread may execute runs within `small`, on every core and with any
+  -- registers of user mode, since a certificate may run a thread from registers that no reachable
+  -- state has. `small` must have the undefined words too. An instruction that is modelled only for
+  -- some values of a register, such as `MSR FPCR`, does not qualify.
+  pub decodes : {g : Layout} {x : κ} {ts : Threads I κ}
+      → Holds g x ts
       → (i : ℕ) (j : Idx (suc h.lastCore)) (r : Regs) → UserMode h r.sys
       → r.user.pc.val % 4 ≡ 0
       → (a : PAddr) → lookup (K.space (K.viewOf i x)) execute r.user.pc.val ≡ some a
@@ -4403,45 +4451,67 @@ pub record WxInvariant {I : Interface} {κ ω : Type 0} (small : InstrSet) (h : 
       → Code g (a + 2) b₂
       → Code g (a + 3) b₃
       → RunsWithin small (h.cfg.cpu j) r (ofBytes 32 [ b₀, b₁, b₂, b₃ ])
-  -- The start: the code is in place, and no thread is inside an instruction.
+  -- The start. The code is in place, every store so far went to data, and only code has been fetched
+  -- early: `WxMemory_init` shows this of memory before the first store. No thread is inside an
+  -- instruction.
   pub first : Layout
-  pub firstHolds : Holds first s.kernel
+  pub firstHolds : Holds first s.kernel s.threads
   pub firstMemory : WxMemory (Code first) (Data first) s.mem
   pub firstThreads : (i : ℕ) → Thread-AtRest (Data first) (Threads-get s.threads i)
-  -- Where the space promises nothing and the access may succeed all the same, as just after another
-  -- thread unmapped the page, a store must lead to data, and there must be no fetch. A load may find
+  -- An access that the space does not promise may succeed all the same, as just after another thread
+  -- unmapped the page. If it can, it must be no fetch, and a store must lead to data. A load may find
   -- anything.
   pub strays : (c : Closed I κ ω)
       → Reachable (aarch64IsaWithin small) h K W s c
-      → (g : Layout) → Holds g c.kernel
+      → (g : Layout) → Holds g c.kernel c.threads
       → WxMemory (Code g) (Data g) c.mem
       → (i : ℕ) (r : Regs) (d : Bool) (la : Bits 64) (size : ℕ) (acc : Access)
         (k : Translation → Prog Regs)
       → Threads-get c.threads i ≡ running r d (step (reqTranslate la size acc) k)
+      → (loc : Loc) → MayReachLoc K (K.viewOf i c.kernel) acc.kind la size loc
       → StraysIn (Data g) K (K.viewOf i c.kernel) acc.kind (toNat la) size
+  -- A step of the program. It leaves the kernel's state alone, and the layout with it.
+  pub program : (c : Closed I κ ω)
+      → Reachable (aarch64IsaWithin small) h K W s c
+      → (g : Layout) → Holds g c.kernel c.threads
+      → WxMemory (Code g) (Data g) c.mem
+      → (i : ℕ) (old new : Thread I κ) (l : StepLabel I) (m : Memory ℕ)
+      → Threads-get c.threads i ≡ old
+      → UserStep (aarch64IsaWithin small) h K (seenBy K c.machine i) i old l new m
+      → Holds g c.kernel (Threads-set c.threads i new)
   -- A step of the kernel. `KernelStep_initial` gives `CodeIn` for the same code, unless the step
-  -- loads a program.
+  -- loads a program or copies memory for a child.
   pub kernel : (c : Closed I κ ω)
       → Reachable (aarch64IsaWithin small) h K W s c
-      → (g : Layout) → Holds g c.kernel
+      → (g : Layout) → Holds g c.kernel c.threads
       → WxMemory (Code g) (Data g) c.mem
       → (i : ℕ) (pins : Pins) (views : RegViews) (rest : KernelProg I κ UserRegs)
         (e : Option (Event I)) (t : UserMachine I κ)
       → Threads-get c.threads i ≡ inKernel pins views rest
       → KernelStep h K (seenBy K c.machine i) i pins views rest e t
-      → (g' : Layout) × WxGrows Code Data g g' × Holds g' t.kernel × CodeIn (Code g') t.mem
+      → (g' : Layout) × WxGrows Code Data g g'
+        × Holds g' t.kernel t.threads
+        × CodeIn (Code g') t.mem
   -- An act of the world writes only to data.
   pub act : (c : Closed I κ ω)
       → Reachable (aarch64IsaWithin small) h K W s c
-      → (g : Layout) → Holds g c.kernel
+      → (g : Layout) → Holds g c.kernel c.threads
       → WxMemory (Code g) (Data g) c.mem
       → (a : I.Act) (x : κ) → Memᴰ x (K.effectOf c.kernel a).next
       → c.status ≡ none
       → UserMachine-accepts K c.machine a ≡ true
       → (g' : Layout) × WxGrows Code Data g g'
-        × Holds g' x
+        × Holds g' x c.threads
         × CodeIn (Code g') c.mem
         × Within (Data g') (Bytes-loc (K.effectOf c.kernel a).writes)
+  -- While a thread is in a system call, other threads and the world may contest the bytes that it
+  -- works on. What the invariant says of threads must not depend on that.
+  pub contest : {g : Layout} {x : κ} {ts ts' : Threads I κ}
+      → Holds g x ts
+      → ((i : ℕ)
+          → (strong : Bool) × (hit : Loc) × (Threads-get ts' i
+              ≡ Thread-contest strong hit (Threads-get ts i)))
+      → Holds g x ts'
 
 -- ## The invariant of the machine
 
@@ -4454,10 +4524,7 @@ mod _ {I : Interface} {κ L : Type 0} {small : InstrSet} {h : UserConfig}
       → WxThreads g ts
       → WxThread small h Code Data g t
       → WxThreads g (Threads-set ts i t)
-  wxThreads_set {g = g} {ts = ts} {i = i} {t = t} hts ht = λ j. elim (ℕ_discrete i j) [
-    | yes e ↦ subst (WxThread small h Code Data g) (sym (rw e (Threads-get_set_same ts j t))) ht
-    | no ne ↦ subst (WxThread small h Code Data g) (sym (Threads-get_set_ne ts i j t ne)) (hts j)
-  ]
+  wxThreads_set {g = g} hts ht = Threads-all_set {P = WxThread small h Code Data g} hts ht
 
   wxThread_contest : {g : L} (strong : Bool) (hit : Loc) (t : Thread I κ)
       → WxThread small h Code Data g t
@@ -4533,17 +4600,19 @@ mod _ {I : Interface} {κ L : Type 0} {small : InstrSet} {h : UserConfig}
         | inr hOld ↦ hPins x hOld
       ]
 
-mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : Kernel I κ}
-    {W : World I ω} {s : Closed I κ ω} (inv : WxInvariant small h K W s) where
+mod _ {I : Interface} {κ ω L : Type 0} {Code : L → PAddr → Byte → Type 0}
+    {Data : L → PAddr → Type 0} {Holds : L → κ → Threads I κ → Type 0} {small : InstrSet}
+    {h : UserConfig} {K : Kernel I κ} {W : World I ω} {s : Closed I κ ω}
+    (inv : WxInvariant Code Data Holds small h K W s) where
   -- The caller's invariant, with what follows from it about memory and threads.
-  record WxState (g : inv.Layout) (m : UserMachine I κ) : Type 0 where
-    holds : inv.Holds g m.kernel
-    memory : WxMemory (inv.Code g) (inv.Data g) m.mem
-    threads : WxThreads {small = small} {h = h} {Code = inv.Code} {Data = inv.Data} g m.threads
+  record WxState (g : L) (m : UserMachine I κ) : Type 0 where
+    holds : Holds g m.kernel m.threads
+    memory : WxMemory (Code g) (Data g) m.mem
+    threads : WxThreads {small = small} {h = h} {Code = Code} {Data = Data} g m.threads
 
-  wxSpace : {g : inv.Layout} {x : κ}
-      → inv.Holds g x
-      → (i : ℕ) → WxSpace small h (inv.Code g) (inv.Data g) (K.space (K.viewOf i x))
+  wxSpace : {g : L} {x : κ} {ts : Threads I κ}
+      → Holds g x ts
+      → (i : ℕ) → WxSpace small h (Code g) (Data g) (K.space (K.viewOf i x))
   wxSpace {x = x} holds i = record {
     apart = inv.apart holds;
     writable =
@@ -4553,64 +4622,53 @@ mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : 
   }
 
   -- Every state that a certificate may start from, one step at most from a reachable one.
-  certBase_state : (c : Closed I κ ω) {g : inv.Layout} {sS : UserMachine I κ}
+  certBase_state : (c : Closed I κ ω) {g : L} {sS : UserMachine I κ}
       → Reachable (aarch64IsaWithin small) h K W s c
       → WxState g c.machine
       → CertBase (aarch64IsaWithin small) h K c.machine sS
-      → (g' : inv.Layout) × WxState g' sS
+      → (g' : L) × WxState g' sS
   unfolding seenBy setThread machineSpace machineReach UserMachine-afterAct
   certBase_state _ {g = g} _ st CertBase.current = (g, st)
-  certBase_state c {g = g} hc st (CertBase.user {i = i} now move) =
+  certBase_state c {g = g} hc st
+        (CertBase.user {i = i} {old = old} {new = new} {l = l} {m = m} now move) =
       let (hThread, hMem) =
         user_step {s = seenBy K c.machine i} (wxSpace st.holds i) st.memory
           (λ r d la size acc k e.
             inv.strays c hc g st.holds st.memory i r d la size acc k (now ∙ e))
-          move (subst (WxThread small h inv.Code inv.Data g) now (st.threads i)) in
-      (g, record { holds = st.holds; memory = hMem; threads = wxThreads_set st.threads hThread })
+          move (subst (WxThread small h Code Data g) now (st.threads i)) in
+      (g,
+        record {
+          holds = inv.program c hc g st.holds st.memory i old new l m now move;
+          memory = hMem;
+          threads = wxThreads_set st.threads hThread;
+        })
   certBase_state c {g = g} hc st
         (CertBase.kernel {i = i} {pins = pins} {views = views} {rest = rest} {e = e} {t = t} inside
           move) =
-      let hPins : Within (inv.Data g) pins.written =
-        subst (WxThread small h inv.Code inv.Data g) inside (st.threads i) in
+      let hPins : Within (Data g) pins.written =
+        subst (WxThread small h Code Data g) inside (st.threads i) in
       let hWr = inv.writable st.holds i in
-      let (_, adds) = kernelStep_keeps {S = inv.Data g} hWr hPins move in
-      let hThreads = kernelStep_threads {Code = inv.Code} move hWr hPins st.threads in
+      let (_, adds) = kernelStep_keeps {S = Data g} hWr hPins move in
+      let hThreads = kernelStep_threads {Code = Code} move hWr hPins st.threads in
       let (g', grows, hHolds, hCode) =
         inv.kernel c hc g st.holds st.memory i pins views rest e t inside move in
       (g',
         record {
           holds = hHolds;
-          memory = record {
-            code = hCode;
-            stored = λ msg hIn a hA. grows.moreData a (elim (adds.log msg hIn) [
-              | inl hOld ↦ st.memory.stored msg hOld a hA
-              | inr hNew ↦ hNew a hA
-            ]);
-            prefetched = λ ag pf hIn.
-                let (hLoc, hBytes) = st.memory.prefetched ag pf (adds.prefetched ag pf hIn) in
-                (hLoc, λ ab hAb. grows.moreCode ab.0 ab.1 (hBytes ab hAb));
-          };
+          memory = wxMemory_grows grows st.memory adds hCode;
           threads = λ j. wxThread_grows (Threads-get t.threads j) grows (hThreads j);
         })
   certBase_state c {g = g} hc st (CertBase.act {a = a} {x = x} next idle accepts hit cleared _) =
       let (g', grows, hHolds, hCode, hWrites) =
         inv.act c hc g st.holds st.memory a x next idle accepts in
-      let hOld : WxMemory (inv.Code g') (inv.Data g') c.mem = record {
-        code = hCode;
-        stored = λ msg hIn b hB. grows.moreData b (st.memory.stored msg hIn b hB);
-        prefetched = λ ag pf hIn.
-            let (hLoc, hBytes) = st.memory.prefetched ag pf hIn in
-            (hLoc, λ ab hAb. grows.moreCode ab.0 ab.1 (hBytes ab hAb));
-      } in
       (g',
         record {
-          holds = hHolds;
-          memory = wxMemory_keeps hOld (
+          holds = inv.contest hHolds λ j. (true, _, Threads-get_contest true _ c.threads j);
+          memory = wxMemory_keeps (wxMemory_grows grows st.memory adds_refl hCode) (
               keeps_trans (appendWorldWrites_keeps _ _ hWrites) (clearExclThreads_keeps _ cleared));
           threads = λ j.
-              subst (WxThread small h inv.Code inv.Data g')
-                (sym (Threads-get_contest true _ c.threads j))
-                (wxThread_contest true _ (Threads-get c.threads j)
+              subst (WxThread small h Code Data g') (sym (Threads-get_contest true _ c.threads j)) (
+                wxThread_contest true _ (Threads-get c.threads j)
                   (wxThread_grows (Threads-get c.threads j) grows (st.threads j)));
         })
   certBase_state c {g = g} _ st (CertBase.promise i bytes hPermits) = (g,
@@ -4638,11 +4696,11 @@ mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : 
         threads = st.threads;
       })
 
-  machineStep_state : (c : Closed I κ ω) {g : inv.Layout} {l : StepLabel I} {p : UserMachine I κ}
+  machineStep_state : (c : Closed I κ ω) {g : L} {l : StepLabel I} {p : UserMachine I κ}
       → Reachable (aarch64IsaWithin small) h K W s c
       → WxState g c.machine
       → Step (aarch64IsaWithin small) h K c.machine l p
-      → (g' : inv.Layout) × WxState g' p
+      → (g' : L) × WxState g' p
   unfolding setThread
   machineStep_state c hc st (Step.user now move _ _ _) =
       certBase_state c hc st (CertBase.user now move)
@@ -4650,9 +4708,11 @@ mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : 
       certBase_state c hc st (CertBase.kernel inside move)
   machineStep_state c hc st (Step.act next idle accepts hit cleared noDangling _) =
       certBase_state c hc st (CertBase.act next idle accepts hit cleared noDangling)
-  machineStep_state c {g = g} _ st (Step.contest {i = i} a _ _) = (g,
+  machineStep_state c {g = g} _ st (Step.contest {i = i} a other race) = (g,
       record {
-        holds = st.holds;
+        holds = inv.contest st.holds (
+            Step-threads {isa = aarch64IsaWithin small} {h = h} {K = K}
+              (Step.contest a other race));
         memory = st.memory;
         threads =
             wxThreads_set st.threads
@@ -4666,18 +4726,18 @@ mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : 
   machineStep_state c hc st (Step.forget i _) = certBase_state c hc st (CertBase.forget i)
   machineStep_state _ {g = g} _ st Step.stutter = (g, st)
 
-  closedStep_state : (c : Closed I κ ω) {g : inv.Layout} {l : Label} {c' : Closed I κ ω}
+  closedStep_state : (c : Closed I κ ω) {g : L} {l : Label} {c' : Closed I κ ω}
       → Reachable (aarch64IsaWithin small) h K W s c
       → WxState g c.machine
       → ClosedStep (aarch64IsaWithin small) h K W c l c'
-      → (g' : inv.Layout) × WxState g' c'.machine
+      → (g' : L) × WxState g' c'.machine
   closedStep_state c hc st (ClosedStep.ofMachine move) = machineStep_state c hc st move
   closedStep_state _ {g = g} _ st (ClosedStep.ofWorld _ _) = (g, st)
   closedStep_state c hc st (ClosedStep.sync move _) = machineStep_state c hc st move
 
   reachable_state : (c : Closed I κ ω)
       → Reachable (aarch64IsaWithin small) h K W s c
-      → (g : inv.Layout) × WxState g c.machine
+      → (g : L) × WxState g c.machine
   unfolding closedLts
   reachable_state c (s₀, ls, start, steps) =
       go steps ([], nil) (inv.first,
@@ -4691,105 +4751,101 @@ mod _ {I : Interface} {κ ω : Type 0} {small : InstrSet} {h : UserConfig} {K : 
       go : {a b : Closed I κ ω} {ls' : List Label}
           → Steps (closedLts (aarch64IsaWithin small) h K W s) a ls' b
           → (past : List Label) × Steps (closedLts (aarch64IsaWithin small) h K W s) s₀ past a
-          → (g : inv.Layout) × WxState g a.machine
-          → (g : inv.Layout) × WxState g b.machine
+          → (g : L) × WxState g a.machine
+          → (g : L) × WxState g b.machine
       go nil _ st = st
       go (cons {s₁ = a} {l = l} move rest) (past, before) (_, st) =
           go rest (past ++ [ l ], Steps-trans before (Steps-single move))
             (closedStep_state a (s₀, past, start, before) st move)
 
-  -- ## Certificates
+-- ## Certificates
 
+mod _ {I : Interface} {κ L : Type 0} {Code : L → PAddr → Byte → Type 0} {Data : L → PAddr → Type 0}
+    {small : InstrSet} {h : UserConfig} {K : Kernel I κ} {g : L} where
   wxThread_sample :
-      {g : inv.Layout} {sp : AddressSpace} {m : Memory ℕ} {r : Regs} {d : Bool} {x : SampleSource}
+      {sp : AddressSpace} {m : Memory ℕ} {r : Regs} {d : Bool} {x : SampleSource}
       {k : Bits 64 → Prog Regs}
-      → WxSpace small h (inv.Code g) (inv.Data g) sp
-      → WxMemory (inv.Code g) (inv.Data g) m
-      → WxThread {I = I} {κ = κ} small h inv.Code inv.Data g
+      → WxSpace small h (Code g) (Data g) sp
+      → WxMemory (Code g) (Data g) m
+      → WxThread {I = I} {κ = κ} small h Code Data g
           (running r d (step (platform (SampleSource-req x)) k))
-      → (v : Bits 64) → WxThread {I = I} {κ = κ} small h inv.Code inv.Data g (running r d (k v))
+      → (v : Bits 64) → WxThread {I = I} {κ = κ} small h Code Data g (running r d (k v))
   wxThread_sample {m = m} hSp hm (hPh, hSt) v =
       (phase_next {m = m} hSp hm.code hPh v tt, λ g' f. Prog-StoresIn_next (hSt g' f) v tt)
 
   userCertPrefix_thread :
-      (c : UserMachine I κ) {g : inv.Layout} {large : Isa} {sp : AddressSpace} {i : ℕ}
-      {tL tS tEnd : Thread I κ} {mL mS mEnd : Memory ℕ} {cert : List CertAction}
-      {hCert : UserCertify large h sp i tL mL cert}
-      → WxSpace small h (inv.Code g) (inv.Data g) sp
-      → WxMemory (inv.Code g) (inv.Data g) mS
-      → WxThread small h inv.Code inv.Data g tS
+      (c : UserMachine I κ) {large : Isa} {sp : AddressSpace} {i : ℕ} {tL tS tEnd : Thread I κ}
+      {mL mS mEnd : Memory ℕ} {cert : List CertAction} {hCert : UserCertify large h sp i tL mL cert}
+      → WxSpace small h (Code g) (Data g) sp
+      → WxMemory (Code g) (Data g) mS
+      → WxThread small h Code Data g tS
       → UserCertPrefix large (aarch64IsaWithin small) h sp i hCert tS mS tEnd mEnd
-      → WxThread small h inv.Code inv.Data g tEnd
+      → WxThread small h Code Data g tEnd
   userCertPrefix_thread _ _ _ ht UserCertPrefix.stopStep = ht
   userCertPrefix_thread _ _ _ ht UserCertPrefix.stopSample = ht
   userCertPrefix_thread c hSp hm ht (UserCertPrefix.nextStep {mode = mode} ok rest) =
       let (ht', hm') = cert_step K c mode hSp hm ht ok in userCertPrefix_thread c hSp hm' ht' rest
-  userCertPrefix_thread c {g = g} hSp hm ht (UserCertPrefix.nextSample {d = d} v e rest) =
+  userCertPrefix_thread c hSp hm ht (UserCertPrefix.nextSample {d = d} v e rest) =
       userCertPrefix_thread c hSp hm
-        (wxThread_sample {d = d} hSp hm (subst (WxThread small h inv.Code inv.Data g) e ht) v) rest
+        (wxThread_sample {d = d} hSp hm (subst (WxThread small h Code Data g) e ht) v) rest
 
+  -- A certificate leaves the kernel's state alone, and so every thread's space.
   seqCertPrefix_thread :
-      {g : inv.Layout} {large : Isa} {sL sS : UserMachine I κ} {tEnd : Thread I κ}
-      {hSeq : SeqCertify large h K sL}
+      {large : Isa} {sL sS : UserMachine I κ} {tEnd : Thread I κ} {hSeq : SeqCertify large h K sL}
       → sL.kernel ≡ sS.kernel
-      → WxState g sS
+      → ((i : ℕ) → WxSpace small h (Code g) (Data g) (K.space (K.viewOf i sS.kernel)))
+      → WxMemory (Code g) (Data g) sS.mem
+      → WxThreads {small = small} {h = h} {Code = Code} {Data = Data} g sS.threads
       → SeqCertPrefix large (aarch64IsaWithin small) h K hSeq sS tEnd
-      → WxThread small h inv.Code inv.Data g tEnd
+      → WxThread small h Code Data g tEnd
   unfolding setThread machineSpace seenBy
-  seqCertPrefix_thread _ st (SeqCertPrefix.stopStep {i = i}) = st.threads i
-  seqCertPrefix_thread _ st (SeqCertPrefix.stopSample {i = i}) = st.threads i
-  seqCertPrefix_thread {g = g} {sS = sS} eK st
+  seqCertPrefix_thread _ _ _ hts (SeqCertPrefix.stopStep {i = i}) = hts i
+  seqCertPrefix_thread _ _ _ hts (SeqCertPrefix.stopSample {i = i}) = hts i
+  seqCertPrefix_thread {sS = sS} eK hSp hm hts
         (SeqCertPrefix.inSelfStep {i = i} {mode = mode} ok rest) =
-      let (ht', hm') = cert_step K sS mode (wxSpace st.holds i) st.memory (st.threads i) ok in
+      let (ht', hm') = cert_step K sS mode (hSp i) hm (hts i) ok in
       userCertPrefix_thread sS
-        (subst (λ x. WxSpace small h (inv.Code g) (inv.Data g) (K.space (K.viewOf i x))) (sym eK)
-          (wxSpace st.holds i))
+        (subst (λ x. WxSpace small h (Code g) (Data g) (K.space (K.viewOf i x))) (sym eK) (hSp i))
         hm' ht' rest
-  seqCertPrefix_thread {sS = sS} eK st (SeqCertPrefix.nextStep {i = i} {mode = mode} ok rest) =
-      let (ht', hm') = cert_step K sS mode (wxSpace st.holds i) st.memory (st.threads i) ok in
-      seqCertPrefix_thread eK
-        (record { holds = st.holds; memory = hm'; threads = wxThreads_set st.threads ht' }) rest
-  seqCertPrefix_thread {g = g} {sS = sS} eK st
+  seqCertPrefix_thread {sS = sS} eK hSp hm hts
+        (SeqCertPrefix.nextStep {i = i} {mode = mode} ok rest) =
+      let (ht', hm') = cert_step K sS mode (hSp i) hm (hts i) ok in
+      seqCertPrefix_thread eK hSp hm' (wxThreads_set hts ht') rest
+  seqCertPrefix_thread {sS = sS} eK hSp hm hts
         (SeqCertPrefix.inSelfSample {d = d} {i = i} v e rest) =
       userCertPrefix_thread sS
-        (subst (λ x. WxSpace small h (inv.Code g) (inv.Data g) (K.space (K.viewOf i x))) (sym eK)
-          (wxSpace st.holds i))
-        st.memory
-        (wxThread_sample {d = d} (wxSpace st.holds i) st.memory
-          (subst (WxThread small h inv.Code inv.Data g) e (st.threads i)) v)
+        (subst (λ x. WxSpace small h (Code g) (Data g) (K.space (K.viewOf i x))) (sym eK) (hSp i))
+        hm (wxThread_sample {d = d} (hSp i) hm (subst (WxThread small h Code Data g) e (hts i)) v)
         rest
-  seqCertPrefix_thread {g = g} eK st (SeqCertPrefix.nextSample {d = d} {i = i} v e rest) =
-      seqCertPrefix_thread eK
-        (record {
-          holds = st.holds;
-          memory = st.memory;
-          threads = wxThreads_set st.threads (
-              wxThread_sample {d = d} (wxSpace st.holds i) st.memory
-                (subst (WxThread small h inv.Code inv.Data g) e (st.threads i)) v);
-        })
+  seqCertPrefix_thread eK hSp hm hts (SeqCertPrefix.nextSample {d = d} {i = i} v e rest) =
+      seqCertPrefix_thread eK hSp hm
+        (wxThreads_set hts
+          (wxThread_sample {d = d} (hSp i) hm (subst (WxThread small h Code Data g) e (hts i)) v))
         rest
 
 -- No certificate of a program that never writes its code leaves `small`, whatever larger set of
--- instructions it was made under. The proof follows promises, prefetched code and certificates, so a
--- caller shows nothing about them.
+-- instructions it was made under.
 pub CertWithin_of_WX :
-    {I : Interface} {κ ω : Type 0} {small : InstrSet} (large : InstrSet) {h : UserConfig}
-    {K : Kernel I κ} {W : World I ω} {s : Closed I κ ω}
-    → WxInvariant small h K W s
+    {I : Interface} {κ ω Layout : Type 0} {Code : Layout → PAddr → Byte → Type 0}
+    {Data : Layout → PAddr → Type 0} {Holds : Layout → κ → Threads I κ → Type 0} {small : InstrSet}
+    (large : InstrSet) {h : UserConfig} {K : Kernel I κ} {W : World I ω} {s : Closed I κ ω}
+    → WxInvariant Code Data Holds small h K W s
     → CertWithin small large h K W s
 unfolding machineSpace seenBy
-CertWithin_of_WX large {K = K} inv = record {
+CertWithin_of_WX {Code = Code} {Data = Data} large {K = K} inv = record {
   userCert = λ c hc sS sL base same i _ _ tEnd _ pref.
       let (_, st) = reachable_state inv c hc in
       let (g, st') = certBase_state inv c hc st base in
       let eK : sS.kernel ≡ sL.kernel = ap (λ m. m.kernel) same.0 in
       wxThread_notStuck tEnd (
-        userCertPrefix_thread inv sS
-          (subst (λ x. WxSpace _ _ (inv.Code g) (inv.Data g) (K.space (K.viewOf i x))) eK
+        userCertPrefix_thread {K = K} sS
+          (subst (λ x. WxSpace _ _ (Code g) (Data g) (K.space (K.viewOf i x))) eK
             (wxSpace inv st'.holds i))
           st'.memory (st'.threads i) pref);
   seqCert = λ c hc sS sL base same _ tEnd pref.
       let (_, st) = reachable_state inv c hc in
       let (_, st') = certBase_state inv c hc st base in
-      wxThread_notStuck tEnd (seqCertPrefix_thread inv (sym (ap (λ m. m.kernel) same.0)) st' pref);
+      wxThread_notStuck tEnd (
+        seqCertPrefix_thread (sym (ap (λ m. m.kernel) same.0)) (wxSpace inv st'.holds) st'.memory
+          st'.threads pref);
 }
