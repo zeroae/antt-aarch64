@@ -121,6 +121,20 @@ syncThreadView tv tip = record tv {
   xclb = none;
 }
 
+-- Synchronize thread `i`'s `ThreadView` with the end of the log and clear its `xclb`. No cache is
+-- cleaned, and a pending `DC CVAU` stays pending.
+-- `KernelAnswer.send`, `receive`, `notify`, `spawn`, `fork` and `forkOutside` apply this to the
+-- caller. It is an assumption, and no rule of the Arm ARM: see "System calls order memory" in
+-- docs/adr/0001-008.
+unfoldable pub syncMem : Memory ℕ → ℕ → Memory ℕ
+syncMem m i =
+    let ag = Agent-thread i in
+    record m {
+      local =
+          set ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag
+            (syncThreadView (get m.local ag) (length m.log));
+    }
+
 -- Synchronize thread `i`'s `ThreadView`, clear its `xclb`, and clean PoU (`dcCvau`) to tip.
 unfoldable pub drainMem : Memory ℕ → ℕ → Memory ℕ
 drainMem m i =
@@ -823,19 +837,23 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
   wake : {isReady : κ → Bool} (released : isReady s.kernel ≡ true)
       → KernelAnswer h K s i (KernelReq.block isReady) tt none s
   -- The first return to user code drops what was fetched early; child starts with `zeroViews`
-  -- and a `ThreadView` synchronized to `s.mem.log`.
+  -- and a `ThreadView` synchronized to `s.mem.log`, as the caller's is.
   spawn :
       {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
-      {j : ℕ} {x : κ} (can : CanStart s admit j x) (cleared : List ℕ)
-      (noDangling : NoDanglingPromises K s x
-        (clearExclThreads (clearPrefetched (drainMem s.mem j) (Agent-thread j)) cleared))
+      {j : ℕ} {x : κ} (can : CanStart s admit j x)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ []) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x (
+        clearExclThreads (clearPrefetched (drainMem (syncMem s.mem i) j) (Agent-thread j)) cleared))
       → KernelAnswer h K s i
           (KernelReq.spawn n admit child hold)
           true
           (some (notice i (n j)))
           (record (setThread s j (Thread-born child hold)) {
             kernel = x;
-            mem = clearExclThreads (clearPrefetched (drainMem s.mem j) (Agent-thread j)) cleared;
+            mem =
+                clearExclThreads
+                  (clearPrefetched (drainMem (syncMem s.mem i) j) (Agent-thread j))
+                  cleared;
           })
   noSpawn :
       {n : ℕ → I.Notice} {admit : ℕ → κ → Option κ} {child : UserRegs} {hold : Option (κ → Bool)}
@@ -847,24 +865,34 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
       (can : CanStart s (ForkChild-join child) j x)
       (pinned : all (Bytes-loc junk) (contains ⦃d = ℕ_discrete⦄ (UserMachine-pinnedForWrite s))
         ≡ true)
-      (cleared : List ℕ)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ []) (cleared : List ℕ)
       (noDangling : NoDanglingPromises K s x
-        (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk) cleared).mem)
+        (UserMachine-afterFork K
+          (record s { mem = syncMem s.mem i })
+          child j x
+          (Contents-write (memContents s.mem) junk)
+          cleared).mem)
       → KernelAnswer h K s i
           (KernelReq.fork child)
           true
           (some (notice i (child.notice (some j) s.kernel)))
-          (UserMachine-afterFork K s child j x (Contents-write (memContents s.mem) junk) cleared)
+          (UserMachine-afterFork K
+            (record s { mem = syncMem s.mem i })
+            child j x
+            (Contents-write (memContents s.mem) junk)
+            cleared)
   noFork :
       {child : ForkChild I κ} (inModel : child.inModel ≡ true)
       (cannot : ForkChild-join child (length s.threads) s.kernel ≡ none)
       → KernelAnswer h K s i (KernelReq.fork child) false none s
-  forkOutside : {child : ForkChild I κ} (outside : child.inModel ≡ false)
+  forkOutside :
+      {child : ForkChild I κ} (outside : child.inModel ≡ false)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
       → KernelAnswer h K s i
           (KernelReq.fork child)
           true
           (some (notice i (child.notice none s.kernel)))
-          s
+          (record s { mem = syncMem s.mem i })
   -- Requires empty Promises; fills new image frames, resets views via `KernelReq-viewsAfter`.
   exec :
       {g : I.Program} {n : I.Notice} (y : NewImage κ) (loads : K.Loads s.kernel i g y)
@@ -875,25 +903,33 @@ pub data KernelAnswer {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel
           y.regs
           (some (notice i n))
           (UserMachine-afterExec s i y cleared)
-  notify :
-      {what : I.Notice} → KernelAnswer h K s i (KernelReq.notify what) tt (some (notice i what)) s
+  notify : {what : I.Notice} (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      → KernelAnswer h K s i
+          (KernelReq.notify what)
+          tt
+          (some (notice i what))
+          (record s { mem = syncMem s.mem i })
   send :
-      {q : I.Request} {f : κ → κ} (cleared : List ℕ)
-      (noDangling : NoDanglingPromises K s (f s.kernel) (clearExclThreads s.mem cleared))
+      {q : I.Request} {f : κ → κ} (clean : (get s.mem.local (Agent-thread i)).prom ≡ [])
+      (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s
+        (f s.kernel)
+        (clearExclThreads (syncMem s.mem i) cleared))
       → KernelAnswer h K s i
           (KernelReq.send q f)
           tt
           (some (request i q))
-          (record s { kernel = f s.kernel; mem = clearExclThreads s.mem cleared })
+          (record s { kernel = f s.kernel; mem = clearExclThreads (syncMem s.mem i) cleared })
   receive :
       {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool} {a : I.Reply q}
-      {x : κ} (admitted : admit a s.kernel ≡ some x) (cleared : List ℕ)
-      (noDangling : NoDanglingPromises K s x (clearExclThreads s.mem cleared))
+      {x : κ} (admitted : admit a s.kernel ≡ some x)
+      (clean : (get s.mem.local (Agent-thread i)).prom ≡ []) (cleared : List ℕ)
+      (noDangling : NoDanglingPromises K s x (clearExclThreads (syncMem s.mem i) cleared))
       → KernelAnswer h K s i
           (KernelReq.receive q admit isReady)
           (some a)
           (some (reply i q a))
-          (record s { kernel = x; mem = clearExclThreads s.mem cleared })
+          (record s { kernel = x; mem = clearExclThreads (syncMem s.mem i) cleared })
   noReply :
       {q : I.Request} {admit : I.Reply q → κ → Option κ} {isReady : κ → Bool}
       (released : isReady s.kernel ≡ true)
