@@ -1,10 +1,10 @@
 -- EL0 `UserMode-cycle`, `CommitsInModel` (under `SCTLR_EL1.UMA = 0`) and `UserMode` preservation
--- across every `AArch64` EL0 instruction, the baseline that every valid host decodes, and
--- single-thread `plainHost` helper lemmas.
+-- across every `AArch64` EL0 instruction, the instructions that never end as unmodelled, the
+-- baseline that every valid host decodes, and single-thread `plainHost` helper lemmas.
 
 from AArch64.Arith.Ieee use FloatFormat, double, half, single
 from AArch64.Base.Address use Bytes, Loc
-from AArch64.Base.Bits use Bits, erase
+from AArch64.Base.Bits use Bits, erase, zeroBits
 from AArch64.Base.Size use Width, w32, w64
 from AArch64.Config.Choice use Choice
 from AArch64.Config.CpuModel use
@@ -64,29 +64,35 @@ from AArch64.Insn.Mem use
     writeOverlapPairLoadReg
 from AArch64.Insn.Sem use
     SVal, Sem, bind, branchTo, checkCond, commitBranch, condBranch, getHidden, getRegs, getSys,
-    getUser, liftReq, mapSem, raise, readDaif, readFlags, readFpcr, readFpsr, readGpr32, readGpr64,
-    readPc, readRegSp, readRegZr, readSp, readSp32, readTpidrEl0, readVec, readWSp, readWZr,
-    readXSp, readXZr, reqAny, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqFetch, reqLoad,
-    reqPlatform, reqRmw, reqStore, reqStoreExcl, reqTranslate, ret, setHidden, stop, stuck,
+    getUser, liftReq, mapSem, pureVal, raise, readDaif, readFlags, readFpcr, readFpsr, readGpr32,
+    readGpr64, readPc, readRegSp, readRegZr, readSp, readSp32, readTpidrEl0, readVec, readWSp,
+    readWZr, readXSp, readXZr, reqAny, reqBarrier, reqCacheOp, reqChoice, reqClearExcl, reqFetch,
+    reqLoad, reqPlatform, reqRmw, reqStore, reqStoreExcl, reqTranslate, ret, setHidden, stop, stuck,
     updateVecLane, writeFlags, writeFpcr, writeFpsr, writeGpr32, writeGpr64, writePc, writeRegSp,
     writeRegZr, writeSp, writeSp32, writeTpidrEl0, writeVec, writeVecScalar, writeWSp, writeWZr,
     writeXSp, writeXZr, ◌>>=◌, ◌>>◌
 from AArch64.Insn.System use
     execBarrier, execCacheMaint, execHint, execMrs, execMrsEl1Id, execMsrReg, execPrivileged,
-    execSys, execSysRegFallback, execSystem, gateEl0Unmod, guardFpUnmodelled, storeDcZvaSca, withUma
+    execSys, execSysRegFallback, execSystem, gateEl0Unmod, guardFpUnmodelled, hasPauth,
+    isLaterExtEl0MsrImm, isPauthHint, storeDcZvaSca, withUma
 from AArch64.Isa use
     InstrSet, aarch64Isa, aarch64IsaWithin, advancePc, cycleWithin, execInstr, instructionCycle
 from AArch64.Machine.Memory use Memory
 from AArch64.Machine.Prog use Prog, Prog-bind, Prog-map, done, exit, step
-from AArch64.Machine.Request use Exit, Req, Resp
+from AArch64.Machine.Request use
+    Exit, Req, Resp, instruction as unmInstruction, raise as Exit_raise, stuck as Exit_stuck
 from AArch64.Machine.Step use Idx
+from AArch64.State.Exception use fpAccessTrap
+from AArch64.State.RegFile use Gpr-ofBits5, Gpr-ofNat
 from AArch64.State.Regs use RegViews, Regs, UserRegs
-from AArch64.State.SystemRegs use SystemRegs, initHiddenRegs, sctlr_uma
+from AArch64.State.SystemRegs use SystemRegs, cpacr_fpen, initHiddenRegs, sctlr_uma
 from AArch64.State.Translation use
     AbortCause, AccessKind, MemAttr, Translation, device, fault, normal, ok
+from AArch64.Syntax.Alias use sysRegFpcr, sysRegFpsr, sysRegNzcv, sysRegTpidrEl0
 from AArch64.Syntax.Instr use
     Branch, BranchRegOp, DataProcImm, DataProcReg, Dp3SrcOp, FpSimdLdSt, Instr, LoadStore,
-    LogShiftOp, Lse, Privileged, ScalarFp, ScalarSimd, System, VecArith, VecLane
+    LogShiftOp, Lse, Privileged, ScalarFp, ScalarSimd, System, VecArith, VecLane, hint, msrImm,
+    msrReg, privileged, system
 from AArch64User.Exec.PlainHost use plainCpu, plainHost
 from AArch64User.Exec.SystemRegs use UserConfig-systemRegs, UserConfig-systemRegs_userMode
 from AArch64User.Linux.Host use Valid as Host-Valid
@@ -101,9 +107,13 @@ from AArch64User.Machine.Step use
 from AArch64User.Machine.UserConfig use
     UserConfig, UserMode, Valid as UserConfig-Valid, admitsSysReg, requiredFeatures
 from AArch64User.Machine.UserMachine use UserMachine, ready, running
+from AArch64User.Proofs.Basics use split_bool
+from AArch64User.Proofs.Subset use Prog-NotInsnStuck, RunsWithin
 from AArch64User.Proofs.ValidHost use valid as validPlainHost
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
-from std.Bool use Bool, cond, false, true
+from native.Bits use zero-bit_and
+from native.Bool use eqb as nat_eqb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
 from std.List use List, [], all, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
@@ -1751,8 +1761,9 @@ aarch64Isa_preservesUserMode cpu r ep mode =
 -- This says nothing of the kernel. For example, `clone` can set `tpidr_el0`, and `rt_sigreturn`
 -- restores `fpcr`.
 --
--- One walk over the instructions for both registers. It is apart from the walk for `r.sys` above,
--- which covers `MSR (register)` and needs `SCTLR_EL1.UMA = 0`. This one needs nothing of `r`.
+-- One walk over the instructions for both registers, and for how an instruction can end, which the
+-- next section uses. It is apart from the walk for `r.sys` above, which covers `MSR (register)` and
+-- needs `SCTLR_EL1.UMA = 0`. This one needs nothing of `r`.
 
 -- `instr` is not `MSR (register)`.
 abbrev pub Instr-NotMsrReg : Instr → Type 0
@@ -1773,74 +1784,145 @@ InstrSet-NoMsrReg subset cpu r =
 abbrev msrOnly : Regs → Bits 64 × Bits 64
 msrOnly r = (r.user.fpcr, r.user.tpidr_el0)
 
--- A `Sem` action preserves `msrOnly` at every `Prog.done` leaf.
-abbrev Sem-PreservesMsrOnly : {A : Type 0} (m : Sem A) → Type 0
-Sem-PreservesMsrOnly m = (r : Regs) → Prog-AllDone (λ p. msrOnly p.1 ≡ msrOnly r) (m r)
+-- On this processor `instr` never ends in `Exit.stuck` of an unmodelled instruction, whatever the
+-- registers hold. It asks something only of a hint, of `MSR (register)` and of `MSR (immediate)`.
+-- For any other instruction it is `Unit`. It is false where the model covers one only in part:
+-- - a `FEAT_PAuth` hint, on a processor that has the feature,
+-- - `MSR FPCR` and `MSR FPSR` from a general register, which stop at a bit that is not modelled,
+-- - `MSR (immediate)` of a later extension, on a processor that has it.
+-- It says nothing of `Exit.stuck` for another reason, such as the system register of an `MRS`.
+abbrev pub Instr-NeverInsnStuck : CpuModel → Instr → Type 0
+Instr-NeverInsnStuck cpu (system (hint imm7)) = (isPauthHint imm7.val && hasPauth cpu) ≡ false
+Instr-NeverInsnStuck _ (system (msrReg sr rt)) =
+    ((nat_eqb sr.val sysRegFpcr.val || nat_eqb sr.val sysRegFpsr.val)
+      && not (nat_eqb rt.code.val 31))
+    ≡ false
+Instr-NeverInsnStuck cpu (privileged (msrImm op1 crm op2)) =
+    isLaterExtEl0MsrImm cpu op1 crm op2 ≡ false
+Instr-NeverInsnStuck _ _ = Unit {0}
 
-keep_bind : {A B : Type 0} {m : Sem A} {f : A → Sem B}
-    → Sem-PreservesMsrOnly m
-    → ((a : A) → Sem-PreservesMsrOnly (f a))
-    → Sem-PreservesMsrOnly (bind m f)
-unfolding bind
-keep_bind hm hf r =
-    Prog-AllDone_bind (hm r) λ p eq. Prog-AllDone_mono (λ _ eq'. eq' ∙ eq) (hf p.0 p.1)
+-- How an instruction may end: in `Exit.stuck` of an unmodelled instruction only if `Sure` is false.
+abbrev Ends : (Sure : Type 0) → Exit → Type 0
+Ends Sure (Exit_stuck (unmInstruction _)) = Sure → ⊥
+Ends _ _ = Unit {0}
 
-keep_bind_op : {A B : Type 0} {m : Sem A} {f : A → Sem B}
-    → Sem-PreservesMsrOnly m
-    → ((a : A) → Sem-PreservesMsrOnly (f a))
-    → Sem-PreservesMsrOnly (m >>= f)
-unfolding ◌>>=◌
-keep_bind_op = keep_bind
+-- Started from `r`, every `done` leaf has `obs` as it was, and every `exit` leaf is an end that
+-- `Sure` allows.
+data Prog-Keeps {X A : Type 0} (Sure : Type 0) (obs : Regs → X) (r : Regs)
+    : Prog (A × Regs) → Type 0 where
+  done : {p : A × Regs} → obs p.1 ≡ obs r → Prog-Keeps Sure obs r (Prog.done p)
+  exit : {e : Exit} → Ends Sure e → Prog-Keeps Sure obs r (Prog.exit e)
+  step : {q : Req} {k : Resp q → Prog (A × Regs)}
+      → ((resp : Resp q) → Prog-Keeps Sure obs r (k resp))
+      → Prog-Keeps Sure obs r (Prog.step q k)
 
-keep_seq_op : {A B : Type 0} {m₁ : Sem A} {m₂ : Sem B}
-    → Sem-PreservesMsrOnly m₁
-    → Sem-PreservesMsrOnly m₂
-    → Sem-PreservesMsrOnly (m₁ >> m₂)
-unfolding ◌>>◌
-keep_seq_op h₁ h₂ = keep_bind h₁ λ _. h₂
+-- A `Sem` action leaves `obs` as it was, and ends as `Sure` allows.
+abbrev Sem-Keeps : {X A : Type 0} (Sure : Type 0) (obs : Regs → X) (m : Sem A) → Type 0
+Sem-Keeps Sure obs m = (r : Regs) → Prog-Keeps Sure obs r (m r)
 
-keep_cond : {A : Type 0} (b : Bool) {t f : Sem A}
-    → Sem-PreservesMsrOnly t
-    → Sem-PreservesMsrOnly f
-    → Sem-PreservesMsrOnly (cond b t f)
-keep_cond true ht _ = ht
-keep_cond false _ hf = hf
+mod _ {X Sure : Type 0} {obs : Regs → X} where
+  Prog-Keeps_from : {A : Type 0} {r r' : Regs} {p : Prog (A × Regs)}
+      → obs r' ≡ obs r
+      → Prog-Keeps Sure obs r' p
+      → Prog-Keeps Sure obs r p
+  Prog-Keeps_from same (Prog-Keeps.done eq) = Prog-Keeps.done (eq ∙ same)
+  Prog-Keeps_from _ (Prog-Keeps.exit he) = Prog-Keeps.exit he
+  Prog-Keeps_from same (Prog-Keeps.step hk) = Prog-Keeps.step λ resp. Prog-Keeps_from same (hk resp)
 
-keep_elim_opt : {A B : Type 0} (o : Option A) {n : Sem B} {s : A → Sem B}
-    → Sem-PreservesMsrOnly n
-    → ((a : A) → Sem-PreservesMsrOnly (s a))
-    → Sem-PreservesMsrOnly (elim o [ none ↦ n | some a ↦ s a ])
-keep_elim_opt none hn _ = hn
-keep_elim_opt (some a) _ hs = hs a
+  Prog-Keeps_allDone : {A : Type 0} {r : Regs} {p : Prog (A × Regs)}
+      → Prog-Keeps Sure obs r p
+      → Prog-AllDone (λ p. obs p.1 ≡ obs r) p
+  Prog-Keeps_allDone (Prog-Keeps.done eq) = Prog-AllDone.done eq
+  Prog-Keeps_allDone (Prog-Keeps.exit _) = Prog-AllDone.exit
+  Prog-Keeps_allDone (Prog-Keeps.step hk) = Prog-AllDone.step λ resp. Prog-Keeps_allDone (hk resp)
 
-keep_elim_tr :
-    {A : Type 0} (tr : Translation) {f : Bits 64 → AbortCause → Sem A} {g : Loc → MemAttr → Sem A}
-    → ((fa : Bits 64) (c : AbortCause) → Sem-PreservesMsrOnly (f fa c))
-    → ((loc : Loc) (attr : MemAttr) → Sem-PreservesMsrOnly (g loc attr))
-    → Sem-PreservesMsrOnly (elim tr [ fault fa c ↦ f fa c | ok loc attr ↦ g loc attr ])
-keep_elim_tr (fault fa c) hf _ = hf fa c
-keep_elim_tr (ok loc attr) _ hg = hg loc attr
+  Prog-Keeps_bind : {A B : Type 0} {r : Regs} {p : Prog (A × Regs)} {f : A → Sem B}
+      → Prog-Keeps Sure obs r p
+      → ((a : A) → Sem-Keeps Sure obs (f a))
+      → Prog-Keeps Sure obs r (Prog-bind p λ p. f p.0 p.1)
+  unfolding Prog-bind
+  Prog-Keeps_bind (Prog-Keeps.done {p = p} eq) hf = Prog-Keeps_from eq (hf p.0 p.1)
+  Prog-Keeps_bind (Prog-Keeps.exit he) _ = Prog-Keeps.exit he
+  Prog-Keeps_bind (Prog-Keeps.step hk) hf = Prog-Keeps.step λ resp. Prog-Keeps_bind (hk resp) hf
 
-keep_elim_attr : {A : Type 0} (attr : MemAttr) {n d : Sem A}
-    → Sem-PreservesMsrOnly n
-    → Sem-PreservesMsrOnly d
-    → Sem-PreservesMsrOnly (elim attr [ normal ↦ n | device ↦ d ])
-keep_elim_attr normal hn _ = hn
-keep_elim_attr device _ hd = hd
+  keep_bind : {A B : Type 0} {m : Sem A} {f : A → Sem B}
+      → Sem-Keeps Sure obs m
+      → ((a : A) → Sem-Keeps Sure obs (f a))
+      → Sem-Keeps Sure obs (bind m f)
+  unfolding bind
+  keep_bind hm hf r = Prog-Keeps_bind (hm r) hf
 
-keep_elim_list : {A B : Type 0} (xs : List A) {n : Sem B} {c : A → List A → Sem B}
-    → Sem-PreservesMsrOnly n
-    → ((x : A) (rest : List A) → Sem-PreservesMsrOnly (c x rest))
-    → Sem-PreservesMsrOnly (elim xs [ [] ↦ n | x ∷ rest ↦ c x rest ])
-keep_elim_list [] hn _ = hn
-keep_elim_list (x ∷ rest) _ hc = hc x rest
+  keep_bind_op : {A B : Type 0} {m : Sem A} {f : A → Sem B}
+      → Sem-Keeps Sure obs m
+      → ((a : A) → Sem-Keeps Sure obs (f a))
+      → Sem-Keeps Sure obs (m >>= f)
+  unfolding ◌>>=◌
+  keep_bind_op = keep_bind
 
-keep_elim_width : {A : Type 0} (w : Width) {f32 f64 : Sem A}
-    → Sem-PreservesMsrOnly f32
-    → Sem-PreservesMsrOnly f64
-    → Sem-PreservesMsrOnly (elim w [ w32 ↦ f32 | w64 ↦ f64 ])
-keep_elim_width w32 h32 _ = h32
-keep_elim_width w64 _ h64 = h64
+  keep_seq_op : {A B : Type 0} {m₁ : Sem A} {m₂ : Sem B}
+      → Sem-Keeps Sure obs m₁
+      → Sem-Keeps Sure obs m₂
+      → Sem-Keeps Sure obs (m₁ >> m₂)
+  unfolding ◌>>◌
+  keep_seq_op h₁ h₂ = keep_bind h₁ λ _. h₂
+
+  keep_cond : {A : Type 0} (b : Bool) {t f : Sem A}
+      → Sem-Keeps Sure obs t
+      → Sem-Keeps Sure obs f
+      → Sem-Keeps Sure obs (cond b t f)
+  keep_cond true ht _ = ht
+  keep_cond false _ hf = hf
+
+  keep_elim_opt : {A B : Type 0} (o : Option A) {n : Sem B} {s : A → Sem B}
+      → Sem-Keeps Sure obs n
+      → ((a : A) → Sem-Keeps Sure obs (s a))
+      → Sem-Keeps Sure obs (elim o [ none ↦ n | some a ↦ s a ])
+  keep_elim_opt none hn _ = hn
+  keep_elim_opt (some a) _ hs = hs a
+
+  keep_elim_tr :
+      {A : Type 0} (tr : Translation) {f : Bits 64 → AbortCause → Sem A} {g : Loc → MemAttr → Sem A}
+      → ((fa : Bits 64) (c : AbortCause) → Sem-Keeps Sure obs (f fa c))
+      → ((loc : Loc) (attr : MemAttr) → Sem-Keeps Sure obs (g loc attr))
+      → Sem-Keeps Sure obs (elim tr [ fault fa c ↦ f fa c | ok loc attr ↦ g loc attr ])
+  keep_elim_tr (fault fa c) hf _ = hf fa c
+  keep_elim_tr (ok loc attr) _ hg = hg loc attr
+
+  keep_elim_attr : {A : Type 0} (attr : MemAttr) {n d : Sem A}
+      → Sem-Keeps Sure obs n
+      → Sem-Keeps Sure obs d
+      → Sem-Keeps Sure obs (elim attr [ normal ↦ n | device ↦ d ])
+  keep_elim_attr normal hn _ = hn
+  keep_elim_attr device _ hd = hd
+
+  keep_elim_list : {A B : Type 0} (xs : List A) {n : Sem B} {c : A → List A → Sem B}
+      → Sem-Keeps Sure obs n
+      → ((x : A) (rest : List A) → Sem-Keeps Sure obs (c x rest))
+      → Sem-Keeps Sure obs (elim xs [ [] ↦ n | x ∷ rest ↦ c x rest ])
+  keep_elim_list [] hn _ = hn
+  keep_elim_list (x ∷ rest) _ hc = hc x rest
+
+  keep_elim_width : {A : Type 0} (w : Width) {f32 f64 : Sem A}
+      → Sem-Keeps Sure obs f32
+      → Sem-Keeps Sure obs f64
+      → Sem-Keeps Sure obs (elim w [ w32 ↦ f32 | w64 ↦ f64 ])
+  keep_elim_width w32 h32 _ = h32
+  keep_elim_width w64 _ h64 = h64
+
+Prog-Keeps_notInsnStuck : {X A Sure : Type 0} {obs : Regs → X} {r : Regs} {p : Prog (A × Regs)}
+    → Sure
+    → Prog-Keeps Sure obs r p
+    → Prog-NotInsnStuck p
+Prog-Keeps_notInsnStuck _ (Prog-Keeps.done _) = Prog-NotInsnStuck.done
+Prog-Keeps_notInsnStuck sure (Prog-Keeps.exit he) =
+    Prog-NotInsnStuck.exit λ _ eq. (rw eq at he) sure
+Prog-Keeps_notInsnStuck sure (Prog-Keeps.step hk) =
+    Prog-NotInsnStuck.step λ resp. Prog-Keeps_notInsnStuck sure (hk resp)
+
+-- What the walk shows of an instruction: it leaves `msrOnly` as it was, and it never ends as
+-- unmodelled.
+abbrev Sem-Ordinary : {A : Type 0} (m : Sem A) → Type 0
+Sem-Ordinary m = Sem-Keeps (Unit {0}) msrOnly m
 
 -- What the instructions are made of, but for `writeFpcr` and `writeTpidrEl0`. Those two stay shut,
 -- so a search below fails if another instruction comes to call one.
@@ -1852,35 +1934,35 @@ unfolding sem_prims = (ret, mapSem, raise, stop, stuck, liftReq, getSys, getHidd
     condBranch, reqAny, reqChoice, reqTranslate, reqLoad, reqStore, reqStoreExcl, reqClearExcl,
     reqRmw, reqBarrier, reqCacheOp, reqPlatform)
 
-ruleset keep_base = (Prog-AllDone.done, Prog-AllDone.exit, Prog-AllDone.step, refl, keep_bind,
+ruleset keep_base = (Prog-Keeps.done, Prog-Keeps.exit, Prog-Keeps.step, refl, tt, keep_bind,
     keep_bind_op, keep_seq_op, keep_cond, keep_elim_opt, keep_elim_tr, keep_elim_attr,
     keep_elim_list, keep_elim_width)
 
-keep_readRegZr : (w : Width) (idx : Bits 5) → Sem-PreservesMsrOnly (readRegZr w idx)
+keep_readRegZr : (w : Width) (idx : Bits 5) → Sem-Ordinary (readRegZr w idx)
 unfolding sem_prims readRegZr
 keep_readRegZr w32 _ = search keep_base depth 12
 keep_readRegZr w64 _ = search keep_base depth 12
 
-keep_readRegSp : (w : Width) (idx : Bits 5) → Sem-PreservesMsrOnly (readRegSp w idx)
+keep_readRegSp : (w : Width) (idx : Bits 5) → Sem-Ordinary (readRegSp w idx)
 unfolding sem_prims readRegSp
 keep_readRegSp w32 _ = search keep_base depth 12
 keep_readRegSp w64 _ = search keep_base depth 12
 
 keep_writeRegZr :
-    (w : Width) (idx : Bits 5) (sv : SVal (Bits 64)) → Sem-PreservesMsrOnly (writeRegZr w idx sv)
+    (w : Width) (idx : Bits 5) (sv : SVal (Bits 64)) → Sem-Ordinary (writeRegZr w idx sv)
 unfolding sem_prims writeRegZr
 keep_writeRegZr w32 _ _ = search keep_base depth 12
 keep_writeRegZr w64 _ _ = search keep_base depth 12
 
 keep_writeRegSp :
-    (w : Width) (idx : Bits 5) (sv : SVal (Bits 64)) → Sem-PreservesMsrOnly (writeRegSp w idx sv)
+    (w : Width) (idx : Bits 5) (sv : SVal (Bits 64)) → Sem-Ordinary (writeRegSp w idx sv)
 unfolding sem_prims writeRegSp
 keep_writeRegSp w32 _ _ = search keep_base depth 12
 keep_writeRegSp w64 _ _ = search keep_base depth 12
 
 ruleset keep_sem = (keep_base, keep_readRegZr, keep_writeRegZr, keep_readRegSp, keep_writeRegSp)
 
-execBranch_keep : (i : Branch) → Sem-PreservesMsrOnly (execBranch i)
+execBranch_keep : (i : Branch) → Sem-Ordinary (execBranch i)
 unfolding sem_prims execBranch execBranchImm execBranchReg execBranchCond execCompBranch
     execTestBranch
 execBranch_keep (AArch64.Syntax.Instr.branchImm _ _) = search keep_sem depth 60
@@ -1894,7 +1976,7 @@ execBranch_keep (AArch64.Syntax.Instr.branchCond _ _) = search keep_sem depth 60
 execBranch_keep (AArch64.Syntax.Instr.compBranch _ _ _ _) = search keep_sem depth 60
 execBranch_keep (AArch64.Syntax.Instr.testBranch _ _ _ _) = search keep_sem depth 60
 
-execDataProcImm_keep : (i : DataProcImm) → Sem-PreservesMsrOnly (execDataProcImm i)
+execDataProcImm_keep : (i : DataProcImm) → Sem-Ordinary (execDataProcImm i)
 unfolding sem_prims execDataProcImm execAddSubImm execAddSubImmS execLogImm execLogImmS execMoveWide
     execPcRelAddr execBitfield execExtract
 execDataProcImm_keep (AArch64.Syntax.Instr.addSubImm _ _ _ _ _ _) = search keep_sem depth 60
@@ -1919,7 +2001,7 @@ execDataProcImm_keep (AArch64.Syntax.Instr.bitfield _ AArch64.Syntax.Instr.opBfm
     search keep_sem depth 60
 execDataProcImm_keep (AArch64.Syntax.Instr.extract _ _ _ _ _) = search keep_sem depth 60
 
-execDataProcReg_keep : (i : DataProcReg) → Sem-PreservesMsrOnly (execDataProcReg i)
+execDataProcReg_keep : (i : DataProcReg) → Sem-Ordinary (execDataProcReg i)
 unfolding sem_prims execDataProcReg execAddSubShift execAddSubExt execAddSubExtS execAddSubCarry
     execLogShift execCondCmpImm execCondCmpReg execCondSel execDp1Src execDp2Src execCrc32
     execDp3Src
@@ -1962,7 +2044,7 @@ execDataProcReg_keep (AArch64.Syntax.Instr.dp3Src _ AArch64.Syntax.Instr.opUmulh
 keep_loadSlices :
     (reord : Bool) (sls : List Loc) (ord : AArch64.Machine.Request.MemOrder)
     (av : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (loadSlicesOrdered reord sls ord av)
+    → Sem-Ordinary (loadSlicesOrdered reord sls ord av)
 unfolding sem_prims loadSlicesOrdered loadSlicesFwd loadSlicesRev
 keep_loadSlices false [] _ _ = search keep_sem depth 12
 keep_loadSlices false (_ ∷ sls) ord av =
@@ -1973,7 +2055,7 @@ keep_loadSlices true (_ ∷ sls) ord av = search (keep_sem, keep_loadSlices true
 keep_storeSlices :
     (reord : Bool) (sls : List Bytes) (ord : AArch64.Machine.Request.MemOrder)
     (av dv : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (storeSlicesOrdered reord sls ord av dv)
+    → Sem-Ordinary (storeSlicesOrdered reord sls ord av dv)
 unfolding sem_prims storeSlicesOrdered storeSlicesFwd storeSlicesRev
 keep_storeSlices false [] _ _ _ = search keep_sem depth 12
 keep_storeSlices false (_ ∷ sls) ord av dv =
@@ -1983,7 +2065,7 @@ keep_storeSlices true (_ ∷ sls) ord av dv =
     search (keep_sem, keep_storeSlices true sls ord av dv) depth 12
 
 keep_loadElemList : (reord : Bool) (sls : List Loc) (av : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (loadElemListOrdered reord sls av)
+    → Sem-Ordinary (loadElemListOrdered reord sls av)
 unfolding sem_prims loadElemListOrdered loadElemListFwd loadElemListRev
 keep_loadElemList false [] _ = search keep_sem depth 12
 keep_loadElemList false (_ ∷ sls) av = search (keep_sem, keep_loadElemList false sls av) depth 12
@@ -1993,7 +2075,7 @@ keep_loadElemList true (_ ∷ sls) av = search (keep_sem, keep_loadElemList true
 keep_storeElemSlices :
     (reord : Bool) (sls : List (Bytes × AArch64.State.RegFile.View))
     (av : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (storeElemSlicesOrdered reord sls av)
+    → Sem-Ordinary (storeElemSlicesOrdered reord sls av)
 unfolding sem_prims storeElemSlicesOrdered storeElemSlicesFwd storeElemSlicesRev
 keep_storeElemSlices false [] _ = search keep_sem depth 12
 keep_storeElemSlices false (_ ∷ sls) av =
@@ -2004,7 +2086,7 @@ keep_storeElemSlices true (_ ∷ sls) av =
 
 -- Helpers that split on an argument, such as the size of the access.
 keep_loadPairSplit : (loc1 loc2 : Loc) (tb reord : Bool) (av : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (loadPairSplit loc1 loc2 tb reord av)
+    → Sem-Ordinary (loadPairSplit loc1 loc2 tb reord av)
 unfolding sem_prims loadPairSplit loadPairElement
 keep_loadPairSplit _ _ false false _ = search keep_sem depth 12
 keep_loadPairSplit _ _ false true _ = search keep_sem depth 12
@@ -2012,7 +2094,7 @@ keep_loadPairSplit _ _ true false _ = search (keep_sem, keep_loadSlices) depth 1
 keep_loadPairSplit _ _ true true _ = search (keep_sem, keep_loadSlices) depth 12
 
 keep_storePairSplit : (bs1 bs2 : Bytes) (tb reord : Bool) (av dv1 dv2 : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (storePairSplit bs1 bs2 tb reord av dv1 dv2)
+    → Sem-Ordinary (storePairSplit bs1 bs2 tb reord av dv1 dv2)
 unfolding sem_prims storePairSplit storePairElement
 keep_storePairSplit _ _ false false _ _ _ = search keep_sem depth 12
 keep_storePairSplit _ _ false true _ _ _ = search keep_sem depth 12
@@ -2020,7 +2102,7 @@ keep_storePairSplit _ _ true false _ _ _ = search (keep_sem, keep_storeSlices) d
 keep_storePairSplit _ _ true true _ _ _ = search (keep_sem, keep_storeSlices) depth 12
 
 keep_readSingleStoreData : (op : AArch64.Syntax.Instr.LdStOp) (rt : AArch64.Syntax.Operand.RegOrZr)
-    → Sem-PreservesMsrOnly (readSingleStoreData op rt)
+    → Sem-Ordinary (readSingleStoreData op rt)
 unfolding sem_prims readSingleStoreData
 keep_readSingleStoreData AArch64.Syntax.Instr.lsStrB _ = search keep_sem depth 12
 keep_readSingleStoreData AArch64.Syntax.Instr.lsStrH _ = search keep_sem depth 12
@@ -2030,7 +2112,7 @@ keep_readSingleStoreData _ _ = search keep_sem depth 12
 
 keep_writeLoadedSingle :
     (op : AArch64.Syntax.Instr.LdStOp) (rt : AArch64.Syntax.Operand.RegOrZr) (sv : SVal ℕ)
-    → Sem-PreservesMsrOnly (writeLoadedSingle op rt sv)
+    → Sem-Ordinary (writeLoadedSingle op rt sv)
 unfolding sem_prims writeLoadedSingle
 keep_writeLoadedSingle AArch64.Syntax.Instr.lsLdrB _ _ = search keep_sem depth 12
 keep_writeLoadedSingle AArch64.Syntax.Instr.lsLdrH _ _ = search keep_sem depth 12
@@ -2044,7 +2126,7 @@ keep_writeLoadedSingle AArch64.Syntax.Instr.lsLdrSW _ _ = search keep_sem depth 
 keep_writeLoadedSingle _ _ _ = search keep_sem depth 12
 
 keep_readPairStoreData : (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr)
-    → Sem-PreservesMsrOnly (readPairStoreData op rt)
+    → Sem-Ordinary (readPairStoreData op rt)
 unfolding sem_prims readPairStoreData
 keep_readPairStoreData AArch64.Syntax.Instr.pairStpW _ = search keep_sem depth 12
 keep_readPairStoreData AArch64.Syntax.Instr.pairStpX _ = search keep_sem depth 12
@@ -2052,7 +2134,7 @@ keep_readPairStoreData _ _ = search keep_sem depth 12
 
 keep_writeLoadedPairElem :
     (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr) (sv : SVal ℕ)
-    → Sem-PreservesMsrOnly (writeLoadedPairElem op rt sv)
+    → Sem-Ordinary (writeLoadedPairElem op rt sv)
 unfolding sem_prims writeLoadedPairElem
 keep_writeLoadedPairElem AArch64.Syntax.Instr.pairLdpW _ _ = search keep_sem depth 12
 keep_writeLoadedPairElem AArch64.Syntax.Instr.pairLdpSW _ _ = search keep_sem depth 12
@@ -2061,20 +2143,20 @@ keep_writeLoadedPairElem _ _ _ = search keep_sem depth 12
 
 keep_writeOverlapPairLoadReg :
     (op : AArch64.Syntax.Instr.PairOp) (rt : AArch64.Syntax.Operand.RegOrZr) (sv : SVal (Bits 64))
-    → Sem-PreservesMsrOnly (writeOverlapPairLoadReg op rt sv)
+    → Sem-Ordinary (writeOverlapPairLoadReg op rt sv)
 unfolding sem_prims writeOverlapPairLoadReg
 keep_writeOverlapPairLoadReg AArch64.Syntax.Instr.pairLdpW _ _ = search keep_sem depth 12
 keep_writeOverlapPairLoadReg _ _ _ = search keep_sem depth 12
 
 keep_readAtomicVal : (op : AArch64.Syntax.Instr.AtomicSize) (rt : AArch64.Syntax.Operand.RegOrZr)
-    → Sem-PreservesMsrOnly (readAtomicVal op rt)
+    → Sem-Ordinary (readAtomicVal op rt)
 unfolding sem_prims readAtomicVal
 keep_readAtomicVal AArch64.Syntax.Instr.as64 _ = search keep_sem depth 12
 keep_readAtomicVal _ _ = search keep_sem depth 12
 
 keep_writeAtomicVal :
     (op : AArch64.Syntax.Instr.AtomicSize) (rt : AArch64.Syntax.Operand.RegOrZr) (sv : SVal ℕ)
-    → Sem-PreservesMsrOnly (writeAtomicVal op rt sv)
+    → Sem-Ordinary (writeAtomicVal op rt sv)
 unfolding sem_prims writeAtomicVal
 keep_writeAtomicVal AArch64.Syntax.Instr.as64 _ _ = search keep_sem depth 12
 keep_writeAtomicVal _ _ _ = search keep_sem depth 12
@@ -2088,7 +2170,7 @@ unfolding mem_helpers = (sem_prims, loadMemorySca, storeMemorySca, pickChipResul
     storePairSca)
 
 execLoadStore_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : LoadStore) → Sem-PreservesMsrOnly (execLoadStore cpu w i)
+    (cpu : CpuModel) (w : Bits 32) (i : LoadStore) → Sem-Ordinary (execLoadStore cpu w i)
 unfolding mem_helpers execLoadStore execSingleAccess execPair execLoadLit
 execLoadStore_keep _ _ (AArch64.Syntax.Instr.ldStPos _ _ _ _) = search keep_mem depth 60
 execLoadStore_keep _ _ (AArch64.Syntax.Instr.ldStImm _ _ _ _ _) = search keep_mem depth 60
@@ -2103,7 +2185,7 @@ execLoadStore_keep _ _ (AArch64.Syntax.Instr.loadLit AArch64.Syntax.Instr.litLdr
     search keep_mem depth 60
 execLoadStore_keep _ _ (AArch64.Syntax.Instr.ldStPair _ _ _ _ _ _) = search keep_mem depth 60
 
-execLse_keep : (cpu : CpuModel) (w : Bits 32) (i : Lse) → Sem-PreservesMsrOnly (execLse cpu w i)
+execLse_keep : (cpu : CpuModel) (w : Bits 32) (i : Lse) → Sem-Ordinary (execLse cpu w i)
 unfolding mem_helpers execLse execLdxr execStxr execLdxp execStxp execLdar execStlr execCas execCasp
     execAtomicMem
 execLse_keep _ _ (AArch64.Syntax.Instr.ldxr _ _ _ _) = search keep_mem depth 60
@@ -2120,10 +2202,12 @@ execSystem_keep : (cpu : CpuModel) (w : Bits 32) (i : System)
     → ((sr : Bits 16) (rt : AArch64.Syntax.Operand.RegOrZr)
         → i ≡ AArch64.Syntax.Instr.msrReg sr rt
         → ⊥)
-    → Sem-PreservesMsrOnly (execSystem cpu w i)
+    → Sem-Keeps (Instr-NeverInsnStuck cpu (system i)) msrOnly (execSystem cpu w i)
 unfolding mem_helpers execSystem execHint execBarrier execMrs execMrsEl1Id execSysRegFallback
     gateEl0Unmod withUma execSys execCacheMaint storeDcZvaSca
-execSystem_keep _ _ (AArch64.Syntax.Instr.hint _) _ = search keep_mem depth 60
+execSystem_keep cpu _ (AArch64.Syntax.Instr.hint imm7) _ =
+    split_bool (isPauthHint imm7.val && hasPauth cpu)
+      (λ h. rw h (search (keep_mem, true≢false) depth 60)) λ h. rw h (search keep_mem depth 60)
 execSystem_keep _ _ (AArch64.Syntax.Instr.barrier AArch64.Syntax.Instr.opIsb _) _ =
     search keep_mem depth 60
 execSystem_keep _ _ (AArch64.Syntax.Instr.barrier AArch64.Syntax.Instr.opDmb _) _ =
@@ -2134,15 +2218,17 @@ execSystem_keep _ _ (AArch64.Syntax.Instr.clrex _) _ = search keep_mem depth 60
 execSystem_keep _ _ (AArch64.Syntax.Instr.svc _) _ = search keep_mem depth 60
 execSystem_keep _ _ (AArch64.Syntax.Instr.brk _) _ = search keep_mem depth 60
 execSystem_keep _ _ (AArch64.Syntax.Instr.udf _) _ = search keep_mem depth 60
-execSystem_keep _ _ (AArch64.Syntax.Instr.mrs _ _) _ = search keep_mem depth 60 fits 4000
+execSystem_keep _ _ (AArch64.Syntax.Instr.mrs _ _) _ = search keep_mem depth 60 fits 8000
 execSystem_keep _ _ (AArch64.Syntax.Instr.msrReg sr rt) notMsr = absurd (notMsr sr rt refl)
 execSystem_keep _ _ (AArch64.Syntax.Instr.sys _ _ _ _ _) _ = search keep_mem depth 60
 execSystem_keep _ _ (AArch64.Syntax.Instr.sysl _ _ _ _ _) _ = search keep_mem depth 60
 
-execPrivileged_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : Privileged) → Sem-PreservesMsrOnly (execPrivileged cpu w i)
+execPrivileged_keep : (cpu : CpuModel) (w : Bits 32) (i : Privileged)
+    → Sem-Keeps (Instr-NeverInsnStuck cpu (privileged i)) msrOnly (execPrivileged cpu w i)
 unfolding sem_prims execPrivileged withUma
-execPrivileged_keep _ _ (AArch64.Syntax.Instr.msrImm _ _ _) = search keep_sem depth 60
+execPrivileged_keep cpu _ (AArch64.Syntax.Instr.msrImm op1 crm op2) =
+    split_bool (isLaterExtEl0MsrImm cpu op1 crm op2)
+      (λ h. rw h (search (keep_sem, true≢false) depth 60)) λ h. rw h (search keep_sem depth 60)
 execPrivileged_keep _ _ AArch64.Syntax.Instr.eret = search keep_sem depth 60
 execPrivileged_keep _ _ (AArch64.Syntax.Instr.hvc _) = search keep_sem depth 60
 execPrivileged_keep _ _ (AArch64.Syntax.Instr.smc _) = search keep_sem depth 60
@@ -2159,28 +2245,28 @@ unfolding fp_helpers = (mem_helpers, checkFpEnabled, withFpEnabled, readFpcrUnpa
 keep_execSimdPostWb :
     (doWb : Bool) (rn : AArch64.Syntax.Operand.RegOrSp) (rm : AArch64.Syntax.Operand.RegOrZr)
     (base : SVal (Bits 64)) (tot : ℕ)
-    → Sem-PreservesMsrOnly (execSimdPostWb doWb rn rm base tot)
+    → Sem-Ordinary (execSimdPostWb doWb rn rm base tot)
 unfolding sem_prims execSimdPostWb
 keep_execSimdPostWb false _ _ _ _ = search keep_sem depth 12
 keep_execSimdPostWb true _ _ _ _ = search keep_sem depth 12
 
 keep_writeSimdMultRegs :
     (rt : AArch64.State.RegFile.VReg) (k rem se el eb : ℕ) (be : Bool) (elems : List (SVal ℕ))
-    → Sem-PreservesMsrOnly (writeSimdMultRegs rt k rem se el eb be elems)
+    → Sem-Ordinary (writeSimdMultRegs rt k rem se el eb be elems)
 unfolding sem_prims writeSimdMultRegs
 keep_writeSimdMultRegs _ _ zero _ _ _ _ _ = search keep_sem depth 12
 keep_writeSimdMultRegs rt k (suc rem) se el eb be elems =
     search (keep_sem, keep_writeSimdMultRegs rt (suc k) rem se el eb be elems) depth 12
 
 keep_readVecRegsAux :
-    (rt : AArch64.State.RegFile.VReg) (k rem : ℕ) → Sem-PreservesMsrOnly (readVecRegsAux rt k rem)
+    (rt : AArch64.State.RegFile.VReg) (k rem : ℕ) → Sem-Ordinary (readVecRegsAux rt k rem)
 unfolding sem_prims readVecRegsAux
 keep_readVecRegsAux _ _ zero = search keep_sem depth 12
 keep_readVecRegsAux rt k (suc rem) = search (keep_sem, keep_readVecRegsAux rt (suc k) rem) depth 12
 
 keep_writeSimdRepRegs :
     (rt : AArch64.State.RegFile.VReg) (k ds eb : ℕ) (be : Bool) (elems : List (SVal ℕ))
-    → Sem-PreservesMsrOnly (writeSimdRepRegs rt k ds eb be elems)
+    → Sem-Ordinary (writeSimdRepRegs rt k ds eb be elems)
 unfolding sem_prims writeSimdRepRegs
 keep_writeSimdRepRegs _ _ _ _ _ [] = search keep_sem depth 12
 keep_writeSimdRepRegs rt k ds eb be (_ ∷ elems) =
@@ -2188,7 +2274,7 @@ keep_writeSimdRepRegs rt k ds eb be (_ ∷ elems) =
 
 keep_writeSimdSingleLaneRegs :
     (rt : AArch64.State.RegFile.VReg) (k li eb : ℕ) (be : Bool) (elems : List (SVal ℕ))
-    → Sem-PreservesMsrOnly (writeSimdSingleLaneRegs rt k li eb be elems)
+    → Sem-Ordinary (writeSimdSingleLaneRegs rt k li eb be elems)
 unfolding sem_prims writeSimdSingleLaneRegs
 keep_writeSimdSingleLaneRegs _ _ _ _ _ [] = search keep_sem depth 12
 keep_writeSimdSingleLaneRegs rt k li eb be (_ ∷ elems) =
@@ -2199,7 +2285,7 @@ ruleset keep_ldst_fp = (keep_mem, keep_loadElemList, keep_storeElemSlices, keep_
     keep_writeSimdSingleLaneRegs)
 
 execFpSimdLdSt_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : FpSimdLdSt) → Sem-PreservesMsrOnly (execFpSimdLdSt cpu w i)
+    (cpu : CpuModel) (w : Bits 32) (i : FpSimdLdSt) → Sem-Ordinary (execFpSimdLdSt cpu w i)
 unfolding fp_helpers execFpSimdLdSt execFpSingleAccess execFpLoadLit execFpPair execSimdMult
     execSimdSingle pickChipResultVec loadQSca storeQSca loadFpSingleSca storeFpSingleSca
     loadFpPairSca storeFpPairSca loadSimdElemsSca storeSimdElemsSca
@@ -2218,8 +2304,8 @@ execFpSimdLdSt_keep _ _ (AArch64.Syntax.Instr.simdStructSingle _ _ _ _ _ _ _ _) 
 execFpSimdLdSt_keep _ _ (AArch64.Syntax.Instr.simdStructSinglePost _ _ _ _ _ _ _ _ _) =
     search keep_ldst_fp depth 60
 
-keep_readScalarFloat : (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
-    → Sem-PreservesMsrOnly (readScalarFloat fmt vn)
+keep_readScalarFloat :
+    (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg) → Sem-Ordinary (readScalarFloat fmt vn)
 unfolding sem_prims readScalarFloat
 keep_readScalarFloat half _ = search keep_sem depth 12
 keep_readScalarFloat single _ = search keep_sem depth 12
@@ -2228,28 +2314,28 @@ keep_readScalarFloat double _ = search keep_sem depth 12
 keep_writeScalarFloat :
     (fmt : FloatFormat) (vd : AArch64.State.RegFile.VReg)
     (sv : SVal (AArch64.Arith.Ieee.FloatBits fmt))
-    → Sem-PreservesMsrOnly (writeScalarFloat fmt vd sv)
+    → Sem-Ordinary (writeScalarFloat fmt vd sv)
 unfolding sem_prims writeScalarFloat
 keep_writeScalarFloat half _ _ = search keep_sem depth 12
 keep_writeScalarFloat single _ _ = search keep_sem depth 12
 keep_writeScalarFloat double _ _ = search keep_sem depth 12
 
-keep_readScalarFpFmt : (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
-    → Sem-PreservesMsrOnly (readScalarFpFmt fmt vn)
+keep_readScalarFpFmt :
+    (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg) → Sem-Ordinary (readScalarFpFmt fmt vn)
 unfolding sem_prims readScalarFpFmt readScalarBits
 keep_readScalarFpFmt half _ = search keep_sem depth 12
 keep_readScalarFpFmt single _ = search keep_sem depth 12
 keep_readScalarFpFmt double _ = search keep_sem depth 12
 
-keep_readScalarFpPair : (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg)
-    → Sem-PreservesMsrOnly (readScalarFpPair fmt vn)
+keep_readScalarFpPair :
+    (fmt : FloatFormat) (vn : AArch64.State.RegFile.VReg) → Sem-Ordinary (readScalarFpPair fmt vn)
 unfolding sem_prims readScalarFpPair
 keep_readScalarFpPair half _ = search keep_sem depth 12
 keep_readScalarFpPair single _ = search keep_sem depth 12
 keep_readScalarFpPair double _ = search keep_sem depth 12
 
 keep_readIndexedFpFmt : (fmt : FloatFormat) (vm : AArch64.State.RegFile.VReg) (idx : ℕ)
-    → Sem-PreservesMsrOnly (readIndexedFpFmt fmt vm idx)
+    → Sem-Ordinary (readIndexedFpFmt fmt vm idx)
 unfolding sem_prims readIndexedFpFmt
 keep_readIndexedFpFmt half _ _ = search keep_sem depth 12
 keep_readIndexedFpFmt single _ _ = search keep_sem depth 12
@@ -2258,7 +2344,7 @@ keep_readIndexedFpFmt double _ _ = search keep_sem depth 12
 keep_writeScalarFpFmt :
     (fmt : FloatFormat) (vd : AArch64.State.RegFile.VReg) (v : AArch64.Arith.Ieee.FloatBits fmt)
     (vw : AArch64.State.RegFile.View)
-    → Sem-PreservesMsrOnly (writeScalarFpFmt fmt vd v vw)
+    → Sem-Ordinary (writeScalarFpFmt fmt vd v vw)
 unfolding sem_prims writeScalarFpFmt
 keep_writeScalarFpFmt half _ _ _ = search keep_sem depth 12
 keep_writeScalarFpFmt single _ _ _ = search keep_sem depth 12
@@ -2270,8 +2356,8 @@ keep_commitVecFpFmt :
     {lanes : List (AArch64.Arith.Ieee.FloatResult (AArch64.Arith.Ieee.FloatBits fmt))}
     {dv : AArch64.State.RegFile.View}
     {writeDst : Bits totalW → AArch64.State.RegFile.View → Sem (Unit {0})}
-    → ((b : Bits totalW) (v : AArch64.State.RegFile.View) → Sem-PreservesMsrOnly (writeDst b v))
-    → Sem-PreservesMsrOnly (commitVecFpFmt totalW fmt cpu fpcr old ov lanes dv writeDst)
+    → ((b : Bits totalW) (v : AArch64.State.RegFile.View) → Sem-Ordinary (writeDst b v))
+    → Sem-Ordinary (commitVecFpFmt totalW fmt cpu fpcr old ov lanes dv writeDst)
 unfolding fp_helpers commitVecFpFmt
 keep_commitVecFpFmt half hw = search (keep_sem, hw) depth 20
 keep_commitVecFpFmt single hw = search (keep_sem, hw) depth 20
@@ -2281,7 +2367,7 @@ ruleset keep_fp = (keep_sem, keep_readScalarFloat, keep_writeScalarFloat, keep_r
     keep_readScalarFpPair, keep_readIndexedFpFmt, keep_writeScalarFpFmt, keep_commitVecFpFmt)
 
 execScalarFp_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : ScalarFp) → Sem-PreservesMsrOnly (execScalarFp cpu w i)
+    (cpu : CpuModel) (w : Bits 32) (i : ScalarFp) → Sem-Ordinary (execScalarFp cpu w i)
 unfolding fp_helpers execScalarFp execFloatDp1 execFloatCvt execFloatDp2 execFloatDp3 execFloatCmp
     execFloatCcmp execFloatSel execFloatImm execFloatToInt execIntToFloat execFmovFtoI execFmovItoF
     execFmovTopFtoI execFmovTopItoF execFloatToIntFix execIntToFloatFix
@@ -2313,14 +2399,14 @@ execScalarFp_keep _ _ (AArch64.Syntax.Instr.intToFloatFix w32 _ _ _ _ _) = searc
 execScalarFp_keep _ _ (AArch64.Syntax.Instr.intToFloatFix w64 _ _ _ _ _) = search keep_fp depth 60
 
 execScalarSimd_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : ScalarSimd) → Sem-PreservesMsrOnly (execScalarSimd cpu w i)
+    (cpu : CpuModel) (w : Bits 32) (i : ScalarSimd) → Sem-Ordinary (execScalarSimd cpu w i)
 unfolding fp_helpers execScalarSimd execScSame execScSameFp execScSameFp16 execScSame2Rdm execScMisc
     execScMiscFp execScMiscFp16 execScDiff execScElem execScElemFp execScShf execScOne execScPair
     execScPairFp readScalarBits writeScalarSat readVecLo64 readVecHi64
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scSame _ _ _ _ _ _) = search keep_fp depth 60
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scSameFp16 _ _ _ _ _ _) = search keep_fp depth 60
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scSame2Rdm _ _ _ _ _) = search keep_fp depth 60
-execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scMisc _ _ _ _ _) = search keep_fp depth 60
+execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scMisc _ _ _ _ _) = search keep_fp depth 60 fits 4000
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scMiscFp16 _ _ _ _ _) = search keep_fp depth 60
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scDiff _ _ _ _ _) = search keep_fp depth 60
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scElem _ _ _ _ _ _ _ _ _) = search keep_fp depth 60
@@ -2329,7 +2415,7 @@ execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scOne _ _ _) = search keep_fp dept
 execScalarSimd_keep _ _ (AArch64.Syntax.Instr.scPair _ _ _ _ _) = search keep_fp depth 60
 
 execVecArith_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : VecArith) → Sem-PreservesMsrOnly (execVecArith cpu w i)
+    (cpu : CpuModel) (w : Bits 32) (i : VecArith) → Sem-Ordinary (execVecArith cpu w i)
 unfolding fp_helpers execVecArith execVecSame execVecSameInt execVecSameFp execVecSameFp16
     execVecSame2Rdm execVecMisc execVecMiscInt execVecMiscFp execVecMiscFp16 execVecMiscNarrowWiden
     execVecAll execVecAllInt execVecAllFp readVecLo64 readVecHi64 writeVecPart64
@@ -2349,15 +2435,14 @@ execVecArith_keep _ _ (AArch64.Syntax.Instr.vecAll false _ _ _ _ _) = search kee
 execVecArith_keep _ _ (AArch64.Syntax.Instr.vecAll true _ _ _ _ _) = search keep_fp depth 60
 
 keep_readTblRegsAux :
-    (k rem : ℕ) (vw : AArch64.State.RegFile.View) → Sem-PreservesMsrOnly (readTblRegsAux k rem vw)
+    (k rem : ℕ) (vw : AArch64.State.RegFile.View) → Sem-Ordinary (readTblRegsAux k rem vw)
 unfolding sem_prims readTblRegsAux
 keep_readTblRegsAux _ zero _ = search keep_sem depth 12
 keep_readTblRegsAux k (suc rem) vw = search (keep_sem, keep_readTblRegsAux (suc k) rem _) depth 12
 
 ruleset keep_vec = (keep_fp, keep_readTblRegsAux)
 
-execVecLane_keep :
-    (cpu : CpuModel) (w : Bits 32) (i : VecLane) → Sem-PreservesMsrOnly (execVecLane cpu w i)
+execVecLane_keep : (cpu : CpuModel) (w : Bits 32) (i : VecLane) → Sem-Ordinary (execVecLane cpu w i)
 unfolding fp_helpers execVecLane execVecDiff execVecElem execVecElemIntSame execVecElemIntWiden
     execVecElemFp execVecShf execVecShfReg execVecShfNarrow execVecShfFixedFp execVecImm execVecIns
     execVecPerm execVecExt execVecTbl readVecLo64 readVecHi64 readVecPart64 writeVecPart64
@@ -2380,7 +2465,7 @@ execVecLane_keep _ _ (AArch64.Syntax.Instr.vecTbl true _ _ _ _ _) = search keep_
 
 execInstr_keep : (cpu : CpuModel) (w : Bits 32) (instr : Instr)
     → Instr-NotMsrReg instr
-    → Sem-PreservesMsrOnly (execInstr cpu w instr)
+    → Sem-Keeps (Instr-NeverInsnStuck cpu instr) msrOnly (execInstr cpu w instr)
 unfolding sem_prims execInstr
 execInstr_keep _ _ (AArch64.Syntax.Instr.dpImm _) _ = search (keep_sem, execDataProcImm_keep)
 execInstr_keep _ _ (AArch64.Syntax.Instr.dpReg _) _ = search (keep_sem, execDataProcReg_keep)
@@ -2426,7 +2511,9 @@ keep_decoded _ _ _ false _ = Prog-AllDone.exit
 keep_decoded _ _ undefined true _ = Prog-AllDone.exit
 keep_decoded _ _ unmodelled true _ = Prog-AllDone.exit
 keep_decoded {r} cpu w (decOk instr) true notMsr =
-    Prog-AllDone_map (execInstr_keep cpu w instr (λ sr rt eq. absurd (cc (notMsr sr rt (rw eq)))) r)
+    Prog-AllDone_map
+      (Prog-Keeps_allDone
+        (execInstr_keep cpu w instr (λ sr rt eq. absurd (cc (notMsr sr rt (rw eq)))) r))
       λ p eq. keep_advancePc r.user.pc p.0 p.1 ∙ eq
 
 allDone_elim_tr :
@@ -2463,14 +2550,14 @@ pub execInstr_preservesFpcr : (cpu : CpuModel) (w : Bits 32) (instr : Instr)
     → Instr-NotMsrReg instr
     → (r : Regs) → Prog-AllDone (λ p. p.1.user.fpcr ≡ r.user.fpcr) (execInstr cpu w instr r)
 execInstr_preservesFpcr cpu w instr notMsr r =
-    Prog-AllDone_mono (λ _ eq. cc eq) (execInstr_keep cpu w instr notMsr r)
+    Prog-AllDone_mono (λ _ eq. cc eq) (Prog-Keeps_allDone (execInstr_keep cpu w instr notMsr r))
 
 pub execInstr_preservesTpidrEl0 : (cpu : CpuModel) (w : Bits 32) (instr : Instr)
     → Instr-NotMsrReg instr
     → (r : Regs)
     → Prog-AllDone (λ p. p.1.user.tpidr_el0 ≡ r.user.tpidr_el0) (execInstr cpu w instr r)
 execInstr_preservesTpidrEl0 cpu w instr notMsr r =
-    Prog-AllDone_mono (λ _ eq. cc eq) (execInstr_keep cpu w instr notMsr r)
+    Prog-AllDone_mono (λ _ eq. cc eq) (Prog-Keeps_allDone (execInstr_keep cpu w instr notMsr r))
 
 -- So does a whole cycle of a subset without `MSR (register)`.
 pub cycleWithin_preservesFpcr : (subset : InstrSet) (cpu : CpuModel) (r : Regs)
@@ -2484,6 +2571,82 @@ pub cycleWithin_preservesTpidrEl0 : (subset : InstrSet) (cpu : CpuModel) (r : Re
     → Prog-AllDone (λ r'. r'.user.tpidr_el0 ≡ r.user.tpidr_el0) (cycleWithin subset cpu r)
 cycleWithin_preservesTpidrEl0 subset cpu r noMsr =
     Prog-AllDone_mono (λ _ eq. cc eq) (cycleWithin_keep subset cpu r noMsr)
+
+-- ## The instructions that never end as unmodelled
+
+-- A write of `FPCR` or `FPSR` from `XZR` passes its guard, since zero sets no bit.
+guardFpUnmodelled_ends :
+    (w : Bits 32) (mask : ℕ) (rt : Bits 5) {write : SVal (Bits 64) → Sem (Unit {0})}
+    → ((v : SVal (Bits 64)) → Sem-Keeps (not (nat_eqb rt.val 31) ≡ false) (λ _. tt {0}) (write v))
+    → Sem-Keeps
+        (not (nat_eqb rt.val 31) ≡ false)
+        (λ _. tt {0})
+        (readXZr rt >>= λ v. guardFpUnmodelled w mask v (write v))
+unfolding sem_prims guardFpUnmodelled ◌>>=◌ ◌>>◌ bind Prog-bind Gpr-ofBits5 Gpr-ofNat pureVal
+    zeroBits
+guardFpUnmodelled_ends w mask rt hWrite =
+    split_bool (nat_eqb rt.val 31)
+      (λ h r.
+        let e : rt.val ≡ 31 = grind h in
+        let hWrite' = rw e at hWrite in
+        rw e (rw (zero-bit_and mask) (Prog-Keeps.step λ _. hWrite' _ r)))
+      λ h. let hWrite' = rw h at hWrite in rw h (search (keep_base, hWrite', true≢false) depth 60)
+
+-- `MSR FPCR` and `MSR FPSR`.
+msrFp_ends : (w : Bits 32) (mask : ℕ) (rt : Bits 5) {write : SVal (Bits 64) → Sem (Unit {0})}
+    → ((v : SVal (Bits 64)) → Sem-Keeps (not (nat_eqb rt.val 31) ≡ false) (λ _. tt {0}) (write v))
+    → Sem-Keeps
+        (not (nat_eqb rt.val 31) ≡ false)
+        (λ _. tt {0})
+        (getSys >>= λ s.
+          cond
+            (nat_eqb (cpacr_fpen s).val 3)
+            (readXZr rt >>= λ v. guardFpUnmodelled w mask v (write v))
+            (raise (fpAccessTrap w)))
+unfolding getSys raise
+msrFp_ends w mask rt hWrite =
+    keep_bind_op (λ _. Prog-Keeps.done refl)
+      λ _. keep_cond _ (guardFpUnmodelled_ends w mask rt hWrite) λ _. Prog-Keeps.exit tt
+
+-- The walk above leaves out `MSR (register)`, which may write the registers that it speaks of. This
+-- says only how it ends.
+execMsrReg_ends :
+    (cpu : CpuModel) (w : Bits 32) (sr : Bits 16) (rt : AArch64.Syntax.Operand.RegOrZr)
+    → Sem-Keeps
+        (Instr-NeverInsnStuck cpu (system (msrReg sr rt)))
+        (λ _. tt {0})
+        (execMsrReg cpu w sr rt)
+unfolding sem_prims writeFpcr writeTpidrEl0 execMsrReg execSysRegFallback gateEl0Unmod withUma
+execMsrReg_ends _ w sr rt = keep_cond (nat_eqb sr.val sysRegNzcv.val) (search keep_base depth 60) (
+    split_bool (nat_eqb sr.val sysRegFpcr.val)
+      (λ h. rw h (msrFp_ends w _ rt.code λ _ _. Prog-Keeps.done refl))
+      λ h₁.
+        split_bool (nat_eqb sr.val sysRegFpsr.val)
+          (λ h₂. rw (h₁, h₂) (msrFp_ends w _ rt.code λ _ _. Prog-Keeps.done refl))
+          λ h₂.
+            rw (h₁, h₂)
+              (keep_cond (nat_eqb sr.val sysRegTpidrEl0.val) (search keep_base depth 60)
+                (search keep_base depth 60)))
+
+pub execInstr_neverInsnStuck : (cpu : CpuModel) (w : Bits 32) (instr : Instr)
+    → Instr-NeverInsnStuck cpu instr
+    → (r : Regs) → Prog-NotInsnStuck (execInstr cpu w instr r)
+unfolding execInstr execSystem ret
+execInstr_neverInsnStuck cpu w (system (msrReg sr rt)) sure r =
+    Prog-Keeps_notInsnStuck sure
+      (keep_seq_op (execMsrReg_ends cpu w sr rt) (λ _. Prog-Keeps.done refl) r)
+execInstr_neverInsnStuck cpu w instr sure r =
+    Prog-Keeps_notInsnStuck sure (execInstr_keep cpu w instr (λ _ _ e. cc e) r)
+
+-- The same of a word that decodes to `instr`, as `CertWithin_of_WX` asks for it.
+pub RunsWithin_of_neverInsnStuck :
+    (small : InstrSet) (cpu : CpuModel) (r : Regs) (w : Bits 32) {instr : Instr}
+    → AArch64.Decode.decode cpu.decode w ≡ decOk instr
+    → small r w (decOk instr) ≡ true
+    → Instr-NeverInsnStuck cpu instr
+    → RunsWithin small cpu r w
+RunsWithin_of_neverInsnStuck _ cpu r w {instr = instr} decodes has sure =
+    rw decodes (has, execInstr_neverInsnStuck cpu w instr sure r)
 
 -- ## `UserStep` `Prog-AllDone` preservation helpers
 
