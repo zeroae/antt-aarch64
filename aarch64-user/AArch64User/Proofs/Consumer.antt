@@ -8,8 +8,8 @@
 -- `Fair`, `Plain`, `Load`, `Reach`, `Stack`, and `WriteSafe`, what `Closed-Fair.completes` gives, and
 -- `CertWithin_of_WX`.
 -- Section 9 uses the results about a thread's views too, from `AArch64User.Proofs.Proved` and
--- `AArch64.Proofs.{Proved,Bytes}`. Section 12 opens the integer and memory instructions, with
--- `AArch64.Proofs.Unfold.Mem.mem`.
+-- `AArch64.Proofs.{Proved,Bytes}`. Sections 12 and 13 open the decoder, with
+-- `AArch64.Proofs.Unfold.{FpSimd.fpsimd,Mem.mem}`.
 
 from AArch64.Base.Address use
     Bytes, Bytes-loc, Contents, Loc, Loc-Value, PAddr, byteAfter, pageBytes
@@ -20,30 +20,29 @@ from AArch64.Config.CpuModel use CpuModel, CpuModel-baseline, instruction as epI
 from AArch64.Config.DecodeConfig use DecodeConfig-Extends, DecodeConfig-baseline
 from AArch64.Config.Feature use advsimd, crc32, fp, lse, rdm
 from AArch64.Decode use decode, ok as decOk
-from AArch64.Insn.Atomic use translateStrictAligned
-from AArch64.Insn.Sem use
-    bind, getSys, liftReq, raise as semRaise, reqTranslate, ret as semRet, ◌>>=◌
+from AArch64.Insn.System use isPauthHint
 from AArch64.Isa use
     InstrSet, Isa, aarch64Isa, aarch64IsaWithin, allInstrs, cycleWithin, execInstr, instructionCycle
 from AArch64.Machine.Memory use
     Agent, Memory, Memory-init, Msg, Serve, evRmw, isAcquire, isRelease, msgAt, serveBarrier,
     serveLoad, serveRmwReadOnly, serveRmwUpdate, serveStore, stepLoad
-from AArch64.Machine.Prog use Prog, Prog-bind, exit as progExit, step as progStep
-from AArch64.Machine.Request use MemOrder, Req, Resp, dmb, full, ish, raise
+from AArch64.Machine.Prog use Prog, step as progStep
+from AArch64.Machine.Request use MemOrder, Req, Resp, dmb, full, ish
 from AArch64.Machine.Step use CertAction, Idx
-from AArch64.Proofs.Basics use split_bool
 from AArch64.Proofs.Bytes use
     ReleaseWriteStep_post, acqLoad, acqRmwReadOnly, acqRmwUpdate, rdLoad, relStore
 from AArch64.Proofs.Machine use InstrSet-Le, InstrSet-Le_all
 from AArch64.Proofs.Proved use
-    AcquireReadStep, RcscSync, ReadStep_bounds, ReleaseWriteStep, latestAt,
+    AcquireReadStep, DecodeExtends, RcscSync, ReadStep_bounds, ReleaseWriteStep, latestAt,
     stepBarrier_dmb_ish_post, stepStore_post
+from AArch64.Proofs.Unfold.FpSimd use fpsimd
 from AArch64.Proofs.Unfold.Mem use mem
-from AArch64.State.Exception use Exception
 from AArch64.State.RegFile use View
 from AArch64.State.Regs use RegViews, Regs, UserRegs
-from AArch64.State.Translation use Access, AccessKind, execute, fault, ok as trOk, read, write
-from AArch64.Syntax.Instr use hint, msrReg, system
+from AArch64.State.Translation use AccessKind, execute, read, write
+from AArch64.Syntax.Instr use
+    Instr, barrier, branch, brk, dpImm, dpReg, fpSimd, hint, loadStore, lse as instrLse, msrReg,
+    scalarFp, svc, system, udf
 from AArch64User.Abi.Elf use File
 from AArch64User.Abi.Flags use isTaskId
 from AArch64User.Correct use Start
@@ -93,12 +92,12 @@ from AArch64User.Proofs.Plain use
     execInstr_preservesFpcr, execInstr_preservesTpidrEl0, instructionCycle_preservesUserMode,
     plainHost_valid, plainSystemRegs, plainSystemRegs_userMode
 from AArch64User.Proofs.Proved use
-    CertWithin_of_WX, Closed-Steps_memory_grows, KernelAnswer_threads, KernelProg-KeepsInitial,
-    KernelReq-KeepsInitial, KernelReq-Starts, KernelStep_initial, Loads, MemoryGrows,
-    MemoryGrows_trans, Prog-NotInsnStuck, Prog-NotInsnStuck_bind, Reachable_refl, Req-Known,
-    RunsWithin, Thread-AtRest, Threads-all_set, UserAnswer_to_armMemory, WxGrows_refl, WxInvariant,
-    WxMemory_init, allProved, drainMem_syncs_views, extends_closed, extends_later, load_exact,
-    proved, settles, syncMem_syncs_views
+    CertWithin_of_WX, Closed-Steps_memory_grows, Instr-NeverInsnStuck, KernelAnswer_threads,
+    KernelProg-KeepsInitial, KernelReq-KeepsInitial, KernelReq-Starts, KernelStep_initial, Loads,
+    MemoryGrows, MemoryGrows_trans, Reachable_refl, Req-Known, RunsWithin,
+    RunsWithin_of_neverInsnStuck, Thread-AtRest, Threads-all_set, UserAnswer_to_armMemory,
+    WxGrows_refl, WxInvariant, WxMemory_init, allProved, drainMem_syncs_views, extends_closed,
+    extends_later, load_exact, proved, settles, syncMem_syncs_views
 from AArch64User.Proofs.Reach use Kernel-lookup_reach, MmState-reached, extendStack_pages
 from AArch64User.Proofs.Stack use Args-initial, extras_length
 from AArch64User.Proofs.WriteSafe use
@@ -737,25 +736,84 @@ consumer_never_writes_code {I} {κ} {ω} {small} {h} {K} {W} {s} text code space
 
 -- 12. What `CertWithin_of_WX` asks of an instruction, shown of `STLR X1, [X0]` with any registers and
 --     for any set that has it. It ends in a fault or in a store, and never as unmodelled.
-raise_notStuck : {A : Type 0} {e : Exception} → Prog-NotInsnStuck {A = A} (progExit (raise e))
-raise_notStuck = Prog-NotInsnStuck.exit λ _ h. cc h
-
-translate_notStuck : (ea : Bits 64) (size : ℕ) (acc : Access) (isWrite : Bool) (r : Regs)
-    → Prog-NotInsnStuck (translateStrictAligned ea size acc isWrite r)
-unfolding translateStrictAligned ◌>>=◌ bind getSys reqTranslate liftReq Prog-bind semRaise semRet
-translate_notStuck ea size acc isWrite r =
-    split_bool (eqb (ea.val % size) 0)
-      (λ h. rw h (
-        Prog-NotInsnStuck.step
-          (elim [ fault _ _ ↦ raise_notStuck | trOk _ _ ↦ Prog-NotInsnStuck.done ])))
-      λ h. rw h raise_notStuck
-
 pub consumer_stlr_runs_within : {small : InstrSet} {r : Regs}
     → small r (0xC89FFC01 # 32) (decode CpuModel-baseline.decode (0xC89FFC01 # 32)) ≡ true
     → RunsWithin small CpuModel-baseline r (0xC89FFC01 # 32)
 unfolding mem
-consumer_stlr_runs_within {r = r} has = (has,
-    Prog-NotInsnStuck_bind
-      (Prog-NotInsnStuck_bind (translate_notStuck _ _ _ _ r)
-        λ _. Prog-NotInsnStuck.step λ _. Prog-NotInsnStuck.done)
-      λ _. Prog-NotInsnStuck.done)
+consumer_stlr_runs_within {small} {r} has =
+    RunsWithin_of_neverInsnStuck small CpuModel-baseline r _ refl has tt
+
+-- 13. The same for everything that a compiler emits, on each core of a valid host. One case split on
+--     `emits` shows it of the whole subset, and no proof opens `execInstr`. Of the hints, `emits` has
+--     `NOP` alone: on a core with `FEAT_PAuth` some of the others are unmodelled.
+abbrev emits : Instr → Bool
+emits (dpImm _) = true
+emits (dpReg _) = true
+emits (branch _) = true
+emits (loadStore _) = true
+emits (instrLse _) = true
+emits (fpSimd (scalarFp _)) = true
+emits (system (hint imm7)) = eqb imm7.val 0
+emits (system (barrier _ _)) = true
+emits (system (svc _)) = true
+emits (system (brk _)) = true
+emits (system (udf _)) = true
+emits _ = false
+
+emits_neverInsnStuck :
+    (cpu : CpuModel) (instr : Instr) → emits instr ≡ true → Instr-NeverInsnStuck cpu instr
+unfolding isPauthHint
+emits_neverInsnStuck _ (system (hint imm7)) h = let nop : imm7.val ≡ 0 = grind h in rw nop refl
+emits_neverInsnStuck _ (dpImm _) _ = tt
+emits_neverInsnStuck _ (dpReg _) _ = tt
+emits_neverInsnStuck _ (branch _) _ = tt
+emits_neverInsnStuck _ (loadStore _) _ = tt
+emits_neverInsnStuck _ (instrLse _) _ = tt
+emits_neverInsnStuck _ (fpSimd (scalarFp _)) _ = tt
+emits_neverInsnStuck _ (system (barrier _ _)) _ = tt
+emits_neverInsnStuck _ (system (svc _)) _ = tt
+emits_neverInsnStuck _ (system (brk _)) _ = tt
+emits_neverInsnStuck _ (system (udf _)) _ = tt
+emits_neverInsnStuck _ _ h = absurd (cc h)
+
+pub consumer_emitted_runs_within :
+    (small : InstrSet) {h : UserConfig} (r : Regs) (w : Bits 32) {instr : Instr}
+    → UserConfig-Valid h
+    → (j : Idx (suc h.lastCore)) → decode DecodeConfig-baseline w ≡ decOk instr
+    → emits instr ≡ true
+    → small r w (decOk instr) ≡ true
+    → RunsWithin small (h.cfg.cpu j) r w
+consumer_emitted_runs_within small {h} r w {instr} valid j decodes isEmitted has =
+    RunsWithin_of_neverInsnStuck small (h.cfg.cpu j) r w
+      (DecodeExtends (UserConfig-Valid_extends_baseline valid j) _ _ decodes) has
+      (emits_neverInsnStuck _ instr isEmitted)
+
+-- A word of each class.
+pub consumer_words_run_within : {h : UserConfig}
+    → UserConfig-Valid h
+    → (j : Idx (suc h.lastCore)) (r : Regs)
+    → let Runs : ℕ → Type 0 = λ n. RunsWithin allInstrs (h.cfg.cpu j) r (n # 32) in
+      Runs 0x91000420  -- ADD X0, X1, #1
+      × Runs 0x8B020020  -- ADD X0, X1, X2
+      × Runs 0x54000040  -- B.EQ #8
+      × Runs 0xF9400020  -- LDR X0, [X1]
+      × Runs 0xC8E0FC41  -- CASAL X0, X1, [X2]
+      × Runs 0x1E622820  -- FADD D0, D1, D2
+      × Runs 0xD503201F  -- NOP
+      × Runs 0xD5033BBF  -- DMB ISH
+      × Runs 0xD4000001  -- SVC #0
+      × Runs 0xD4200000  -- BRK #0
+      × Runs 0x00000000  -- UDF #0
+unfolding fpsimd allInstrs
+consumer_words_run_within valid j r =
+    (consumer_emitted_runs_within allInstrs r (0x91000420 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0x8B020020 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0x54000040 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xF9400020 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xC8E0FC41 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0x1E622820 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xD503201F # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xD5033BBF # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xD4000001 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0xD4200000 # 32) valid j refl refl refl,
+      consumer_emitted_runs_within allInstrs r (0x00000000 # 32) valid j refl refl refl)
