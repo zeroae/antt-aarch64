@@ -6,8 +6,10 @@
 -- instantiates `ValidHostExists`, `StartExists`, `FairRunExists` (via `Load.Start-ready`),
 -- `SubsetSuffices`, `AnswerExists`, `UserInterpreterExact`, the public operational lemmas from
 -- `Fair`, `Plain`, `Load`, `Reach`, `Stack`, and `WriteSafe`, and what `Closed-Fair.completes` gives.
+-- Section 9 uses the results about a thread's views too, from `AArch64User.Proofs.Proved` and
+-- `AArch64.Proofs.{Proved,Bytes}`.
 
-from AArch64.Base.Address use PAddr, byteAfter
+from AArch64.Base.Address use Bytes, Loc, Loc-Value, PAddr, byteAfter
 from AArch64.Base.Bits use Bits, Byte, zeroBits, ◌#◌
 from AArch64.Base.Lts use Steps
 from AArch64.Base.Table use get
@@ -17,9 +19,17 @@ from AArch64.Config.Feature use advsimd, crc32, fp, lse, rdm
 from AArch64.Decode use ok as decOk
 from AArch64.Isa use
     InstrSet, Isa, aarch64Isa, aarch64IsaWithin, cycleWithin, execInstr, instructionCycle
-from AArch64.Machine.Memory use Agent, Memory, Msg, msgAt
+from AArch64.Machine.Memory use
+    Agent, Memory, Msg, Serve, evRmw, isAcquire, isRelease, msgAt, serveBarrier, serveLoad,
+    serveRmwReadOnly, serveRmwUpdate, serveStore, stepLoad
+from AArch64.Machine.Request use MemOrder, Req, dmb, full, ish
 from AArch64.Machine.Step use CertAction, Idx
+from AArch64.Proofs.Bytes use
+    ReleaseWriteStep_post, acqLoad, acqRmwReadOnly, acqRmwUpdate, rdLoad, relStore
 from AArch64.Proofs.Machine use InstrSet-Le
+from AArch64.Proofs.Proved use
+    AcquireReadStep, RcscSync, ReadStep_bounds, ReleaseWriteStep, latestAt,
+    stepBarrier_dmb_ish_post, stepStore_post
 from AArch64.State.RegFile use View
 from AArch64.State.Regs use RegViews, Regs, UserRegs
 from AArch64.State.Translation use AccessKind
@@ -52,11 +62,12 @@ from AArch64User.Machine.Kernel use Kernel, reach
 from AArch64User.Machine.Modelled use CommitsInModel, PromList-Bounded, UserMachine-Ready
 from AArch64User.Machine.Properties use
     Closed-Simulates, Defined, Reachable, Run, Run-Fair, Thread-loads, closedLts
-from AArch64User.Machine.Step use Activity, Step, StepLabel, UserCertify
+from AArch64User.Machine.Step use
+    Activity, Step, StepLabel, UserAnswer, UserCertify, drainMem, syncMem
 from AArch64User.Machine.Subset use CertWithin
 from AArch64User.Machine.UserConfig use
     Supports as UserConfig-Supports, UserConfig, UserMode, Valid as UserConfig-Valid
-from AArch64User.Machine.UserMachine use Agent-thread, Threads-get, UserMachine, ready
+from AArch64User.Machine.UserMachine use Agent-thread, Threads-get, UserMachine, ready, seenBy
 from AArch64User.Machine.World use World
 from AArch64User.Proofs.Fair use drainAll, drainAll_preserves_kernel_status
 from AArch64User.Proofs.Load use Launch-aboveRsp_lt, Start-ready, load_loaded
@@ -66,19 +77,22 @@ from AArch64User.Proofs.Plain use
     execInstr_preservesFpcr, execInstr_preservesTpidrEl0, instructionCycle_preservesUserMode,
     plainHost_valid, plainSystemRegs, plainSystemRegs_userMode
 from AArch64User.Proofs.Proved use
-    Loads, Reachable_refl, allProved, extends_closed, extends_later, load_exact, proved, settles
+    Closed-Steps_memory_grows, Loads, MemoryGrows, MemoryGrows_trans, Reachable_refl, Req-Known,
+    UserAnswer_to_armMemory, allProved, drainMem_syncs_views, extends_closed, extends_later,
+    load_exact, proved, settles, syncMem_syncs_views
 from AArch64User.Proofs.Reach use Kernel-lookup_reach, MmState-reached, extendStack_pages
 from AArch64User.Proofs.Stack use Args-initial, extras_length
 from AArch64User.Proofs.WriteSafe use
     Prog-WriteSafe, PromSatisfied, UserCertify_prom_valid, aarch64Isa_writeSafe
 from Prim.Native.Nat use max, suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Decide use ℕ_discrete
 from native.List use length
-from std.Bool use cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.HLevel use Discrete
 from std.List use List, Memᴰ, [], ◌∷◌
-from std.Logic use ◌↔◌
-from std.Option use some
-from std.Path use refl, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- 1. Direct instantiation of `ValidHostExists` (`allProved.0`) to construct a valid baseline
 --    AArch64 Linux 6.18 host supporting `[ fp, advsimd, lse, crc32, rdm ]`.
@@ -315,3 +329,183 @@ consumer_loads_get_store run fair t w j msg found byThread =
           (load_exact w a x.loaded x.among (msg, b, later.kept w msg found, writes)).1
             (sees n i a b (omega hLe) writes act (rw x.loads x.among)) in
         omega (hGot, x.gets))
+
+-- 9. What a thread of a process reads and writes after a barrier, a release store or a system call,
+--    with no step of the memory unfolded. `s` is the state before the first operation, and `t` the one
+--    before the last. A thread steps in the state that it sees (`seenBy`), which has the same memory.
+
+-- The process goes to `t`, by any steps of its threads, the kernel and the world, from a state whose
+-- memory has grown from `m` (`MemoryGrows`). So `m` may be what `syncMem` leaves, though a `send` then
+-- clears reservations, or what `drainMem` leaves, though an `exec` then fills the new image.
+abbrev pub Later :
+    {I : Interface} {κ ω : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ) (W : World I ω)
+    (m : Memory ℕ) (t : Closed I κ ω)
+    → Type 0
+Later {I} {κ} {ω} isa h K W m t =
+    (start c : Closed I κ ω) × (ls : List Label) × MemoryGrows m c.mem
+    × Steps (closedLts isa h K W start) c ls t
+
+later_grows :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {m : Memory ℕ} {t : Closed I κ ω}
+    → Later isa h K W m t
+    → MemoryGrows m t.mem
+later_grows (_, _, _, first, steps) = MemoryGrows_trans first (Closed-Steps_memory_grows steps)
+
+-- A load of bytes that the kernel can't have left just anything in is a read of the plain Arm memory.
+load_reads :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {t : UserMachine I κ} {i : ℕ}
+    {r r' : Regs} {m : Memory ℕ} {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv pv : View}
+    {v : Loc-Value loc}
+    → Req-Known K t (Req.load loc ord excl av cv)
+    → UserAnswer h K t i r (Req.load loc ord excl av cv) (v, pv) r' m
+    → (tread : View) × (stepLoad ⦃d = ℕ_discrete⦄ t.mem (Agent-thread i) loc ord excl av cv tread
+        ≡ some (v, pv, m))
+load_reads known loaded = elim ((UserAnswer_to_armMemory loaded known).0) [
+  | serveLoad tread step ↦ (tread, step)
+]
+
+-- `DMB ISH`, then a load of any order: it reads the log at `vrd` and `vwr` or later, so at every write
+-- that the thread made or read from before the barrier, or later.
+pub consumer_dmb_ish_then_load :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s : UserMachine I κ} {t : Closed I κ ω} {i : ℕ} {r₁ r₁' r₂ r₂' : Regs} {m₁ m₂ : Memory ℕ}
+    {loc : Loc} {ord : MemOrder} {excl : Bool} {av cv pv : View} {v : Loc-Value loc}
+    → UserAnswer h K s i r₁ (Req.barrier (dmb ish full)) tt r₁' m₁
+    → Later isa h K W m₁ t
+    → Req-Known K (seenBy K t.machine i) (Req.load loc ord excl av cv)
+    → UserAnswer h K (seenBy K t.machine i) i r₂ (Req.load loc ord excl av cv) (v, pv) r₂' m₂
+    → (tread : View) × (v ≡ latestAt t.mem tread loc)
+      × ((get s.mem.local (Agent-thread i)).vrd ≤ tread)
+      × ((get s.mem.local (Agent-thread i)).vwr ≤ tread)
+unfolding seenBy
+consumer_dmb_ish_then_load {s = s} {t = t} {i = i} {m₁ = m₁} {m₂ = m₂} {loc = loc} {pv = pv} {v = v}
+      fenced later known loaded =
+    let (tread, step) = load_reads known loaded in
+    let reads =
+      ReadStep_bounds ⦃d = ℕ_discrete⦄ t.mem m₂ (Agent-thread i) loc tread v pv (rdLoad step) in
+    let views = (later_grows later).views (Agent-thread i) in
+    elim ((UserAnswer_to_armMemory fenced tt).0) [
+      | serveBarrier done ↦
+          let after = stepBarrier_dmb_ish_post ⦃d = ℕ_discrete⦄ s.mem m₁ (Agent-thread i) done in
+          let vdmb = ap (λ tv. tv.vdmb) after.0 in
+          (tread, reads.5, omega (vdmb, views.3, reads.1), omega (vdmb, views.3, reads.1))
+    ]
+
+-- `DMB ISH`, then a store of any order: it is in the log after every write that the thread made or
+-- read from before the barrier.
+pub consumer_dmb_ish_then_store :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s : UserMachine I κ} {t : Closed I κ ω} {i : ℕ} {r₁ r₁' r₂ r₂' : Regs} {m₁ m₂ : Memory ℕ}
+    {bs : Bytes} {ord : MemOrder} {av dv cv : View}
+    → UserAnswer h K s i r₁ (Req.barrier (dmb ish full)) tt r₁' m₁
+    → Later isa h K W m₁ t
+    → UserAnswer h K (seenBy K t.machine i) i r₂ (Req.store bs ord av dv cv) tt r₂' m₂
+    → (twrite : View) × (msgAt m₂.log twrite ≡ some (record { tid = Agent-thread i; bytes = bs }))
+      × ((get s.mem.local (Agent-thread i)).vrd < twrite)
+      × ((get s.mem.local (Agent-thread i)).vwr < twrite)
+unfolding seenBy
+consumer_dmb_ish_then_store {h = h} {s = s} {t = t} {i = i} {m₁ = m₁} {m₂ = m₂} {bs = bs}
+      {ord = ord} {av = av} {dv = dv} {cv = cv} fenced later stored =
+    let views = (later_grows later).views (Agent-thread i) in
+    elim ((UserAnswer_to_armMemory fenced tt).0) [
+      | serveBarrier done ↦
+          let after = stepBarrier_dmb_ish_post ⦃d = ℕ_discrete⦄ s.mem m₁ (Agent-thread i) done in
+          let vdmb = ap (λ tv. tv.vdmb) after.0 in
+          elim ((UserAnswer_to_armMemory stored tt).0) [
+            | serveStore mode step ↦
+                let post =
+                  stepStore_post ⦃d = ℕ_discrete⦄ h.cfg.profile t.mem m₂ (Agent-thread i) bs ord av
+                    dv cv mode step in
+                (_, post.9, omega (vdmb, views.3, post.4), omega (vdmb, views.3, post.4))
+          ]
+    ]
+
+-- `STLR`, then `LDAR`, of any bytes: the load reads the log at the time of the store or later, so it
+-- doesn't miss a write that the log had by then.
+pub consumer_stlr_then_ldar :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s : UserMachine I κ} {t : Closed I κ ω} {i : ℕ} {r₁ r₁' r₂ r₂' : Regs} {m₁ m₂ : Memory ℕ}
+    {bs : Bytes} {loc : Loc} {ord₁ ord₂ : MemOrder} {av₁ dv₁ cv₁ av₂ cv₂ pv : View}
+    {v : Loc-Value loc}
+    → isRelease ord₁ ≡ true
+    → isAcquire ord₂ ≡ true
+    → UserAnswer h K s i r₁ (Req.store bs ord₁ av₁ dv₁ cv₁) tt r₁' m₁
+    → Later isa h K W m₁ t
+    → Req-Known K (seenBy K t.machine i) (Req.load loc ord₂ false av₂ cv₂)
+    → UserAnswer h K (seenBy K t.machine i) i r₂ (Req.load loc ord₂ false av₂ cv₂) (v, pv) r₂' m₂
+    → (twrite tread : View) × (msgAt t.mem.log twrite
+        ≡ some (record { tid = Agent-thread i; bytes = bs }))
+      × (v ≡ latestAt t.mem tread loc)
+      × (twrite ≤ tread)
+unfolding seenBy
+consumer_stlr_then_ldar {h = h} {s = s} {t = t} {i = i} {m₁ = m₁} {m₂ = m₂} {bs = bs} {loc = loc}
+      {pv = pv} {v = v} rel acq stored later known loaded =
+    let (tread, step) = load_reads known loaded in
+    let reads =
+      ReadStep_bounds ⦃d = ℕ_discrete⦄ t.mem m₂ (Agent-thread i) loc tread v pv (rdLoad step) in
+    elim ((UserAnswer_to_armMemory stored tt).0) [
+      | serveStore mode done ↦
+          let released = relStore mode rel done in
+          let post =
+            ReleaseWriteStep_post ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem m₁ (Agent-thread i) bs _
+              released in
+          let grows = later_grows later in
+          let sync =
+            RcscSync ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem m₁ t.mem m₂ (Agent-thread i) bs _ loc
+              tread v pv released (grows.views (Agent-thread i)) (acqLoad acq step) in
+          (_, tread, grows.keeps _ _ post.2, reads.5, sync.1)
+    ]
+
+acquire_rmw :
+    {h : UserConfig} {m m' : Memory ℕ} {i : ℕ} {loc : Loc} {ord : MemOrder} {rdd : Bool}
+    {av dv cv pv : View} {v : Loc-Value loc} (o : Option (Loc-Value loc))
+    → isAcquire ord ≡ true
+    → Serve ⦃d = ℕ_discrete⦄ h.cfg.profile m (Agent-thread i) (evRmw loc ord rdd av dv cv v o pv) m'
+    → (tread : View) × AcquireReadStep ⦃d = ℕ_discrete⦄ m m' (Agent-thread i) loc tread v pv
+acquire_rmw none acq (serveRmwReadOnly tread step) = (tread, acqRmwReadOnly acq step)
+acquire_rmw (some _) acq (serveRmwUpdate tread mode step) = (tread, acqRmwUpdate mode acq step)
+
+-- A release write, then an atomic with Acquire order, of any bytes: the atomic reads the log at the
+-- time of the write or later too.
+pub consumer_release_then_atomic :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {t : Closed I κ ω} {i : ℕ} {r r' : Regs} {m m₁ m₂ : Memory ℕ} {bs : Bytes} {twrite : View}
+    {loc : Loc} {ord : MemOrder} {rdd : Bool} {av dv cv pv : View} {v : Loc-Value loc}
+    {upd : Loc-Value loc → Option (Loc-Value loc)}
+    → isAcquire ord ≡ true
+    → ReleaseWriteStep ⦃d = ℕ_discrete⦄ h.cfg.profile m m₁ (Agent-thread i) bs twrite
+    → Later isa h K W m₁ t
+    → Req-Known K (seenBy K t.machine i) (Req.rmw loc ord rdd av dv cv upd)
+    → UserAnswer h K (seenBy K t.machine i) i r (Req.rmw loc ord rdd av dv cv upd) (v, pv) r' m₂
+    → (tread : View) × (twrite ≤ tread)
+unfolding seenBy
+consumer_release_then_atomic {h = h} {t = t} {i = i} {m = m} {m₁ = m₁} {m₂ = m₂} {bs = bs}
+      {loc = loc} {pv = pv} {v = v} {upd = upd} acq released later known ans =
+    let (tread, step) = acquire_rmw {h = h} (upd v) acq (UserAnswer_to_armMemory ans known).0 in
+    (tread,
+      (RcscSync ⦃d = ℕ_discrete⦄ h.cfg.profile m m₁ t.mem m₂ (Agent-thread i) bs _ loc tread v pv
+        released ((later_grows later).views (Agent-thread i)) step).1)
+
+-- A system call that synchronizes its caller (`syncMem`) or drains it (`drainMem`, as `exec` does),
+-- then a load of any order: it reads the log at the end that it had at the call, or later.
+pub consumer_sync_then_load :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {t : Closed I κ ω} {i : ℕ} {r r' : Regs} {m m₁ m₂ : Memory ℕ} {loc : Loc} {ord : MemOrder}
+    {excl : Bool} {av cv pv : View} {v : Loc-Value loc}
+    → (m₁ ≡ syncMem m i) ⊎ (m₁ ≡ drainMem m i)
+    → Later isa h K W m₁ t
+    → Req-Known K (seenBy K t.machine i) (Req.load loc ord excl av cv)
+    → UserAnswer h K (seenBy K t.machine i) i r (Req.load loc ord excl av cv) (v, pv) r' m₂
+    → (tread : View) × (v ≡ latestAt t.mem tread loc) × (length m.log ≤ tread)
+unfolding seenBy
+consumer_sync_then_load {t = t} {i = i} {m = m} {m₁ = m₁} {m₂ = m₂} {loc = loc} {pv = pv} {v = v}
+      synced later known loaded =
+    let (tread, step) = load_reads known loaded in
+    let reads =
+      ReadStep_bounds ⦃d = ℕ_discrete⦄ t.mem m₂ (Agent-thread i) loc tread v pv (rdLoad step) in
+    let vdmb : length m.log ≤ (get m₁.local (Agent-thread i)).vdmb = elim synced [
+      | inl eq ↦ rw eq (syncMem_syncs_views m i).0.vdmb
+      | inr eq ↦ rw eq (drainMem_syncs_views m i).0.vdmb
+    ] in
+    (tread, reads.5, omega (vdmb, ((later_grows later).views (Agent-thread i)).3, reads.1))

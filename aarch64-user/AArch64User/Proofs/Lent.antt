@@ -7,24 +7,28 @@ from AArch64.Base.Address use
     byteAfter, overlap, pageBytes, placeAux
 from AArch64.Base.Bits use Byte, eqb as bits_eqb, ext as Bits_ext, ofNat, toNat, toNat_lt
 from AArch64.Base.List use contains, filterBool
+from AArch64.Base.Lts use Steps, Steps-single, cons as stepsCons, nil as stepsNil
 from AArch64.Base.Table use Table, const, get, get_const, get_ofFn, get_set_other, get_set_same, set
 from AArch64.Config.Profile use Profile
 from AArch64.Isa use Isa
 from AArch64.Machine.Memory use
     Agent, Agent-discrete, Agent-eqb, FwdItem, MemEvent, Memory, Memory-clearExcl, Memory-init, Msg,
-    Serve, ThreadView, WriteMode, evBarrier, evBranch, evCacheOp, evClearExcl, evFetch, evLoad,
-    evRmw, evStore, evStoreExcl, fulfill, initThreadView, locEq, msgAt, optView, readByteAt,
-    readByteLatest, readByteLatestAux, readBytesFrom, read_from, removeFirstNat, stepBarrier,
-    stepBranch, stepCacheOp, stepLoad, stepPrefetch, stepPromise, stepRmwReadOnly, stepRmwUpdate,
-    stepStore, stepStoreExclFail, stepStoreExclOk, updateCoh, updateFwdb
+    Serve, ThreadView, WriteMode, armMemory, evBarrier, evBranch, evCacheOp, evClearExcl, evFetch,
+    evLoad, evRmw, evStore, evStoreExcl, fulfill, initThreadView, intPrefetch, intPromise, locEq,
+    msgAt, optView, readByteAt, readByteLatest, readByteLatestAux, readBytesFrom, read_from,
+    removeFirstNat, stepBarrier, stepBranch, stepCacheOp, stepLoad, stepPrefetch, stepPromise,
+    stepRmwReadOnly, stepRmwUpdate, stepStore, stepStoreExclFail, stepStoreExclOk, updateCoh,
+    updateFwdb
 from AArch64.Machine.Prog use Prog, step as progStep
-from AArch64.Machine.Request use MemOrder, Req, platform
+from AArch64.Machine.Request use MemOrder, Req, Resp, platform
 from AArch64.Machine.Step use CertAction, Idx, ReqAction
 from AArch64.Proofs.Basics use Bits_eqb_refl, Bytes_loc_place, eq_of_Bits_eqb, length_rangeFrom
 from AArch64.Proofs.Bytes use
-    Agent_eq_of_eqb, Agent_eqb_refl, Contents-holds_eq_all_of_nodup, fulfill_some_msgAt,
-    latestTimeAt_def, latestTimeAt_le_len, msgAt_bounds, nodupLoc, readByteAt_eq_of_time_le,
-    readByteAt_spec, written_outside
+    Agent_eq_of_eqb, Agent_eqb_refl, Contents-holds_eq_all_of_nodup, Internal_le_owned, MemoryLe,
+    MemoryLe_refl, MemoryLe_trans, Serve_le_owned, ThreadViewLe, ThreadViewLe_refl,
+    ThreadViewLe_trans, fulfill_some_msgAt, get_updateCoh_ge, latestTimeAt_def, latestTimeAt_le_len,
+    memLe_cons_local, memLe_local, msgAt_bounds, msgAt_cons_of_some, nodupLoc,
+    readByteAt_eq_of_time_le, readByteAt_spec, written_outside
 pub from AArch64.Proofs.Bytes use Contents-holds_iff
 from AArch64.State.RegFile use View, zeroView
 from AArch64.State.Regs use RegViews, Regs, UserRegs
@@ -43,8 +47,9 @@ from AArch64User.Machine.Modelled use
 from AArch64User.Machine.Pins use
     AccessKind-eqb, Buffer-pin, Pin-intact, Pin-isLooseInput, Thread-contest, Thread-contested,
     Thread-pinned, Thread-pinnedForWrite, Thread-raced, Thread-rewrites, Thread-stores,
-    UserMachine-accepts, UserMachine-contests, UserMachine-disturbed, UserMachine-input,
-    UserMachine-pinnedForWrite, dropLoc, listIsEmpty, underLoose
+    UserMachine-Unknown, UserMachine-accepts, UserMachine-contests, UserMachine-disturbed,
+    UserMachine-input, UserMachine-pinnedForWrite, dropLoc, listIsEmpty, underLoose
+from AArch64User.Machine.Properties use closedLts
 from AArch64User.Machine.Step use
     Activity, KernelAnswer, KernelStep, SeqCertify, Step, StepLabel, UserAnswer, UserCertify,
     UserMachine-afterAct, UserMachine-copyingTo, UserStep, appendImmediateWrite, appendWorldWrites,
@@ -350,6 +355,141 @@ pub UserAnswer-rmwUpdateExact :
 UserAnswer-rmwUpdateExact {loc = loc} {old = old} doesUpd served =
     UserAnswer.rmwUpdate [] (λ _ m. elim m [ ]) doesUpd served
       (bytesAgreeOutside_refl [] (Loc-place loc old))
+
+-- No byte that the request loads is lent to the kernel, or outside the address space in a frame that
+-- the kernel forgets (`UserMachine-Unknown`). Only loads and atomics load bytes.
+abbrev pub Req-Known :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) → Req → Type 0
+Req-Known K s (Req.load loc _ _ _ _) = (a : PAddr) → Memᴰ a loc → ¬ UserMachine-Unknown K s a
+Req-Known K s (Req.rmw loc _ _ _ _ _ _) = (a : PAddr) → Memᴰ a loc → ¬ UserMachine-Unknown K s a
+Req-Known _ _ _ = Unit {0}
+
+-- The plain Arm memory serves `ev` to agent `ag` and goes from `m` to `m'`, which is a run of
+-- `armMemory` of one step.
+abbrev pub Serves-step :
+    (p : Profile) (m : Memory ℕ) (ag : Agent ℕ) (ev : MemEvent) (m' : Memory ℕ) → Type 0
+Serves-step p m ag ev m' =
+    Serve ⦃d = ℕ_discrete⦄ p m ag ev m'
+    × Steps (armMemory ⦃d = ℕ_discrete⦄ p) m [ (ag, some ev) ] m'
+
+-- The plain Arm memory answers request `q` of agent `ag` with `a`, and goes from `m` to `m'`. A
+-- request for something else, such as an address translation, leaves it as it was.
+abbrev pub Req-Served :
+    (p : Profile) (m : Memory ℕ) (ag : Agent ℕ) (q : Req) → Resp q → Memory ℕ → Type 0
+Req-Served p m ag (Req.fetch loc) b m' = Serves-step p m ag (evFetch loc b) m'
+Req-Served p m ag (Req.load loc ord excl av cv) a m' =
+    Serves-step p m ag (evLoad loc ord excl av cv a.0 a.1) m'
+Req-Served p m ag (Req.store bs ord av dv cv) _ m' = Serves-step p m ag (evStore bs ord av dv cv) m'
+Req-Served p m ag (Req.storeExcl bs ord av dv cv) a m' =
+    Serves-step p m ag (evStoreExcl bs ord av dv cv a.0 a.1) m'
+Req-Served p m ag Req.clearExcl _ m' = Serves-step p m ag evClearExcl m'
+Req-Served p m ag (Req.rmw loc ord rdd av dv cv upd) a m' =
+    Serves-step p m ag (evRmw loc ord rdd av dv cv a.0 (upd a.0) a.1) m'
+Req-Served p m ag (Req.barrier b) _ m' = Serves-step p m ag (evBarrier b) m'
+Req-Served p m ag (Req.branch cv) _ m' = Serves-step p m ag (evBranch cv) m'
+Req-Served p m ag (Req.cacheOp op av) _ m' = Serves-step p m ag (evCacheOp op av) m'
+Req-Served _ m _ _ _ m' = m' ≡ m
+
+serve_step : {p : Profile} {m m' : Memory ℕ} {ag : Agent ℕ} {ev : MemEvent}
+    → Serve ⦃d = ℕ_discrete⦄ p m ag ev m'
+    → Serves-step p m ag ev m'
+unfolding armMemory
+serve_step served = (served, Steps-single served)
+
+-- The loaded value is the one that the memory served, if none of its bytes is free.
+served_value :
+    {I : Interface} {κ : Type 0} {K : Kernel I κ} {s : UserMachine I κ} (free loc : Loc)
+    (raw v : Loc-Value loc)
+    → ((a : PAddr) → Memᴰ a free → UserMachine-Unknown K s a)
+    → ((a : PAddr) → Memᴰ a loc → ¬ UserMachine-Unknown K s a)
+    → bytesAgreeOutside free (Loc-place loc raw) (Loc-place loc v) ≡ true
+    → raw ≡ v
+served_value free loc raw v anyFree known agrees =
+    Loc-place_eq_of_bytesAgreeOutside_disjoint free loc raw v
+      ((overlap_eq_false free loc).1 λ a inFree inLoc. known a inLoc (anyFree a inFree)) agrees
+
+-- The answer to a request of a process is one of the plain Arm memory, if the kernel can't have left
+-- just anything in the bytes that it loads (`Req-Known`).
+pub UserAnswer_to_armMemory :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r r' : Regs} {q : Req} {a : Resp q} {m : Memory ℕ}
+    → UserAnswer h K s i r q a r' m
+    → Req-Known K s q
+    → Req-Served h.cfg.profile s.mem (Agent-thread i) q a m
+UserAnswer_to_armMemory (UserAnswer.any _) _ = refl
+UserAnswer_to_armMemory (UserAnswer.choice _) _ = refl
+UserAnswer_to_armMemory UserAnswer.translate _ = refl
+UserAnswer_to_armMemory (UserAnswer.unpromised _) _ = refl
+UserAnswer_to_armMemory (UserAnswer.fetch served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.load {loc} {raw = raw} free anyFree served agrees) known =
+    serve_step (rw (served_value free loc raw _ anyFree known agrees) at served)
+UserAnswer_to_armMemory (UserAnswer.store served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.storeExcl served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.clearExcl served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.rmwReadOnly {loc} {old = old} free anyFree noUpd served agrees)
+      known =
+    serve_step (rw (← served_value free loc old _ anyFree known agrees, noUpd) served)
+UserAnswer_to_armMemory (UserAnswer.rmwUpdate {loc} {old = old} free anyFree doesUpd served agrees)
+      known =
+    serve_step (rw (← served_value free loc old _ anyFree known agrees, doesUpd) served)
+UserAnswer_to_armMemory (UserAnswer.barrier served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.branch served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.cacheOp served) _ = serve_step served
+UserAnswer_to_armMemory (UserAnswer.readSysReg _) _ = refl
+
+-- Every view of `tv` is at `t` or later. `ThreadView-ViewsBounded tv t` is the bound from above.
+pub record ThreadView-ViewsReach (tv : ThreadView) (t : View) : Type 0 where
+  pub coh : (a : PAddr) → t ≤ get tv.coh a
+  pub vrd : t ≤ tv.vrd
+  pub vwr : t ≤ tv.vwr
+  pub vdmb : t ≤ tv.vdmb
+  pub vdmbst : t ≤ tv.vdmbst
+  pub vdmbRd : t ≤ tv.vdmbRd
+  pub visb : t ≤ tv.visb
+  pub vacq : t ≤ tv.vacq
+  pub vrel : t ≤ tv.vrel
+  pub vcap : t ≤ tv.vcap
+
+-- In `m'`, every view of thread `i` is at the end of the log or later. So no later load of the thread
+-- reads the log at an older time, though a fetch still may. The thread's open promises, the other
+-- agents and the log are as in `m`. Of the thread's reservation and of the caches, which `syncMem` or
+-- `drainMem` change too, this says nothing.
+abbrev pub SyncsViews : (i : ℕ) (m m' : Memory ℕ) → Type 0
+SyncsViews i m m' =
+    ThreadView-ViewsReach (get m'.local (Agent-thread i)) (length m.log)
+    × ((get m'.local (Agent-thread i)).prom ≡ (get m.local (Agent-thread i)).prom)
+    × ((k : Agent ℕ) → k ≢ Agent-thread i → get m'.local k ≡ get m.local k)
+    × (m'.log ≡ m.log)
+    × MemoryLe m m'
+
+pub syncMem_syncs_views : (m : Memory ℕ) (i : ℕ) → SyncsViews i m (syncMem m i)
+unfolding syncMem syncThreadView
+syncMem_syncs_views m i =
+    let ag = Agent-thread i in
+    let tv' = syncThreadView (get m.local ag) (length m.log) in
+    let same : get (syncMem m i).local ag ≡ tv' =
+      get_set_same ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local ag tv' in
+    (rw same (record {
+      coh = λ a. rw (get_ofFn _ a) omega;
+      vrd = omega;
+      vwr = omega;
+      vdmb = omega;
+      vdmbst = omega;
+      vdmbRd = omega;
+      visb = omega;
+      vacq = omega;
+      vrel = omega;
+      vcap = omega;
+    }),
+      ap (λ tv. tv.prom) same,
+      λ k ne. get_set_other ⦃d = Agent-discrete ⦃d = ℕ_discrete⦄⦄ m.local tv' ne, refl,
+      memLe_local ⦃d = ℕ_discrete⦄ m (syncMem m i) ag tv' refl refl refl
+        (λ a. rw (get_ofFn _ a) omega, omega, omega, omega, omega, omega, omega, omega, omega,
+          omega))
+
+pub drainMem_syncs_views : (m : Memory ℕ) (i : ℕ) → SyncsViews i m (drainMem m i)
+unfolding drainMem syncMem
+drainMem_syncs_views m i = syncMem_syncs_views m i
 
 -- ---------------------------------------------------------------------------
 -- 3. Copy-out, loose-pin input, contestation, `Step-threads`, `Step-absent`
@@ -2738,3 +2878,255 @@ Closed-Step_preserves_Ready hMod hReady (ClosedStep.ofMachine st) =
 Closed-Step_preserves_Ready _ hReady (ClosedStep.ofWorld _ _) = hReady
 Closed-Step_preserves_Ready hMod hReady (ClosedStep.sync st _) =
     Step_preserves_Ready hMod.machine hReady st
+
+-- ---------------------------------------------------------------------------
+-- 5. Every step leaves the views as late as they were
+-- ---------------------------------------------------------------------------
+
+-- The log of `m'` has every message of `m` at its time, and no view of an agent is older. This is
+-- `MemoryLe` but for the contents at time 0, which `fork` and `exec` write.
+pub record MemoryGrows (m m' : Memory ℕ) : Type 0 where
+  pub longer : length m.log ≤ length m'.log
+  pub keeps : (t : View) (msg : Msg ℕ) → msgAt m.log t ≡ some msg → msgAt m'.log t ≡ some msg
+  pub views : (k : Agent ℕ) → ThreadViewLe (get m.local k) (get m'.local k)
+
+pub MemoryLe_grows : {m m' : Memory ℕ} → MemoryLe m m' → MemoryGrows m m'
+MemoryLe_grows le = record { longer = le.1; keeps = le.2; views = le.3 }
+
+pub MemoryGrows_refl : (m : Memory ℕ) → MemoryGrows m m
+MemoryGrows_refl m = MemoryLe_grows (MemoryLe_refl m)
+
+pub MemoryGrows_trans :
+    {m₁ m₂ m₃ : Memory ℕ} → MemoryGrows m₁ m₂ → MemoryGrows m₂ m₃ → MemoryGrows m₁ m₃
+MemoryGrows_trans {m₁} {m₂} {m₃} p q = record {
+  longer = omega (p.longer, q.longer);
+  keeps = λ t msg at. q.keeps t msg (p.keeps t msg at);
+  views = λ k.
+      ThreadViewLe_trans (get m₁.local k) (get m₂.local k) (get m₃.local k) (p.views k) (q.views k);
+}
+
+-- Neither the caches nor the contents at time 0 count.
+grows_same : {m m₁ m₂ : Memory ℕ}
+    → MemoryGrows m m₁
+    → m₂.log ≡ m₁.log
+    → m₂.local ≡ m₁.local
+    → MemoryGrows m m₂
+grows_same {m} {m₁} {m₂} p sameLog sameLocal = record {
+  longer = rw sameLog p.longer;
+  keeps = λ t msg at. rw sameLog (p.keeps t msg at);
+  views = λ k. rw sameLocal (p.views k);
+}
+
+serves_grows : {h : UserConfig} {m m' : Memory ℕ} {ag : Agent ℕ} {ev : MemEvent}
+    → Serve ⦃d = ℕ_discrete⦄ h.cfg.profile m ag ev m'
+    → MemoryGrows m m'
+serves_grows {h} {m} {m'} {ag} {ev} served =
+    MemoryLe_grows (Serve_le_owned ⦃d = ℕ_discrete⦄ h.cfg.profile m ag ev m' served).0
+
+clearExcl_le : (m : Memory ℕ) (ag : Agent ℕ) → MemoryLe m (Memory-clearExcl ⦃d = ℕ_discrete⦄ m ag)
+unfolding Memory-clearExcl
+clearExcl_le m ag =
+    memLe_local ⦃d = ℕ_discrete⦄ m (Memory-clearExcl ⦃d = ℕ_discrete⦄ m ag) ag _ refl refl refl
+      (ThreadViewLe_refl (get m.local ag))
+
+pub clearExclThreads_le :
+    (m : Memory ℕ) (cleared : List ℕ) → MemoryLe m (clearExclThreads m cleared)
+unfolding clearExclThreads
+clearExclThreads_le m [] = MemoryLe_refl m
+clearExclThreads_le m (j ∷ rest) =
+    let m' = Memory-clearExcl ⦃d = ℕ_discrete⦄ m (Agent-thread j) in
+    MemoryLe_trans m m' (clearExclThreads m' rest) (clearExcl_le m (Agent-thread j))
+      (clearExclThreads_le m' rest)
+
+then_clear : (cleared : List ℕ) {m m' : Memory ℕ}
+    → MemoryGrows m m'
+    → MemoryGrows m (clearExclThreads m' cleared)
+then_clear cleared {m' = m'} p =
+    MemoryGrows_trans p (MemoryLe_grows (clearExclThreads_le m' cleared))
+
+appendImmediateWrite_grows :
+    (m : Memory ℕ) (ag : Agent ℕ) (bs : Bytes) → MemoryGrows m (appendImmediateWrite m ag bs)
+unfolding appendImmediateWrite
+appendImmediateWrite_grows m _ [] = MemoryGrows_refl m
+appendImmediateWrite_grows m ag (b ∷ bs) =
+    let tv = get m.local ag in
+    let coh = get_updateCoh_ge tv.coh (Bytes-loc (b ∷ bs)) (suc (length m.log)) in
+    MemoryLe_grows (
+      memLe_cons_local ⦃d = ℕ_discrete⦄ m (appendImmediateWrite m ag (b ∷ bs)) ag _ _ refl refl refl
+        (coh, omega, omega, omega, omega, omega, omega, omega, omega, omega))
+
+applyCopyOut_grows :
+    (pieces : List Bytes) (m : Memory ℕ) (ag : Agent ℕ) → MemoryGrows m (applyCopyOut m ag pieces)
+unfolding applyCopyOut
+applyCopyOut_grows [] m _ = MemoryGrows_refl m
+applyCopyOut_grows (bs ∷ rest) m ag =
+    let m' = appendImmediateWrite m ag bs in
+    MemoryGrows_trans (appendImmediateWrite_grows m ag bs) (applyCopyOut_grows rest m' ag)
+
+appendWorldWrites_grows : (m : Memory ℕ) (bs : Bytes) → MemoryGrows m (appendWorldWrites m bs)
+unfolding appendWorldWrites
+appendWorldWrites_grows m [] = MemoryGrows_refl m
+appendWorldWrites_grows m (b ∷ bs) = record {
+  longer = omega;
+  keeps = λ t msg at. msgAt_cons_of_some _ msg m.log t at;
+  views = λ k. ThreadViewLe_refl (get m.local k);
+}
+
+userAnswer_grows :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r r' : Regs} {q : Req} {a : Resp q} {m : Memory ℕ}
+    → UserAnswer h K s i r q a r' m
+    → MemoryGrows s.mem m
+userAnswer_grows {s = s} (UserAnswer.any _) = MemoryGrows_refl s.mem
+userAnswer_grows {s = s} (UserAnswer.choice _) = MemoryGrows_refl s.mem
+userAnswer_grows {s = s} UserAnswer.translate = MemoryGrows_refl s.mem
+userAnswer_grows {s = s} (UserAnswer.unpromised _) = MemoryGrows_refl s.mem
+userAnswer_grows {h = h} (UserAnswer.fetch served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.load _ _ served _) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.store served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.storeExcl served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.clearExcl served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.rmwReadOnly _ _ _ served _) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.rmwUpdate _ _ _ served _) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.barrier served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.branch served) = serves_grows {h = h} served
+userAnswer_grows {h = h} (UserAnswer.cacheOp served) = serves_grows {h = h} served
+userAnswer_grows {s = s} (UserAnswer.readSysReg _) = MemoryGrows_refl s.mem
+
+userStep_grows :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+    → UserStep isa h K s i old l new m
+    → MemoryGrows s.mem m
+userStep_grows {s = s} (UserStep.start _ _ _) = MemoryGrows_refl s.mem
+userStep_grows (UserStep.answer ans) = userAnswer_grows ans
+userStep_grows {s = s} (UserStep.sample _) = MemoryGrows_refl s.mem
+userStep_grows {s = s} (UserStep.pageFault _ _ _ _) = MemoryGrows_refl s.mem
+userStep_grows {s = s} UserStep.commit = MemoryGrows_refl s.mem
+userStep_grows {s = s} UserStep.wfe = MemoryGrows_refl s.mem
+userStep_grows {s = s} {i = i} (UserStep.svc _) =
+    MemoryLe_grows (clearExcl_le s.mem (Agent-thread i))
+userStep_grows {s = s} {i = i} (UserStep.fault _ _) =
+    MemoryLe_grows (clearExcl_le s.mem (Agent-thread i))
+userStep_grows {s = s} {i = i} (UserStep.delayedFault _ _) =
+    MemoryLe_grows (clearExcl_le s.mem (Agent-thread i))
+userStep_grows {s = s} {i = i} (UserStep.interrupt _) =
+    MemoryLe_grows (clearExcl_le s.mem (Agent-thread i))
+userStep_grows {s = s} {i = i} (UserStep.signal _ _) =
+    MemoryLe_grows (clearExcl_le s.mem (Agent-thread i))
+
+syncMem_grows : (m : Memory ℕ) (i : ℕ) → MemoryGrows m (syncMem m i)
+syncMem_grows m i = MemoryLe_grows (syncMem_syncs_views m i).4
+
+drainMem_grows : (m : Memory ℕ) (i : ℕ) → MemoryGrows m (drainMem m i)
+drainMem_grows m i = MemoryLe_grows (drainMem_syncs_views m i).4
+
+kernelAnswer_grows :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {q : KernelReq I κ} {a : AArch64User.Machine.KernelProg.KernelReq-Ans q}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelAnswer h K s i q a e t
+    → MemoryGrows s.mem t.mem
+unfolding setThread AArch64User.Machine.Step.UserMachine-afterFork
+    AArch64User.Machine.Step.UserMachine-afterExec clearPrefetched fillFrames flushCodeMem
+kernelAnswer_grows {s = s} (KernelAnswer.choose _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} (KernelAnswer.getModify cleared _) =
+    then_clear cleared (MemoryGrows_refl s.mem)
+kernelAnswer_grows {s = s} (KernelAnswer.getModifyNotify cleared _) =
+    then_clear cleared (MemoryGrows_refl s.mem)
+kernelAnswer_grows {s = s} (KernelAnswer.scanNonzero _ _ cleared _) =
+    then_clear cleared (MemoryGrows_refl s.mem)
+kernelAnswer_grows {s = s} (KernelAnswer.pinRead _ _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} KernelAnswer.pin = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} (KernelAnswer.pinLoose _ _ _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} KernelAnswer.unpin = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} (KernelAnswer.peek _ _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {h = h} (KernelAnswer.load served cleared _) =
+    then_clear cleared (serves_grows {h = h} served)
+kernelAnswer_grows {h = h} (KernelAnswer.store served) = serves_grows {h = h} served
+kernelAnswer_grows {h = h} (KernelAnswer.rmw served cleared _) =
+    then_clear cleared (serves_grows {h = h} served)
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.drain _) = drainMem_grows s.mem i
+kernelAnswer_grows {s = s} (KernelAnswer.drainOther {thread = j} _ _) = drainMem_grows s.mem j
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.flushCode _) =
+    grows_same (drainMem_grows s.mem i) refl refl
+kernelAnswer_grows {s = s} KernelAnswer.resetViews = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} (KernelAnswer.wake _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.spawn {j = j} _ _ cleared _) =
+    let synced = syncMem s.mem i in
+    then_clear cleared
+      (grows_same (MemoryGrows_trans (syncMem_grows s.mem i) (drainMem_grows synced j)) refl refl)
+kernelAnswer_grows {s = s} (KernelAnswer.noSpawn _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.fork {j = j} _ _ _ _ _ cleared _) =
+    let filled = grows_same (syncMem_grows s.mem i) refl refl in
+    then_clear cleared (grows_same (MemoryGrows_trans filled (drainMem_grows _ j)) refl refl)
+kernelAnswer_grows {s = s} (KernelAnswer.noFork _ _) = MemoryGrows_refl s.mem
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.forkOutside _ _) = syncMem_grows s.mem i
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.exec _ _ _ cleared _) =
+    then_clear cleared (grows_same (drainMem_grows s.mem i) refl refl)
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.notify _) = syncMem_grows s.mem i
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.send _ cleared _) =
+    then_clear cleared (syncMem_grows s.mem i)
+kernelAnswer_grows {s = s} {i = i} (KernelAnswer.receive _ _ cleared _) =
+    then_clear cleared (syncMem_grows s.mem i)
+kernelAnswer_grows {s = s} (KernelAnswer.noReply _) = MemoryGrows_refl s.mem
+
+kernelStep_grows :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs}
+    {e : Option (AArch64User.Machine.Interface.Event I)} {t : UserMachine I κ}
+    → KernelStep h K s i pins views rest e t
+    → MemoryGrows s.mem t.mem
+unfolding setThread
+kernelStep_grows {s = s} KernelStep.resume = MemoryGrows_refl s.mem
+kernelStep_grows {s = s} {i = i} (KernelStep.endThread _ _ cleared _) =
+    then_clear cleared (MemoryLe_grows (clearExcl_le s.mem (Agent-thread i)))
+kernelStep_grows {s = s} (KernelStep.endAll _ _) = MemoryGrows_refl s.mem
+kernelStep_grows (KernelStep.answer ans) = kernelAnswer_grows ans
+kernelStep_grows {s = s} {i = i} (KernelStep.copyOut pieces _ _) =
+    applyCopyOut_grows pieces s.mem (Agent-thread i)
+
+-- So what an earlier step did to the views of a thread, such as `DMB ISH`, a release store or a system
+-- call, still holds at a later one (`ThreadViewLe`), as `RcscSync` asks.
+pub Step_memory_grows :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s t : UserMachine I κ} {l : StepLabel I}
+    → Step isa h K s l t
+    → MemoryGrows s.mem t.mem
+unfolding setThread seenBy UserMachine-afterAct clearPrefetched
+Step_memory_grows (Step.user _ st _ _ _) = userStep_grows st
+Step_memory_grows (Step.kernel _ work _) = kernelStep_grows work
+Step_memory_grows {s = s} (Step.act _ _ _ _ cleared _ _) =
+    then_clear cleared (appendWorldWrites_grows s.mem _)
+Step_memory_grows {s = s} (Step.contest _ _ _) = MemoryGrows_refl s.mem
+Step_memory_grows {s = s} (Step.reread _ _ _ _ _) = MemoryGrows_refl s.mem
+Step_memory_grows {h = h} {s = s} (Step.promise i bs _ _ _ _) =
+    MemoryLe_grows
+      (Internal_le_owned ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) _ (intPromise bs)).0
+Step_memory_grows {h = h} {s = s} (Step.prefetch i _ tread _ did _) =
+    MemoryLe_grows
+      (Internal_le_owned ⦃d = ℕ_discrete⦄ h.cfg.profile s.mem (Agent-thread i) _
+        (intPrefetch tread did)).0
+Step_memory_grows {s = s} (Step.forget _ _) = grows_same (MemoryGrows_refl s.mem) refl refl
+Step_memory_grows {s = s} Step.stutter = MemoryGrows_refl s.mem
+
+-- The same of a step of a process in its world.
+pub Closed-Step_memory_grows :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s t : Closed I κ ω} {l : ClosedLabel}
+    → ClosedStep isa h K W s l t
+    → MemoryGrows s.mem t.mem
+Closed-Step_memory_grows (ClosedStep.ofMachine st) = Step_memory_grows st
+Closed-Step_memory_grows {s = s} (ClosedStep.ofWorld _ _) = MemoryGrows_refl s.mem
+Closed-Step_memory_grows (ClosedStep.sync st _) = Step_memory_grows st
+
+-- The same of a run of a process in its world.
+pub Closed-Steps_memory_grows :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {start s t : Closed I κ ω} {ls : List ClosedLabel}
+    → Steps (closedLts isa h K W start) s ls t
+    → MemoryGrows s.mem t.mem
+unfolding closedLts
+Closed-Steps_memory_grows {s = s} stepsNil = MemoryGrows_refl s.mem
+Closed-Steps_memory_grows (stepsCons st rest) =
+    MemoryGrows_trans (Closed-Step_memory_grows st) (Closed-Steps_memory_grows rest)
