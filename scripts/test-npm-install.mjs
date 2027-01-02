@@ -537,9 +537,9 @@ pub from AArch64.Proofs.Proved use RcscSync, stepBarrier_dmb_ish_post
 from AArch64.Theory.Theorems use AllTheorems as AArch64AllTheorems
 from AArch64User.Proofs.Proved use allProved as aarch64_user_proved
 pub from AArch64User.Proofs.Proved use
-    CertWithin_of_WX, Closed-Steps_memory_grows, KernelStep_initial, Prog-NotInsnStuck_bind, RunsWithin,
-    Threads-all_set, UserAnswer_to_armMemory, WxGrows_refl, WxInvariant, WxMemory_init,
-    cycleWithin_storesIn, drainMem_syncs_views, syncMem_syncs_views
+    CertWithin_of_WX, Closed-Steps_memory_grows, KernelAnswer_threads, KernelStep_initial,
+    Prog-NotInsnStuck_bind, RunsWithin, Threads-all_set, UserAnswer_to_armMemory, WxGrows_refl,
+    WxInvariant, WxMemory_init, cycleWithin_storesIn, drainMem_syncs_views, syncMem_syncs_views
 from AArch64User.Theorems use AllTheorems as AArch64UserAllTheorems
 pub from AArch64User.Proofs.Fair use
     drainAll, drainAllAux, drainAll_preserves_kernel_status, userStepCert_to_userStep
