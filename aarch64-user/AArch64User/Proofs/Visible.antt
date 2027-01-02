@@ -1,0 +1,291 @@
+-- A finished store completes (`Closed-Fair.completes`): the log only grows, so the newest store to
+-- a byte only gets newer, and a load at the tip of the log gets the newest store.
+
+from AArch64.Base.Address use Bytes, Contents, Loc, PAddr, byteAfter
+from AArch64.Base.Bits use Byte
+from AArch64.Base.Table use Table, get
+from AArch64.Config.Profile use Profile
+from AArch64.Isa use Isa
+from AArch64.Machine.Memory use
+    Agent, FwdItem, MemEvent, Memory, Memory-clearExcl, Msg, Serve, intPrefetch, msgAt, readByteAt,
+    readByteLatest, readByteLatestAux, readByteLatestFulfilled, readBytesFrom, stepPrefetch,
+    stepPromise
+from AArch64.Machine.Request use MemOrder, Req, Resp
+from AArch64.Proofs.Bytes use
+    Internal_le_owned, Serve_le_owned, any_eqb_eq_inLoc, inLoc, latestTimeAt_def,
+    latestTimeAt_ge_of_msgAt, msgAt_bounds, msgAt_cons_head, msgAt_cons_of_some,
+    readByteAt_tip_eq_readByteLatest, readByteLatestFulfilled_time_le_latest,
+    readBytesFrom_coh_covers_loc
+from AArch64.State.RegFile use View, zeroView
+from AArch64.State.Regs use RegViews, Regs, UserRegs
+from AArch64User.Machine.Closed use Closed, Label as ClosedLabel, Step as ClosedStep
+from AArch64User.Machine.Interface use Event, Interface
+from AArch64User.Machine.Kernel use Kernel
+from AArch64User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans
+from AArch64User.Machine.Step use
+    KernelAnswer, KernelStep, Step, StepLabel, UserAnswer, UserMachine-afterAct,
+    UserMachine-afterExec, UserMachine-afterFork, UserStep, appendImmediateWrite, appendWorldWrites,
+    applyCopyOut, clearExclThreads, clearPrefetched, drainMem, fillFrames, flushCodeMem, syncMem
+from AArch64User.Machine.UserConfig use UserConfig
+from AArch64User.Machine.UserMachine use Agent-thread, Pins, Thread, UserMachine, seenBy, setThread
+from AArch64User.Machine.World use World
+from AArch64User.Proofs.Basics use any_of_mem, split_option
+from AArch64User.Proofs.Lent use clearExclThreads_log
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Decide use dec_le, ℕ_discrete
+from native.List use length
+from std.Bool use true
+from std.List use List, Memᴰ, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## 1. Every step only adds messages to the log
+
+-- Each message of `m` is in `m'`, at the same time.
+pub record Extends (m m' : Memory ℕ) : Type 0 where
+  pub kept : (w : View) (msg : Msg ℕ) → msgAt m.log w ≡ some msg → msgAt m'.log w ≡ some msg
+
+same : {m m' : Memory ℕ} → m'.log ≡ m.log → Extends m m'
+same h = record { kept = λ _ _ found. rw h found }
+
+adds : {m m' : Memory ℕ} {new : Msg ℕ} → m'.log ≡ new ∷ m.log → Extends m m'
+adds {m = m} {new = new} h = record {
+  kept = λ w msg found. rw h (msgAt_cons_of_some new msg m.log w found);
+}
+
+Extends_trans : {m₁ m₂ m₃ : Memory ℕ} → Extends m₁ m₂ → Extends m₂ m₃ → Extends m₁ m₃
+Extends_trans e₁ e₂ = record { kept = λ w msg found. e₂.kept w msg (e₁.kept w msg found) }
+
+extends_clearExclThreads :
+    {m₀ m : Memory ℕ} (cleared : List ℕ) → Extends m₀ m → Extends m₀ (clearExclThreads m cleared)
+extends_clearExclThreads {m = m} cleared e = Extends_trans e (same (clearExclThreads_log m cleared))
+
+extends_immediate :
+    (m : Memory ℕ) (ag : Agent ℕ) (bs : Bytes) → Extends m (appendImmediateWrite m ag bs)
+unfolding appendImmediateWrite
+extends_immediate _ _ [] = same refl
+extends_immediate _ _ (_ ∷ _) = adds refl
+
+extends_copyOut :
+    (m : Memory ℕ) (ag : Agent ℕ) (pieces : List Bytes) → Extends m (applyCopyOut m ag pieces)
+unfolding applyCopyOut
+extends_copyOut _ _ [] = same refl
+extends_copyOut m ag (p ∷ rest) =
+    Extends_trans (extends_immediate m ag p) (extends_copyOut (appendImmediateWrite m ag p) ag rest)
+
+extends_world : (m : Memory ℕ) (bs : Bytes) → Extends m (appendWorldWrites m bs)
+unfolding appendWorldWrites
+extends_world _ [] = same refl
+extends_world _ (_ ∷ _) = adds refl
+
+extends_serve : {p : Profile} {m m' : Memory ℕ} {ag : Agent ℕ} {ev : MemEvent}
+    → Serve ⦃d = ℕ_discrete⦄ p m ag ev m'
+    → Extends m m'
+extends_serve {p = p} {m = m} {m' = m'} {ag = ag} {ev = ev} served = record {
+  kept = (Serve_le_owned ⦃d = ℕ_discrete⦄ p m ag ev m' served).0.2;
+}
+
+extends_userAnswer :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {r r' : Regs} {q : Req} {a : Resp q} {m : Memory ℕ}
+    → UserAnswer h K s i r q a r' m
+    → Extends s.mem m
+extends_userAnswer (UserAnswer.any _) = same refl
+extends_userAnswer (UserAnswer.choice _) = same refl
+extends_userAnswer UserAnswer.translate = same refl
+extends_userAnswer (UserAnswer.unpromised _) = same refl
+extends_userAnswer (UserAnswer.fetch served) = extends_serve served
+extends_userAnswer (UserAnswer.load _ _ served _) = extends_serve served
+extends_userAnswer (UserAnswer.store served) = extends_serve served
+extends_userAnswer (UserAnswer.storeExcl served) = extends_serve served
+extends_userAnswer (UserAnswer.clearExcl served) = extends_serve served
+extends_userAnswer (UserAnswer.rmwReadOnly _ _ _ served _) = extends_serve served
+extends_userAnswer (UserAnswer.rmwUpdate _ _ _ served _) = extends_serve served
+extends_userAnswer (UserAnswer.barrier served) = extends_serve served
+extends_userAnswer (UserAnswer.branch served) = extends_serve served
+extends_userAnswer (UserAnswer.cacheOp served) = extends_serve served
+extends_userAnswer (UserAnswer.readSysReg _) = same refl
+
+extends_userStep :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ}
+    {i : ℕ} {old new : Thread I κ} {l : StepLabel I} {m : Memory ℕ}
+    → UserStep isa h K s i old l new m
+    → Extends s.mem m
+unfolding Memory-clearExcl
+extends_userStep (UserStep.start _ _ _) = same refl
+extends_userStep (UserStep.answer ans) = extends_userAnswer ans
+extends_userStep (UserStep.sample _) = same refl
+extends_userStep (UserStep.pageFault _ _ _ _) = same refl
+extends_userStep UserStep.commit = same refl
+extends_userStep UserStep.wfe = same refl
+extends_userStep (UserStep.svc _) = same refl
+extends_userStep (UserStep.fault _ _) = same refl
+extends_userStep (UserStep.delayedFault _ _) = same refl
+extends_userStep (UserStep.interrupt _) = same refl
+extends_userStep (UserStep.signal _ _) = same refl
+
+extends_kernelAnswer :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {q : KernelReq I κ} {a : KernelReq-Ans q} {e : Option (Event I)} {t : UserMachine I κ}
+    → KernelAnswer h K s i q a e t
+    → Extends s.mem t.mem
+unfolding setThread UserMachine-afterFork UserMachine-afterExec syncMem drainMem flushCodeMem
+    clearPrefetched fillFrames
+extends_kernelAnswer (KernelAnswer.choose _) = same refl
+extends_kernelAnswer (KernelAnswer.getModify cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.getModifyNotify cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.scanNonzero _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.pinRead _ _) = same refl
+extends_kernelAnswer KernelAnswer.pin = same refl
+extends_kernelAnswer (KernelAnswer.pinLoose _ _ _) = same refl
+extends_kernelAnswer KernelAnswer.unpin = same refl
+extends_kernelAnswer (KernelAnswer.peek _ _) = same refl
+extends_kernelAnswer (KernelAnswer.load served cleared _) =
+    extends_clearExclThreads cleared (extends_serve served)
+extends_kernelAnswer (KernelAnswer.store served) = extends_serve served
+extends_kernelAnswer (KernelAnswer.rmw served cleared _) =
+    extends_clearExclThreads cleared (extends_serve served)
+extends_kernelAnswer (KernelAnswer.drain _) = same refl
+extends_kernelAnswer (KernelAnswer.drainOther _ _) = same refl
+extends_kernelAnswer (KernelAnswer.flushCode _) = same refl
+extends_kernelAnswer KernelAnswer.resetViews = same refl
+extends_kernelAnswer (KernelAnswer.wake _) = same refl
+extends_kernelAnswer (KernelAnswer.spawn _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.noSpawn _) = same refl
+extends_kernelAnswer (KernelAnswer.fork _ _ _ _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.noFork _ _) = same refl
+extends_kernelAnswer (KernelAnswer.forkOutside _ _) = same refl
+extends_kernelAnswer (KernelAnswer.exec _ _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.notify _) = same refl
+extends_kernelAnswer (KernelAnswer.send _ cleared _) = extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.receive _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelAnswer (KernelAnswer.noReply _) = same refl
+
+extends_kernelStep :
+    {I : Interface} {κ : Type 0} {h : UserConfig} {K : Kernel I κ} {s : UserMachine I κ} {i : ℕ}
+    {pins : Pins} {views : RegViews} {rest : KernelProg I κ UserRegs} {e : Option (Event I)}
+    {t : UserMachine I κ}
+    → KernelStep h K s i pins views rest e t
+    → Extends s.mem t.mem
+unfolding setThread Memory-clearExcl
+extends_kernelStep KernelStep.resume = same refl
+extends_kernelStep (KernelStep.endThread _ _ cleared _) =
+    extends_clearExclThreads cleared (same refl)
+extends_kernelStep (KernelStep.endAll _ _) = same refl
+extends_kernelStep (KernelStep.answer ans) = extends_kernelAnswer ans
+extends_kernelStep {s = s} {i = i} (KernelStep.copyOut pieces _ _) =
+    extends_copyOut s.mem (Agent-thread i) pieces
+
+extends_step :
+    {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s s' : UserMachine I κ} {l : StepLabel I}
+    → Step isa h K s l s'
+    → Extends s.mem s'.mem
+unfolding setThread seenBy UserMachine-afterAct stepPromise stepPrefetch clearPrefetched
+extends_step (Step.user _ st _ _ _) = extends_userStep st
+extends_step (Step.kernel _ work _) = extends_kernelStep work
+extends_step {s = s} (Step.act _ _ _ _ cleared _ _) =
+    extends_clearExclThreads cleared (extends_world s.mem _)
+extends_step (Step.contest _ _ _) = same refl
+extends_step (Step.reread _ _ _ _ _) = same refl
+extends_step (Step.promise _ _ _ _ _ _) = adds refl
+extends_step (Step.prefetch _ _ _ _ hPref _) = record {
+  kept = (Internal_le_owned ⦃d = ℕ_discrete⦄ _ _ _ _ (intPrefetch _ hPref)).0.2;
+}
+extends_step (Step.forget _ _) = same refl
+extends_step Step.stutter = same refl
+
+pub extends_closed :
+    {I : Interface} {κ ω : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ} {W : World I ω}
+    {s s' : Closed I κ ω} {l : ClosedLabel}
+    → ClosedStep isa h K W s l s'
+    → Extends s.mem s'.mem
+extends_closed (ClosedStep.ofMachine st) = extends_step st
+extends_closed (ClosedStep.ofWorld _ _) = same refl
+extends_closed (ClosedStep.sync st _) = extends_step st
+
+pub extends_later : {I : Interface} {κ ω : Type 0} (state : ℕ → Closed I κ ω)
+    → ((n : ℕ) → Extends (state n).mem (state (suc n)).mem)
+    → (t n : ℕ) → t ≤ n
+    → Extends (state t).mem (state n).mem
+extends_later state grows t n hLe = let e : t + (n - t) ≡ n = omega hLe in rw e at (go (n - t))
+  where
+    go : (d : ℕ) → Extends (state t).mem (state (t + d)).mem
+    go zero = let e : t + 0 ≡ t = omega in rw e (same refl)
+    go (suc d) =
+        let e : t + suc d ≡ suc (t + d) = omega in rw e (Extends_trans (go d) (grows (t + d)))
+
+-- ## 2. The newest store to a byte
+
+-- A store to `a` is in the log at time `w`.
+abbrev pub Stored : Memory ℕ → View → PAddr → Type 0
+Stored m w a =
+    (msg : Msg ℕ) × (b : Byte) × (msgAt m.log w ≡ some msg) × (byteAfter msg.bytes a ≡ some b)
+
+-- A load that reads at `tread` gets a store no older than any that is in the log by then.
+pub stored_reads : (m : Memory ℕ) (w tread : View) (a : PAddr)
+    → Stored m w a
+    → w ≤ tread
+    → w ≤ (readByteAt m.initial m.log tread a).1
+stored_reads m w tread a (msg, b, found, writes) hLe =
+    rw (latestTimeAt_def m tread a) at (latestTimeAt_ge_of_msgAt m w tread msg a b found hLe writes)
+
+-- The time of the newest store to `a`, finished or not; 0 if there is none.
+pub newest : Memory ℕ → PAddr → View
+newest m a = (readByteLatest m.initial m.log a).1
+
+pub fulfilled_le_newest : (m : Memory ℕ) (a : PAddr) → (readByteLatestFulfilled m a).1 ≤ newest m a
+unfolding newest
+fulfilled_le_newest = readByteLatestFulfilled_time_le_latest
+
+latest_stored : (init : Contents) (log : List (Msg ℕ)) (a : PAddr)
+    → 1 ≤ (readByteLatest init log a).1
+    → (msg : Msg ℕ) × (b : Byte) × (msgAt log (readByteLatest init log a).1 ≡ some msg)
+      × (byteAfter msg.bytes a ≡ some b)
+unfolding readByteLatest readByteLatestAux zeroView
+latest_stored _ [] _ h = absurd omega
+latest_stored init (m ∷ ms) a h =
+    split_option (byteAfter m.bytes a)
+      (λ hNone.
+        let (msg, b, found, writes) = latest_stored init ms a (rw hNone at h) in
+        rw hNone (msg, b, msgAt_cons_of_some m msg ms _ found, writes))
+      λ b hSome. rw hSome (m, b, msgAt_cons_head m ms, hSome)
+
+pub newest_mono : {m m' : Memory ℕ} → Extends m m' → (a : PAddr) → newest m a ≤ newest m' a
+unfolding newest
+newest_mono {m = m} {m' = m'} e a = elim (dec_le 1 (readByteLatest m.initial m.log a).1) [
+  | no hNone ↦ omega hNone
+  | yes hSome ↦
+      let (msg, b, found, writes) = latest_stored m.initial m.log a hSome in
+      let found' = e.kept _ msg found in
+      omega
+        (stored_reads m' _ (length m'.log) a (msg, b, found', writes)
+            (msgAt_bounds m'.log _ msg found').1,
+          (readByteAt_tip_eq_readByteLatest m'.initial m'.log a).1)
+]
+
+-- ## 3. A load at the tip of the log gets the newest store
+
+pub mem_inLoc : (a : PAddr) (loc : Loc) → Memᴰ a loc → inLoc a loc ≡ true
+mem_inLoc a loc mem =
+    sym (any_eqb_eq_inLoc a loc) ∙ any_of_mem (λ b. eqb a b) mem ((eqb-eq-true_iff a a).1 refl)
+
+pub coh_tip :
+    (m : Memory ℕ) (fwdb : Table PAddr (Option FwdItem)) (coh : Table PAddr View) (ord : MemOrder)
+    (loc : Loc) (a : PAddr)
+    → Memᴰ a loc
+    → newest m a ≤ get (readBytesFrom m.initial m.log fwdb coh ord loc (length m.log)).2 a
+unfolding newest
+coh_tip m fwdb coh ord loc a mem =
+    omega
+      (readBytesFrom_coh_covers_loc m.initial m.log fwdb coh ord loc (length m.log) a
+          (mem_inLoc a loc mem),
+        (readByteAt_tip_eq_readByteLatest m.initial m.log a).1)
