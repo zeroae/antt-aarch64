@@ -529,11 +529,16 @@ pub checked_aarch64 : AArch64AllTheorems
 checked_aarch64 = aarch64_proved
 `;
 
-    // Combined consumer importing headline theorem bundles from both AArch64 and AArch64User.
+    // Combined consumer importing headline theorem bundles from both AArch64 and AArch64User, and
+    // the results that Rattle imports by module. `pub from` counts as a use, so nothing warns.
     const combinedSrc = `from AArch64.Proofs.Proved use allProved as aarch64_proved
 from AArch64.Theory.Theorems use AllTheorems as AArch64AllTheorems
 from AArch64User.Proofs.Proved use allProved as aarch64_user_proved
 from AArch64User.Theorems use AllTheorems as AArch64UserAllTheorems
+pub from AArch64User.Proofs.Fair use
+    drainAll, drainAllAux, drainAll_preserves_kernel_status, userStepCert_to_userStep
+pub from AArch64User.Proofs.Plain use UserConfig-Valid_extends_baseline
+pub from AArch64User.Proofs.WriteSafe use aarch64Isa_writeSafe
 
 pub checked_aarch64 : AArch64AllTheorems
 checked_aarch64 = aarch64_proved
